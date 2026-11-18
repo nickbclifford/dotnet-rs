@@ -6,11 +6,12 @@ audits or documents.
 
 ## Queue
 
-Every plan below is complete; newest first. Each plan's own `Status:` line is the only record of
-its status.
+Newest first. Each plan's own `Status:` line is the only record of its status.
 
 | ID | Plan | Note |
 |---|---|---|
+| 28b | [Act on the re-trace findings](28b-trace-remediation.md) | Not started; follows 28a; measured fixes only |
+| 28a | [Re-trace every benchmark suite and record findings](28a-trace-capture.md) | Not started; profile all Criterion suites, rewrite TRACING_FINDINGS.md, populate 28b |
 | 27b | [Consolidate tests around intended contracts](27b-test-consolidation.md) | Complete; audit findings resolved with behavior and safety coverage preserved |
 | 27a | [Audit test contracts and evidence](27a-test-audit.md) | Complete; every test family inspected, findings in the [ledger](27-test-audit-ledger.md) |
 | 26 | [Thread lifecycle reclamation, single-threaded finalizer identity and the multicast fallback](26-thread-lifecycle-and-multicast-fallback.md) | Complete; empty worker arenas released, ST finalizer identity, multicast without a fallback |
