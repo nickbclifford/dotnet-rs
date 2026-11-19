@@ -119,6 +119,8 @@ jobs:
         run: python3 scripts/tests/test_ci_cross_arena_manifest.py
       - name: Test build invocation guard
         run: python3 scripts/tests/test_build_script_guards.py
+      - name: Test profiling capture tooling
+        run: bash -n scripts/profile_perf.sh && python3 scripts/tests/test_profile_perf.py
       - name: Check doc-to-code drift
         run: bash scripts/check_doc_drift.sh
       - name: Check intra-doc links

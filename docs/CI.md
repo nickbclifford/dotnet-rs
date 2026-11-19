@@ -54,7 +54,7 @@ files and fails on drift.
 
 | Job | Source of truth |
 |---|---|
-| `doc-lint` | Its steps in `ci.yml`: `xtask verify-slots`, the pointer, selector, aggregate, cross-arena manifest and build-invocation guard script tests, `pointer_provenance.sh verify-batches`, `scripts/check_doc_drift.sh`, and the intra-doc-link check |
+| `doc-lint` | Its steps in `ci.yml`: `xtask verify-slots`, the pointer, selector, aggregate, cross-arena manifest, build-invocation and profiling capture guard script tests, `pointer_provenance.sh verify-batches`, `scripts/check_doc_drift.sh`, and the intra-doc-link check |
 | `matrix-definitions` | Emits `SHARED_FEATURE_MATRIX` for the `clippy` and `test` jobs |
 | `format`, `clippy`, `test` | `cargo fmt`; `SHARED_FEATURE_MATRIX` in `xtask/src/main.rs` (`cargo run -p xtask -- matrix test-features`). The `test` job also runs native-effects and FieldType compile-fail doctests with diagnostic checking through `scripts/check_vm_effects_compile_fail.py` (the `field-types` mode selects FieldType) in no-features and multithreading, and the multithreading hang-probe filters listed in its YAML step. |
 | `clippy-release` | No features and `multithreading` with `--release`, so code under `cfg(not(debug_assertions))` is linted |

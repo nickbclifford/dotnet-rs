@@ -1,21 +1,22 @@
 # Re-trace every benchmark suite and record findings
 
-**Status:** Not started
-**Outcome:** Every Criterion case in `dotnet-benchmarks` has a current, quality-checked profile at
-one recorded commit. [TRACING_FINDINGS.md](../TRACING_FINDINGS.md) is rewritten from those
-profiles, with each finding ranked and given a disposition that hands off to
+**Status:** Complete
+**Outcome:** Every in-scope Criterion case has a quality-checked profile at one recorded commit
+or a specific recorded reason it could not be captured. [TRACING_FINDINGS.md](../TRACING_FINDINGS.md)
+is rewritten from that evidence, with each finding ranked and given a disposition that hands off to
 [28b](28b-trace-remediation.md).
 
 ## Problem
 
-The only profile set dates from 2026-08-06. It covered the 17 `end_to_end` cases that existed then
-and none of `cold_start`, `metadata_load` or the microbenchmarks. Since then, plans 08–27 replaced
-the continuation machinery, added frame homes, canonical reflection objects, shared GC handles, a
-finalizer thread, string interning and `DynamicMethod`. Findings 3 and 4 are marked "re-measure
-first". The warm-resource-lookup and `string` code-placement items in the plans README ("Not yet
-planned") rest on isolated measurements. Six `end_to_end` cases have never been profiled:
-`gc_handles`, `gc_cross_arena`, `heap_access`, `async_await`, `exception_messages` and the
-resource cases.
+Before this plan, the only profile set dated from 2026-08-06. It covered the 17 `end_to_end`
+cases that existed then and none of `cold_start`, `metadata_load` or the microbenchmarks. Plans
+08–27 subsequently replaced the continuation machinery, added frame homes, canonical reflection
+objects, shared GC handles, a finalizer thread, string interning and `DynamicMethod`. The old
+findings 3 and 4 needed re-measurement; the warm-resource-lookup and `string` code-placement
+items rested on isolated measurements. Cases added since the old capture included `gc_handle_ops`,
+`gc_cross_arena`, `heap_access`, `async_await`, `exception_messages`, `resource_cold_load` and
+`resource_warm_lookup`. The current capture and its limits are in the
+[manifest](evidence/28a-capture-manifest.md).
 
 ## Scope
 

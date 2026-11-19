@@ -10,8 +10,8 @@ Newest first. Each plan's own `Status:` line is the only record of its status.
 
 | ID | Plan | Note |
 |---|---|---|
-| 28b | [Act on the re-trace findings](28b-trace-remediation.md) | Not started; follows 28a; measured fixes only |
-| 28a | [Re-trace every benchmark suite and record findings](28a-trace-capture.md) | Not started; profile all Criterion suites, rewrite TRACING_FINDINGS.md, populate 28b |
+| 28b | [Act on the re-trace findings](28b-trace-remediation.md) | Not started; ranked measured fixes and capture-integrity defects from 28a |
+| 28a | [Re-trace every benchmark suite and record findings](28a-trace-capture.md) | Complete; captured/dispositioned suite, rewrote findings and populated 28b |
 | 27b | [Consolidate tests around intended contracts](27b-test-consolidation.md) | Complete; audit findings resolved with behavior and safety coverage preserved |
 | 27a | [Audit test contracts and evidence](27a-test-audit.md) | Complete; every test family inspected, findings in the [ledger](27-test-audit-ledger.md) |
 | 26 | [Thread lifecycle reclamation, single-threaded finalizer identity and the multicast fallback](26-thread-lifecycle-and-multicast-fallback.md) | Complete; empty worker arenas released, ST finalizer identity, multicast without a fallback |
@@ -50,6 +50,16 @@ Known problems without a plan. Write a plan for one only when it is chosen as th
 Evidence and IDs (p01…, R01…) are defined in the
 [pointer-provenance inventory](../pointer-provenance/INVENTORY.md).
 
+- **Unicode whitespace path:** the amplified `string` fixture shows a 39.30% disjoint
+  conversion/whitespace self union, not demonstrated general-workload reach. Design a
+  semantics-preserving UTF-16/Unicode path with representative cases and async/safepoint coverage;
+  do not remove correctness checks. [Evidence](../TRACING_FINDINGS.md#5-unicode-whitespace-open).
+- **Cold metadata/first-use optimization:** after 28b repairs benchmark integrity, identify a
+  concrete loader mechanism and design warm first-use, startup and RSS tradeoffs before proposing
+  an optimization; retain support validation. [Cold evidence](../TRACING_FINDINGS.md#5-cold-metadata-and-first-use).
+- **Warm-resource instrumentation:** the primed-VM runner emits no allocation/cache snapshot;
+  missing counters are not zero. Design metrics with reused-VM scope rather than assuming ordinary
+  runner semantics. [Issue](../TRACING_FINDINGS.md#warm-resource-instrumentation-gap).
 - **Negative GC generation validation** ([CLI-11](27-audit/cleanup-cli.md)):
   `gc_collect_negative_count_smoke_42` exercises `GC.Collect(-1)` without claiming CLR parity.
   Reproduce the negative-generation behavior against CLR and decide/fix validation separately
@@ -74,16 +84,6 @@ Evidence and IDs (p01…, R01…) are defined in the
   CLR does; other platforms untested), and `owner`/`skipVisibility` are not enforced because the
   VM enforces no general member visibility. See
   [plan 25](25-dynamicmethod-implementation.md#limits-and-out-of-scope).
-- **Warm managed resource lookup cost:** after plan 15 removed the `SR` resource-string
-  intrinsic, `exception_messages` went from about 3.4 ms to about 121 ms; accepted for
-  CLR-matching messages (no VM-side decoder). Serving manifest resources as an
-  `UnmanagedMemoryStream`, as the CLR does, cut the cold first load (`resource_cold_load`
-  94 → 8 ms) and `exception_messages` to about 38 ms, but `resource_warm_lookup` rose from about
-  31 to 38 ms (not investigated). A warm lookup is about 35 managed calls and about 230 µs, and
-  that cost is general per-call overhead, not resource-specific: flat profiles are dominated by
-  rebuilding `MethodDescription`, `ResolutionContext` and `VmResolverService` and by virtual
-  resolution on every call. Caching resolved targets per call site would help the whole VM.
-  Plan 15 has the older numbers and commands.
 - **Gaps behind the System.Text.Json fixture** (none involve Emit;
   [plan 24](24-reflection-emit-investigation.md) slice 3):
   - `JsonSerializer.Deserialize<double[]>` throws `NotSupportedException: Derived classes must
@@ -172,20 +172,17 @@ Evidence and IDs (p01…, R01…) are defined in the
   they are not recycled because owner-keyed state and pointer/registration identities may outlive
   an individual execution. Plan 26 releases eligible empty worker arenas and OS threads, but does
   not alter the ID cap or release arenas that retain live objects.
-- **String benchmark is code-placement sensitive in MT:** `string` moves by several percent with
-  unchanged instruction counts (+7% and later −6% in plan 16), because its hot
-  `IsNullOrWhiteSpace` loop shifts across cache-line boundaries as the binary changes. Layouts
-  differ by 6–8% with identical instructions per iteration, and the slow layouts have twice the
-  frontend stalls. Building with `-C llvm-args=-align-loops=64` gave the
-  fast time on the two layouts tried; check more layouts and the `dispatch` bench before adding
-  it to the bench profile. Until then, compare `perf stat` instructions before attributing a
-  `string` change to a commit.
+- **String layout and warm instruction measurement:** the historical code-placement claim is
+  unresolved at C: one layout and setup-inclusive fixed-work instructions cannot establish it.
+  Design multi-layout, frontend and isolated warm-loop instruction measurements before proposing
+  profile alignment flags. See [legacy reconciliation](../TRACING_FINDINGS.md#legacy-reconciliation).
 - **Static storage key aliasing:** static storage keys canonicalize through aliases recorded by
   `StaticStorageManager::init`, so cross-assembly `TypeRef`-versus-`TypeDef` unification depends
   on `init` having seen the spelling first (untested; [plan 16](16-retire-legacy-continuations.md#remaining-limits)).
-- **Possibly write-only interpreter state:** `original_ip`/`original_stack_height` are saved on
-  every instruction and around nested dispatch but may no longer be read. Removing them touches
-  the layout-sensitive `step_normal` hot path, so it needs a benchmark.
+- **Interpreter original-state dataflow:** strictly write-only is refuted: nested dispatch reads
+  and restores execution `original_ip`/`original_stack_height`; filters use distinct fields. Whether
+  hot stores are redundant needs dataflow and exception/yield/retry correctness design before
+  measuring or removing them. See [legacy reconciliation](../TRACING_FINDINGS.md#legacy-reconciliation).
 - **Exit waits for retired-owner finalizers:** `Executor::run` waits while a retired worker is in
   `Finalizing` (`WorkerRegistry::foreground_quiescent`), so a finalizer that never returns there
   blocks `run`; the CLR does not wait for finalizers at exit

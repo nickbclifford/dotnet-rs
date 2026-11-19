@@ -39,11 +39,16 @@ behavior is not obvious from the name:
 - `gc_handle_ops`, `weak_reference_get`, `conditional_weak_table_ops`: `GCHandle`,
   `WeakReference<T>` and `ConditionalWeakTable` operations (`fixtures/gc_handles/`).
 
-`resource_warm_lookup` is the known slow warm path (see "Warm resource lookup" in the
-[plans README](plans/README.md#not-yet-planned)).
+For current warm-resource and cross-suite ownership evidence, see
+[Performance Trace Findings](TRACING_FINDINGS.md#legacy-reconciliation). Its 128-operation
+primed-VM case is not an isolated resource lookup.
 
 With `--features bench-instrumentation`, `end_to_end` also runs a `gc_pause_p99` group that
-reports the p99 GC pause of the `gc` and `gc_cross_arena` cases as a custom Criterion measurement:
+reports per-run p99 GC-pause observations for `gc` and `gc_cross_arena` as a custom Criterion
+measurement. At the recorded capture commit these functions reuse the ordinary IDs, so estimates
+can overwrite each other and comparisons can mix units; the cross-arena custom run can report a
+zero-measurement error despite exit 0. See the [instrumentation limitations](TRACING_FINDINGS.md#instrumentation-limits)
+before interpreting the results:
 
 ```bash
 cargo bench --profile bench-fat -p dotnet-benchmarks --features bench-instrumentation --bench end_to_end
@@ -91,8 +96,12 @@ benefit from a few threads).
 
 ### Validate the thread-cap default (regression guard)
 
-The `cold_start/load_dominated` bench forces loading the full framework working set while executing
-almost nothing. Cold − warm ≈ pure metadata-load cost, making it the tightest regression signal:
+`cold_start/load_dominated` exercises a framework working set. At the current capture commit its
+repeated Criterion warm-up stalled under memory reclaim, so no valid profile or Criterion CI is
+available for either mode. Its fixed-work test succeeds but does not substitute for a timed run.
+Cold minus warm is not a pure metadata cost: loader, VM lifetime, execution and teardown differ.
+See the [recorded failure](TRACING_FINDINGS.md#cold-start-load-dominated-criterion-memory) before
+using this target as a regression guard. The historical sweep above is not a current A/B:
 
 ```bash
 # Baseline: default cap (min(parallelism, 4))
@@ -230,6 +239,10 @@ kernel/CPU details, and Firefox Profiler artifact path. Keep this file with any 
 comparison; `auto` can select a different backend on another host. Samply manifests mark the
 perf-only event and call-graph fields as not applicable.
 
+The perf recorder uses `--user-callchains` to capture user-space callchains without requesting
+kernel stacks, including on hosts with `kernel.perf_event_paranoid=2`. The manifest records
+this scope. This does not establish unwind completeness for prebuilt std or system libraries.
+
 ### Call graph: fp (default) vs dwarf — perf backend
 
 The perf path defaults to **`fp`** (frame-pointer) unwinding. This is the right default: our
@@ -272,7 +285,21 @@ Default behavior:
 - Pre-warms untraced so the fixture's `dotnet build` stays out of the trace.
 - Profiles only the benchmark process, not compilation.
 - Runs Criterion with the `json` filter.
-- Writes artifacts under `target/perf-traces/bench-json/<timestamp>/`.
+- Writes artifacts under `target/perf-traces/bench-end_to_end-json/<timestamp>/`.
+
+Select another registered Criterion target with `--bench-target`; `--name` is its Criterion
+filter, not the Cargo target name. For an exact case, forward `--exact`:
+
+```bash
+./scripts/profile_perf.sh bench --bench-target metadata_load --name load_corlib/lazy \
+  -- --exact --warm-up-time 3 --measurement-time 10
+```
+
+The script selects the exact package and bench target executable from Cargo JSON, passes feature
+flags to that build, and records `bench_target` and executable in `command.txt`. Default output
+directory names include the target and a sanitized case name; `--output-dir` overrides this.
+Prewarm is an untraced, failure-suppressed test-mode invocation, not a measured Criterion loop.
+Verify the selected ID with the executable's `--list` and inspect quality before using a trace.
 
 ### Trace Artifacts
 
@@ -332,8 +359,18 @@ It is a good cross-check against the perf path.
 ```bash
 # build first (reuse the profiling profile + frame pointers), then record the bench binary:
 RUSTFLAGS=-Cforce-frame-pointers=yes cargo bench --profile profiling -p dotnet-benchmarks \
-  --bench end_to_end --no-run
-EXE=$(ls -t target/profiling/deps/end_to_end-* | grep -v '\.d$' | head -1)
+  --bench end_to_end --no-run --message-format=json > target/samply-bench-build.json
+EXE=$(python3 -c '
+import json
+with open("target/samply-bench-build.json") as f:
+    artifacts = [json.loads(line) for line in f]
+paths = {a["executable"] for a in artifacts if a.get("reason") == "compiler-artifact"
+         and a.get("target", {}).get("name") == "end_to_end"
+         and "bench" in a["target"].get("kind", []) and a.get("executable")}
+if len(paths) != 1:
+    raise SystemExit("expected exactly one end_to_end bench executable")
+print(paths.pop())
+')
 # pre-build the fixture untraced (same reason as profile_perf.sh's pre-warm), then record:
 "$EXE" json --warm-up-time 0.3 --measurement-time 0.3 --sample-size 10 >/dev/null 2>&1
 samply record -- "$EXE" --bench json --measurement-time 4

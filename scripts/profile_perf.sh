@@ -9,6 +9,8 @@ set -euo pipefail
 
 MODE=""
 NAME=""
+BENCH_TARGET="end_to_end"
+BENCH_TARGET_SET=0
 OUTPUT_DIR=""
 FREQUENCY="3997"
 # `perf record` defaults to cycles, but carrying it explicitly lets each trace state exactly
@@ -78,7 +80,9 @@ Modes:
 
 Common options:
   --name <name>           Fixture substring or benchmark case (default: system_text_json for fixture, json for bench)
-  --output-dir <path>     Output directory (default: target/perf-traces/<mode>-<name>/<timestamp>)
+  --bench-target <target> Cargo bench target, bench mode only (default: end_to_end)
+  --output-dir <path>     Output directory (default: target/perf-traces/bench-<target>-<name>/<timestamp> for bench)
+                          Fixture default: target/perf-traces/fixture-<name>/<timestamp>
   --frequency <hz>        Sampling frequency for perf or samply (default: 3997)
   --event <event>         perf sampling event (default: cycles; perf backend only)
   --call-graph <mode>     perf call graph mode (default: fp)
@@ -99,6 +103,7 @@ Examples:
   $0 fixture --name system_text_json
   $0 bench --name json --sample-size 30
   $0 bench --name json -- --measurement-time 5
+  $0 bench --bench-target metadata_load --name load_corlib/lazy -- --exact
 USAGE
 }
 
@@ -140,6 +145,12 @@ parse_args() {
     case "$1" in
       --name|--case)
         NAME="$2"
+        shift 2
+        ;;
+      --bench-target)
+        [[ $# -ge 2 && -n "$2" && "$2" != -* ]] || fail "--bench-target requires a target name"
+        BENCH_TARGET="$2"
+        BENCH_TARGET_SET=1
         shift 2
         ;;
       --output-dir)
@@ -204,6 +215,13 @@ parse_args() {
         ;;
     esac
   done
+
+  if [[ "$BENCH_TARGET_SET" -eq 1 && "$MODE" != "bench" ]]; then
+    fail "--bench-target is only valid in bench mode"
+  fi
+  if [[ ! "$BENCH_TARGET" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_-]*$ ]]; then
+    fail "invalid bench target: $BENCH_TARGET"
+  fi
 }
 
 cargo_feature_args() {
@@ -218,6 +236,9 @@ cargo_feature_args() {
 
 ensure_tools() {
   command -v cargo >/dev/null 2>&1 || fail "cargo not found on PATH"
+  if [[ "$MODE" == "bench" ]]; then
+    command -v python3 >/dev/null 2>&1 || fail "python3 is required to select a Cargo bench artifact"
+  fi
   if [[ "$BACKEND" == "samply" ]]; then
     command -v samply >/dev/null 2>&1 || fail "samply not found on PATH (cargo install samply)"
   else
@@ -239,6 +260,33 @@ extract_executable() {
   local json_file="$1"
   local pattern="$2"
   sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' "$json_file" | grep "$pattern" | tail -n 1
+}
+
+# Cargo can emit artifacts for dependencies and other targets with similar filenames.
+# Select the single executable identified by the requested package and bench target.
+extract_bench_executable() {
+  python3 - "$1" "$2" <<'PYCODE'
+import json
+import sys
+
+path, target = sys.argv[1:]
+matches = set()
+with open(path, encoding="utf-8") as stream:
+    for line in stream:
+        message = json.loads(line)
+        package = message.get("package_id", "")
+        info = message.get("target", {})
+        if (message.get("reason") == "compiler-artifact"
+                and (package.split("#", 1)[0].rstrip("/").endswith("/dotnet-benchmarks")
+                     or package.rsplit("#", 1)[-1].startswith("dotnet-benchmarks@")
+                     or package.startswith("dotnet-benchmarks "))
+                and info.get("name") == target and "bench" in info.get("kind", [])
+                and message.get("executable")):
+            matches.add(message["executable"])
+if len(matches) != 1:
+    sys.exit(f"expected one executable for bench target {target}, found {len(matches)}")
+print(matches.pop())
+PYCODE
 }
 
 write_metadata() {
@@ -278,6 +326,9 @@ write_metadata() {
     echo "format: dotnet-rs trace metadata v1"
     echo "mode: $MODE"
     echo "name: $target_name"
+    if [[ "$MODE" == "bench" ]]; then
+      echo "bench_target: $BENCH_TARGET"
+    fi
     echo "executable: $exe"
     echo "backend: $BACKEND"
     echo "recorder_version: ${recorder_version:-<unavailable>}"
@@ -287,6 +338,9 @@ write_metadata() {
     echo "frequency: $FREQUENCY"
     echo "perf_event: $perf_event"
     echo "call_graph: $call_graph"
+    if [[ "$BACKEND" == "perf" ]]; then
+      echo "callchain_scope: user (--user-callchains)"
+    fi
     echo "features: ${FEATURES:-<default>}"
     echo "no_default_features: $NO_DEFAULT_FEATURES"
     echo "cargo_profile: ${CARGO_PROFILE:-<default>}"
@@ -402,12 +456,15 @@ run_perf() {
     mmap_pages=256
   fi
 
+  # Kernel callchains require extra privileges even for user-only events on some hosts.
+  # These profiles attribute user-space work, so request only user callchains.
   if ! perf record \
     -o "$perf_data" \
     -e "$PERF_EVENT" \
     -F "$FREQUENCY" \
     -m "$mmap_pages" \
     --call-graph "$CALL_GRAPH" \
+    --user-callchains \
     -- "$exe" "$@" 2>&1 | tee "$record_log"; then
     fail "perf record failed; see $record_log"
   fi
@@ -541,14 +598,14 @@ run_bench_mode() {
   cargo bench \
     --profile "$CARGO_PROFILE" \
     -p dotnet-benchmarks \
-    --bench end_to_end \
+    --bench "$BENCH_TARGET" \
     --no-run \
     --message-format=json \
     "${feature_args[@]}" > "$cargo_json"
 
   local exe
-  exe="$(extract_executable "$cargo_json" "end_to_end")"
-  [[ -n "$exe" && -x "$exe" ]] || fail "could not discover end_to_end benchmark executable from $cargo_json"
+  exe="$(extract_bench_executable "$cargo_json" "$BENCH_TARGET")" || fail "could not discover $BENCH_TARGET benchmark executable from $cargo_json"
+  [[ -n "$exe" && -x "$exe" ]] || fail "could not discover $BENCH_TARGET benchmark executable from $cargo_json"
 
   # Warm up untraced.  The harness lazily runs a one-time `dotnet build` to compile the
   # fixture .cs into a DLL on the first iteration; if that lands inside `perf record` the
@@ -641,6 +698,11 @@ if [[ -z "$DEFAULT_LABEL" ]]; then
   else
     DEFAULT_LABEL="json"
   fi
+fi
+if [[ "$MODE" == "bench" ]]; then
+  # Criterion IDs may contain slashes; keep the default output in one directory per case.
+  DEFAULT_LABEL="${DEFAULT_LABEL//[^a-zA-Z0-9_.-]/_}"
+  DEFAULT_LABEL="${BENCH_TARGET}-${DEFAULT_LABEL}"
 fi
 make_run_dir "$DEFAULT_LABEL"
 
