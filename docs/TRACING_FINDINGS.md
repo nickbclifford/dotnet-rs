@@ -1,6 +1,6 @@
 # Performance Trace Findings
 
-This is the current evidence synthesis, not the work queue. The [capture manifest](plans/evidence/28a-capture-manifest.md) is the authoritative inventory of cases, exact commands, retries, quality, estimates, instruction counts, artifacts and reproducible analysis. [Plans](plans/README.md) are the work queue; the [28b handoff](plans/28b-trace-remediation.md) contains the ranked actionable batches; remediation is not yet started.
+This is the current evidence synthesis, not the work queue. The [capture manifest](plans/evidence/28a-capture-manifest.md) is the authoritative inventory of cases, exact commands, retries, quality, estimates, instruction counts, artifacts and reproducible analysis. [Plans](plans/README.md) are the work queue; the [28b handoff](plans/28b-trace-remediation.md) contains the ranked actionable batches; the remediation evidence is in the [28b ledger](plans/evidence/28b-remediation.md).
 
 The canonical source is commit `eaafc193a3e49817223a111df667afe9850a40f6` (C), captured in a detached worktree on an AMD Ryzen 9 9900X, Linux 7.3.4, perf 7.3.4, rustc 1.95.0 and .NET SDK 10.0.114. At C, the registry has 26 cases; 25 are enabled in `end_to_end`. `load_dominated` is cold-start only; `repeated_state_probe` is test-only. The manifest covers the enabled cases in default MT, no-default-features (ST), and instrumentation, plus cold-start, metadata and all five micro targets. It records the missing cold `load_dominated` profiles and estimates, rather than treating them as zero. Smoke and tooling-validation captures are not canonical coverage.
 
@@ -23,9 +23,10 @@ Ranks order the warm investigations by measured reach, not guaranteed benefit; c
 
 - **Evidence:** Default warm Arc/Weak leaf proxy is a 36.178% work-weighted index across 24 cases (23 reach 1% self); it remains first at 31.292% after excluding both generics and conditional weak tables. For generics, 2,386,452 samples / 3,200,297,337,887 cycle-period units give 34.59% Arc/Weak self, with 30.47% in the subset containing a `dotnet_types` frame; mean 9.415 s (95% CI 9.387–9.443). LINQ is 48.86% self, EF 40.80%, and warm resources 45.89%; the subset is not additional to the parent share. [Derivation and all pairings](plans/evidence/28a-capture-manifest.md#legacy-reconciliation).
 - **Mechanism:** Descriptor, generic-lookup and metadata-arena ownership involves shared `Arc`s; cache-key construction may clone owned components even on hits. The leaf proxy includes other lifecycle/Weak work and does not identify an individually removable clone. Counter snapshots are corroboration in a perturbed lane, not attribution of all Arc samples.
+- **28b result:** The borrowed VMT-key candidate reduced dispatch and generics timing but also showed a reproducible roughly 6% MT string slowdown in two matched build pairs. It was reverted; cold first-use measurements and validation-only final-dispatch equivalence are recorded. [Evidence and limits](plans/evidence/28b-remediation.md#independent-build-investigation-of-arithmetic-and-string-2026-11-21).
 - **Proposed check:** In `dotnet-types` and VM resolver/dispatch/cache consumers, identify a specific redundant owned clone and A/B borrow, move or reuse without changing arena lifetime, key semantics or final dispatch. Measure generics, conditional weak tables, dispatch, LINQ, EF and both resource tracks, including cache memory and cold first use.
 - **Expected reach:** Recurs in call, framework, GC and resource cases and in type/static/small-substring micro cases; not a resource-only optimization.
-- **Disposition:** **fix in 28b**, contingent on a semantics-preserving measured change; compact identities require an equally long-lived metadata owner.
+- **Disposition:** **Row 1 candidate refuted in 28b.** The related allocation candidate was also refuted in row 3. Compact identities require an equally long-lived metadata owner.
 
 <a id="4-evaluation-stack-baseline-open"></a>
 ### 2. Evaluation-stack and context floor
@@ -34,7 +35,7 @@ Ranks order the warm investigations by measured reach, not guaranteed benefit; c
 - **Mechanism:** Wrapper bookkeeping, tracing, frame-height and fallible vector operations are co-attributed; samples do not separate required safety from avoidable work.
 - **Proposed check:** A/B a specific redundant context access or safe implementation in stack wrappers and `EvaluationStack`, with arithmetic, stack, span, memory and the primitive; preserve underflow, rooting, frame and malformed-IL behavior. Do not substitute unchecked indexing or remove checks.
 - **Expected reach:** Broad interpreter work, especially floor-style fixtures; the primitive's setup-inclusive process instructions are not per-push counts.
-- **Disposition:** **fix in 28b** for a safe, measured improvement, not removal of correctness mechanisms.
+- **Disposition:** **Row 2 candidate refuted in 28b.** Mapping the checked physical pop directly improved the named warm end-to-end cases by 6.20–17.07% and the default primitive by 9.15%. The MT string slowdown reproduced at 2.43% and 2.23%, so the runtime change was reverted. The underflow, frame-accounting and trace-order regressions were retained. [Matched evidence](plans/evidence/28b-remediation.md#row-2-disposition).
 
 ### 3. Allocation, temporary keys and dispatch
 
@@ -42,23 +43,23 @@ Ranks order the warm investigations by measured reach, not guaranteed benefit; c
 - **Mechanism:** Transient descriptor/key construction and allocation may overlap the ownership investigation. Instrumented counters charge selected GC-pressure sources, not all allocations; high cache-hit rates do not make key construction free.
 - **Proposed check:** Trace an individual hot allocation or temporary key back to its owning path; A/B materialization or reuse and verify allocator, hash and ownership movement together on generics, conditional weak tables, dispatch, LINQ and EF. Preserve cache semantics and check cold latency and memory.
 - **Expected reach:** Broad warm workload; any particular allocation remains a hypothesis until isolated.
-- **Disposition:** **fix in 28b** for a demonstrated redundant allocation or construction, coordinated with finding 1 rather than treating the indices as separate budgets.
+- **Disposition:** **Row 3 candidate refuted in 28b.** The resolver bypassed the temporary generic lookup and improved generics in both lanes. Repeat MT dispatch and other end-to-end regressions led to a revert. [Matched evidence](plans/evidence/28b-remediation.md#row-3-disposition).
 
 ### 4. Pointer synchronization and localized collection work
 
 - **Evidence:** In default micro traces, heap read `unlock_shared` is 65.54% self and heap-cache hit 79.78%; other pointer variants have different leaves. `substring_large` shows 27.70% **inclusive** collection-path samples, not collection self time. Its visible path includes registry pruning/finalization. [Micro inventory and categories](plans/evidence/28a-capture-manifest.md#f-micro-target-coverage-default-only-no-pooled-score).
 - **Mechanism:** Guard acquisition/release and registry/teardown may be locally expensive; a lock leaf does not prove contention, and collection ancestry includes unrelated nested work.
 - **Proposed check:** Inspect `dotnet-value` pointer serialization and heap/registry paths; measure safe guard-scope reuse or redundant registry work against heap-hit/miss and substring cases, then corroborate end-to-end and cold paths. Keep provenance, arena lifetime, synchronization and barriers intact.
+- **Disposition:** The checked slab removal candidate was reverted. MT `substring_large` slowed by 1.77% and 1.19% in the reverse-order repeat. The pointer benchmark binaries were byte-identical. [Matched evidence](plans/evidence/28b-remediation.md#row-4-registry-disposition).
 - **Expected reach:** Localized micro cases with possible wider heap/teardown effects; no suite-wide GC dominance is established.
-- **Disposition:** **fix in 28b** only for independently demonstrated redundant work; do not remove guards or provenance checks.
 
 ### 5. Cold metadata and first use
 
 - **Evidence:** `load_corlib/lazy` mean is 19.8238 ms (CI 19.7143–19.9419), eager 49.1382 ms (49.0256–49.2535); lazy parse ancestry is 44.23% of 100,629 samples / 123,229,920,091 period, eager latch ancestry 61.91% of 170,613 / 221,955,430,874. These inclusive categories overlap other work and are not phase times. Cold arithmetic lazy shows 87.10% execution ancestry, so it does not isolate startup. [Cold evidence and commands](plans/evidence/28a-capture-manifest.md#cold-track-startup-metadata-and-first-resource-use).
-- **Mechanism:** In-memory metadata parsing, allocation/copy and Rayon work vary with read options; cold-start eager currently applies its option after CoreLib initialization. The metadata lazy mode also defers signatures unlike production cold-start lazy.
-- **Proposed check:** First repair and remeasure the eager benchmark configuration and stalled load-dominated case below. Then isolate any concrete redundant loader/parse work, compare both modes and first-use latency/RSS, and guard warm workloads. Do not remove support-contract validation or infer cold-disk performance from preloaded bytes.
-- **Expected reach:** Startup and metadata only; do not pool with warm indices or subtract unmatched warm timings.
-- **Disposition:** **fix in 28b** for the identified benchmark defects; loader optimization is **needs design (Not yet planned)** until a specific safe mechanism and tradeoff are established.
+- **Mechanism:** In-memory metadata parsing, allocation/copy and Rayon work vary with read options. Cold-start now installs the selected options before support/CoreLib initialization while support method signatures remain eager for contract validation; metadata-load's separately defined lazy mode still defers signatures.
+- **Verification:** The 28b cold-option ledger records actual body-decode observations in support, CoreLib and a later framework assembly, all six lazy/eager timings, fixed-work instructions and memory. The pre-fix eager path parsed support and CoreLib with defaults before applying the override, so it is not an equivalent whole-graph eager baseline.
+- **Expected reach:** Startup and metadata only; do not pool with warm indices or subtract unmatched warm timings. Do not remove support-contract validation or infer cold-disk performance from preloaded bytes.
+- **Disposition:** Benchmark integrity repairs are resolved in 28b; loader optimization remains **needs design (Not yet planned)** until a specific safe mechanism and tradeoff are established.
 
 <a id="5-unicode-whitespace-open"></a>
 ### 6. Unicode-heavy string outlier
@@ -75,10 +76,10 @@ Historical numbers lack sufficiently matched per-case command/settings evidence 
 
 | Previous question | Outcome and disposition |
 |---|---|
-| Descriptor/generic Arc traffic | **Confirmed with new numbers** as recurring Arc/Weak and descriptor-path proxies, not the old claim that every sample is atomic traffic on two specific types. **Fix in 28b**, finding 1. |
-| Evaluation-stack floor | **Superseded** by 71.81% arithmetic and 65.25% primitive wrapper self, not the old 93% estimate. **Fix in 28b** for safe measured bookkeeping, finding 2. |
+| Descriptor/generic Arc traffic | **Confirmed with new numbers** as recurring Arc/Weak and descriptor-path proxies, not the old claim that every sample is atomic traffic on two specific types. **Candidate refuted in 28b**, finding 1. |
+| Evaluation-stack floor | **Superseded** by 71.81% arithmetic and 65.25% primitive wrapper self, not the old 93% estimate. **Candidate refuted in 28b**, finding 2. |
 | Unicode whitespace | **Confirmed with new numbers** for the amplified fixture only. **Needs design (Not yet planned)**, finding 6. |
-| Warm managed resource lookup | **Superseded** by cross-suite shared-ownership evidence: 45.89% Arc/Weak self in a 128-operation primed-VM case, mean 28.269 ms (CI 28.230–28.307). It does not prove an old per-call cost or a target-cache remedy. **Fix in 28b** via finding 1; counters are unavailable. |
+| Warm managed resource lookup | **Superseded** by cross-suite shared-ownership evidence: 45.89% Arc/Weak self in a 128-operation primed-VM case, mean 28.269 ms (CI 28.230–28.307). It does not prove an old per-call cost or a target-cache remedy. **Candidate refuted in 28b**, finding 1; counters are unavailable. |
 | String code-placement sensitivity | **Superseded, unresolved:** one C layout and setup-inclusive instructions cannot reproduce the historical alignment claim. Multiple layouts, isolated warm instructions and frontend measurements need a separate design. **Needs design (Not yet planned)**; no profile alignment flag is justified. |
 | Possibly write-only interpreter state | **Superseded; strictly write-only claim refuted:** `native_effects` reads and restores the execution fields during nested dispatch, while exception filters read distinct `FilterState` fields. Whether hot stores are redundant remains unresolved. **Needs design (Not yet planned)** for dataflow and exception/yield/retry correctness before measurement, not deletion based on name search. |
 
@@ -104,7 +105,7 @@ Any ownership, loader or cache change should measure warm execution and cold fir
 
 Counters are latest-completed-run snapshots, not sums over Criterion iterations or per-operation rates. Executor metrics reset per run while loader assembly-cache counters can accumulate across iterations. Key-clone counts are explicitly instrumented logical components, not all Arc operations. Pressure counts and bytes are charges from selected sources, not total allocation or live memory; estimated cache bytes omit backing tables and pointed-to storage. For example, an instrumented dispatch snapshot has 1,000,054 logical key-component clones; EF reports 4,626,528 estimated cache bytes. These do not quantify uninstrumented cost. [Snapshot scope, extracts and queries](plans/evidence/28a-capture-manifest.md#instrumentation-interpretation).
 
-The instrumented runner lists ordinary and custom functions under duplicate `gc` and `gc_cross_arena` IDs. Their profile and fixed-work instruction results combine both bodies; there are no `gc_pause_p99/` IDs. The custom `gc` mean is 1,731.483 `gc_pause_p99_us` (CI 1,677.817–1,782.900): a mean of per-run p99 values, **not** wall time or a pooled percentile. The retained profile snapshot has only seven pauses. `gc_cross_arena` has no custom estimate after a zero-measurement error; a zero-sample snapshot is not evidence of a zero population p99. The duplicated IDs can overwrite estimates and compare unlike units; ignore those change reports. Ordinary wall estimates are identified separately in the manifest.
+At the 28a capture the instrumented runner listed ordinary and custom functions under duplicate `gc` and `gc_cross_arena` IDs, so those profile and fixed-work instruction results combine both bodies. The custom `gc` mean was 1,731.483 `gc_pause_p99_us` (CI 1,677.817–1,782.900): a mean of per-run p99 values, **not** wall time or a pooled percentile. The retained profile snapshot has only seven pauses. Old shared estimates could overwrite each other and compare unlike units; ignore those historical change reports. Ordinary wall estimates are identified separately in the manifest. The current runner uses distinct `gc_pause_p99/` IDs and a fresh instrumented output root; see the [remediation ledger](plans/evidence/28b-remediation.md). `gc_cross_arena` has no custom estimate when its snapshot has zero observed pauses; the enabled reporter now states that absence rather than asking Criterion to estimate zero. A zero-sample snapshot is not evidence of a zero population p99.
 
 ## Reproduction
 
@@ -115,14 +116,22 @@ Use the [exact manifest rows](plans/evidence/28a-capture-manifest.md#captures) a
 Every non-capture issue in the [manifest issue table](plans/evidence/28a-capture-manifest.md#issues-found-not-capture-problems) is accounted for here. Rows reporting no issue do not represent missing work. The following defects do not authorize changes in this documentation slice.
 
 <a id="instrumentation-duplicate-ids"></a>
-### Instrumentation duplicate IDs — fix in 28b
+### Instrumentation duplicate IDs — remediated in 28b
 
-Instrumented `gc` and `gc_cross_arena` register ordinary wall time and custom pause under the same IDs, overwriting estimates and producing invalid cross-unit comparisons. Reproduce via `--list` and the exact profile logs in the manifest. **Fix in 28b:** give measurements distinct identities and verify independent outputs and comparisons.
+The old `gc` and `gc_cross_arena` IDs selected both ordinary and custom measurements, overwriting estimates and producing invalid cross-unit comparisons. The enabled runner now uses distinct `gc_pause_p99/<case>` IDs and independent Criterion directories; the instrumented root is new so retained mixed-unit histories cannot contaminate the first wall comparison. See the [remediation ledger](plans/evidence/28b-remediation.md) for fresh before/after evidence and [Benchmark Workflow](BENCHMARK_WORKFLOW.md) for reproduction.
 
 <a id="zero-custom-pause-measurement"></a>
-### Zero custom pause measurement — fix in 28b
+### Zero custom pause measurement — resolved in 28b
 
-Exact and unfiltered instrumented `gc_cross_arena` runs report Criterion's zero-measurement error despite exit 0; snapshots have no observed pauses and no custom CI exists. The shared surviving estimate is ordinary wall time. **Fix in 28b:** handle absence of samples honestly and verify an enabled run without an invalid estimate; do not invent a zero tail latency.
+Fresh exact and unfiltered runs reproduced Criterion's zero-measurement error despite exit 0,
+with zero observed cross-arena pauses and no valid custom CI. The enabled reporter now stops an
+incomplete sample before Criterion analysis and explicitly reports no estimate; it preserves the
+latest snapshot and archives any previous active custom history. Observed p99 values of zero
+microseconds remain distinct from absence, and a sample with zero total is reported unavailable
+rather than passed to Criterion. Positive p99s retain their microsecond unit and strict bound. The
+independently stored ordinary wall estimate is not a pause estimate. See the
+[remediation evidence](plans/evidence/28b-remediation.md#absent-gc-pause-observations) for matched
+captures and limits; there is no inferred zero tail latency or speedup claim.
 
 <a id="warm-resource-instrumentation-gap"></a>
 <a id="warm-resource-instrumentation-gap--not-yet-planned"></a>
@@ -131,11 +140,39 @@ Exact and unfiltered instrumented `gc_cross_arena` runs report Criterion's zero-
 The special `resource_warm_lookup` runner emits no snapshot in the exact or unfiltered invocation. Allocation and cache counters are unavailable, not zero. A separately designed metrics path must respect its reused-VM scope; no runner edit is authorized here.
 
 <a id="cold-start-load-dominated-criterion-memory"></a>
-### Repeated cold-load Criterion warm-up stalls under memory pressure — fix in 28b
+### Repeated cold-load Criterion warm-up stalls under memory pressure — resolved in 28b
 
-Both lazy and eager exact cold profiles remained in warm-up under cgroup reclaim (`memory.high=12 GiB`, `memory.max=16 GiB`); lazy paired timing also stalled and eager timing was not run. There is no passing profile or Criterion CI for either, although five one-body test/stat repetitions succeeded. See the manifest for commands, RSS, cgroup evidence and fixed-work counts. **Fix in 28b:** diagnose repeated-load memory growth/reclaim while preserving fresh-loader semantics and then remeasure both modes.
+Both lazy and eager exact cold profiles remained in warm-up under cgroup reclaim (`memory.high=12 GiB`, `memory.max=16 GiB`); lazy paired timing also stalled and eager timing was not run. Neither original run produced a passing profile or Criterion confidence interval. Five one-body test/stat repetitions succeeded. The manifest records the commands, RSS, cgroup evidence and fixed-work counts.
+
+The repair runs each fresh-loader iteration in a child process, and
+benchmark executors shut down workers in entry-arena order. Both load-dominated profiles now
+complete with quality OK; the unprofiled means are 49.271 ms lazy and 50.888 ms eager, with
+process launch and exit included. The maintainer chose to retain the fix after a repeated small
+JSON timing cost. The idle-window generics and matched EF checks completed; see the
+[evidence and limits](plans/evidence/28b-remediation.md#fresh-loader-lifetime-investigation).
 
 <a id="cold-start-eager-option-too-late"></a>
-### Cold-start eager option applied after CoreLib initialization — fix in 28b
+### Cold-start eager option applied after CoreLib initialization — resolved in 28b
 
-At C `cold_run` sets options after `AssemblyLoader::new` validates support and loads/caches CoreLib with default options; support itself also uses default options. The recorded eager runs are valid for that partially eager path, not whole-graph eager startup. **Fix in 28b:** establish the intended options before initialization while preserving validation and semantics, verify actual CoreLib mode, and remeasure. The separate load-dominated failure still applies.
+The old cold runner constructed `AssemblyLoader` and completed support validation/CoreLib loading before applying the requested options. Its eager captures therefore measured a partially eager graph, not whole-graph eager startup. The cold runner now supplies initial options to `AssemblyLoader::new_with_read_options`; support and CoreLib observe them before initialization, and later dependencies retain them. Support method signatures stay eager for contract validation. Decode-mode tests inspect actual raw method-body/signature state across support, CoreLib and a subsequent dependency, and all six cold cases were captured after the correction. Correct eager timings and RSS are higher than the old partially eager path as expected from the additional eager decode; these are configuration-correction measurements, not equivalent-workload speedups. See the [28b cold-option ledger](plans/evidence/28b-remediation.md#cold-read-options-before-loader-initialization).
+
+### 28b combined timing and async/await
+
+The combined sweep saved 56 matched wall-time pairs across MT, ST, and
+cold start. Nine end-to-end cases initially screened higher. None had a
+higher non-overlapping interval in both longer repeats. The MT async/await
+fixed-work instruction increase reproduced across the worker-shutdown
+repair (+0.70–0.71%), whose two isolated timing comparisons moved from
+39.387 to 37.486 ms and from 38.612 to 37.372 ms. Process-level counts
+include explicit worker shutdown, with the arena kept alive until workers
+stop. The loader-options change had overlapping timing intervals in both
+isolated repeats. The cold sweep spans different harness and eager-loading
+semantics. Use the per-row comparisons above for those effects.
+The ST GC and weak-reference timing signals also failed to reproduce in
+both repeats. Their five-run fixed-work instruction means changed by
++0.003% and −0.021%, respectively. All nine final recaptures passed replay
+quality after retrying ST weak-reference lookup and lazy load-dominated
+cold start. The measured end-to-end JSON cost of the lifetime repair
+was about 0.46% in the repeat and was accepted by the maintainer. The
+eager-mode correction increases decode work during loader initialization.
+[Matched results and limits](plans/evidence/28b-remediation.md#final-trace-retries-and-asyncawait-attribution)

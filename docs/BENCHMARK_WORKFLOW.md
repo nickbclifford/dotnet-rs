@@ -2,6 +2,15 @@
 
 This document defines local benchmark execution paths for `dotnet-rs`, including an optional two-pass PGO flow for benchmark binaries.
 
+## Matched Trace and Timing Captures
+
+The quick-validation commands below are not paired performance evidence. For matched captures,
+use the complete [Protocol M](../REVIEW.md#protocol-m-used-verbatim-by-all-capture-steps) and
+record results and retained-artifact indexes in the [28b evidence ledger](plans/evidence/28b-remediation.md).
+Keep the `profile_perf.sh` trace separate from the unprofiled Criterion mean/95% CI and fixed-work
+instruction repetitions; a Criterion summary emitted during a trace is not the unprofiled timing
+result.
+
 ## Standard Benchmark Profiles
 
 Use workspace benchmark profiles from the root `Cargo.toml`:
@@ -43,16 +52,45 @@ For current warm-resource and cross-suite ownership evidence, see
 [Performance Trace Findings](TRACING_FINDINGS.md#legacy-reconciliation). Its 128-operation
 primed-VM case is not an isolated resource lookup.
 
-With `--features bench-instrumentation`, `end_to_end` also runs a `gc_pause_p99` group that
-reports per-run p99 GC-pause observations for `gc` and `gc_cross_arena` as a custom Criterion
-measurement. At the recorded capture commit these functions reuse the ordinary IDs, so estimates
-can overwrite each other and comparisons can mix units; the cross-arena custom run can report a
-zero-measurement error despite exit 0. See the [instrumentation limitations](TRACING_FINDINGS.md#instrumentation-limits)
-before interpreting the results:
+With `--features bench-instrumentation`, `end_to_end` registers ordinary wall IDs `gc` and
+`gc_cross_arena` and custom IDs `gc_pause_p99/gc` and `gc_pause_p99/gc_cross_arena`. The custom
+unit `gc_pause_p99_us` is the mean of per-run p99 observations, not wall time or a pooled p99.
+When any fixture iteration has no observed pauses, the custom run reports `No estimate` and
+stops before Criterion analyzes that incomplete sample. An observed p99 of zero microseconds is distinct:
+it is retained in the snapshot, but a Criterion sample whose total is zero also reports no estimate
+because Criterion 0.8 cannot estimate it. A mixed sample containing observed zeros and positive
+values remains valid; missing observations never contribute a fabricated zero. The strict
+`DOTNET_GC_PAUSE_P99_MAX_US` bound still applies to each observed p99. See the
+[instrumentation limitations](TRACING_FINDINGS.md#instrumentation-limits) before interpreting results.
+
+Instrumented end-to-end estimates use `end_to_end-instrumented/` beneath Criterion's home
+(`CRITERION_HOME`, or `CARGO_TARGET_DIR/criterion`, or the executable's Cargo target
+`criterion/` directory). The group has separate `gc_pause_p99/<case>/` directories; ordinary
+wall IDs retain their names. This fresh root avoids comparing the first new wall run to old
+mixed-unit histories. Archive the old `gc` and `gc_cross_arena` estimates before removing or
+rebaselining them; do not migrate them to the new root. Use separate `CRITERION_HOME` paths for
+different feature lanes; do not compare instrumented results against default or ST measurements.
+Default and ST uninstrumented outputs are unchanged. Metrics snapshots remain `<case>.json` and
+`<case>_gc_pause_p99.json` in the
+profile's `dotnet-bench-metrics/` directory and represent the latest completed run only. Check
+`gc_pause_samples` before interpreting percentile fields: empty snapshots use zero-valued fields
+for compatibility, not an observed zero p99. If a custom estimate is unavailable, its previous
+active Criterion directory is moved intact to `end_to_end-instrumented/unavailable-history/`
+(with a unique timestamp) so stale results do not masquerade as the current measurement. Archive
+or rebaseline those histories deliberately; wall estimates are not moved.
 
 ```bash
 cargo bench --profile bench-fat -p dotnet-benchmarks --features bench-instrumentation --bench end_to_end
+# Each exact selector runs only its own measurement:
+cargo bench --profile bench-fat -p dotnet-benchmarks --features bench-instrumentation --bench end_to_end -- gc --exact
+cargo bench --profile bench-fat -p dotnet-benchmarks --features bench-instrumentation --bench end_to_end -- gc_pause_p99/gc --exact
 ```
+
+To regression-check the real instrumented executable, use the Cargo-JSON executable selection
+below and run `python3 scripts/check_benchmark_measurement_ids.py "$EXE"`. The guard executes
+both exact IDs for both fixtures and checks uniqueness, units and independent histories with a
+simulated legacy artifact. It also checks the unavailable cross-arena reporter, preserved history,
+snapshot count and the positive-pause bound; it never treats absence as a zero estimate.
 
 Run one case by passing its name after `--`:
 
@@ -96,12 +134,25 @@ benefit from a few threads).
 
 ### Validate the thread-cap default (regression guard)
 
-`cold_start/load_dominated` exercises a framework working set. At the current capture commit its
-repeated Criterion warm-up stalled under memory reclaim, so no valid profile or Criterion CI is
-available for either mode. Its fixed-work test succeeds but does not substitute for a timed run.
+`cold_start/load_dominated` exercises a framework working set. At the historical capture commit its
+repeated Criterion warm-up stalled under memory reclaim, so no valid profile or Criterion CI was
+available for either mode; a fixed-work test did not substitute for a timed run. The current
+fresh-child runner now completes both modes with warning-free timed/profile captures; see the
+[historical failure and repair](TRACING_FINDINGS.md#cold-start-load-dominated-criterion-memory)
+and [current evidence](plans/evidence/28b-remediation.md#fresh-loader-lifetime-investigation).
 Cold minus warm is not a pure metadata cost: loader, VM lifetime, execution and teardown differ.
-See the [recorded failure](TRACING_FINDINGS.md#cold-start-load-dominated-criterion-memory) before
-using this target as a regression guard. The historical sweep above is not a current A/B:
+The historical sweep above is not a current A/B:
+
+Each fresh cold-start iteration runs in a child process, so its timing includes process launch
+and exit. The runner passes its selected `ReadOptions` to the loader before support-contract
+validation; support, the CoreLib loaded during validation, and subsequent dependencies therefore
+use the requested body/attribute mode. Support method signatures remain eager for validation.
+Historical eager captures initialized support and CoreLib with lazy defaults before applying the
+override, so they are not equivalent whole-graph eager measurements. Ordinary end-to-end
+iterations shut down their VM workers before returning. See the
+[cold-option evidence](plans/evidence/28b-remediation.md#cold-read-options-before-loader-initialization)
+and [fresh-loader evidence](plans/evidence/28b-remediation.md#fresh-loader-lifetime-investigation)
+for measured scopes and limits.
 
 ```bash
 # Baseline: default cap (min(parallelism, 4))
@@ -152,10 +203,10 @@ DLL on its first iteration. If that build lands inside `perf record`, the entire
 unwind — and it can be **70%+ of the samples**, drowning the real signal and showing as empty or
 `[unknown]` stacks.
 
-`profile_perf.sh` prevents this automatically: it does an **untraced pre-warm run** before
-recording, so the fixture DLL is built to its on-disk cache and the traced run finds it fresh and
-never shells out. (`--no-prewarm` opts out.) The `[quality]` line reports `foreign-process=N%` and
-warns if a subprocess slipped into the trace anyway.
+`profile_perf.sh` uses an **untraced pre-warm run** before recording so fixture compilation
+normally stays outside the trace. (`--no-prewarm` opts out; prewarm failures are suppressed.)
+Cold-start iterations intentionally launch benchmark children even after prewarm. The `[quality]`
+line reports `foreign-process=N%`; inspect process identities and the trace when interpreting it.
 
 ## Resolving `[unknown]` frames in perf traces
 
@@ -170,13 +221,13 @@ Three categories of `[unknown]` appear in `perf script` output; each has a diffe
 `malloc`/`free`, but internal ones still show as raw offsets). This is independent of frame-pointer
 vs DWARF unwinding.
 
-**Fix (automatic):** `profile_perf.sh` post-processes with `scripts/resolve_perf_syms.py`, which
-re-runs `perf script` with `+dsoff` (DSO-relative offsets), maps each DSO to its build-id via
-`perf buildid-list`, fetches the debug file with `debuginfod-find`, and resolves offsets with
+**Resolution:** `profile_perf.sh` post-processes with `scripts/resolve_perf_syms.py` using
+`perf script` with `+dsoff` (DSO-relative offsets), build IDs, `debuginfod-find` and
 `addr2line`/`eu-addr2line`. Resolved names replace `[unknown]` in both `perf.script` and the
-folded stacks. It is best-effort: if `python3`, `debuginfod-find`, or `addr2line` is missing, the
-raw output is passed through unchanged. (`DEBUGINFOD_URLS` defaults to
-`https://debuginfod.archlinux.org`.)
+folded stacks where matching debug files are available. Perf recording and replay look up and
+verify the existing symbol cache with `DEBUGINFOD_URLS` empty; replay stays offline rather than
+fetching missing files. Populate the cache before recording if system debug symbols are needed.
+Resolution is best-effort, so inspect the quality report for unresolved leaves.
 
 Separately, if you want libc's *Rust callers* preserved when a sample's leaf is inside libc (e.g.
 "who called `malloc`"), pass `--call-graph dwarf,8192` — frame-pointer mode stops at the libc
@@ -301,9 +352,27 @@ directory names include the target and a sanitized case name; `--output-dir` ove
 Prewarm is an untraced, failure-suppressed test-mode invocation, not a measured Criterion loop.
 Verify the selected ID with the executable's `--list` and inspect quality before using a trace.
 
+### Record and replay separately
+
+The perf backend normally records and processes in one invocation. To defer processing, use
+`--record-only`, then replay its manifest into a fresh output directory:
+
+```bash
+./scripts/profile_perf.sh bench --backend perf --name json --record-only --output-dir target/perf-traces/json-record -- --exact
+./scripts/profile_perf.sh process --manifest target/perf-traces/json-record/recording.json --output-dir target/perf-traces/json-replay
+```
+
+Recording writes `perf.data`, `recording.json` and content-addressed symbol copies. Replay checks
+raw data, the executable, live symbol paths and retained copies before processing offline; copies
+are for recovery and are not substituted automatically. Restore the recorded paths and matching
+cache when needed. Each replay needs a new directory and writes `process.log` and `processed.json`;
+a successful recording alone is not a quality-reviewed profile. Use the current Protocol M for
+resource limits and scheduling; `--record-only` is not supported by samply.
+
 ### Trace Artifacts
 
-Each run writes:
+A combined run writes the applicable artifacts below; record-only and replay split them between
+the recording and replay directories:
 
 - `perf.data` (perf backend): raw perf profile for external tooling.
 - `perf.script`: symbol-resolved text dump (`perf script -F +pid,+dsoff --no-inline` piped
@@ -311,6 +380,12 @@ Each run writes:
   [Firefox Profiler](https://profiler.firefox.com). System-library internals (libc/ld.so) are
   resolved to real names rather than `[unknown]`.
 - `perf.inline.script` (perf backend): inline-expanded form used only to generate folded stacks.
+  The physical and inline passes run concurrently after recording. Set
+  `PROFILE_PERF_INLINE_JOBS=4` to split inline expansion into four time slices; the script
+  checks their ordered sample headers against the physical pass and retries sequentially if
+  slicing fails or changes the sample sequence. Allow disk space for the temporary slices.
+  `PROFILE_PERF_PRE_CAPTURE_HOOK` may point to an executable idle check; it runs after build
+  and prewarm and must succeed before recording begins.
 - `profile.json.gz` (samply backend): self-contained Firefox Profiler profile; open it with
   `samply load profile.json.gz` to serve symbols from the capture machine.
 - `stacks.folded` and `flamegraph.svg`: generated from `perf.inline.script` via Inferno (or
@@ -442,3 +517,23 @@ Historical comparisons are retained in git (see
 [Where things are decided](../CONTRIBUTING.md#where-things-are-decided)). Current plans retain
 accepted performance costs and unresolved measurement limits; local `target/` artifacts and
 `/tmp` logs are volatile and are not preserved by git.
+
+### 28b retained Criterion baselines
+
+The 28b closure saved `28b-final` in separate `final/mt/criterion`,
+`final/st/criterion`, and `instrumented/criterion` directories under the
+retained closure run. The MT root covers all 25 end-to-end and six cold-start
+IDs. The ST root covers all 25 end-to-end IDs. The instrumented root preserves
+the two GC wall baselines and the positive GC pause baseline. Cross-arena
+GC emitted zero pause observations, so its custom baseline is unavailable.
+
+To reproduce a lane, use a fresh `CRITERION_HOME` and the exact selectors,
+feature flags, and durations from the closure command log. Use
+`--baseline 28b-final` only within the matching lane, measurement unit,
+and benchmark configuration. The historical eager cold cases used
+different loader initialization options. Use the 28b row evidence when
+interpreting changes in cold-start behavior.
+The standard `bench-fat` end-to-end baseline is `28b-final-bench-fat`
+under its own `bench-fat/criterion` root. It uses the unprofiled flow
+documented above and is archived with its run log and command.
+[Closure artifact index](plans/evidence/28b-remediation.md#closure-artifact-index)

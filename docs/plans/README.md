@@ -10,7 +10,7 @@ Newest first. Each plan's own `Status:` line is the only record of its status.
 
 | ID | Plan | Note |
 |---|---|---|
-| 28b | [Act on the re-trace findings](28b-trace-remediation.md) | Not started; ranked measured fixes and capture-integrity defects from 28a |
+| 28b | [Act on the re-trace findings](28b-trace-remediation.md) | Complete. Eight findings dispositioned, combined validation verified, and [baselines archived](evidence/28b-remediation.md#closure-artifact-index). |
 | 28a | [Re-trace every benchmark suite and record findings](28a-trace-capture.md) | Complete; captured/dispositioned suite, rewrote findings and populated 28b |
 | 27b | [Consolidate tests around intended contracts](27b-test-consolidation.md) | Complete; audit findings resolved with behavior and safety coverage preserved |
 | 27a | [Audit test contracts and evidence](27a-test-audit.md) | Complete; every test family inspected, findings in the [ledger](27-test-audit-ledger.md) |
