@@ -6,7 +6,7 @@ use std::{
     hash::Hash,
     ops::Deref,
     ptr::{self, NonNull},
-    sync::Arc,
+    sync::{Arc, Weak},
 };
 
 #[cfg(feature = "fuzzing")]
@@ -125,6 +125,11 @@ impl ResolutionS {
             Some((_, p)) => p.as_ptr() as *const _,
             None => ptr::null(),
         }
+    }
+
+    /// Observes the metadata owner's lifetime without keeping it alive.
+    pub fn downgrade_arena(&self) -> Option<Weak<MetadataArena>> {
+        self.0.as_ref().map(|(arena, _)| Arc::downgrade(arena))
     }
 
     /// Whether this resolution contains a synthetic DynamicMethod body.

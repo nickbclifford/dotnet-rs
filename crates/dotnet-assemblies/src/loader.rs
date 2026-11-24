@@ -160,6 +160,19 @@ impl AssemblyLoader {
     }
 
     pub fn new(assembly_root: String) -> Result<Self, AssemblyLoadError> {
+        Self::new_with_read_options(assembly_root, default_read_options())
+    }
+
+    /// Creates a loader with initial parse options applied before the embedded support assembly
+    /// and any assemblies loaded during initialization are parsed.
+    ///
+    /// Support-library method signatures remain eager because support-contract validation reads
+    /// their signatures directly. All other options are applied to the support assembly and to
+    /// every subsequently loaded assembly. [`Self::new`] retains the production defaults.
+    pub fn new_with_read_options(
+        assembly_root: String,
+        read_options: ReadOptions,
+    ) -> Result<Self, AssemblyLoadError> {
         let resolutions: HashMap<_, _> = fs::read_dir(&assembly_root)?
             .filter_map(|e| {
                 let path = e.ok()?.path();
@@ -171,13 +184,13 @@ impl AssemblyLoader {
             })
             .collect();
 
-        Self::new_internal(assembly_root, resolutions)
+        Self::new_internal(assembly_root, resolutions, read_options)
     }
 
     /// Creates a new `AssemblyLoader` without scanning the assembly root for DLLs.
     /// This is useful for testing or when all assemblies are registered manually.
     pub fn new_bare(assembly_root: String) -> Result<Self, AssemblyLoadError> {
-        Self::new_internal(assembly_root, HashMap::new())
+        Self::new_internal(assembly_root, HashMap::new(), default_read_options())
     }
 
     pub fn new_from_host(
@@ -234,6 +247,7 @@ impl AssemblyLoader {
     fn new_internal(
         assembly_root: String,
         resolutions: HashMap<String, Option<ResolutionS>>,
+        read_options: ReadOptions,
     ) -> Result<Self, AssemblyLoadError> {
         let mut this = Self {
             assembly_root,
@@ -256,7 +270,7 @@ impl AssemblyLoader {
             metadata: Arc::new(MetadataArena::new()),
             redirects: DashMap::new(),
             strict_versioning: std::env::var("DOTNET_STRICT_VERSIONING").is_ok(),
-            read_options: default_read_options(),
+            read_options,
         };
 
         this.add_support_library()?;
@@ -611,9 +625,13 @@ impl AssemblyLoader {
 
 #[cfg(test)]
 mod tests {
-    use super::AssemblyLoader;
+    use super::{AssemblyLoader, default_read_options};
     #[cfg(not(miri))]
     use crate::test_fixtures::fixture_probe_dir;
+    #[cfg(not(miri))]
+    use dotnet_types::resolution::ResolutionS;
+    #[cfg(not(miri))]
+    use dotnetdll::prelude::ReadOptions;
     #[cfg(not(miri))]
     use std::{
         fs,
@@ -628,6 +646,94 @@ mod tests {
             .expect("clock drift")
             .as_nanos();
         std::env::temp_dir().join(format!("dotnet_rs_loader_{label}_{nanos}"))
+    }
+
+    #[cfg(not(miri))]
+    fn assert_body_decode_mode(resolution: &ResolutionS, eager: bool) {
+        let definition = resolution.definition();
+        for (type_position, ty) in definition.type_definitions.iter().enumerate() {
+            let type_index = definition
+                .type_definition_index(type_position)
+                .expect("type definition index");
+            for (method_position, method) in ty.methods.iter().enumerate() {
+                let method_index = definition
+                    .method_index(type_index, method_position)
+                    .expect("method index");
+                if definition.method_body(method_index).is_ok() {
+                    assert_eq!(
+                        method.body.is_some(),
+                        eager,
+                        "raw method body must reflect the selected parse mode"
+                    );
+                    return;
+                }
+            }
+        }
+        panic!("resolution has no decodable method body");
+    }
+
+    #[test]
+    fn bare_constructor_keeps_production_read_defaults() {
+        let loader = AssemblyLoader::new_bare("read-options-defaults".to_owned())
+            .expect("embedded support assembly should satisfy its ABI contract");
+        let options = loader.read_options();
+        let defaults = default_read_options();
+        assert_eq!(options.lazy_method_bodies, defaults.lazy_method_bodies);
+        assert_eq!(
+            options.lazy_method_signatures,
+            defaults.lazy_method_signatures
+        );
+        assert_eq!(options.lazy_attributes, defaults.lazy_attributes);
+        assert_eq!(options.own_heap_values, defaults.own_heap_values);
+    }
+
+    #[test]
+    #[cfg(not(miri))]
+    fn initial_read_options_reach_support_corelib_and_later_assemblies() {
+        let runtime_root = crate::find_dotnet_app_path().expect("installed CoreLib path");
+        let lazy_options = default_read_options().with_lazy_method_signatures(true);
+        let cases = [(lazy_options, false), (ReadOptions::default(), true)];
+
+        for (options, eager_bodies) in cases {
+            let loader = AssemblyLoader::new_with_read_options(
+                runtime_root.to_string_lossy().into_owned(),
+                options,
+            )
+            .expect("loader should validate and initialize support/CoreLib");
+            assert_eq!(loader.read_options().lazy_method_bodies, !eager_bodies);
+
+            let support = loader
+                .assemblies()
+                .into_iter()
+                .find(|resolution| {
+                    resolution
+                        .definition()
+                        .assembly
+                        .as_ref()
+                        .is_some_and(|assembly| assembly.name.as_ref() == "support")
+                })
+                .expect("support assembly should be registered");
+            assert_body_decode_mode(&support, eager_bodies);
+            assert!(
+                support
+                    .definition()
+                    .type_definitions
+                    .iter()
+                    .flat_map(|ty| &ty.methods)
+                    .any(|method| method.signature != Default::default()),
+                "support method signatures remain eager for contract validation"
+            );
+
+            let corelib = loader
+                .get_assembly("System.Private.CoreLib")
+                .expect("CoreLib should be initialized by support validation");
+            assert_body_decode_mode(&corelib, eager_bodies);
+
+            let dependency = loader
+                .get_assembly("System.Console")
+                .expect("framework dependency should be loadable");
+            assert_body_decode_mode(&dependency, eager_bodies);
+        }
     }
 
     #[test]

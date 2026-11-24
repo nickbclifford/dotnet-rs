@@ -1429,6 +1429,35 @@ mod tests {
     }
 
     #[test]
+    fn pause_snapshot_distinguishes_empty_from_observed_zero() {
+        let metrics = RuntimeMetrics::new();
+        let cache_sizes = empty_cache_sizes();
+        let snapshot = metrics.snapshot(metrics.cache_statistics(cache_sizes), cache_sizes);
+        assert_eq!(snapshot.gc_pause_samples, 0);
+        assert_eq!(snapshot.gc_pause_p99_us, 0);
+        #[cfg(feature = "bench-instrumentation")]
+        {
+            assert_eq!(snapshot.bench.gc_pause_samples, 0);
+            assert_eq!(snapshot.bench.gc_pause_p99_us, 0);
+        }
+
+        metrics.record_gc_pause(Duration::ZERO);
+        let snapshot = metrics.snapshot(metrics.cache_statistics(cache_sizes), cache_sizes);
+        assert_eq!(snapshot.gc_pause_count, 1);
+        assert_eq!(snapshot.gc_pause_samples, 1);
+        assert_eq!(snapshot.gc_pause_p50_us, 0);
+        assert_eq!(snapshot.gc_pause_p95_us, 0);
+        assert_eq!(snapshot.gc_pause_p99_us, 0);
+        assert_eq!(snapshot.gc_pause_max_us, 0);
+
+        #[cfg(feature = "bench-instrumentation")]
+        {
+            assert_eq!(snapshot.bench.gc_pause_samples, 1);
+            assert_eq!(snapshot.bench.gc_pause_p99_us, 0);
+        }
+    }
+
+    #[test]
     fn snapshot_includes_always_on_gc_pause_percentiles() {
         let metrics = RuntimeMetrics::new();
         for micros in [10_u64, 20, 30, 40, 50] {
@@ -1444,6 +1473,12 @@ mod tests {
         assert_eq!(snapshot.gc_pause_p95_us, 40);
         assert_eq!(snapshot.gc_pause_p99_us, 40);
         assert_eq!(snapshot.gc_pause_max_us, 50);
+        #[cfg(feature = "bench-instrumentation")]
+        {
+            assert_eq!(snapshot.bench.gc_pause_samples, 5);
+            assert_eq!(snapshot.bench.gc_pause_p99_us, 40);
+            assert_eq!(snapshot.bench.gc_pause_max_us, 50);
+        }
     }
 
     #[test]

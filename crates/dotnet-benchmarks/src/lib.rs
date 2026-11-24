@@ -463,7 +463,12 @@ impl BenchHarness {
         let exit_code = run.run();
         BenchRunResult {
             exit_code,
-            metrics: run.executor.get_runtime_metrics_snapshot(),
+            metrics: run
+                .executor
+                .executor
+                .as_ref()
+                .unwrap()
+                .get_runtime_metrics_snapshot(),
         }
     }
 
@@ -480,7 +485,10 @@ impl BenchHarness {
             reason = "the no-MT benchmark executor confines shared state to its run thread"
         )]
         let shared = Arc::new(state::SharedGlobalState::new(Arc::clone(&prepared.loader)));
-        let executor = vm::Executor::new(shared);
+        let executor = BenchmarkExecutor {
+            executor: Some(vm::Executor::new(Arc::clone(&shared))),
+            shared,
+        };
 
         let entry_method = match resolution.entry_point {
             Some(EntryPoint::Method(m)) => m,
@@ -516,16 +524,21 @@ impl BenchHarness {
 
 /// A single VM and entry point reused across calls, including its managed static state.
 pub struct RepeatedBenchmark {
-    executor: vm::Executor,
+    executor: BenchmarkExecutor,
     entrypoint: MethodDescription,
 }
 
 impl RepeatedBenchmark {
     pub fn run(&mut self) -> u8 {
-        self.executor
+        let executor = self
+            .executor
+            .executor
+            .as_mut()
+            .expect("benchmark executor is present");
+        executor
             .entrypoint(self.entrypoint.clone())
             .expect("failed to initialize benchmark entrypoint");
-        match self.executor.run() {
+        match executor.run() {
             ExecutorResult::Exited(code) => code,
             ExecutorResult::Threw(exc) => {
                 panic!("benchmark fixture threw managed exception: {exc}")
@@ -535,22 +548,59 @@ impl RepeatedBenchmark {
     }
 }
 
+/// Preserve the entry arena until the runtime's workers have stopped and drained.
+struct BenchmarkExecutor {
+    executor: Option<vm::Executor>,
+    shared: Arc<state::SharedGlobalState>,
+}
+
+impl Drop for BenchmarkExecutor {
+    fn drop(&mut self) {
+        if let Some(executor) = self.executor.take() {
+            #[cfg(feature = "multithreading")]
+            let arena = executor.extract_arena();
+            drop(executor);
+            self.shared.shutdown_workers();
+            #[cfg(feature = "multithreading")]
+            drop(arena);
+        }
+    }
+}
+
 /// Cold-start run: builds a *fresh* `AssemblyLoader` (so `System.Private.CoreLib` and every
 /// framework dependency are re-parsed and re-resolved from scratch), parses the entry DLL with
-/// the given `options`, and executes to completion. Unlike [`BenchHarness::run_prepared`], nothing is
-/// cached across calls — this is what measures end-to-end metadata-load cost (parse + on-demand
-/// lazy decode during execution) for a real workload.
-///
-/// `options` is applied to every assembly the loader parses, letting callers compare lazy vs
-/// eager decoding for the whole assembly graph.
+/// the given `options`, and executes to completion. Unlike [`BenchHarness::run_prepared`], the
+/// loader is not reused. Thread-local caches and process-global pointer metadata may outlive the
+/// call; the cold-start benchmark runs each call in its own process to bound their lifetime.
+/// Options are installed before support and CoreLib initialization; support method signatures
+/// remain eager for support-contract validation.
 #[allow(
     clippy::arc_with_non_send_sync,
     reason = "cold-start benchmarks execute on one thread while retaining the runtime Arc ownership model"
 )]
 pub fn cold_run(assemblies_path: &str, dll_path: &Path, options: ReadOptions) -> u8 {
-    let mut loader = dotnet_assemblies::AssemblyLoader::new(assemblies_path.to_string())
-        .expect("failed to create AssemblyLoader");
-    loader.set_read_options(options);
+    cold_run_observed(assemblies_path, dll_path, options, |_, _, _| {})
+}
+
+#[allow(
+    clippy::arc_with_non_send_sync,
+    reason = "cold-start benchmarks execute on one thread while retaining the runtime Arc ownership model"
+)]
+fn cold_run_observed(
+    assemblies_path: &str,
+    dll_path: &Path,
+    options: ReadOptions,
+    observe: impl FnOnce(
+        &Arc<dotnet_assemblies::AssemblyLoader>,
+        &Arc<state::SharedGlobalState>,
+        &dotnet_types::resolution::ResolutionS,
+    ),
+) -> u8 {
+    let loader = dotnet_assemblies::AssemblyLoader::new_with_read_options(
+        assemblies_path.to_string(),
+        options,
+    )
+    .expect("failed to create AssemblyLoader");
     let loader = Arc::new(loader);
 
     let resolution = loader
@@ -558,7 +608,15 @@ pub fn cold_run(assemblies_path: &str, dll_path: &Path, options: ReadOptions) ->
         .expect("failed to load benchmark fixture assembly");
 
     let shared = Arc::new(state::SharedGlobalState::new(Arc::clone(&loader)));
-    let mut executor = vm::Executor::new(shared);
+    observe(&loader, &shared, &resolution);
+    let mut run = BenchmarkExecutor {
+        executor: Some(vm::Executor::new(Arc::clone(&shared))),
+        shared,
+    };
+    let executor = run
+        .executor
+        .as_mut()
+        .expect("benchmark executor is present");
 
     let entry_method = match resolution.entry_point {
         Some(EntryPoint::Method(m)) => m,
@@ -702,6 +760,60 @@ fn project_inputs_are_fresh(dir: &Path, dll_modified: std::time::SystemTime) -> 
 mod tests {
     use super::*;
     use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    #[test]
+    fn repeated_benchmark_releases_shared_state_after_drop() {
+        let harness = BenchHarness::new();
+        let prepared = harness.prepare_case(RESOURCE_COLD_LOAD_BENCHMARK);
+        for _ in 0..3 {
+            let mut run = harness.prepare_repeated(&prepared);
+            let shared = Arc::downgrade(&run.executor.shared);
+            assert_eq!(run.run(), RESOURCE_COLD_LOAD_BENCHMARK.expected_exit_code);
+            drop(run);
+            assert!(
+                shared.upgrade().is_none(),
+                "workers must release shared state"
+            );
+        }
+    }
+
+    #[test]
+    fn fresh_runs_release_runtime_and_preserve_descriptors() {
+        let harness = BenchHarness::new();
+        let dll = harness.ensure_fixture_dll(LOAD_DOMINATED_BENCHMARK);
+        let assemblies = assemblies_path();
+        for _ in 0..3 {
+            let mut witness = None;
+            let exit = cold_run_observed(
+                &assemblies,
+                &dll,
+                dotnet_assemblies::default_read_options(),
+                |loader, shared, resolution| {
+                    witness = Some((
+                        Arc::downgrade(loader),
+                        Arc::downgrade(shared),
+                        resolution.downgrade_arena().unwrap(),
+                        resolution.clone(),
+                    ));
+                },
+            );
+            assert_eq!(exit, LOAD_DOMINATED_BENCHMARK.expected_exit_code);
+            let (loader, shared, arena, descriptor) = witness.unwrap();
+            assert!(
+                shared.upgrade().is_none(),
+                "run must release its shared state"
+            );
+            assert!(loader.upgrade().is_none(), "run must release its loader");
+            assert!(
+                arena.upgrade().is_some(),
+                "retained descriptor must own metadata"
+            );
+            assert!(descriptor.definition().assembly.is_some());
+            drop(descriptor);
+            // Other owners can keep the arena live: in particular static managed-pointer
+            // metadata is process-global. The benchmark bounds those owners by process exit.
+        }
+    }
 
     #[test]
     fn repeated_runs_retain_managed_static_state() {

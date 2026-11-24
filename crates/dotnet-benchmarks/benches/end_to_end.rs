@@ -11,11 +11,17 @@ use dotnet_benchmarks::{
 
 #[cfg(feature = "bench-instrumentation")]
 use criterion::{
-    Throughput,
+    BenchmarkGroup, Throughput,
     measurement::{Measurement, ValueFormatter},
 };
 #[cfg(feature = "bench-instrumentation")]
-use dotnet_benchmarks::write_bench_metrics_snapshot;
+use dotnet_benchmarks::{bench_metrics_output_base, write_bench_metrics_snapshot};
+#[cfg(feature = "bench-instrumentation")]
+use std::path::PathBuf;
+
+#[cfg(feature = "bench-instrumentation")]
+#[path = "support/pause_reporting.rs"]
+mod pause_reporting;
 
 #[cfg(feature = "bench-instrumentation")]
 const GC_PAUSE_P99_BOUND_ENV: &str = "DOTNET_GC_PAUSE_P99_MAX_US";
@@ -170,7 +176,7 @@ fn gc_pause_p99_bound_us() -> u64 {
 
 #[cfg(feature = "bench-instrumentation")]
 fn run_gc_pause_case(
-    c: &mut Criterion<GcPauseP99Measurement>,
+    group: &mut BenchmarkGroup<'_, GcPauseP99Measurement>,
     case: dotnet_benchmarks::BenchmarkCase,
     gc_pause_p99_bound_us: u64,
 ) {
@@ -178,35 +184,79 @@ fn run_gc_pause_case(
     let mut prepared = None;
     let mut latest_run = None;
 
-    c.bench_function(case.name, |b| {
-        let fixture = prepared.get_or_insert_with(|| harness.prepare_case(case));
+    // Criterion 0.8 has no API for cancelling a single measurement. Unwind only
+    // our private cancellation payload before Criterion can analyze a zero or an
+    // incomplete sample; propagate all real panics unchanged.
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        group.bench_function(case.name, |b| {
+            let fixture = prepared.get_or_insert_with(|| harness.prepare_case(case));
 
-        b.iter_custom(|iters| {
-            let mut gc_pause_p99_total_us = 0_u64;
-            for _ in 0..iters {
-                let run = harness.run_prepared_with_metrics(fixture);
-                assert_eq!(
-                    run.exit_code, case.expected_exit_code,
-                    "GC pause benchmark fixture {} returned unexpected exit code",
-                    case.name
-                );
+            b.iter_custom(|iters| {
+                let mut total = pause_reporting::PauseTotal::default();
+                for _ in 0..iters {
+                    let run = harness.run_prepared_with_metrics(fixture);
+                    assert_eq!(
+                        run.exit_code, case.expected_exit_code,
+                        "GC pause benchmark fixture {} returned unexpected exit code",
+                        case.name
+                    );
 
-                let gc_pause_p99_us = run.metrics.bench.gc_pause_p99_us;
-                assert!(
-                    gc_pause_p99_us < gc_pause_p99_bound_us,
-                    "GC pause p99 benchmark {} exceeded bound: {} us >= {} us (configure via {})",
-                    case.name,
-                    gc_pause_p99_us,
-                    gc_pause_p99_bound_us,
-                    GC_PAUSE_P99_BOUND_ENV,
-                );
-
-                gc_pause_p99_total_us = gc_pause_p99_total_us.saturating_add(gc_pause_p99_us);
-                latest_run = Some(run);
-            }
-            gc_pause_p99_total_us
+                    let gc_pause_p99_us = run.metrics.bench.gc_pause_p99_us;
+                    let samples = run.metrics.bench.gc_pause_samples;
+                    latest_run = Some(run);
+                    if let Err(reason) = total.add(samples, gc_pause_p99_us) {
+                        std::panic::resume_unwind(Box::new(reason));
+                    }
+                    assert!(
+                        gc_pause_p99_us < gc_pause_p99_bound_us,
+                        "GC pause p99 benchmark {} exceeded bound: {} us >= {} us (configure via {})",
+                        case.name,
+                        gc_pause_p99_us,
+                        gc_pause_p99_bound_us,
+                        GC_PAUSE_P99_BOUND_ENV,
+                    );
+                }
+                total.finish().unwrap_or_else(|reason| std::panic::resume_unwind(Box::new(reason)))
+            });
         });
-    });
+    }));
+
+    if let Err(payload) = result {
+        match payload.downcast::<pause_reporting::PauseUnavailable>() {
+            Ok(reason) => {
+                let explanation = match *reason {
+                    pause_reporting::PauseUnavailable::NoObservations => {
+                        "a fixture run observed no GC pauses (samples=0)"
+                    }
+                    pause_reporting::PauseUnavailable::ZeroSample => {
+                        "observed p99 values totalled zero microseconds in a sample"
+                    }
+                };
+                // Preserve previous unit-specific histories, but do not leave an
+                // old estimate at the active ID where it could be mistaken for
+                // the result of this unavailable measurement.
+                let root = instrumented_output_directory();
+                let active = root.join("gc_pause_p99").join(case.name);
+                if active.exists() {
+                    let archive = root.join("unavailable-history");
+                    std::fs::create_dir_all(&archive).expect("create pause history archive");
+                    let stamp = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .expect("clock before epoch")
+                        .as_nanos();
+                    let destination = archive.join(format!("{}-{stamp}", case.name));
+                    std::fs::rename(&active, &destination)
+                        .expect("archive unavailable pause history");
+                    eprintln!(
+                        "Archived previous GC pause history to {}",
+                        destination.display()
+                    );
+                }
+                eprintln!("No estimate for gc_pause_p99/{}: {explanation}", case.name);
+            }
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
+    }
 
     if let Some(run) = latest_run.as_ref()
         && let Err(err) = write_bench_metrics_snapshot(&format!("{}_gc_pause_p99", case.name), run)
@@ -221,17 +271,54 @@ fn run_gc_pause_case(
 #[cfg(feature = "bench-instrumentation")]
 fn gc_pause_benchmarks(c: &mut Criterion<GcPauseP99Measurement>) {
     let gc_pause_p99_bound_us = gc_pause_p99_bound_us();
-    run_gc_pause_case(c, GC_BENCHMARK, gc_pause_p99_bound_us);
-    run_gc_pause_case(c, GC_CROSS_ARENA_BENCHMARK, gc_pause_p99_bound_us);
+    let mut group = c.benchmark_group("gc_pause_p99");
+    run_gc_pause_case(&mut group, GC_BENCHMARK, gc_pause_p99_bound_us);
+    run_gc_pause_case(&mut group, GC_CROSS_ARENA_BENCHMARK, gc_pause_p99_bound_us);
+    group.finish();
+}
+
+#[cfg(feature = "bench-instrumentation")]
+fn instrumented_output_directory() -> PathBuf {
+    // Old instrumented runs wrote both units under the bare wall ID. A new root
+    // prevents the first wall run from comparing against a retained pause estimate.
+    let criterion_home = if let Some(home) = std::env::var_os("CRITERION_HOME") {
+        PathBuf::from(home)
+    } else if let Some(target) = std::env::var_os("CARGO_TARGET_DIR") {
+        PathBuf::from(target).join("criterion")
+    } else {
+        let metrics = bench_metrics_output_base();
+        metrics
+            .parent()
+            .and_then(|profile| profile.parent())
+            .expect("failed to locate cargo target directory")
+            .join("criterion")
+    };
+    criterion_home.join("end_to_end-instrumented")
 }
 
 #[cfg(feature = "bench-instrumentation")]
 fn gc_pause_criterion() -> Criterion<GcPauseP99Measurement> {
     Criterion::default()
         .with_measurement(GcPauseP99Measurement)
+        .output_directory(&instrumented_output_directory())
         .configure_from_args()
 }
 
+#[cfg(feature = "bench-instrumentation")]
+fn wall_criterion() -> Criterion {
+    Criterion::default()
+        .output_directory(&instrumented_output_directory())
+        .configure_from_args()
+}
+
+#[cfg(feature = "bench-instrumentation")]
+criterion_group! {
+    name = end_to_end;
+    config = wall_criterion();
+    targets = benchmarks
+}
+
+#[cfg(not(feature = "bench-instrumentation"))]
 criterion_group! {
     name = end_to_end;
     config = Criterion::default().configure_from_args();
