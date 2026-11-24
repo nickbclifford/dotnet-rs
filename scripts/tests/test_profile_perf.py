@@ -11,6 +11,90 @@ SCRIPT = Path(__file__).resolve().parents[1] / 'profile_perf.sh'
 
 
 class PerfRecorderTests(unittest.TestCase):
+    def test_slice_output_is_joined_in_order(self):
+        source = SCRIPT.read_text().split('\nparse_args "$@"\n')[0]
+        with tempfile.TemporaryDirectory() as directory:
+            command = source + r'''
+OUTPUT_DIR="$1"
+TMPDIR="$1"
+export TMPDIR PROFILE_PERF_INLINE_JOBS=4
+PERF_EVENT=cycles
+emit_perf_script() {
+    if [[ ${2:-} == --time ]]; then
+        i=${3#*/}
+        printf 'worker 1/1 %s.000: 100 cycles:\n\n' "$i"
+    else
+        for i in 1 2 3 4; do printf 'worker 1/1 %s.000: 100 cycles:\n\n' "$i"; done
+    fi
+}
+inferno-collapse-perf() { cat "$1"; }
+inferno-flamegraph() { :; }
+postprocess_perf_data
+'''
+            result = subprocess.run(['bash', '-c', command, str(SCRIPT), directory],
+                                    capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertNotIn('retrying inline expansion sequentially', result.stderr)
+            physical = (Path(directory) / 'perf.script').read_text()
+            self.assertEqual((Path(directory) / 'perf.inline.script').read_text(), physical)
+
+    def test_slice_mismatch_retries_inline_sequentially(self):
+        source = SCRIPT.read_text().split('\nparse_args "$@"\n')[0]
+        with tempfile.TemporaryDirectory() as directory:
+            command = source + r'''
+OUTPUT_DIR="$1"
+TMPDIR="$1"
+export TMPDIR PROFILE_PERF_INLINE_JOBS=4
+PERF_EVENT=cycles
+emit_perf_script() {
+    if [[ ${2:-} == --time ]]; then
+        printf 'worker 1/1 1.000: 100 cycles:\n\n'
+    else
+        printf 'worker 1/1 1.000: 100 cycles:\n\n'
+    fi
+}
+inferno-collapse-perf() { cat "$1"; }
+inferno-flamegraph() { :; }
+postprocess_perf_data
+'''
+            result = subprocess.run(['bash', '-c', command, str(SCRIPT), directory],
+                                    capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('retrying inline expansion sequentially', result.stderr)
+            physical = (Path(directory) / 'perf.script').read_text()
+            self.assertEqual((Path(directory) / 'perf.inline.script').read_text(), physical)
+
+    def test_postprocess_runs_both_passes_and_falls_back_on_inline_failure(self):
+        source = SCRIPT.read_text().split('\nparse_args "$@"\n')[0]
+        with tempfile.TemporaryDirectory() as directory:
+            command = source + r'''
+OUTPUT_DIR="$1"
+PERF_EVENT=cycles
+emit_perf_script() {
+    if [[ ${2:-} == --no-inline ]]; then
+        touch "$OUTPUT_DIR/physical-started"
+        for i in {1..100}; do
+            [[ -e "$OUTPUT_DIR/inline-started" ]] && break
+            sleep .02
+        done
+        [[ -e "$OUTPUT_DIR/inline-started" ]] || return 1
+        echo physical
+    else
+        touch "$OUTPUT_DIR/inline-started"
+        return 1
+    fi
+}
+inferno-collapse-perf() { cat "$1"; }
+inferno-flamegraph() { cat "$3" >/dev/null; }
+postprocess_perf_data
+'''
+            result = subprocess.run(['bash', '-c', command, 'test', directory],
+                                    cwd=directory, capture_output=True, text=True,
+                                    timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('inline-expanded perf script failed', result.stderr)
+            self.assertEqual((Path(directory) / 'perf.script').read_text(), 'physical\n')
+
     def test_user_callchains_and_workload_arguments(self):
         # Load the script's functions; exercise the actual recorder with a fake perf.
         source = SCRIPT.read_text().split('\nparse_args "$@"\n')[0]
@@ -23,7 +107,8 @@ class PerfRecorderTests(unittest.TestCase):
                        ARGS_FILE=str(root / 'args'))
             command = source + '''
 write_metadata() { :; }
-postprocess_perf_data() { :; }
+python3() { :; }
+process_recording() { :; }
 OUTPUT_DIR="$1"
 PERF_EVENT=cycles
 FREQUENCY=3997
@@ -107,6 +192,21 @@ if '--list' in sys.argv:
     def calls(self):
         return [json.loads(line) for line in self.log.read_text().splitlines()]
 
+    def test_pre_capture_hook_runs_after_prewarm_and_can_abort(self):
+        hook = self.bin / 'idle-check'
+        self._program('idle-check', '''#!/usr/bin/env python3
+import json, os
+from pathlib import Path
+with (Path(os.environ['PROFILE_TEST_ROOT']) / 'calls.jsonl').open('a') as f:
+    f.write(json.dumps(['idle-check']) + '\\n')
+raise SystemExit(1)
+''')
+        self.env['PROFILE_PERF_PRE_CAPTURE_HOOK'] = str(hook)
+        result = self.run_cli('bench', '--name', 'json', '--backend', 'samply')
+        self.assertNotEqual(result.returncode, 0)
+        calls = self.calls()
+        self.assertEqual([call[0] for call in calls], ['cargo', 'selected', 'idle-check'])
+
     def test_target_selection_features_prewarm_and_forwarding(self):
         result = self.run_cli('bench', '--bench-target', 'metadata_load', '--name',
                               'load_corlib/lazy', '--backend', 'samply', '--features',
@@ -129,6 +229,78 @@ if '--list' in sys.argv:
         metadata = (dirs[0] / 'command.txt').read_text()
         self.assertIn('bench_target: metadata_load\n', metadata)
         self.assertIn(f'executable: {self.root / "selected"}\n', metadata)
+
+    def fake_perf(self):
+        self._program('debuginfod-find', '#!/bin/sh\nexit 1\n')
+        self._program('readelf', '#!/bin/sh\necho "Build ID: 1234"\n')
+        self._program('perf', r"""#!/usr/bin/env python3
+import os, subprocess, sys, time
+from pathlib import Path
+root = Path(os.environ['PROFILE_TEST_ROOT'])
+a = sys.argv[1:]
+if a[0] == '--version': print('fake perf'); sys.exit()
+if a[0] == 'record':
+    Path(a[a.index('-o') + 1]).write_bytes(b'valid recording')
+    sys.exit(subprocess.run(a[a.index('--') + 1:]).returncode)
+if a[0] == 'report': sys.exit()
+if a[0] == 'buildid-list':
+    print('1234 ' + str(root / 'library')); sys.exit()
+if a[0] == 'script':
+    if (root / 'block').exists():
+        (root / 'processing-started').touch()
+        time.sleep(30)
+    print('selected 1/1 1.000: 100 cycles:\n\t1234 foo (' + str(root / 'selected') + ')\n')
+    sys.exit()
+sys.exit(1)
+""")
+
+    def test_combined_and_split_replay_mismatch_and_retry(self):
+        import signal
+        import time
+        self.fake_perf()
+        (self.root / 'library').write_bytes(b'library symbols')
+        combined = self.root / 'combined'
+        result = self.run_cli('bench', '--backend', 'perf', '--output-dir', str(combined),
+                              '--name', 'arithmetic', '--', '--exact')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((combined / 'processed.json').is_file())
+        self.assertTrue((combined / 'perf.script').is_file())
+        record = self.root / 'record'
+        result = self.run_cli('bench', '--backend', 'perf', '--record-only', '--output-dir', str(record),
+                              '--name', 'arithmetic', '--', '--exact')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        manifest = record / 'recording.json'
+        self.assertTrue(manifest.is_file())
+        self.assertFalse((record / 'perf.script').exists())
+        def replay(name):
+            return self.run_cli('process', '--manifest', str(manifest), '--output-dir', str(self.root / name))
+        raw = record / 'perf.data'
+        raw.write_bytes(b'changed')
+        self.assertIn('checksum mismatch', replay('bad-raw').stderr)
+        raw.write_bytes(b'valid recording')
+        library = self.root / 'library'
+        original = library.read_bytes()
+        library.write_bytes(b'changed')
+        self.assertIn('symbol mismatch', replay('bad-symbol').stderr)
+        library.write_bytes(original)
+        (self.root / 'block').touch()
+        interrupted = subprocess.Popen([str(SCRIPT), 'process', '--manifest', str(manifest),
+                                        '--output-dir', str(self.root / 'interrupted')],
+                                       cwd=self.root, env=self.env, stdout=subprocess.DEVNULL,
+                                       stderr=subprocess.DEVNULL, start_new_session=True)
+        for _ in range(100):
+            if (self.root / 'processing-started').exists(): break
+            time.sleep(.05)
+        self.assertTrue((self.root / 'processing-started').exists())
+        os.killpg(interrupted.pid, signal.SIGTERM)
+        interrupted.wait(timeout=5)
+        self.assertFalse((self.root / 'interrupted' / 'processed.json').exists())
+        (self.root / 'block').unlink()
+        result = replay('retry')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((combined / 'perf.script').read_text(), (self.root / 'retry' / 'perf.script').read_text())
+        self.assertEqual((combined / 'perf.inline.script').read_text(), (self.root / 'retry' / 'perf.inline.script').read_text())
+        self.assertTrue((self.root / 'retry' / 'processed.json').is_file())
 
     def test_help_describes_target_selection(self):
         result = self.run_cli('--help')
