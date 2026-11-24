@@ -1249,6 +1249,19 @@ mod generic_lookup_arg_tests {
     }
 
     #[test]
+    fn structural_equality_checks_both_argument_slices_despite_hash_collisions() {
+        let mut type_only = GenericLookup::new(vec![sample_type()]);
+        let mut method_only = GenericLookup::from_arcs(Arc::new([]), vec![sample_type()].into());
+        let different_type = GenericLookup::new(vec![sample_method_type()]);
+        type_only.hash = different_type.hash;
+        method_only.hash = different_type.hash;
+
+        assert_ne!(type_only, different_type);
+        assert_ne!(type_only, method_only);
+        assert_eq!(lookup_hash(&type_only), lookup_hash(&method_only));
+    }
+
+    #[test]
     fn bounded_accessors_return_generic_index_out_of_bounds() {
         let lookup = GenericLookup::default();
 

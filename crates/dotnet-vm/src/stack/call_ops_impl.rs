@@ -47,6 +47,13 @@ vm_cold_panic!(fn panic_jmp_requires_current_frame() => "jmp requires a current 
 
 const INVALID_CAST_MSG: &str = "Specified cast is not valid.";
 
+#[cfg(feature = "validation-all")]
+fn vmt_dispatch_shadow_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED
+        .get_or_init(|| std::env::var_os("DOTNET_VMT_DISPATCH_SHADOW").is_some_and(|v| v == "1"))
+}
+
 #[cold]
 #[inline(never)]
 fn no_body_in_executing_method_step_result(method: &MethodDescription) -> StepResult {
@@ -887,14 +894,35 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
         }
 
         let had_receiver = this_type.is_some();
+        #[cfg(feature = "validation-all")]
+        let mut shadow_method = None;
         let final_method = if let Some(this_type) = this_type {
+            #[cfg(feature = "validation-all")]
+            if vmt_dispatch_shadow_enabled() {
+                crate::resolver::take_vmt_cache_hit();
+            }
             match self.resolver().resolve_virtual_method(
                 resolved.clone(),
                 this_type.clone(),
                 &lookup,
                 &context,
             ) {
-                Ok(v) => v,
+                Ok(v) => {
+                    #[cfg(feature = "validation-all")]
+                    if vmt_dispatch_shadow_enabled() && crate::resolver::take_vmt_cache_hit() {
+                        let uncached = crate::resolver::with_uncached_vmt(|| {
+                            self.resolver().resolve_virtual_method(
+                                resolved.clone(),
+                                this_type.clone(),
+                                &lookup,
+                                &context,
+                            )
+                        })
+                        .expect("uncached VMT resolution failed during dispatch shadow check");
+                        shadow_method = Some(uncached);
+                    }
+                    v
+                }
                 Err(e) => {
                     if let Some(result) = self.try_interface_method_not_found_invalid_cast(
                         &resolved, &this_type, &lookup, &e,
@@ -909,7 +937,22 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
         };
 
         if had_receiver {
+            #[cfg(feature = "validation-all")]
+            let shadow_lookup = shadow_method.as_ref().map(|_| lookup.clone());
             self.rebind_lookup_to_resolved_method(&mut lookup, &final_method);
+            #[cfg(feature = "validation-all")]
+            if let (Some(shadow_method), Some(mut shadow_lookup)) = (shadow_method, shadow_lookup) {
+                self.rebind_lookup_to_resolved_method(&mut shadow_lookup, &shadow_method);
+                assert_eq!(
+                    final_method, shadow_method,
+                    "cached VMT method differs from uncached dispatch"
+                );
+                assert_eq!(
+                    lookup, shadow_lookup,
+                    "cached VMT dispatch lookup differs from uncached dispatch"
+                );
+                crate::resolver::record_vmt_dispatch_shadow_check();
+            }
         }
 
         dispatch_fn(self, final_method, lookup)

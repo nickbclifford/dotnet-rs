@@ -416,6 +416,36 @@ fn bucket_range(start: usize, size: usize) -> std::ops::RangeInclusive<usize> {
     (start >> REGISTRY_BUCKET_SHIFT)..=(end >> REGISTRY_BUCKET_SHIFT)
 }
 
+#[cfg(all(test, not(feature = "heap-diagnostics")))]
+mod registry_tests {
+    use super::*;
+
+    #[test]
+    fn replacement_and_removal_update_address_indexes() {
+        let boundary = 1 << REGISTRY_BUCKET_SHIFT;
+        let start = boundary - 1;
+        let mut registry = ObjectRegistry::new();
+        registry.insert(start, 3, ObjectRef(None));
+        registry.insert(boundary + 2, 1, ObjectRef(None));
+        assert!(registry.find(start).is_some());
+        assert!(registry.find(boundary + 1).is_some());
+
+        registry.insert(start, 1, ObjectRef(None));
+        assert_eq!(registry.len(), 2);
+        assert!(registry.find(boundary).is_none());
+        assert!(registry.find(boundary + 2).is_some());
+
+        let id = registry.start_to_id[&start];
+        registry.remove_entry(id);
+        registry.remove_entry(id);
+        registry.remove_entry(usize::MAX);
+        assert_eq!(registry.len(), 1);
+        assert!(registry.find(start).is_none());
+        assert!(!registry.buckets.contains_key(&0));
+        assert!(registry.find(boundary + 2).is_some());
+    }
+}
+
 // SAFETY: F5.TracesEveryGcRef — pinned objects, pending
 // finalizers and cross-arena roots are traced. Finalization queues are weak; all remaining fields are non-GC metadata.
 unsafe impl<'gc> Collect<'gc> for HeapManager<'gc> {

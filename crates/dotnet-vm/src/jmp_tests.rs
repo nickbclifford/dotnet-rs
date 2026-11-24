@@ -91,6 +91,107 @@ mod tests {
     }
 
     #[test]
+    fn evaluation_stack_frame_and_physical_underflow_are_distinct() {
+        use crate::stack::ops::EvalStackOps;
+        use dotnet_types::error::{ExecutionError, VmError};
+        use dotnet_value::StackValue;
+        let loader = get_mock_loader();
+        #[allow(
+            clippy::arc_with_non_send_sync,
+            reason = "the test arena is executor-confined"
+        )]
+        let shared = Arc::new(SharedGlobalState::new(loader.clone()));
+        let (mut res, _, type_idx) =
+            make_test_assembly!("StackAccounting.dll", "StackAccounting", "Entry");
+        let sig = MethodSignature {
+            instance: false,
+            explicit_this: false,
+            calling_convention: CallingConvention::Default,
+            parameters: vec![],
+            return_type: ReturnType(vec![], None),
+            varargs: None,
+        };
+        let method_idx = res.push_method(type_idx, Method::new(Accessibility::Public, sig, "Run", Some(make_test_method!(max_stack: 2, instructions: vec![Instruction::Pop, Instruction::Return]))));
+        let res_s = loader.register_owned_assembly(res);
+        let method_def = &res_s.definition()[method_idx];
+        let td = TypeDescription::new(res_s.clone(), type_idx);
+        let method_index = td
+            .definition()
+            .methods
+            .iter()
+            .position(|m| std::ptr::eq(m, method_def))
+            .unwrap();
+        let entrypoint = MethodDescription::new(
+            td,
+            GenericLookup::default(),
+            res_s,
+            MethodMemberIndex::Method(method_index),
+        );
+        let mut arena = new_test_arena(&shared);
+        arena.mutate_root(|gc, engine| {
+            // SAFETY: F1.GcHandleRooted — the arena retains this engine throughout the mutation.
+            let gc_handle = unsafe { test_gc_handle(gc, engine) };
+            let mut ctx = engine.ves_context(gc_handle);
+            assert!(matches!(
+                ctx.pop_safe(),
+                Err(VmError::Execution(ExecutionError::StackUnderflow))
+            ));
+            for i in 0..64 {
+                ctx.push(StackValue::Int32(i));
+            }
+            for i in (0..64).rev() {
+                assert_eq!(ctx.pop_safe().unwrap().as_i32(), i);
+            }
+            assert!(matches!(
+                ctx.pop_safe(),
+                Err(VmError::Execution(ExecutionError::StackUnderflow))
+            ));
+            let info = shared
+                .caches
+                .get_method_info(entrypoint.clone(), &Default::default(), shared.clone())
+                .unwrap();
+            ctx.entrypoint_frame(info, Default::default(), vec![])
+                .unwrap();
+            ctx.evaluation_stack.stack.push(StackValue::Int32(123));
+            assert!(matches!(
+                ctx.pop_safe(),
+                Err(VmError::Execution(ExecutionError::StackUnderflow))
+            ));
+            assert_eq!(ctx.evaluation_stack.stack.len(), 1);
+            ctx.push(StackValue::Int32(456));
+            assert_eq!(ctx.frame_stack.current_frame().stack_height.as_usize(), 1);
+            assert_eq!(ctx.pop_safe().unwrap().as_i32(), 456);
+            assert_eq!(ctx.evaluation_stack.stack.len(), 1);
+            assert_eq!(ctx.frame_stack.current_frame().stack_height.as_usize(), 0);
+            ctx.evaluation_stack.stack.clear();
+            ctx.frame_stack.current_frame_mut().stack_height = crate::StackSlotIndex::new(1);
+            assert!(matches!(
+                ctx.pop_safe(),
+                Err(VmError::Execution(ExecutionError::StackUnderflow))
+            ));
+            assert_eq!(ctx.frame_stack.current_frame().stack_height.as_usize(), 0);
+        });
+
+        let mut arena = new_test_arena(&shared);
+        arena.mutate_root(|gc, engine| {
+            // SAFETY: F1.GcHandleRooted — the arena retains this engine throughout the mutation.
+            let gc_handle = unsafe { test_gc_handle(gc, engine) };
+            let info = shared
+                .caches
+                .get_method_info(entrypoint, &Default::default(), shared.clone())
+                .unwrap();
+            engine
+                .ves_context(gc_handle)
+                .entrypoint_frame(info, Default::default(), vec![])
+                .unwrap();
+            assert!(matches!(
+                engine.step(gc_handle),
+                StepResult::Error(VmError::Execution(ExecutionError::StackUnderflow))
+            ));
+        });
+    }
+
+    #[test]
     fn test_jmp_instruction() {
         let loader = get_mock_loader();
         #[allow(

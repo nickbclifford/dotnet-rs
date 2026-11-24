@@ -74,6 +74,45 @@ pub struct VmResolverCaches {
     caches: Arc<GlobalCaches>,
 }
 
+#[cfg(feature = "validation-all")]
+thread_local! {
+    static BYPASS_VMT_CACHE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static VMT_CACHE_HIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(feature = "validation-all")]
+static VMT_DISPATCH_SHADOW_CHECKS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Number of completed validation-only VMT dispatch shadow comparisons.
+#[cfg(feature = "validation-all")]
+pub fn vmt_dispatch_shadow_checks() -> u64 {
+    VMT_DISPATCH_SHADOW_CHECKS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(feature = "validation-all")]
+pub(crate) fn record_vmt_dispatch_shadow_check() {
+    VMT_DISPATCH_SHADOW_CHECKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(feature = "validation-all")]
+pub(crate) fn take_vmt_cache_hit() -> bool {
+    VMT_CACHE_HIT.with(|flag| flag.replace(false))
+}
+
+#[cfg(feature = "validation-all")]
+pub(crate) fn with_uncached_vmt<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            BYPASS_VMT_CACHE.with(|flag| flag.set(self.0));
+        }
+    }
+    let previous = BYPASS_VMT_CACHE.with(|flag| flag.replace(true));
+    let _restore = Restore(previous);
+    f()
+}
+
 impl VmResolverCaches {
     fn new(caches: Arc<GlobalCaches>) -> Self {
         Self { caches }
@@ -119,11 +158,21 @@ impl VmtCacheAdapter for VmResolverCaches {
         this_type: &TypeDescription,
         generics: &GenericLookup,
     ) -> Option<MethodDescription> {
+        #[cfg(feature = "validation-all")]
+        if BYPASS_VMT_CACHE.with(std::cell::Cell::get) {
+            return None;
+        }
         self.caches.vmt_cache.record_key_clones(3);
         let key = (base_method.clone(), this_type.clone(), generics.clone());
-        self.caches
+        let result = self
+            .caches
             .vmt_cache
-            .try_get_with_front(&key, &VMT_FRONT_CACHE)
+            .try_get_with_front(&key, &VMT_FRONT_CACHE);
+        #[cfg(feature = "validation-all")]
+        if result.is_some() {
+            VMT_CACHE_HIT.with(|flag| flag.set(true));
+        }
+        result
     }
 
     fn set_vmt_cached(
@@ -133,6 +182,10 @@ impl VmtCacheAdapter for VmResolverCaches {
         generics: GenericLookup,
         method: MethodDescription,
     ) {
+        #[cfg(feature = "validation-all")]
+        if BYPASS_VMT_CACHE.with(std::cell::Cell::get) {
+            return;
+        }
         self.caches.vmt_cache.insert_with_front(
             (base_method, this_type, generics),
             method,
@@ -254,5 +307,125 @@ impl ResolverLayoutAdapter for VmResolverLayout {
         layout: Arc<FieldLayoutManager>,
     ) {
         self.caches.instance_field_layout_cache.insert(key, layout);
+    }
+}
+
+#[cfg(all(test, not(miri)))]
+#[allow(
+    clippy::arc_with_non_send_sync,
+    reason = "cache constructors take Arc metrics in every feature mode; these tests stay on one thread"
+)]
+mod vmt_key_tests {
+    use super::*;
+    use dotnet_metrics::RuntimeMetrics;
+    use dotnet_runtime_resolver::VmtCacheAdapter;
+    use dotnet_tracer::Tracer;
+    use dotnetdll::prelude::MethodMemberIndex;
+
+    fn fixture() -> (Arc<AssemblyLoader>, VmResolverCaches) {
+        let runtime = dotnet_assemblies::find_dotnet_app_path().unwrap();
+        let loader = Arc::new(AssemblyLoader::new(runtime.to_string_lossy().into_owned()).unwrap());
+        let global = Arc::new(GlobalCaches::new(
+            &loader,
+            &Tracer::new(),
+            Arc::new(RuntimeMetrics::new()),
+        ));
+        (loader, VmResolverCaches::new(global))
+    }
+
+    fn methods(
+        loader: &AssemblyLoader,
+        type_name: &str,
+    ) -> (TypeDescription, Vec<MethodDescription>) {
+        let ty = loader.corlib_type(type_name).unwrap();
+        let methods = (0..ty.definition().methods.len())
+            .map(|i| {
+                MethodDescription::new(
+                    ty.clone(),
+                    GenericLookup::default(),
+                    ty.resolution.clone(),
+                    MethodMemberIndex::Method(i),
+                )
+            })
+            .collect();
+        (ty, methods)
+    }
+
+    #[test]
+    fn vmt_cache_distinguishes_exact_key_components() {
+        let (loader, caches) = fixture();
+        let (object, object_methods) = methods(&loader, "System.Object");
+        let (string, string_methods) = methods(&loader, "System.String");
+        let generics = GenericLookup::default();
+        let base = object_methods[0].clone();
+        let target = string_methods[0].clone();
+        assert!(caches.get_vmt_cached(&base, &string, &generics).is_none());
+        caches.set_vmt_cached(
+            base.clone(),
+            string.clone(),
+            generics.clone(),
+            target.clone(),
+        );
+        for _ in 0..2 {
+            assert_eq!(
+                caches.get_vmt_cached(&base, &string, &generics),
+                Some(target.clone())
+            );
+        }
+        assert!(
+            caches
+                .get_vmt_cached(&object_methods[1], &string, &generics)
+                .is_none()
+        );
+        assert!(caches.get_vmt_cached(&base, &object, &generics).is_none());
+        let mut type_generics = generics.clone();
+        type_generics.set_type_generics(vec![object.clone().into()].into());
+        assert!(
+            caches
+                .get_vmt_cached(&base, &string, &type_generics)
+                .is_none()
+        );
+        let mut method_generics = generics.clone();
+        method_generics.set_method_generics(vec![object.into()].into());
+        assert!(
+            caches
+                .get_vmt_cached(&base, &string, &method_generics)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn vmt_result_keeps_metadata_alive_after_cache_and_loader_drop() {
+        let (returned, arena, expected_name) = {
+            let (loader, caches) = fixture();
+            let (object, object_methods) = methods(&loader, "System.Object");
+            let (string, string_methods) = methods(&loader, "System.String");
+            let generics = GenericLookup::default();
+            let target = string_methods[0].clone();
+            let expected_name = target.method().name.to_string();
+            let arena = target.method_resolution.downgrade_arena().unwrap();
+            caches.set_vmt_cached(
+                object_methods[0].clone(),
+                string.clone(),
+                generics.clone(),
+                target,
+            );
+            let returned = caches
+                .get_vmt_cached(&object_methods[0], &string, &generics)
+                .unwrap();
+            VMT_FRONT_CACHE.with(|front| *front.borrow_mut() = Default::default());
+            drop((
+                loader,
+                caches,
+                object,
+                object_methods,
+                string,
+                string_methods,
+                generics,
+            ));
+            (returned, arena, expected_name)
+        };
+        assert!(arena.upgrade().is_some());
+        assert_eq!(returned.method().name, expected_name);
     }
 }

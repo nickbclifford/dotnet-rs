@@ -214,3 +214,69 @@ fn intentional_native_path_control_is_visible_to_the_trace_audit() {
         "the trace audit accepted the intentional forbidden-path control"
     );
 }
+
+#[cfg(not(feature = "fuzzing"))]
+#[test]
+fn evaluation_stack_tracing_preserves_push_pop_order() {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let harness = TestHarness::get();
+    let dll = harness.ensure_dll(Path::new("tests/fixtures/basic/eval_stack_trace_42.cs"));
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let trace_file = std::env::temp_dir().join(format!(
+        "dotnet-rs-stack-trace-{}-{nonce}.log",
+        std::process::id()
+    ));
+    let mut disabled = harness.cli_command(&dll);
+    disabled
+        .env_remove("DOTNET_RS_TRACE")
+        .env_remove("DOTNET_RS_TRACE_LEVEL")
+        .env_remove("RUST_LOG");
+    let plain = crate::integration_tests_impl::diff_harness::fixture_output(
+        &mut disabled,
+        "VM without tracing",
+    );
+    assert_eq!(plain.status.code(), Some(42));
+    assert!(!String::from_utf8_lossy(&plain.stdout).contains("STACK "));
+    assert!(!String::from_utf8_lossy(&plain.stderr).contains("STACK "));
+    let mut enabled = harness.cli_command(&dll);
+    enabled
+        .env("DOTNET_RS_TRACE", &trace_file)
+        .env("RUST_LOG", "stack=trace,tracer=warn")
+        .env_remove("DOTNET_RS_TRACE_LEVEL")
+        .env("DOTNET_RS_TRACE_FORMAT", "text");
+    let traced = crate::integration_tests_impl::diff_harness::fixture_output(
+        &mut enabled,
+        "VM with tracing",
+    );
+    assert_eq!(traced.status.code(), Some(42));
+    assert_eq!(traced.stdout, plain.stdout);
+    let trace = std::fs::read_to_string(&trace_file).expect("trace file");
+    let _ = std::fs::remove_file(trace_file);
+    assert!(
+        !trace.contains("trace event(s) because"),
+        "trace dropped events"
+    );
+    let operations: Vec<_> = trace
+        .lines()
+        .filter(|line| line.contains("Int32(137419123)") && line.contains("STACK "))
+        .collect();
+    assert!(
+        operations.len() >= 2,
+        "missing stack events: {operations:?}"
+    );
+    let mut pushes = 0usize;
+    let mut pops = 0usize;
+    for operation in &operations {
+        if operation.contains("STACK PUSH") {
+            pushes += 1;
+        } else if operation.contains("STACK POP") {
+            pops += 1;
+            assert!(pops <= pushes, "pop before push: {operations:?}");
+        }
+    }
+    assert!(pops > 0, "missing pop event: {operations:?}");
+}

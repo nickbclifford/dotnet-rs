@@ -184,6 +184,93 @@ fn static_constrained_dispatch_caches_only_exact_metadata() {
     }
 }
 
+#[cfg(feature = "validation-all")]
+#[test]
+fn vmt_dispatch_shadow_matches_uncached_fixtures() {
+    if std::env::var_os("DOTNET_VMT_DISPATCH_SHADOW").as_deref() != Some(std::ffi::OsStr::new("1"))
+    {
+        return;
+    }
+    let harness = TestHarness::get();
+    let initial_checks = dotnet_vm::resolver::vmt_dispatch_shadow_checks();
+    for fixture in [
+        "tests/fixtures/interfaces/vmt_dispatch_shadow_42.cs",
+        "tests/fixtures/interfaces/facade_dispatch_shadow_42.cs",
+        "tests/fixtures/interfaces/variance_42.cs",
+        "tests/fixtures/interfaces/variance_contravariant_42.cs",
+        "tests/fixtures/interfaces/callvirt_generic_resolved_42.cs",
+        "tests/fixtures/interfaces/method_impl_generics_42.cs",
+        "tests/fixtures/interfaces/dim_covariant_wrapper_42.cs",
+        "tests/fixtures/interfaces/dim_interface_override_hierarchy_42.cs",
+        "tests/fixtures/structs/constrained_callvirt_42.cs",
+        "tests/fixtures/generics/constrained_context_42.cs",
+        "tests/fixtures/delegates/delegate_virtual_42.cs",
+        "tests/fixtures/delegates/delegate_multicast_42.cs",
+        "tests/fixtures/delegates/open_instance_delegate_42.cs",
+        "tests/fixtures/reflection/dynamic_method_constrained_tail_42.cs",
+        "tests/fixtures/interfaces/static_constrained_generic_default_42.cs",
+    ] {
+        let dll = harness.ensure_dll(Path::new(fixture));
+        let resolution = harness.loader.load_resolution_from_file(&dll).unwrap();
+        if fixture.ends_with("facade_dispatch_shadow_42.cs") {
+            use dotnetdll::prelude::{ResolutionScope, TypeImplementation};
+            let metadata = resolution.definition();
+            let interface = metadata
+                .type_references
+                .iter()
+                .find(|reference| {
+                    reference.name == "IEnumerable`1"
+                        && reference.namespace.as_deref() == Some("System.Collections.Generic")
+                })
+                .expect("fixture must reference the framework IEnumerable interface");
+            let ResolutionScope::Assembly(assembly) = interface.scope else {
+                panic!("framework interface must be an assembly reference");
+            };
+            assert_eq!(metadata[assembly].name, "System.Runtime");
+            let facade_path = dotnet_assemblies::find_dotnet_app_path()
+                .unwrap()
+                .join("System.Runtime.dll");
+            let facade = harness
+                .loader
+                .load_resolution_from_file(facade_path)
+                .unwrap();
+            assert!(facade.definition().exported_types.iter().any(|exported| {
+                exported.name == "IEnumerable`1"
+                    && exported.namespace.as_deref() == Some("System.Collections.Generic")
+                    && matches!(
+                        exported.implementation,
+                        TypeImplementation::TypeForwarder(target)
+                            if facade.definition()[target].name == "System.Private.CoreLib"
+                    )
+            }));
+        }
+        #[allow(
+            clippy::arc_with_non_send_sync,
+            reason = "the no-MT test uses shared state only on its executor"
+        )]
+        let shared = Arc::new(state::SharedGlobalState::new(Arc::clone(&harness.loader)));
+        let before = dotnet_vm::resolver::vmt_dispatch_shadow_checks();
+        let result = harness.run_with_shared(resolution, shared);
+        assert_eq!(
+            result.exit_code, 42,
+            "{fixture} failed: {:?}",
+            result.stderr
+        );
+        if fixture.ends_with("vmt_dispatch_shadow_42.cs")
+            || fixture.ends_with("facade_dispatch_shadow_42.cs")
+        {
+            assert!(
+                dotnet_vm::resolver::vmt_dispatch_shadow_checks() > before,
+                "repeated-call fixture did not exercise a cached VMT dispatch comparison"
+            );
+        }
+    }
+    assert!(
+        dotnet_vm::resolver::vmt_dispatch_shadow_checks() > initial_checks,
+        "fixtures did not exercise a cached VMT dispatch shadow comparison"
+    );
+}
+
 #[test]
 #[cfg(not(feature = "fuzzing"))]
 fn hello_world() {
@@ -695,4 +782,89 @@ fn async_queued_task_result_reports_single_threaded_deadlock() {
             .contains("Monitor.Wait would deadlock in single-threaded mode"),
         "{result:?}"
     );
+}
+
+#[cfg(not(feature = "fuzzing"))]
+#[test]
+fn malformed_evaluation_stack_pop_reports_underflow() {
+    use dotnetdll::prelude::*;
+    use std::{
+        fs,
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
+    let harness = TestHarness::get();
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir =
+        std::env::temp_dir().join(format!("dotnet-rs-stack-il-{}-{nonce}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    for invalid in [false, true] {
+        let name = if invalid {
+            "empty_stack"
+        } else {
+            "valid_stack"
+        };
+        let mut resolution = Resolution::new(Module::new(format!("{name}.dll")));
+        resolution.assembly = Some(Assembly::new(name));
+        let core = resolution.push_assembly_reference(ExternalAssemblyReference::new("mscorlib"));
+        let object = resolution.push_type_reference(ExternalTypeReference::new(
+            Some("System".into()),
+            "Object",
+            ResolutionScope::Assembly(core),
+        ));
+        let program = resolution.push_type_definition(TypeDefinition::new(None, "Program"));
+        resolution[program].set_extends(object);
+        let mut instructions = Vec::new();
+        if invalid {
+            instructions.push(Instruction::Pop);
+        }
+        instructions.extend([Instruction::LoadConstantInt32(42), Instruction::Return]);
+        let main = resolution.push_method(
+            program,
+            Method::new(
+                Accessibility::Public,
+                ManagedMethod::static_member(
+                    ReturnType::value(MethodType::Base(Box::new(BaseType::Int32))),
+                    vec![],
+                ),
+                "Main",
+                Some(body::Method::with_locals(vec![], instructions)),
+            ),
+        );
+        resolution.set_entry_point(main);
+        let bytes = resolution
+            .write(WriteOptions {
+                is_32_bit: false,
+                is_executable: true,
+            })
+            .unwrap();
+        let dll = dir.join(format!("{name}.dll"));
+        fs::write(&dll, bytes).unwrap();
+        let mut command = harness.cli_command(&dll);
+        command
+            .env_remove("DOTNET_RS_TRACE")
+            .env_remove("DOTNET_RS_TRACE_LEVEL")
+            .env_remove("RUST_LOG");
+        let output =
+            crate::integration_tests_impl::diff_harness::fixture_output(&mut command, name);
+        if invalid {
+            assert_eq!(output.status.code(), Some(1));
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains("Stack underflow"),
+                "unexpected error: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        } else {
+            assert_eq!(
+                output.status.code(),
+                Some(42),
+                "control failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
 }
