@@ -51,18 +51,6 @@ thread_local! {
     static RETIRED_QUIESCENCE_TEST_HOOK: std::cell::RefCell<Option<RetiredQuiescenceTestHook>> = std::cell::RefCell::new(None);
 }
 
-enum NativeWaitSleep {
-    Monitor(Arc<crate::sync::SyncBlock>, u64, Option<std::time::Instant>),
-    Event(
-        crate::threading::events::EventRef<crate::threading::events::Event>,
-        u64,
-        Option<std::time::Instant>,
-    ),
-    Finalizers,
-    Sleep(Option<std::time::Instant>),
-    Initializer(Box<dyn dotnet_vm_ops::effects::NativeInitSleeper>),
-}
-
 // Declared after the executor, so unwinding closes its managed owner before the
 // executor unregisters and before the registry publishes a panic outcome.
 #[cfg(feature = "multithreading")]
@@ -1229,49 +1217,20 @@ impl Executor {
                 .with_arena(|arena| {
                     let (has_pending, mut wait) = arena.mutate(|_, c| {
                         let has_pending = c.stack.local.heap.has_pending_finalizers();
-                        let processing = c.stack.local.heap.processing_finalizer.get();
-                        let wait = c.stack.execution.call_state.native.last().and_then(|work| {
-                            work.wait.as_ref().and_then(|wait| match wait {
-                                crate::stack::native_effects::PendingWait::Monitor(wait) => {
-                                    wait.epoch.map(|epoch| {
-                                        NativeWaitSleep::Monitor(
-                                            wait.block.clone(),
-                                            epoch,
-                                            wait.deadline,
-                                        )
-                                    })
-                                }
-                                crate::stack::native_effects::PendingWait::MonitorWait(wait) => {
-                                    Some(NativeWaitSleep::Monitor(
-                                        wait.wait.block.clone(),
-                                        wait.epoch,
-                                        wait.wait.sleep_deadline(),
-                                    ))
-                                }
-                                crate::stack::native_effects::PendingWait::Event(wait) => {
-                                    Some(NativeWaitSleep::Event(
-                                        wait.wait.event.clone(),
-                                        wait.epoch,
-                                        wait.wait.deadline,
-                                    ))
-                                }
-                                crate::stack::native_effects::PendingWait::Finalizers(..)
-                                    if has_pending
-                                        || processing
-                                        || c.stack.shared.has_pending_finalizers() =>
-                                {
-                                    Some(NativeWaitSleep::Finalizers)
-                                }
-                                crate::stack::native_effects::PendingWait::Finalizers(..) => None,
-                                crate::stack::native_effects::PendingWait::Sleep(_, deadline) => {
-                                    Some(NativeWaitSleep::Sleep(*deadline))
-                                }
-                                crate::stack::native_effects::PendingWait::Initializer(_, wait) => {
-                                    (!wait.ready())
-                                        .then(|| NativeWaitSleep::Initializer(wait.sleeper()))
-                                }
-                            })
-                        });
+                        let wait = c
+                            .stack
+                            .execution
+                            .call_state
+                            .native
+                            .last()
+                            .and_then(|work| work.wait.as_ref())
+                            .and_then(|wait| {
+                                wait.sleep_action(|| {
+                                    has_pending
+                                        || c.stack.local.heap.processing_finalizer.get()
+                                        || c.stack.shared.has_pending_finalizers()
+                                })
+                            });
                         (has_pending, wait)
                     });
                     if has_pending {
@@ -1294,13 +1253,14 @@ impl Executor {
                             StepResult::FramePushed => wait = None,
                             _ => {}
                         }
-                        if matches!(wait, Some(NativeWaitSleep::Finalizers))
-                            && arena.mutate(|_, c| {
-                                !c.stack.local.heap.has_pending_finalizers()
-                                    && !c.stack.local.heap.processing_finalizer.get()
-                                    && !c.stack.shared.has_pending_finalizers()
-                            })
-                        {
+                        if matches!(
+                            wait,
+                            Some(crate::stack::native_effects::NativeWaitSleep::Finalizers)
+                        ) && arena.mutate(|_, c| {
+                            !c.stack.local.heap.has_pending_finalizers()
+                                && !c.stack.local.heap.processing_finalizer.get()
+                                && !c.stack.shared.has_pending_finalizers()
+                        }) {
                             wait = None;
                         }
                     }
@@ -1327,8 +1287,8 @@ impl Executor {
                 }
             }
 
-            // Finalizer work is scheduled first; the returned `NativeWaitSleep` holds no arena
-            // lease or branded value, so the actual wait cannot keep a mutation or lease live.
+            // Finalizer work is scheduled first; the owned sleep action holds no arena lease or
+            // branded value, so the wait cannot keep a mutation or lease live.
             if let Some(wait) = wait {
                 #[cfg(test)]
                 WAIT_TEST_HOOK.with(|hook| {
@@ -1340,39 +1300,7 @@ impl Executor {
                     std::time::Duration::from_millis(1),
                     std::time::Duration::from_millis(10),
                 );
-                match wait {
-                    NativeWaitSleep::Monitor(block, epoch, deadline) => {
-                        let duration = deadline.map_or(interval, |deadline| {
-                            deadline
-                                .saturating_duration_since(std::time::Instant::now())
-                                .min(interval)
-                        });
-                        if !duration.is_zero() {
-                            block.wait_for_release(epoch, duration);
-                        }
-                    }
-                    NativeWaitSleep::Event(event, epoch, deadline) => {
-                        let duration = deadline.map_or(interval, |deadline| {
-                            deadline
-                                .saturating_duration_since(std::time::Instant::now())
-                                .min(interval)
-                        });
-                        if !duration.is_zero() {
-                            event.wait_for_change(epoch, duration);
-                        }
-                    }
-                    NativeWaitSleep::Finalizers => std::thread::sleep(interval),
-                    NativeWaitSleep::Sleep(deadline) => {
-                        let duration = deadline.map_or(interval, |d| {
-                            d.saturating_duration_since(std::time::Instant::now())
-                                .min(interval)
-                        });
-                        if !duration.is_zero() {
-                            std::thread::sleep(duration);
-                        }
-                    }
-                    NativeWaitSleep::Initializer(sleeper) => sleeper.wait(interval),
-                }
+                wait.wait(interval);
             }
 
             #[cfg(feature = "memory-validation")]

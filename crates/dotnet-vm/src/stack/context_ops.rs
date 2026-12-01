@@ -983,7 +983,7 @@ impl<'a, 'gc> StaticsOps<'gc> for VesContext<'a, 'gc> {
         self.initialize_type_then(
             description,
             &generics,
-            super::native_effects::InitializerResume::Retry,
+            super::context::NativeCompletion::Retry,
         )
     }
 }

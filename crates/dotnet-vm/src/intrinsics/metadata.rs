@@ -185,6 +185,34 @@ pub fn classify_intrinsic(
     None
 }
 
+/// Cheap conservative check for the two sources of intrinsic metadata on a bodied `.cctor`.
+/// Derive the registry candidates from the same generated entries used by classification.
+pub(crate) fn may_intercept_cctor(method: &MethodDescription, loader: &AssemblyLoader) -> bool {
+    use crate::intrinsics::{INTRINSIC_ENTRIES, StaticIntrinsicHandler};
+    use std::sync::LazyLock;
+
+    static REGISTERED_TYPES: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
+        INTRINSIC_ENTRIES
+            .iter()
+            .filter(|entry| {
+                entry.member_name == ".cctor"
+                    && entry.is_static
+                    && entry.arity == 0
+                    && matches!(entry.handler, StaticIntrinsicHandler::Method(_))
+            })
+            .map(|entry| entry.type_name)
+            .collect()
+    });
+    let raw_name = method.parent.type_name();
+    let name = loader.canonical_type_name(&raw_name).replace('/', "+");
+    REGISTERED_TYPES.contains(&name.as_str())
+        || method
+            .resolution()
+            .definition()
+            .method_attributes(method.method_index())
+            .is_ok_and(|attrs| !attrs.is_empty())
+}
+
 /// Whether `body` contains a direct `call`/`callvirt`/`jmp` to `method`'s own definition, the shape
 /// of an `[Intrinsic]` method the JIT must always expand.
 fn body_calls_itself(method: &MethodDescription, body: &dotnetdll::prelude::body::Method) -> bool {

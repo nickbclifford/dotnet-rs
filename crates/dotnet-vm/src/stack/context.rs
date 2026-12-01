@@ -67,9 +67,7 @@ pub(crate) struct NativeActivation<'gc> {
     pub roots: gc_arena::DynamicRootSet<'gc>,
     pub operands: Vec<StackValue<'gc>>,
     pub outputs: Vec<StackValue<'gc>>,
-    pub instruction: Option<InstructionCompletion<'gc>>,
-    #[collect(require_static)]
-    pub resume: Option<super::native_effects::InitializerResume>,
+    pub completion: NativeCompletion<'gc>,
     pub id: dotnet_vm_data::NativeId,
     pub method: crate::CollectableMethodDescription,
     #[collect(require_static)]
@@ -83,6 +81,28 @@ pub(crate) struct NativeActivation<'gc> {
     #[collect(require_static)]
     pub constructor_result: Option<dotnet_vm_data::frame_homes::ConstructorResult>,
     pub constructor: bool,
+}
+
+#[derive(Collect)]
+#[collect(no_drop, gc_lifetime = 'gc)]
+pub(crate) enum NativeCompletion<'gc> {
+    /// Deliver the native result through its ordinary frame or caller destination.
+    Normal,
+    /// Retry the interrupted instruction with its entry operands and IP unchanged.
+    Retry,
+    /// Finish a static-field operation after initialization, retaining any store value as a root.
+    StaticField(InstructionCompletion<'gc>),
+    /// Redispatch a resolved method after top-level initialization completes.
+    Dispatch {
+        #[collect(require_static)]
+        method: MethodDescription,
+        #[collect(require_static)]
+        generics: GenericLookup,
+        #[collect(require_static)]
+        mode: super::call_ops_impl::ResolvedMethodDispatchMode,
+    },
+    /// Let an already staged native parent resume its redirected call.
+    ReturnToParent,
 }
 
 #[derive(Collect)]

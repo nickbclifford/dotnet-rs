@@ -3009,6 +3009,17 @@ fn native_activation_retries_target_after_initializer() {
                         .native_return
                         .is_some()
                 );
+                assert!(matches!(
+                    &engine
+                        .stack
+                        .execution
+                        .call_state
+                        .native
+                        .last()
+                        .unwrap()
+                        .completion,
+                    crate::stack::context::NativeCompletion::ReturnToParent
+                ));
             })
         })
         .unwrap();
@@ -3118,6 +3129,39 @@ fn native_initializer_claim_executes_and_publishes_success() {
         crate::statics::InitState::Initialized
     );
     CALL_TARGET.with(|slot| *slot.borrow_mut() = None);
+}
+
+#[test]
+fn native_initializer_preserves_registered_cctor_intercept() {
+    let (mut executor, _) = boundary_executor(false);
+    let mut assembly = Resolution::new(Module::new("EnvironmentProbe.dll"));
+    assembly.assembly = Some(Assembly::new("EnvironmentProbe"));
+    let ty =
+        assembly.push_type_definition(TypeDefinition::new(Some("System".into()), "Environment"));
+    let mut signature = parameterless_i32_signature();
+    signature.return_type = ReturnType(vec![], None);
+    let mut cctor = Method::new(
+        Accessibility::Private,
+        signature,
+        ".cctor",
+        Some(make_test_method!(max_stack: 0, instructions: vec![Instruction::Return])),
+    );
+    cctor.runtime_special_name = true;
+    assembly.push_method(ty, cctor);
+    let assembly = executor.shared.loader.register_owned_assembly(assembly);
+    let subject = TypeDescription::new(assembly, ty);
+    CALL_TARGET.with(|slot| *slot.borrow_mut() = subject.static_initializer());
+
+    let result = start_initializer_test(&mut executor);
+    CALL_TARGET.with(|slot| *slot.borrow_mut() = None);
+    assert_eq!(result, StepResult::Jump(1));
+    assert_eq!(
+        executor
+            .shared
+            .statics
+            .get_init_state(subject, &GenericLookup::default()),
+        crate::statics::InitState::Initialized
+    );
 }
 
 #[test]
@@ -4041,8 +4085,9 @@ fn static_store_operand_collection(complete: bool) {
                 );
                 let work = engine.stack.execution.call_state.native.last().unwrap();
                 assert!(matches!(
-                    work.instruction.as_ref().unwrap().operand,
-                    Some(StackValue::ObjectRef(_))
+                    &work.completion,
+                    crate::stack::context::NativeCompletion::StaticField(instruction)
+                        if matches!(instruction.operand, Some(StackValue::ObjectRef(_)))
                 ));
                 assert_eq!(work.caller_ip, 0);
             })
@@ -4273,7 +4318,7 @@ fn pending_finalizer_retries_after_monitor_is_released() {
 #[cfg(not(feature = "multithreading"))]
 #[test]
 fn finalizer_cannot_reenter_parked_initializer_fast_paths() {
-    use crate::stack::native_effects::InitializerResume;
+    use crate::stack::context::NativeCompletion;
     use crate::stack::ops::{StaticFieldAction, StaticFieldKind, VmResolutionOps};
     use crate::statics::StaticInitResult;
     use dotnet_types::members::FieldDescription;
@@ -4361,7 +4406,7 @@ fn finalizer_cannot_reenter_parked_initializer_fast_paths() {
                         ctx.initialize_type_then(
                             subject,
                             &GenericLookup::default(),
-                            InitializerResume::Retry,
+                            NativeCompletion::Retry,
                         )
                     }
                 })

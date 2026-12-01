@@ -1,6 +1,8 @@
 use super::{
     VesContext,
-    context::{InstructionCompletion, NativeActivation, NativeFutureOwner, NativeOutput},
+    context::{
+        InstructionCompletion, NativeActivation, NativeCompletion, NativeFutureOwner, NativeOutput,
+    },
     exception_ops_impl::ExceptionStringField,
     ops::*,
 };
@@ -29,28 +31,14 @@ use dotnetdll::prelude::{BaseType, MethodType, ParameterType};
 use gc_arena::DynamicRootSet;
 use std::task::Poll;
 
-enum NativeEntry {
+enum NativeEntry<'gc> {
     Intrinsic(fn(VmEffects) -> NativeFuture),
     Instruction(StaticFieldAction),
-    /// Initialize a type, then resume the interrupted dispatch or instruction.
-    Initializer(TypeDescription, GenericLookup, InitializerResume),
+    /// Initialize a type, then apply the caller's completion choice.
+    Initializer(TypeDescription, GenericLookup, NativeCompletion<'gc>),
     /// Wait for the canonical service to publish a key, then retry the interrupted instruction.
     #[cfg_attr(not(feature = "multithreading"), allow(dead_code))]
     Canonical(dotnet_vm_ops::effects::CanonicalKey),
-}
-
-/// How the interrupted caller continues once its type initializer has completed.
-#[derive(Clone)]
-pub(crate) enum InitializerResume {
-    /// Re-execute the current instruction (or multicast step) with its operands intact.
-    Retry,
-    /// Dispatch the method again: initialization was triggered below the instruction, after
-    /// delegate, reflection or expression dispatch had already rewritten the operand stack.
-    Dispatch(
-        MethodDescription,
-        GenericLookup,
-        super::call_ops_impl::ResolvedMethodDispatchMode,
-    ),
 }
 
 fn reflection_prepare_error<'gc>(
@@ -122,6 +110,88 @@ pub(crate) enum PendingWait {
     Finalizers(u64, u64),
     Sleep(u64, Option<std::time::Instant>),
     Initializer(u64, Box<dyn dotnet_vm_ops::effects::NativeInitWait>),
+}
+
+impl PendingWait {
+    pub(crate) fn sleep_action(
+        &self,
+        finalizers_active: impl FnOnce() -> bool,
+    ) -> Option<NativeWaitSleep> {
+        match self {
+            Self::Monitor(wait) => wait
+                .epoch
+                .map(|epoch| NativeWaitSleep::Monitor(wait.block.clone(), epoch, wait.deadline)),
+            Self::MonitorWait(wait) => Some(NativeWaitSleep::Monitor(
+                wait.wait.block.clone(),
+                wait.epoch,
+                wait.wait.sleep_deadline(),
+            )),
+            Self::Event(wait) => Some(NativeWaitSleep::Event(
+                wait.wait.event.clone(),
+                wait.epoch,
+                wait.wait.deadline,
+            )),
+            Self::Finalizers(..) => finalizers_active().then_some(NativeWaitSleep::Finalizers),
+            Self::Sleep(_, deadline) => Some(NativeWaitSleep::Sleep(*deadline)),
+            Self::Initializer(_, wait) => {
+                (!wait.ready()).then(|| NativeWaitSleep::Initializer(wait.sleeper()))
+            }
+        }
+    }
+}
+
+pub(crate) enum NativeWaitSleep {
+    Monitor(
+        crate::sync::Arc<crate::sync::SyncBlock>,
+        u64,
+        Option<std::time::Instant>,
+    ),
+    Event(
+        crate::threading::events::EventRef<crate::threading::events::Event>,
+        u64,
+        Option<std::time::Instant>,
+    ),
+    Finalizers,
+    Sleep(Option<std::time::Instant>),
+    Initializer(Box<dyn dotnet_vm_ops::effects::NativeInitSleeper>),
+}
+
+impl NativeWaitSleep {
+    pub(crate) fn wait(self, interval: std::time::Duration) {
+        match self {
+            Self::Monitor(block, epoch, deadline) => {
+                let duration = clipped_wait_duration(interval, deadline);
+                if !duration.is_zero() {
+                    block.wait_for_release(epoch, duration);
+                }
+            }
+            Self::Event(event, epoch, deadline) => {
+                let duration = clipped_wait_duration(interval, deadline);
+                if !duration.is_zero() {
+                    event.wait_for_change(epoch, duration);
+                }
+            }
+            Self::Finalizers => std::thread::sleep(interval),
+            Self::Sleep(deadline) => {
+                let duration = clipped_wait_duration(interval, deadline);
+                if !duration.is_zero() {
+                    std::thread::sleep(duration);
+                }
+            }
+            Self::Initializer(sleeper) => sleeper.wait(interval),
+        }
+    }
+}
+
+fn clipped_wait_duration(
+    interval: std::time::Duration,
+    deadline: Option<std::time::Instant>,
+) -> std::time::Duration {
+    deadline.map_or(interval, |deadline| {
+        deadline
+            .saturating_duration_since(std::time::Instant::now())
+            .min(interval)
+    })
 }
 
 pub(crate) struct PendingEvent {
@@ -483,9 +553,7 @@ impl<'gc> NativeBackend<'gc> for Adapter<'_, '_, 'gc> {
     }
 
     fn stop_requested(&self) -> bool {
-        self.context.shared.thread_manager.is_gc_stop_requested()
-            || self.context.local.heap.needs_full_collect.get()
-            || self.context.gc.needs_collection()
+        self.context.native_collection_pressure()
     }
     fn request_full_collection(&mut self) -> Result<(), VmError> {
         self.context.local.heap.needs_full_collect.set(true);
@@ -1559,6 +1627,12 @@ impl<'gc> NativeIntrinsicHost<'gc> for VesContext<'_, 'gc> {
 }
 
 impl<'gc> VesContext<'_, 'gc> {
+    fn native_collection_pressure(&self) -> bool {
+        self.shared.thread_manager.is_gc_stop_requested()
+            || self.local.heap.needs_full_collect.get()
+            || self.gc.needs_collection()
+    }
+
     pub(crate) fn start_static_field_effect(&mut self, action: StaticFieldAction) -> StepResult {
         let state = self
             .shared
@@ -1588,12 +1662,12 @@ impl<'gc> VesContext<'_, 'gc> {
     /// Returns `Continue` when initialization has completed (or is recursive on this thread).
     /// Otherwise starts an `ensure_initialized` activation: the initializer runs under a
     /// capturing boundary, so outer filters see the `TypeInitializationException`, never the
-    /// original exception, matching the CLR. On success the caller resumes as `resume` says.
+    /// original exception, matching the CLR. On success the caller resumes according to `completion`.
     pub(crate) fn initialize_type_then(
         &mut self,
         description: TypeDescription,
         generics: &GenericLookup,
-        resume: InitializerResume,
+        completion: NativeCompletion<'gc>,
     ) -> StepResult {
         // Static storage is keyed per type instantiation: trim call-site generics to the
         // declaring type's arity so keys stay stable.
@@ -1609,19 +1683,13 @@ impl<'gc> VesContext<'_, 'gc> {
         {
             return StepResult::Continue;
         }
-        let depth = self.frame_stack.len();
-        if let InitializerResume::Dispatch(method, lookup, _) = &resume
-            && self.has_staged_native_call(depth)
-        {
-            self.retain_nested_native_target(depth, method, lookup);
-        }
         let method = self.state().info_handle.source.clone();
         self.start_native_inner(
             method,
             &generics.clone(),
             None,
             None,
-            NativeEntry::Initializer(description, generics, resume),
+            NativeEntry::Initializer(description, generics, completion),
             NativeDispatchMode::InlineCall,
         )
     }
@@ -1650,7 +1718,7 @@ impl<'gc> VesContext<'_, 'gc> {
         generics: &GenericLookup,
         selector: Option<NativeSelector<'gc, Self>>,
         fallback: Option<NativeSyncHandler<Self>>,
-        entry: NativeEntry,
+        mut entry: NativeEntry<'gc>,
         mode: NativeDispatchMode,
     ) -> StepResult {
         let signature = method.signature();
@@ -1678,11 +1746,23 @@ impl<'gc> VesContext<'_, 'gc> {
         {
             return StepResult::internal_error("native call operand underflow");
         }
-        let parent_destination = match self.call_state.native.last() {
+        let parent_destination = match self.call_state.native.last_mut() {
             Some(parent) if parent.caller_depth == self.frame_stack.len() => {
-                let Some(pending) = parent.pending.as_ref().filter(|pending| pending.staged) else {
+                let Some(pending) = parent.pending.as_mut().filter(|pending| pending.staged) else {
                     return StepResult::internal_error("native activation already live at caller");
                 };
+                // A staged parent owns redispatch. Save its resolved target and choose the
+                // child's completion at the same time as its parent destination.
+                if let NativeEntry::Initializer(_, _, completion) = &mut entry
+                    && let NativeCompletion::Dispatch {
+                        method, generics, ..
+                    } = completion
+                {
+                    if pending.call.method != *method {
+                        pending.redirected = Some((method.clone(), generics.clone()));
+                    }
+                    *completion = NativeCompletion::ReturnToParent;
+                }
                 Some(dotnet_vm_data::NativeReturnDestination {
                     id: parent.id,
                     generation: pending.generation,
@@ -1824,20 +1904,20 @@ impl<'gc> VesContext<'_, 'gc> {
                 }
             }
         }
-        let (future, instruction, resume) = match entry {
+        let (future, completion) = match entry {
             NativeEntry::Canonical(key) => {
                 let future: NativeFuture = Box::pin(async move {
                     let mut fx = fx;
                     fx.await_canonical(key).await
                 });
-                (future, None, Some(InitializerResume::Retry))
+                (future, NativeCompletion::Retry)
             }
-            NativeEntry::Initializer(description, generics, resume) => {
+            NativeEntry::Initializer(description, generics, completion) => {
                 let future: NativeFuture = Box::pin(async move {
                     let mut fx = fx;
                     fx.ensure_initialized(description, generics).await
                 });
-                (future, None, Some(resume))
+                (future, completion)
             }
             NativeEntry::Instruction(action) => {
                 let description = action.field.parent.clone();
@@ -1849,11 +1929,10 @@ impl<'gc> VesContext<'_, 'gc> {
                 let operand = operands.pop();
                 (
                     future,
-                    Some(InstructionCompletion { action, operand }),
-                    None,
+                    NativeCompletion::StaticField(InstructionCompletion { action, operand }),
                 )
             }
-            NativeEntry::Intrinsic(entry) => (entry(fx), None, None),
+            NativeEntry::Intrinsic(entry) => (entry(fx), NativeCompletion::Normal),
         };
         self.call_state.last_native_id = next_id;
         self.call_state.native.push(NativeActivation {
@@ -1873,8 +1952,7 @@ impl<'gc> VesContext<'_, 'gc> {
             generics: generics.clone(),
             operands,
             outputs: Vec::new(),
-            instruction,
-            resume,
+            completion,
             caller_depth: self.frame_stack.len(),
             caller_ip: self.state().ip,
             stack_height: self.top_of_stack(),
@@ -1932,28 +2010,6 @@ impl<'gc> VesContext<'_, 'gc> {
             pending.call.method.signature().return_type.1.is_some(),
             work.stack_height,
         ))
-    }
-
-    pub(crate) fn has_staged_native_call(&self, depth: usize) -> bool {
-        self.call_state.native.last().is_some_and(|work| {
-            work.caller_depth == depth
-                && work.pending.as_ref().is_some_and(|pending| pending.staged)
-        })
-    }
-
-    pub(crate) fn retain_nested_native_target(
-        &mut self,
-        caller_depth: usize,
-        method: &MethodDescription,
-        generics: &GenericLookup,
-    ) {
-        if let Some(work) = self.call_state.native.last_mut()
-            && work.caller_depth == caller_depth
-            && let Some(pending) = work.pending.as_mut().filter(|pending| pending.staged)
-            && pending.call.method != *method
-        {
-            pending.redirected = Some((method.clone(), generics.clone()));
-        }
     }
 
     pub(crate) fn try_start_multicast(
@@ -2082,10 +2138,7 @@ impl<'gc> VesContext<'_, 'gc> {
         mut work: NativeActivation<'gc>,
         mut wait: PendingMonitor,
     ) -> StepResult {
-        if self.shared.thread_manager.is_gc_stop_requested()
-            || self.local.heap.needs_full_collect.get()
-            || self.gc.needs_collection()
-        {
+        if self.native_collection_pressure() {
             work.wait = Some(PendingWait::Monitor(wait));
             self.call_state.native.push(work);
             return StepResult::Yield;
@@ -2140,9 +2193,7 @@ impl<'gc> VesContext<'_, 'gc> {
         mut work: NativeActivation<'gc>,
         mut pending: PendingMonitorWait,
     ) -> StepResult {
-        let stopped = self.shared.thread_manager.is_gc_stop_requested()
-            || self.local.heap.needs_full_collect.get()
-            || self.gc.needs_collection();
+        let stopped = self.native_collection_pressure();
         if !stopped {
             if let Some(pulsed) = pending.wait.poll(self.thread_id()) {
                 if let Err(error) = work.owner.control.reply_monitor(pending.generation, pulsed) {
@@ -2175,9 +2226,7 @@ impl<'gc> VesContext<'_, 'gc> {
         mut work: NativeActivation<'gc>,
         mut pending: PendingEvent,
     ) -> StepResult {
-        let stopped = self.shared.thread_manager.is_gc_stop_requested()
-            || self.local.heap.needs_full_collect.get()
-            || self.gc.needs_collection();
+        let stopped = self.native_collection_pressure();
         if !stopped {
             let mut result = pending.wait.poll();
             if result.is_none() {
@@ -2222,9 +2271,7 @@ impl<'gc> VesContext<'_, 'gc> {
             {
                 return self.shared.finalizers.completed(target);
             }
-            !self.shared.thread_manager.is_gc_stop_requested()
-                && !self.local.heap.needs_full_collect.get()
-                && !self.gc.needs_collection()
+            !self.native_collection_pressure()
                 && !self.shared.has_pending_finalizers()
                 && !self.local.heap.processing_finalizer.get()
                 && self.local.heap.pending_finalization.borrow().is_empty()
@@ -2253,9 +2300,7 @@ impl<'gc> VesContext<'_, 'gc> {
         generation: u64,
         deadline: Option<std::time::Instant>,
     ) -> StepResult {
-        let stopped = self.shared.thread_manager.is_gc_stop_requested()
-            || self.local.heap.needs_full_collect.get()
-            || self.gc.needs_collection();
+        let stopped = self.native_collection_pressure();
         if !stopped && deadline.is_some_and(|d| std::time::Instant::now() >= d) {
             if let Err(error) = work.owner.control.reply_sleep(generation) {
                 return StepResult::Error(error);
@@ -2275,9 +2320,7 @@ impl<'gc> VesContext<'_, 'gc> {
         generation: u64,
         wait: Box<dyn dotnet_vm_ops::effects::NativeInitWait>,
     ) -> StepResult {
-        let stopped = self.shared.thread_manager.is_gc_stop_requested()
-            || self.local.heap.needs_full_collect.get()
-            || self.gc.needs_collection();
+        let stopped = self.native_collection_pressure();
         if !stopped && !wait.ready() {
             work.wait = Some(PendingWait::Initializer(generation, wait));
             self.call_state.native.push(work);
@@ -2327,10 +2370,7 @@ impl<'gc> VesContext<'_, 'gc> {
             };
         }
         if work.pending.is_some() {
-            if self.shared.thread_manager.is_gc_stop_requested()
-                || self.local.heap.needs_full_collect.get()
-                || self.gc.needs_collection()
-            {
+            if self.native_collection_pressure() {
                 self.call_state.native.push(work);
                 return StepResult::Yield;
             }
@@ -2481,10 +2521,7 @@ impl<'gc> VesContext<'_, 'gc> {
                         staged: false,
                         redirected: None,
                     });
-                    if self.shared.thread_manager.is_gc_stop_requested()
-                        || self.local.heap.needs_full_collect.get()
-                        || self.gc.needs_collection()
-                    {
+                    if self.native_collection_pressure() {
                         self.call_state.native.push(work);
                         StepResult::Yield
                     } else {
@@ -2529,46 +2566,55 @@ impl<'gc> VesContext<'_, 'gc> {
                     work.cleanup();
                     return StepResult::internal_error("native result does not match signature");
                 }
-                if let Some(resume) = work.resume.take() {
-                    let caller_ip = work.caller_ip;
-                    let height = work.stack_height;
-                    let nested = work.parent_destination.is_some();
-                    work.cleanup();
-                    return match resume {
-                        // A nested activation leaves its parent's staged call to re-dispatch.
-                        InitializerResume::Retry => StepResult::Yield,
-                        InitializerResume::Dispatch(..) if nested => StepResult::Yield,
-                        InitializerResume::Dispatch(method, lookup, mode) => {
-                            let saved_ip = *self.original_ip;
-                            let saved_height = *self.original_stack_height;
-                            *self.original_ip = caller_ip;
-                            *self.original_stack_height = height;
-                            let result = self.dispatch_method_with_mode(method, lookup, mode);
-                            *self.original_ip = saved_ip;
-                            *self.original_stack_height = saved_height;
-                            if result == StepResult::Continue {
-                                StepResult::Jump(caller_ip + 1)
-                            } else {
-                                result
-                            }
-                        }
-                    };
-                }
-                if let Some(instruction) = work.instruction.take() {
-                    if let Some(value) = instruction.operand {
-                        self.push(value);
+                match std::mem::replace(&mut work.completion, NativeCompletion::Normal) {
+                    NativeCompletion::Normal => {}
+                    NativeCompletion::Retry => {
+                        work.cleanup();
+                        return StepResult::Yield;
                     }
-                    let result = crate::instructions::objects::fields::complete_static_field(
-                        self,
-                        instruction.action,
-                    );
-                    let next = work.caller_ip + 1;
-                    work.cleanup();
-                    return if result == StepResult::Continue {
-                        StepResult::Jump(next)
-                    } else {
-                        result
-                    };
+                    NativeCompletion::ReturnToParent => {
+                        debug_assert!(work.parent_destination.is_some());
+                        work.cleanup();
+                        return StepResult::Yield;
+                    }
+                    NativeCompletion::Dispatch {
+                        method,
+                        generics,
+                        mode,
+                    } => {
+                        debug_assert!(work.parent_destination.is_none());
+                        let caller_ip = work.caller_ip;
+                        let height = work.stack_height;
+                        work.cleanup();
+                        let saved_ip = *self.original_ip;
+                        let saved_height = *self.original_stack_height;
+                        *self.original_ip = caller_ip;
+                        *self.original_stack_height = height;
+                        let result = self.dispatch_method_with_mode(method, generics, mode);
+                        *self.original_ip = saved_ip;
+                        *self.original_stack_height = saved_height;
+                        return if result == StepResult::Continue {
+                            StepResult::Jump(caller_ip + 1)
+                        } else {
+                            result
+                        };
+                    }
+                    NativeCompletion::StaticField(instruction) => {
+                        if let Some(value) = instruction.operand {
+                            self.push(value);
+                        }
+                        let result = crate::instructions::objects::fields::complete_static_field(
+                            self,
+                            instruction.action,
+                        );
+                        let next = work.caller_ip + 1;
+                        work.cleanup();
+                        return if result == StepResult::Continue {
+                            StepResult::Jump(next)
+                        } else {
+                            result
+                        };
+                    }
                 }
                 if let Some(destination) = work.parent_destination {
                     // INVARIANT: F6.NativeRootTransfer — fetch from the child's set, copy

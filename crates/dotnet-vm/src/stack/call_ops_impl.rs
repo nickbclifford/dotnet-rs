@@ -639,11 +639,11 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
                 return self.initialize_type_then(
                     method.parent.clone(),
                     lookup,
-                    super::native_effects::InitializerResume::Dispatch(
-                        method.clone(),
-                        lookup.clone(),
+                    super::context::NativeCompletion::Dispatch {
+                        method: method.clone(),
+                        generics: lookup.clone(),
                         mode,
-                    ),
+                    },
                 );
             }
         }
@@ -676,12 +676,56 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
             .map_err(Into::into)
     }
 
+    fn is_owned_managed_initializer(
+        &self,
+        method: &MethodDescription,
+        lookup: &GenericLookup,
+    ) -> bool {
+        let signature = method.signature();
+        if method.method().name != ".cctor"
+            || !method.method().runtime_special_name
+            || method.method().pinvoke.is_some()
+            || signature.instance
+            || !signature.parameters.is_empty()
+            || method.body().is_none()
+        {
+            return false;
+        }
+
+        matches!(
+            self.shared
+                .statics
+                .get_init_state(method.parent.clone(), lookup),
+            crate::statics::InitState::Initializing(owner)
+                if owner == crate::stack::ops::ThreadOps::thread_id(self).as_u64()
+        ) && !crate::intrinsics::metadata::may_intercept_cctor(method, self.loader())
+    }
+
+    fn dispatch_managed_method_frame(
+        &mut self,
+        method: MethodDescription,
+        lookup: GenericLookup,
+    ) -> StepResult {
+        let info = dotnet_vm_ops::vm_try!(self.method_info_for_dispatch(method, &lookup));
+        if let Some(err) = self.managed_frame_abort_error(&info) {
+            return StepResult::Error(err);
+        }
+        dotnet_vm_ops::vm_try!(self.call_frame(info, lookup));
+        StepResult::FramePushed
+    }
+
     fn dispatch_resolved_method_with_mode(
         &mut self,
         method: MethodDescription,
         lookup: GenericLookup,
         mode: ResolvedMethodDispatchMode,
     ) -> StepResult {
+        // Preflight already ran. An owned, bodied .cctor with no possible interceptor
+        // can go straight to the managed frame path.
+        if self.is_owned_managed_initializer(&method, &lookup) {
+            return self.dispatch_managed_method_frame(method, lookup);
+        }
+
         let intrinsic_metadata = crate::intrinsics::classify_intrinsic(
             method.clone(),
             self.loader(),
@@ -739,12 +783,7 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
             return no_body_in_executing_method_step_result(&method);
         }
 
-        let info = dotnet_vm_ops::vm_try!(self.method_info_for_dispatch(method, &lookup));
-        if let Some(err) = self.managed_frame_abort_error(&info) {
-            return StepResult::Error(err);
-        }
-        dotnet_vm_ops::vm_try!(self.call_frame(info, lookup));
-        StepResult::FramePushed
+        self.dispatch_managed_method_frame(method, lookup)
     }
 
     fn try_dispatch_no_body_abstract_virtual(
@@ -813,15 +852,7 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
         }
 
         self.rebind_lookup_to_resolved_method(&mut dispatch_lookup, &resolved);
-        Some(self.dispatch_method_with_mode(
-            resolved,
-            dispatch_lookup,
-            if mode == ResolvedMethodDispatchMode::InlineCall {
-                ResolvedMethodDispatchMode::InlineCall
-            } else {
-                ResolvedMethodDispatchMode::VmContext
-            },
-        ))
+        Some(self.dispatch_method_with_mode(resolved, dispatch_lookup, mode))
     }
 
     fn try_interface_method_not_found_invalid_cast(

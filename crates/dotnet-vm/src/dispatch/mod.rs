@@ -374,15 +374,6 @@ impl<'gc> ExecutionEngine<'gc> {
         }
     }
 
-    #[inline(always)]
-    fn step_batch_instruction(
-        &mut self,
-        gc: GCHandle<'gc>,
-        _remaining_budget: usize,
-    ) -> (StepResult, usize) {
-        (self.step_normal(gc), 1)
-    }
-
     /// Run the engine until it needs to yield, returns from the entry point, or throws an unhandled exception.
     pub fn run(&mut self, gc: GCHandle<'gc>) -> StepResult {
         let result = self.run_inner(gc);
@@ -433,17 +424,14 @@ impl<'gc> ExecutionEngine<'gc> {
                     // Safe because any state-changing instruction must return a non-Continue result
                     // (e.g., Jump/Return/Exception), which breaks out of this loop.
                     while executed_in_batch < DISPATCH_BATCH_SIZE {
-                        let remaining = DISPATCH_BATCH_SIZE - executed_in_batch;
-                        let (res, consumed) = self.step_batch_instruction(gc, remaining);
-                        last_res = res;
-                        let consumed = consumed.min(remaining);
-                        executed_in_batch += consumed;
+                        last_res = self.step_normal(gc);
+                        executed_in_batch += 1;
 
                         if last_res != StepResult::Continue {
                             break;
                         }
 
-                        since_poll += consumed;
+                        since_poll += 1;
                         // Check abort/safe-point every N instructions within a batch.
                         if since_poll >= poll_interval {
                             if self.stack.shared.is_abort_requested() {
