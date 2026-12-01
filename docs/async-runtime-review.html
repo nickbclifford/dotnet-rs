@@ -1,0 +1,807 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Redesigning the VM's async runtime | dotnet-rs</title>
+<style>
+:root {
+  color-scheme: light;
+  --bg:#f4f5f7; --surface:#ffffff; --ink:#202b39; --muted:#566578;
+  --line:#dbe0e8; --accent:#255da7; --accent-dark:#17447f;
+  --soft:#eaf1fa; --teal:#126b62; --teal-bg:#e6f3f1;
+  --gold:#80541e; --gold-bg:#fbf0da; --code:#282c34;
+  font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  font-size: 16px;
+}
+* { box-sizing:border-box }
+html { scroll-behavior:smooth; scroll-padding-top:24px }
+body { margin:0; color:var(--ink); background:var(--bg); line-height:1.72 }
+a { color:var(--accent-dark); text-decoration-thickness:1px; text-underline-offset:3px; overflow-wrap:anywhere }
+a:hover { color:var(--teal) }
+a:focus-visible, [tabindex]:focus-visible { outline:3px solid #bd721c; outline-offset:3px }
+.skip { position:absolute; top:-100px; left:16px; background:#fff; padding:10px; z-index:5 }
+.skip:focus { top:10px }
+.topbar { padding:18px 32px; border-bottom:1px solid var(--line); background:#fff; display:flex; align-items:center; justify-content:space-between; gap:16px; }
+.brand { display:flex; align-items:center; gap:12px; font-weight:750; font-size:14px; letter-spacing:.01em }
+.mark { display:grid; place-items:center; width:34px; height:34px; border-radius:8px; background:#183f6c; color:#fff; font-family:monospace; font-weight:800 }
+.topmeta { color:var(--muted); font-size:13px }
+.layout { max-width:1430px; margin:auto; display:grid; grid-template-columns:255px minmax(0, 1fr); gap:44px; padding:40px 40px 80px }
+nav { position:sticky; top:28px; align-self:start; max-height:calc(100vh - 56px); overflow-y:auto; padding:2px 15px 20px 0 }
+nav .nav-title { font-size:11px; font-weight:800; letter-spacing:.12em; color:var(--muted); text-transform:uppercase; margin:0 0 12px }
+nav ul { list-style:none; padding:0; margin:0 }
+nav li { margin:2px 0 }
+nav a { text-decoration:none; color:#42556b; font-size:13px; display:block; padding:7px 9px; border-left:2px solid transparent; line-height:1.45; border-radius:0 5px 5px 0 }
+nav a:hover, nav a.active { background:var(--soft); border-color:var(--accent); color:var(--accent-dark) }
+nav .nav-note { font-size:12px; color:var(--muted); border-top:1px solid var(--line); margin-top:20px; padding:14px 8px 0 }
+main { background:var(--surface); padding:48px clamp(26px,5vw,66px); border:1px solid var(--line); border-radius:14px; min-width:0; box-shadow:0 6px 30px #20314508 }
+article { max-width:900px; margin:auto }
+.kicker, .eyebrow { text-transform:uppercase; font-size:11px; font-weight:800; letter-spacing:.13em; color:var(--accent); display:block }
+h1,h2,h3 { color:#172639; line-height:1.22; text-wrap:balance; margin:0; scroll-margin-top:24px }
+h1 { font-size:clamp(32px,4.3vw,54px); letter-spacing:-.045em; margin:13px 0 24px; font-weight:780 }
+h2 { font-size:clamp(23px,2.8vw,30px); letter-spacing:-.025em; border-top:1px solid var(--line); padding-top:31px; margin:50px 0 18px }
+h3 { font-size:19px; letter-spacing:-.012em; margin:30px 0 10px; }
+p { margin:0 0 17px }
+strong { font-weight:700; color:#1b2d42 }
+ul,ol { margin:0 0 19px; padding-left:24px }
+li { padding-left:3px; margin:5px 0 }
+code { font-family: "SFMono-Regular", Consolas, "Liberation Mono", monospace; font-size:.88em; overflow-wrap:anywhere }
+:not(pre)>code { background:#edf1f5; border:1px solid #dee5ed; border-radius:4px; padding:1px 4px; color:#214a75 }
+.takeaway { background:var(--soft); border-left:4px solid var(--accent); padding:21px 24px; margin:24px 0; border-radius:0 8px 8px 0 }
+.takeaway p { font-size:20px; font-weight:680; line-height:1.5; color:#193c68; margin:7px 0 0; letter-spacing:-.01em }
+.overview { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:12px; margin-top:28px }
+.overview > div { border:1px solid var(--line); border-radius:8px; padding:16px; background:#fbfcfe }
+.overview strong { display:block; font-size:15px; line-height:1.4; margin:8px 0 }
+.overview p { font-size:13px; line-height:1.6; color:var(--muted); margin:0 }
+.badge { display:inline-block; background:var(--teal-bg); color:var(--teal); border-radius:4px; padding:3px 8px; font-size:11px; font-weight:800; text-transform:uppercase; letter-spacing:.06em }
+.badge.change { color:var(--accent-dark); background:var(--soft) }
+.badge.next { color:var(--gold); background:var(--gold-bg) }
+.table-wrap { overflow-x:auto; margin:20px 0 26px; border:1px solid var(--line); border-radius:8px }
+table { width:100%; border-collapse:collapse; font-size:14px; line-height:1.55 }
+th { text-align:left; color:#24405f; background:#eef3f8; font-size:12px; font-weight:750; letter-spacing:.015em }
+th,td { padding:13px 15px; vertical-align:top; border-bottom:1px solid var(--line) }
+td:first-child { font-weight:600 }
+tr:last-child td { border-bottom:0 }
+tbody tr:nth-child(even) { background:#f9fafc }
+.code-frame { margin:17px 0 23px; background:var(--code); border-radius:9px; overflow:hidden; border:1px solid #414b5a }
+.code-caption { background:#21252d; display:flex; justify-content:space-between; gap:12px; align-items:center; padding:9px 16px; font-size:11px; color:#c1c9d5; border-bottom:1px solid #3d4652; }
+.code-caption span:first-child { font-weight:800; letter-spacing:.12em; color:#e0b77d }
+.codehilite { margin:0; overflow-x:auto }
+pre { margin:0; padding:20px; font-size:13.5px; line-height:1.68; tab-size:4; overflow-x:auto; font-family:"SFMono-Regular",Consolas,"Liberation Mono",monospace }
+pre code { font-size:inherit }
+.metric, .stats { background:#f7f9fc; border:1px solid var(--line); border-radius:9px; display:grid; gap:20px; padding:20px; margin:20px 0 }
+.metric { grid-template-columns: minmax(145px,.8fr) 1.5fr; align-items:center }
+.stats { grid-template-columns:repeat(2,minmax(0,1fr)) }
+.stats > div+div { border-left:1px solid var(--line); padding-left:20px }
+.metric-value { display:block; font-size:36px; letter-spacing:-.035em; font-weight:780; color:var(--accent-dark); line-height:1.1; font-variant-numeric:tabular-nums }
+.metric-label { display:block; font-size:13px; color:var(--muted); line-height:1.5; margin-top:7px }
+.metric p { font-size:14px; margin:0 0 8px }
+.metric a,.stats a { font-size:13px }
+.diagram { border:1px solid var(--line); background:#f8fafc; border-radius:10px; margin:20px 0 28px; padding:22px; }
+.diagram-caption,.sequence-label { display:block; font-size:11px; font-weight:800; color:var(--muted); letter-spacing:.09em; text-transform:uppercase; margin-bottom:16px }
+.proposed { color:var(--teal) }
+.flow { max-width:440px; margin:0 auto; display:flex; align-items:center; flex-direction:column }
+.node { border:1px solid #b9c9dc; background:#fff; border-radius:6px; padding:10px 14px; font:600 13px/1.4 system-ui,sans-serif; text-align:center; min-width:130px; color:#284662; width:auto }
+.node.root { background:#244566; color:white; border-color:#244566; min-width:175px }
+.node.native { border-color:#9bb8df; background:#eaf1fa; color:#214d82 }
+.node.terminal { border-color:#8abcb2; background:#e9f5f2; color:#126258 }
+.connector { width:1px; height:18px; background:#9cabbc; flex-shrink:0; position:relative }
+.connector::after { content:""; width:5px; height:5px; border-bottom:1px solid #778b9e; border-right:1px solid #778b9e; position:absolute; bottom:1px; left:-2px; transform:rotate(45deg) }
+.connector.grow { flex:1; min-height:18px; }
+.branches { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); width:100%; gap:19px; position:relative }
+.lane { display:flex; flex-direction:column; align-items:center; }
+.lane .node { width:100%; min-width:0 }
+.sequence { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:14px; margin:20px 0 }
+.sequence > div { background:#f7f9fc; border:1px solid var(--line); border-radius:8px; padding:19px }
+.sequence > div:last-child { background:#f0f8f5; border-color:#cfe4dc }
+.sequence ol { font-size:13px; margin:0; padding-left:20px }
+.sequence li { margin:9px 0 }
+.note { border:1px solid #e9d5b3; background:#fcf5e8; border-radius:7px; padding:15px 18px; margin:18px 0 22px; color:#604623; font-size:15px }
+.note strong { color:#604623 }
+.footer { margin-top:45px; padding-top:18px; border-top:1px solid var(--line); color:var(--muted); font-size:12px; display:flex; justify-content:space-between; gap:10px; flex-wrap:wrap }
+@media(max-width:950px) {
+  .layout { grid-template-columns:210px minmax(0,1fr); gap:20px; padding:24px 20px 50px }
+  main { padding:32px 28px }
+  .overview { grid-template-columns:1fr }
+}
+@media(max-width:700px) {
+  .topbar { padding:13px 18px; flex-wrap:wrap }
+  .topmeta { font-size:12px }
+  .layout { display:block; padding:16px 10px 40px }
+  nav { position:static; max-height:none; padding:12px 14px 22px; overflow:visible }
+  nav a { padding:5px 8px }
+  nav .nav-note { display:none }
+  main { padding:27px 20px; border-radius:9px }
+  .sequence,.metric { grid-template-columns:1fr }
+  .diagram { padding:15px }
+  .node { min-width:110px }
+  .branches { gap:10px }
+  .branches>.node { min-width:0 }
+  th,td { padding:10px }
+  pre { padding:16px; font-size:12.5px }
+  h2 { margin-top:40px }
+}
+@media(prefers-reduced-motion:reduce) { html { scroll-behavior:auto } }
+@media print {
+  :root { font-size:11pt; }
+  body { background:#fff }
+  .topbar { padding:0 0 10px; margin-bottom:16px }
+  .layout { padding:0; display:block; max-width:none }
+  nav { display:none }
+  main { border:none; padding:0; box-shadow:none }
+  article { max-width:none }
+  h2,h3 { break-after:avoid }
+  .diagram,.metric,.stats,.sequence,.code-frame,.takeaway,.note { break-inside:avoid }
+  .code-frame { print-color-adjust:exact; -webkit-print-color-adjust:exact }
+  pre { white-space:pre-wrap; overflow-wrap:anywhere; font-size:9pt }
+  .table-wrap { overflow:visible }
+  tr { break-inside:avoid }
+  a { color:inherit }
+}
+
+pre { line-height: 125%; }
+td.linenos .normal { color: inherit; background-color: transparent; padding-left: 5px; padding-right: 5px; }
+span.linenos { color: inherit; background-color: transparent; padding-left: 5px; padding-right: 5px; }
+td.linenos .special { color: #000000; background-color: #ffffc0; padding-left: 5px; padding-right: 5px; }
+span.linenos.special { color: #000000; background-color: #ffffc0; padding-left: 5px; padding-right: 5px; }
+.codehilite .hll { background-color: #ffffcc }
+.codehilite { background: #282C34; color: #ABB2BF }
+.codehilite .c { color: #7F848E } /* Comment */
+.codehilite .err { color: #ABB2BF } /* Error */
+.codehilite .esc { color: #ABB2BF } /* Escape */
+.codehilite .g { color: #ABB2BF } /* Generic */
+.codehilite .k { color: #C678DD } /* Keyword */
+.codehilite .l { color: #ABB2BF } /* Literal */
+.codehilite .n { color: #E06C75 } /* Name */
+.codehilite .o { color: #56B6C2 } /* Operator */
+.codehilite .x { color: #ABB2BF } /* Other */
+.codehilite .p { color: #ABB2BF } /* Punctuation */
+.codehilite .ch { color: #7F848E } /* Comment.Hashbang */
+.codehilite .cm { color: #7F848E } /* Comment.Multiline */
+.codehilite .cp { color: #7F848E } /* Comment.Preproc */
+.codehilite .cpf { color: #7F848E } /* Comment.PreprocFile */
+.codehilite .c1 { color: #7F848E } /* Comment.Single */
+.codehilite .cs { color: #7F848E } /* Comment.Special */
+.codehilite .gd { color: #E06C75 } /* Generic.Deleted */
+.codehilite .ge { color: #ABB2BF; font-style: italic } /* Generic.Emph */
+.codehilite .ges { color: #ABB2BF } /* Generic.EmphStrong */
+.codehilite .gr { color: #E06C75 } /* Generic.Error */
+.codehilite .gh { color: #ABB2BF; font-weight: bold } /* Generic.Heading */
+.codehilite .gi { color: #98C379 } /* Generic.Inserted */
+.codehilite .go { color: #E06C75 } /* Generic.Output */
+.codehilite .gp { color: #ABB2BF } /* Generic.Prompt */
+.codehilite .gs { color: #ABB2BF; font-weight: bold } /* Generic.Strong */
+.codehilite .gu { color: #ABB2BF; font-weight: bold } /* Generic.Subheading */
+.codehilite .gt { color: #E06C75 } /* Generic.Traceback */
+.codehilite .kc { color: #E5C07B } /* Keyword.Constant */
+.codehilite .kd { color: #C678DD } /* Keyword.Declaration */
+.codehilite .kn { color: #C678DD } /* Keyword.Namespace */
+.codehilite .kp { color: #C678DD } /* Keyword.Pseudo */
+.codehilite .kr { color: #C678DD } /* Keyword.Reserved */
+.codehilite .kt { color: #E5C07B } /* Keyword.Type */
+.codehilite .ld { color: #ABB2BF } /* Literal.Date */
+.codehilite .m { color: #D19A66 } /* Literal.Number */
+.codehilite .s { color: #98C379 } /* Literal.String */
+.codehilite .na { color: #E06C75 } /* Name.Attribute */
+.codehilite .nb { color: #E5C07B } /* Name.Builtin */
+.codehilite .nc { color: #E5C07B } /* Name.Class */
+.codehilite .no { color: #E06C75 } /* Name.Constant */
+.codehilite .nd { color: #61AFEF } /* Name.Decorator */
+.codehilite .ni { color: #E06C75 } /* Name.Entity */
+.codehilite .ne { color: #E06C75 } /* Name.Exception */
+.codehilite .nf { color: #61AFEF; font-weight: bold } /* Name.Function */
+.codehilite .nl { color: #E06C75 } /* Name.Label */
+.codehilite .nn { color: #E06C75 } /* Name.Namespace */
+.codehilite .nx { color: #E06C75 } /* Name.Other */
+.codehilite .py { color: #E06C75 } /* Name.Property */
+.codehilite .nt { color: #E06C75 } /* Name.Tag */
+.codehilite .nv { color: #E06C75 } /* Name.Variable */
+.codehilite .ow { color: #56B6C2 } /* Operator.Word */
+.codehilite .pm { color: #ABB2BF } /* Punctuation.Marker */
+.codehilite .w { color: #ABB2BF } /* Text.Whitespace */
+.codehilite .mb { color: #D19A66 } /* Literal.Number.Bin */
+.codehilite .mf { color: #D19A66 } /* Literal.Number.Float */
+.codehilite .mh { color: #D19A66 } /* Literal.Number.Hex */
+.codehilite .mi { color: #D19A66 } /* Literal.Number.Integer */
+.codehilite .mo { color: #D19A66 } /* Literal.Number.Oct */
+.codehilite .sa { color: #98C379 } /* Literal.String.Affix */
+.codehilite .sb { color: #98C379 } /* Literal.String.Backtick */
+.codehilite .sc { color: #98C379 } /* Literal.String.Char */
+.codehilite .dl { color: #98C379 } /* Literal.String.Delimiter */
+.codehilite .sd { color: #98C379 } /* Literal.String.Doc */
+.codehilite .s2 { color: #98C379 } /* Literal.String.Double */
+.codehilite .se { color: #98C379 } /* Literal.String.Escape */
+.codehilite .sh { color: #98C379 } /* Literal.String.Heredoc */
+.codehilite .si { color: #98C379 } /* Literal.String.Interpol */
+.codehilite .sx { color: #98C379 } /* Literal.String.Other */
+.codehilite .sr { color: #98C379 } /* Literal.String.Regex */
+.codehilite .s1 { color: #98C379 } /* Literal.String.Single */
+.codehilite .ss { color: #98C379 } /* Literal.String.Symbol */
+.codehilite .bp { color: #E5C07B } /* Name.Builtin.Pseudo */
+.codehilite .fm { color: #56B6C2; font-weight: bold } /* Name.Function.Magic */
+.codehilite .vc { color: #E06C75 } /* Name.Variable.Class */
+.codehilite .vg { color: #E06C75 } /* Name.Variable.Global */
+.codehilite .vi { color: #E06C75 } /* Name.Variable.Instance */
+.codehilite .vm { color: #E06C75 } /* Name.Variable.Magic */
+.codehilite .il { color: #D19A66 } /* Literal.Number.Integer.Long */
+.codehilite .c, .codehilite .c1, .codehilite .cm, .codehilite .cp, .codehilite .cs { color:#9da9ba; }
+</style>
+</head>
+<body id="top">
+<a class="skip" href="#review">Skip to report</a>
+<header class="topbar">
+  <div class="brand"><span class="mark" aria-hidden="true">rs</span> dotnet-rs <span style="color:#8592a3">/</span> Engineering review</div>
+  <div class="topmeta">Architecture proposal · 30 November 2026</div>
+</header>
+<div class="layout">
+  <nav aria-label="Table of contents">
+    <p class="nav-title">In this review</p>
+    <ul><li><a href="#redesigning-the-vms-async-runtime">Overview</a></li></ul>
+    <div class="toc">
+<ul>
+<li><a href="#01-what-the-current-runtime-does-well">01 · What the current runtime does well</a></li>
+<li><a href="#02-where-the-current-design-falls-short">02 · Where the current design falls short</a></li>
+<li><a href="#03-recommended-architecture-async-vm-operations">03 · Recommended architecture: async VM operations</a></li>
+<li><a href="#04-unify-method-invocation-and-its-completion-protocol">04 · Unify method invocation and its completion protocol</a></li>
+<li><a href="#05-make-vm-services-naturally-composable">05 · Make VM services naturally composable</a></li>
+<li><a href="#06-where-this-could-substantially-simplify-the-vm">06 · Where this could substantially simplify the VM</a></li>
+<li><a href="#07-redesign-the-scheduler-boundary-not-necessarily-the-threading-model">07 · Redesign the scheduler boundary, not necessarily the threading model</a></li>
+<li><a href="#08-what-should-not-become-async">08 · What should not become async</a></li>
+<li><a href="#09-improve-safety-and-ergonomics-of-async-access">09 · Improve safety and ergonomics of async access</a></li>
+<li><a href="#10-suggested-migration-plan">10 · Suggested migration plan</a></li>
+<li><a href="#conclusion">Conclusion</a></li>
+</ul>
+</div>
+
+    <p class="nav-note">Offline report. Source links point to the local repository. All proposed Rust APIs are illustrative, not implemented.</p>
+  </nav>
+  <main id="review"><article>
+    <span class="kicker">Technical design review · VM internals</span>
+    <h1 id="redesigning-the-vms-async-runtime">Redesigning the VM's async runtime</h1>
+<div class="takeaway">
+  <span class="eyebrow">Central thesis</span>
+  <p>Use synchronous code to manipulate VM state, async code to orchestrate VM operations, and the scheduler to execute and suspend those operations.</p>
+</div>
+
+<p>The current project has a good foundation for an async VM, but it uses async at the wrong level of abstraction to get its full benefit. The system is effective at making <strong>intrinsics suspendable</strong>. It doesn't yet make <strong>the VM itself composable</strong>.</p>
+<p>An intrinsic can express a sequence of managed calls using <code>.await</code>, but the VM machinery responsible for executing those calls relies on redispatch, explicit completion actions, operand staging, and manually maintained continuation state.</p>
+<p>The recommended direction is to make async operations a first-class part of the VM's execution model, while retaining the synchronous, batched IL interpreter as its fast path. This is an evolution of the existing runtime, not a replacement.</p>
+<div class="overview">
+  <div><span class="badge">Preserve</span><strong>GC and CLR semantics</strong><p>Scoped branded access, explicit managed frames, transparent and capturing call boundaries.</p></div>
+  <div><span class="badge change">Redesign</span><strong>Invocation and operations</strong><p>Whole-workflow futures, explicit return destinations, a common call protocol and a trampoline.</p></div>
+  <div><span class="badge next">Start here</span><strong>Static field access</strong><p>Remove a special completion action without slowing the initialized-field fast path.</p></div>
+</div>
+
+<h2 id="01-what-the-current-runtime-does-well">01 · What the current runtime does well</h2>
+<p>The current architecture can be summarized as:</p>
+<div class="diagram" role="img" aria-label="The executor runs the execution engine, which dispatches IL or polls native activations. Native activations use VmEffects to request managed calls, waits or yields.">
+<div class="diagram-caption">Current architecture</div>
+<div class="flow">
+<div class="node root">Executor</div>
+<div class="connector"></div>
+<div class="node">ExecutionEngine</div>
+<div class="connector"></div>
+<div class="branches">
+<div class="lane"><div class="node">IL dispatch</div><div class="connector grow"></div></div>
+<div class="lane"><div class="node native">Native activation</div><div class="connector"></div><div class="node native">Rust future</div><div class="connector"></div><div class="node native">VmEffects</div><div class="connector"></div></div>
+</div>
+<div class="node">Effect driver</div>
+<div class="connector"></div>
+<div class="branches"><div class="node terminal">Managed call</div><div class="node terminal">Wait / yield</div></div>
+</div>
+</div>
+
+<div class="table-wrap" tabindex="0"><table>
+<thead>
+<tr>
+<th>Component</th>
+<th>Responsibility</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>VmEffects</code></td>
+<td>Async interface available to an intrinsic</td>
+</tr>
+<tr>
+<td><code>VmAccess</code> / <code>NativeRegion</code></td>
+<td>Scoped access to GC-branded VM state</td>
+</tr>
+<tr>
+<td><code>NativeControl</code></td>
+<td>Request/reply protocol and polling invariants</td>
+</tr>
+<tr>
+<td><code>NativeActivation</code></td>
+<td>Future ownership, roots, operands and continuation state</td>
+</tr>
+<tr>
+<td><code>ExecutionEngine</code></td>
+<td>Interpreting IL and resuming native activations</td>
+</tr>
+<tr>
+<td><code>Executor</code></td>
+<td>GC, safepoints, finalization, thread parking</td>
+</tr>
+</tbody>
+</table></div>
+<p>The design is principally documented in <a href="plans/08-async-effects.md">plan 08</a>, with subsequent refinements in <a href="plans/13-async-intrinsic-api.md">plan 13</a> and <a href="plans/16-retire-legacy-continuations.md">plan 16</a>.</p>
+<h3 id="compiler-generated-continuation-state">Compiler-generated continuation state</h3>
+<p>The multicast delegate implementation in <a href="../crates/dotnet-vm/src/stack/native_effects.rs">native_effects.rs:1567</a> is a particularly good example. Conceptually, it becomes:</p>
+<div class="code-frame"><div class="code-caption"><span>RUST</span><span>Illustrative excerpt</span></div><div class="codehilite"><pre tabindex="0"><span></span><code><span class="kd">let</span><span class="w"> </span><span class="k">mut</span><span class="w"> </span><span class="n">last</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">NativeValue</span><span class="p">::</span><span class="n">Void</span><span class="p">;</span>
+
+<span class="k">loop</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="kd">let</span><span class="w"> </span><span class="nb">Some</span><span class="p">(</span><span class="n">call</span><span class="p">)</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">next_target</span><span class="p">(</span><span class="cm">/* ... */</span><span class="p">)</span><span class="o">?</span><span class="w"> </span><span class="k">else</span><span class="w"> </span><span class="p">{</span>
+<span class="w">        </span><span class="k">break</span><span class="p">;</span>
+<span class="w">    </span><span class="p">};</span>
+
+<span class="w">    </span><span class="n">last</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">fx</span><span class="p">.</span><span class="n">call</span><span class="p">(</span><span class="n">call</span><span class="p">).</span><span class="k">await</span><span class="o">?</span><span class="p">;</span>
+<span class="p">}</span>
+</code></pre></div></div>
+
+<p>The Rust future remembers the iteration index, arguments and last result across managed calls. There is no need for a dedicated <code>MulticastState</code> continuation. The same benefit applies to class initialization, reflection invocation and chunked memory operations.</p>
+<h3 id="a-well-designed-gc-boundary">A well-designed GC boundary</h3>
+<p>The separation between <code>'static</code> futures, rooted values and short-lived branded access is the most valuable aspect of the current design.</p>
+<p>It allows Rust code to remain logically active across garbage collections, managed method invocations, stop-the-world pauses, thread synchronization, and finalizer execution without allowing arbitrary <code>Gc&lt;'gc, T&gt;</code> values or heap borrows to escape their mutation scope.</p>
+<p>Preserve this property in any redesign.</p>
+<h3 id="correct-managed-exception-semantics">Correct managed exception semantics</h3>
+<p>The distinction between <code>fx.call()</code> and <code>fx.try_call()</code> is important. Transparent calls allow managed exception searching to proceed through native boundaries; capturing calls resume Rust after managed unwinding.</p>
+<p>That is much more powerful than simply converting every managed exception into a Rust <code>Result</code>. See <a href="EXCEPTION_HANDLING.md#native-boundaries">native boundary semantics</a>.</p>
+<h3 id="no-async-overhead-on-every-instruction">No async overhead on every instruction</h3>
+<p>The interpreter remains synchronous and batches instructions. Small string and memory operations can use synchronous fast paths.</p>
+<div class="metric">
+<div><span class="metric-value">28–32%</span><span class="metric-label">Slowdown reported for small Substring workloads</span></div>
+<div><p>Removing the synchronous selector path produced this slowdown in the existing benchmark evidence, not in a fresh measurement for this review.</p><a href="plans/13-async-intrinsic-api.md#substring-fast-path-measurement">Source: plan 13's Substring measurement</a></div>
+</div>
+
+<p>Async should continue to be available where useful, not mandatory everywhere.</p>
+<h2 id="02-where-the-current-design-falls-short">02 · Where the current design falls short</h2>
+<p><strong>Async simplifies the code above the effect driver, but often complicates the code below it.</strong></p>
+<h3 id="a-two-overlapping-continuation-systems">A. Two overlapping continuation systems</h3>
+<p>There is the continuation generated by Rust:</p>
+<div class="code-frame"><div class="code-caption"><span>RUST</span><span>Illustrative excerpt</span></div><div class="codehilite"><pre tabindex="0"><span></span><code><span class="n">fx</span><span class="p">.</span><span class="n">ensure_initialized</span><span class="p">(</span><span class="n">ty</span><span class="p">,</span><span class="w"> </span><span class="n">generics</span><span class="p">).</span><span class="k">await</span><span class="o">?</span><span class="p">;</span>
+</code></pre></div></div>
+
+<p>And there is the continuation implemented manually by the VM:</p>
+<div class="code-frame"><div class="code-caption"><span>RUST</span><span>Illustrative excerpt</span></div><div class="codehilite"><pre tabindex="0"><span></span><code><span class="k">pub</span><span class="p">(</span><span class="k">crate</span><span class="p">)</span><span class="w"> </span><span class="k">enum</span><span class="w"> </span><span class="nc">NativeCompletion</span><span class="o">&lt;'</span><span class="na">gc</span><span class="o">&gt;</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="n">Normal</span><span class="p">,</span>
+<span class="w">    </span><span class="n">Retry</span><span class="p">,</span>
+<span class="w">    </span><span class="n">StaticField</span><span class="p">(</span><span class="n">InstructionCompletion</span><span class="o">&lt;'</span><span class="na">gc</span><span class="o">&gt;</span><span class="p">),</span>
+<span class="w">    </span><span class="n">Dispatch</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="cm">/* ... */</span><span class="w"> </span><span class="p">},</span>
+<span class="w">    </span><span class="n">ReturnToParent</span><span class="p">,</span>
+<span class="p">}</span>
+</code></pre></div></div>
+
+<p>See <a href="../crates/dotnet-vm/src/stack/context.rs">stack/context.rs:88</a>.</p>
+<p>When an ordinary VM operation needs to suspend, the system frequently creates a future for just the suspendable portion of that operation and then describes what happens afterward using <code>NativeCompletion</code>.</p>
+<p>In other words, we are generating a continuation to execute part of another manually implemented continuation. That limits how much complexity async can remove.</p>
+<h3 id="b-managed-calls-arent-a-universal-execution-primitive">B. Managed calls aren't a universal execution primitive</h3>
+<p><a href="../crates/dotnet-vm/src/stack/native_effects.rs">dispatch_pending_native_call at native_effects.rs:2700</a> is illustrative. It has to:</p>
+<ul>
+<li>Retrieve rooted call arguments.</li>
+<li>Stage them on the evaluation stack.</li>
+<li>Save the original IP and stack height.</li>
+<li>Invoke normal dispatch.</li>
+<li>Account for redirected targets.</li>
+<li>Detect whether another activation was installed.</li>
+<li>Attach a return destination to a managed frame.</li>
+<li>Validate the resulting stack shape.</li>
+<li>Potentially undo staged arguments before dispatching again.</li>
+</ul>
+<p>Much of this exists because method dispatch was originally designed around executing IL instructions, and the async runtime subsequently had to fit into that model.</p>
+<p>Ideally, a method invocation would have the same fundamental contract regardless of whether it originated from IL, reflection, a delegate, a constructor or a Rust future.</p>
+<h3 id="c-expanding-async-functionality-expands-the-backend-interface">C. Expanding async functionality expands the backend interface</h3>
+<div class="stats">
+<div><span class="metric-value">3,567</span><a href="../crates/dotnet-vm-ops/src/effects.rs">effects.rs</a><span class="metric-label">Lines at time of review</span></div>
+<div><span class="metric-value">2,945</span><a href="../crates/dotnet-vm/src/stack/native_effects.rs">native_effects.rs</a><span class="metric-label">Lines at time of review</span></div>
+</div>
+
+<p>These counts include tests, comments and supporting infrastructure, but the scale is revealing. <code>NativeBackend</code> contains operations for type initialization, reflection, thread joins, events and monitors, multicast delegates, bulk memory operations, exception construction, and canonical object resolution.</p>
+<p>Adding another async VM subsystem tends to require extending several layers of this interface. The async system needs to make existing VM functionality available more naturally, rather than requiring a separate async-specific interface for every feature.</p>
+<h3 id="d-the-scheduler-doesnt-really-schedule-futures">D. The scheduler doesn't really schedule futures</h3>
+<p>The implementation polls futures with <code>Waker::noop()</code> and requires every <code>Pending</code> result to correspond to a registered VM effect.</p>
+<p>That's a reasonable design for a controlled interpreter, but it means this is a specialized coroutine/effect system rather than a general-purpose async executor.</p>
+<ul>
+<li>A future can't await an arbitrary host future.</li>
+<li>Only one effect can be outstanding per activation.</li>
+<li>Blocking conditions have specialized driver state.</li>
+<li>Thread parking is performed by the outer executor, including periodic wakeups.</li>
+<li><code>StepResult::Yield</code> represents several logically different reasons to stop execution.</li>
+</ul>
+<p>These restrictions aren't all bad. Some are essential to the current safety model. But responsibilities that belong to the scheduler and responsibilities that belong to VM control flow could be separated more cleanly.</p>
+<h2 id="03-recommended-architecture-async-vm-operations">03 · Recommended architecture: async VM operations</h2>
+<p>Generalize the concept of a <strong>native activation</strong> into a <strong>VM operation activation</strong>.</p>
+<p>An operation would represent any piece of VM control flow that needs to retain its local state across managed calls, waits or safepoints.</p>
+<div class="diagram" role="img" aria-label="The VM scheduler drives an execution segment and an explicit activation stack, containing managed IL frames or VM operations. Both use a common call protocol and VM services.">
+<div class="diagram-caption proposed">Proposed architecture</div>
+<div class="flow">
+<div class="node root">VM scheduler</div>
+<div class="connector"></div>
+<div class="node">Execution segment</div>
+<div class="connector"></div>
+<div class="node">Explicit activation stack</div>
+<div class="connector"></div>
+<div class="branches">
+<div class="lane"><div class="node">Managed IL frame</div><div class="connector"></div><div class="node">Synchronous dispatch</div></div>
+<div class="lane"><div class="node native">VM operation</div><div class="connector"></div><div class="node native">Async Rust body</div></div>
+</div>
+<div class="connector"></div>
+<div class="node terminal">Common call protocol</div>
+<div class="connector"></div>
+<div class="node terminal">VM services / effects</div>
+</div>
+</div>
+
+<p>Operations could include static field access, method invocation preparation, object construction, synchronized method entry, reflection invocation, canonical object resolution, delegate invocation and intrinsic implementations.</p>
+<p>Crucially, <strong>an operation would own its logic from entry to completion</strong>, rather than only owning the portion that suspends.</p>
+<h3 id="example-static-field-access">Example: static field access</h3>
+<div class="sequence">
+<div><span class="sequence-label">Current slow path</span><ol><li>Resolve field</li><li>Create initialization activation</li><li>Await initializer</li><li><code>NativeCompletion::StaticField</code></li><li>Finish field operation</li></ol></div>
+<div><span class="sequence-label proposed">Proposed slow path</span><ol><li>Resolve field</li><li>Start static-field operation</li><li>Await initializer</li><li>Perform scoped field write</li><li>Return completion</li></ol></div>
+</div>
+
+<p>I'd prefer something conceptually like this:</p>
+<div class="code-frame"><div class="code-caption"><span>RUST</span><span>Illustrative excerpt</span></div><div class="codehilite"><pre tabindex="0"><span></span><code><span class="k">async</span><span class="w"> </span><span class="k">fn</span><span class="w"> </span><span class="nf">store_static_field</span><span class="p">(</span>
+<span class="w">    </span><span class="n">vm</span><span class="p">:</span><span class="w"> </span><span class="kp">&amp;</span><span class="nc">mut</span><span class="w"> </span><span class="n">VmOperation</span><span class="p">,</span>
+<span class="w">    </span><span class="n">field</span><span class="p">:</span><span class="w"> </span><span class="nc">ResolvedField</span><span class="p">,</span>
+<span class="w">    </span><span class="n">value</span><span class="p">:</span><span class="w"> </span><span class="nc">RootedValue</span><span class="p">,</span>
+<span class="p">)</span><span class="w"> </span><span class="p">-&gt;</span><span class="w"> </span><span class="nc">VmResult</span><span class="o">&lt;</span><span class="p">()</span><span class="o">&gt;</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="n">vm</span><span class="p">.</span><span class="n">ensure_initialized</span><span class="p">(</span><span class="n">field</span><span class="p">.</span><span class="n">declaring_type</span><span class="p">()).</span><span class="k">await</span><span class="o">?</span><span class="p">;</span>
+
+<span class="w">    </span><span class="n">vm</span><span class="p">.</span><span class="n">with_access</span><span class="p">(</span><span class="o">|</span><span class="n">ctx</span><span class="o">|</span><span class="w"> </span><span class="p">{</span>
+<span class="w">        </span><span class="n">ctx</span><span class="p">.</span><span class="n">write_static_field</span><span class="p">(</span><span class="o">&amp;</span><span class="n">field</span><span class="p">,</span><span class="w"> </span><span class="o">&amp;</span><span class="n">value</span><span class="p">)</span>
+<span class="w">    </span><span class="p">}).</span><span class="k">await</span><span class="o">?</span><span class="p">;</span>
+
+<span class="w">    </span><span class="nb">Ok</span><span class="p">(())</span>
+<span class="p">}</span>
+</code></pre></div></div>
+
+<p>Here <code>ResolvedField</code> is owned metadata, and <code>RootedValue</code> remains a GC-safe handle.</p>
+<p>The executor no longer needs to know the specific meaning of storing a static field after initialization. That's simply the next statement in the operation.</p>
+<p>This is the natural extension of what <code>VmEffects::ensure_initialized</code> already does well.</p>
+<h2 id="04-unify-method-invocation-and-its-completion-protocol">04 · Unify method invocation and its completion protocol</h2>
+<div class="note"><strong>Highest-leverage architectural change.</strong> Make method invocation independent of the type of caller or callee.</div>
+
+<p>Instead of an async operation orchestrating a call through IL-oriented dispatch, introduce a common invocation abstraction.</p>
+<div class="code-frame"><div class="code-caption"><span>RUST</span><span>Illustrative excerpt</span></div><div class="codehilite"><pre tabindex="0"><span></span><code><span class="k">struct</span><span class="w"> </span><span class="nc">Invocation</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="n">target</span><span class="p">:</span><span class="w"> </span><span class="nc">CallTarget</span><span class="p">,</span>
+<span class="w">    </span><span class="n">arguments</span><span class="p">:</span><span class="w"> </span><span class="nc">Arguments</span><span class="p">,</span>
+<span class="w">    </span><span class="n">exception_policy</span><span class="p">:</span><span class="w"> </span><span class="nc">ExceptionPolicy</span><span class="p">,</span>
+<span class="w">    </span><span class="n">kind</span><span class="p">:</span><span class="w"> </span><span class="nc">InvocationKind</span><span class="p">,</span>
+<span class="p">}</span>
+</code></pre></div></div>
+
+<p>The invocation can execute in one of several ways:</p>
+<div class="code-frame"><div class="code-caption"><span>RUST</span><span>Illustrative excerpt</span></div><div class="codehilite"><pre tabindex="0"><span></span><code><span class="k">enum</span><span class="w"> </span><span class="nc">InvocationOutcome</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="n">Completed</span><span class="p">(</span><span class="n">NativeValue</span><span class="p">),</span>
+<span class="w">    </span><span class="n">ManagedFramePushed</span><span class="p">,</span>
+<span class="w">    </span><span class="n">OperationStarted</span><span class="p">,</span>
+<span class="w">    </span><span class="n">Blocked</span><span class="p">,</span>
+<span class="w">    </span><span class="n">Raised</span><span class="p">,</span>
+<span class="p">}</span>
+</code></pre></div></div>
+
+<p>Every invocation would also have an explicit return destination established before dispatch:</p>
+<div class="code-frame"><div class="code-caption"><span>RUST</span><span>Illustrative excerpt</span></div><div class="codehilite"><pre tabindex="0"><span></span><code><span class="k">enum</span><span class="w"> </span><span class="nc">ReturnDestination</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="n">ManagedCaller</span><span class="w"> </span><span class="p">{</span>
+<span class="w">        </span><span class="n">frame</span><span class="p">:</span><span class="w"> </span><span class="nc">FrameId</span><span class="p">,</span>
+<span class="w">        </span><span class="n">next_ip</span><span class="p">:</span><span class="w"> </span><span class="kt">usize</span><span class="p">,</span>
+<span class="w">    </span><span class="p">},</span>
+<span class="w">    </span><span class="n">Operation</span><span class="w"> </span><span class="p">{</span>
+<span class="w">        </span><span class="n">id</span><span class="p">:</span><span class="w"> </span><span class="nc">OperationId</span><span class="p">,</span>
+<span class="w">        </span><span class="n">generation</span><span class="p">:</span><span class="w"> </span><span class="kt">u64</span><span class="p">,</span>
+<span class="w">    </span><span class="p">},</span>
+<span class="w">    </span><span class="n">Entrypoint</span><span class="p">,</span>
+<span class="p">}</span>
+</code></pre></div></div>
+
+<p>These are illustrative types, not necessarily the exact final representation. The project already has building blocks in <a href="../crates/dotnet-vm-ops/src/prepared_call.rs">prepared_call.rs</a> and <code>NativeReturnDestination</code>.</p>
+<h3 id="the-important-change">The important change</h3>
+<p>A managed method shouldn't fundamentally care whether its caller is another managed method, an async intrinsic, a VM-internal async operation or the entrypoint machinery. It should receive arguments and have somewhere to deliver its result.</p>
+<p>Likewise, the caller shouldn't need to care whether the callee was implemented as IL, a synchronous intrinsic or an async intrinsic.</p>
+<p>This would make it possible to eliminate much of the distinction between <code>InlineCall</code>, <code>Other</code>, initializer redispatch and special native-to-native call handling.</p>
+<p>It would also make the nested dispatch machinery more amenable to a proper <strong>trampoline</strong>: installing a child activation and returning control to the driver rather than recursively entering the driver's polling code.</p>
+<p>The existing <code>native_entry_depth</code> recursion guard is a sign that this kind of restructuring would be useful.</p>
+<h2 id="05-make-vm-services-naturally-composable">05 · Make VM services naturally composable</h2>
+<p>There should be a relatively small set of primitive effects, with higher-level async services implemented through composition.</p>
+<div class="table-wrap" tabindex="0"><table>
+<thead>
+<tr>
+<th>Primitive</th>
+<th>Purpose</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>access</code></td>
+<td>Execute a bounded operation against branded VM state</td>
+</tr>
+<tr>
+<td><code>invoke</code></td>
+<td>Execute a managed or native method</td>
+</tr>
+<tr>
+<td><code>wait</code></td>
+<td>Wait for a registered condition</td>
+</tr>
+<tr>
+<td><code>checkpoint</code></td>
+<td>Honor GC, abort and fairness requirements</td>
+</tr>
+</tbody>
+</table></div>
+<p>Higher-level functionality could then be expressed using ordinary async functions:</p>
+<div class="code-frame"><div class="code-caption"><span>RUST</span><span>Illustrative excerpt</span></div><div class="codehilite"><pre tabindex="0"><span></span><code><span class="k">async</span><span class="w"> </span><span class="k">fn</span><span class="w"> </span><span class="nf">ensure_initialized</span><span class="p">(</span><span class="cm">/* ... */</span><span class="p">)</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="cm">/* ... */</span><span class="w"> </span><span class="p">}</span>
+
+<span class="k">async</span><span class="w"> </span><span class="k">fn</span><span class="w"> </span><span class="nf">resolve_canonical_type</span><span class="p">(</span><span class="cm">/* ... */</span><span class="p">)</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="cm">/* ... */</span><span class="w"> </span><span class="p">}</span>
+
+<span class="k">async</span><span class="w"> </span><span class="k">fn</span><span class="w"> </span><span class="nf">invoke_virtual</span><span class="p">(</span><span class="cm">/* ... */</span><span class="p">)</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="cm">/* ... */</span><span class="w"> </span><span class="p">}</span>
+
+<span class="k">async</span><span class="w"> </span><span class="k">fn</span><span class="w"> </span><span class="nf">construct_object</span><span class="p">(</span><span class="cm">/* ... */</span><span class="p">)</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="cm">/* ... */</span><span class="w"> </span><span class="p">}</span>
+
+<span class="k">async</span><span class="w"> </span><span class="k">fn</span><span class="w"> </span><span class="nf">acquire_monitor</span><span class="p">(</span><span class="cm">/* ... */</span><span class="p">)</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="cm">/* ... */</span><span class="w"> </span><span class="p">}</span>
+</code></pre></div></div>
+
+<p>This isn't radically different from the existing <code>VmEffects</code> design. The difference is that these functions would become <strong>shared VM services</strong>, rather than principally being an interface for intrinsic implementations.</p>
+<h3 id="synchronous-leaf-operations-should-remain-synchronous">Synchronous leaf operations should remain synchronous</h3>
+<div class="code-frame"><div class="code-caption"><span>RUST</span><span>Illustrative excerpt</span></div><div class="codehilite"><pre tabindex="0"><span></span><code><span class="c1">// May suspend.</span>
+<span class="n">vm</span><span class="p">.</span><span class="n">ensure_initialized</span><span class="p">(</span><span class="n">ty</span><span class="p">).</span><span class="k">await</span><span class="o">?</span><span class="p">;</span>
+
+<span class="c1">// Entirely synchronous inside a bounded GC access.</span>
+<span class="n">vm</span><span class="p">.</span><span class="n">with_access</span><span class="p">(</span><span class="o">|</span><span class="n">ctx</span><span class="o">|</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="kd">let</span><span class="w"> </span><span class="n">layout</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">ctx</span><span class="p">.</span><span class="n">resolve_layout</span><span class="p">(</span><span class="n">ty</span><span class="p">)</span><span class="o">?</span><span class="p">;</span>
+<span class="w">    </span><span class="n">ctx</span><span class="p">.</span><span class="n">allocate_object</span><span class="p">(</span><span class="n">layout</span><span class="p">)</span>
+<span class="p">}).</span><span class="k">await</span><span class="o">?</span><span class="p">;</span>
+</code></pre></div></div>
+
+<p>Arithmetic, layout calculations, pointer resolution and ordinary heap mutations don't inherently benefit from being async. Operations that coordinate those activities across suspension points do.</p>
+<p>An internal, richer access facade could expose existing VM operations to trusted VM-internal async bodies, while the external intrinsic crates retain the narrower facade they have today. That would avoid either expanding <code>NativeBackend</code> indefinitely or exposing unrestricted interpreter internals to intrinsic authors.</p>
+<h2 id="06-where-this-could-substantially-simplify-the-vm">06 · Where this could substantially simplify the VM</h2>
+<h3 id="object-construction">Object construction</h3>
+<p>Object creation is a genuinely sequential operation that can suspend at several points:</p>
+<div class="code-frame"><div class="code-caption"><span>RUST</span><span>Illustrative excerpt</span></div><div class="codehilite"><pre tabindex="0"><span></span><code><span class="k">async</span><span class="w"> </span><span class="k">fn</span><span class="w"> </span><span class="nf">construct</span><span class="p">(</span>
+<span class="w">    </span><span class="n">vm</span><span class="p">:</span><span class="w"> </span><span class="kp">&amp;</span><span class="nc">mut</span><span class="w"> </span><span class="n">VmOperation</span><span class="p">,</span>
+<span class="w">    </span><span class="n">ctor</span><span class="p">:</span><span class="w"> </span><span class="nc">Constructor</span><span class="p">,</span>
+<span class="w">    </span><span class="n">args</span><span class="p">:</span><span class="w"> </span><span class="nc">Arguments</span><span class="p">,</span>
+<span class="p">)</span><span class="w"> </span><span class="p">-&gt;</span><span class="w"> </span><span class="nc">VmResult</span><span class="o">&lt;</span><span class="n">RootedValue</span><span class="o">&gt;</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="n">vm</span><span class="p">.</span><span class="n">ensure_initialized</span><span class="p">(</span><span class="n">ctor</span><span class="p">.</span><span class="n">declaring_type</span><span class="p">()).</span><span class="k">await</span><span class="o">?</span><span class="p">;</span>
+
+<span class="w">    </span><span class="kd">let</span><span class="w"> </span><span class="n">receiver</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">vm</span><span class="p">.</span><span class="n">allocate_receiver</span><span class="p">(</span><span class="o">&amp;</span><span class="n">ctor</span><span class="p">).</span><span class="k">await</span><span class="o">?</span><span class="p">;</span>
+
+<span class="w">    </span><span class="n">vm</span><span class="p">.</span><span class="n">invoke_constructor</span><span class="p">(</span><span class="o">&amp;</span><span class="n">ctor</span><span class="p">,</span><span class="w"> </span><span class="o">&amp;</span><span class="n">receiver</span><span class="p">,</span><span class="w"> </span><span class="n">args</span><span class="p">).</span><span class="k">await</span><span class="o">?</span><span class="p">;</span>
+
+<span class="w">    </span><span class="n">vm</span><span class="p">.</span><span class="n">complete_receiver</span><span class="p">(</span><span class="n">receiver</span><span class="p">).</span><span class="k">await</span>
+<span class="p">}</span>
+</code></pre></div></div>
+
+<p>String constructors and value-type receivers would retain their different allocation and publication rules, but the overall progression wouldn't need to be encoded through separate completion variants.</p>
+<h3 id="method-dispatch-and-static-initialization">Method dispatch and static initialization</h3>
+<div class="sequence">
+<div><span class="sequence-label">Current control flow</span><ol><li>Attempt dispatch</li><li>Discover initialization required</li><li>Suspend dispatch</li><li>Run initializer</li><li>Resume and redispatch</li></ol></div>
+<div><span class="sequence-label proposed">Operation control flow</span><ol><li>Prepare invocation</li><li>Ensure initialized</li><li>Invoke resolved target</li></ol></div>
+</div>
+
+<p>An invocation operation can express:</p>
+<div class="code-frame"><div class="code-caption"><span>RUST</span><span>Illustrative excerpt</span></div><div class="codehilite"><pre tabindex="0"><span></span><code><span class="n">vm</span><span class="p">.</span><span class="n">ensure_method_initialized</span><span class="p">(</span><span class="o">&amp;</span><span class="n">target</span><span class="p">).</span><span class="k">await</span><span class="o">?</span><span class="p">;</span>
+<span class="n">vm</span><span class="p">.</span><span class="n">invoke_resolved</span><span class="p">(</span><span class="n">target</span><span class="p">,</span><span class="w"> </span><span class="n">args</span><span class="p">).</span><span class="k">await</span>
+</code></pre></div></div>
+
+<p>The initialized, non-suspending path should still bypass operation allocation entirely.</p>
+<h3 id="synchronized-methods">Synchronized methods</h3>
+<p>The current <a href="../crates/dotnet-vm/src/stack/synchronized.rs">synchronized.rs</a> uses a reserved <code>break</code> instruction slot at IP 0 to acquire the method's monitor.</p>
+<p>That is a particularly good candidate for an async execution prologue:</p>
+<div class="code-frame"><div class="code-caption"><span>RUST</span><span>Illustrative excerpt</span></div><div class="codehilite"><pre tabindex="0"><span></span><code><span class="k">async</span><span class="w"> </span><span class="k">fn</span><span class="w"> </span><span class="nf">enter_synchronized_method</span><span class="p">(</span>
+<span class="w">    </span><span class="n">vm</span><span class="p">:</span><span class="w"> </span><span class="kp">&amp;</span><span class="nc">mut</span><span class="w"> </span><span class="n">VmOperation</span><span class="p">,</span>
+<span class="w">    </span><span class="n">frame</span><span class="p">:</span><span class="w"> </span><span class="nc">FrameId</span><span class="p">,</span>
+<span class="p">)</span><span class="w"> </span><span class="p">-&gt;</span><span class="w"> </span><span class="nc">VmResult</span><span class="o">&lt;</span><span class="p">()</span><span class="o">&gt;</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="kd">let</span><span class="w"> </span><span class="n">monitor</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">vm</span><span class="p">.</span><span class="n">resolve_method_monitor</span><span class="p">(</span><span class="n">frame</span><span class="p">).</span><span class="k">await</span><span class="o">?</span><span class="p">;</span>
+
+<span class="w">    </span><span class="n">vm</span><span class="p">.</span><span class="n">acquire_monitor</span><span class="p">(</span><span class="o">&amp;</span><span class="n">monitor</span><span class="p">).</span><span class="k">await</span><span class="o">?</span><span class="p">;</span>
+
+<span class="w">    </span><span class="n">vm</span><span class="p">.</span><span class="n">record_owned_monitor</span><span class="p">(</span><span class="n">frame</span><span class="p">,</span><span class="w"> </span><span class="n">monitor</span><span class="p">).</span><span class="k">await</span>
+<span class="p">}</span>
+</code></pre></div></div>
+
+<p>The method body starts only once the prologue completes. The managed frame records monitor ownership explicitly, and its normal return and unwind paths remain responsible for releasing it. Acquisition and ownership publication must be coordinated so a suspension or abort cannot lose the ownership record.</p>
+<p>The interpreter no longer needs a synthetic IL instruction to represent suspendable VM initialization.</p>
+<h3 id="reflection-and-canonical-objects">Reflection and canonical objects</h3>
+<p>Reflection is especially suited to this model because its operations often involve sequences such as:</p>
+<ol>
+<li>Resolve metadata.</li>
+<li>Obtain a canonical runtime object.</li>
+<li>Initialize the declaring type.</li>
+<li>Prepare invocation arguments.</li>
+<li>Invoke managed code.</li>
+<li>Wrap exceptions or copy back byref arguments.</li>
+<li>Publish the result.</li>
+</ol>
+<p>These are naturally async workflows. Several already use effects, but making the underlying services consistently async would benefit considerably more of the reflection implementation.</p>
+<h2 id="07-redesign-the-scheduler-boundary-not-necessarily-the-threading-model">07 · Redesign the scheduler boundary, not necessarily the threading model</h2>
+<p>Distinguish the result of executing an individual IL instruction from the result of running the execution engine. Currently, <a href="../crates/dotnet-vm-data/src/lib.rs">StepResult in dotnet-vm-data/src/lib.rs:125</a> mixes these concerns.</p>
+<p>Something like this would make the boundary clearer:</p>
+<div class="code-frame"><div class="code-caption"><span>RUST</span><span>Illustrative excerpt</span></div><div class="codehilite"><pre tabindex="0"><span></span><code><span class="k">enum</span><span class="w"> </span><span class="nc">EngineOutcome</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="n">Runnable</span><span class="p">,</span>
+<span class="w">    </span><span class="n">SafepointRequested</span><span class="p">,</span>
+<span class="w">    </span><span class="n">Parked</span><span class="p">(</span><span class="n">WaitToken</span><span class="p">),</span>
+<span class="w">    </span><span class="n">Completed</span><span class="p">(</span><span class="n">ExitValue</span><span class="p">),</span>
+<span class="w">    </span><span class="n">Failed</span><span class="p">(</span><span class="n">VmError</span><span class="p">),</span>
+<span class="p">}</span>
+</code></pre></div></div>
+
+<p>The interpreter and operation driver could consume internal call, branch, return and exception transitions themselves. The outer executor would only need to handle scheduling decisions. The final design must also distinguish unhandled managed exceptions from host VM failures.</p>
+<p>Rather than the executor inspecting the innermost native activation and constructing a specialized <code>NativeWaitSleep</code>, the execution segment could explicitly publish the condition on which it is parked.</p>
+<p>A generic wait registration mechanism could eventually handle:</p>
+<ul>
+<li>Monitor release.</li>
+<li>Event signaling.</li>
+<li>Thread completion.</li>
+<li>Initializer completion.</li>
+<li>Finalizer completion.</li>
+<li>Deadlines.</li>
+<li>Future host I/O.</li>
+</ul>
+<p>Individual services would still own their synchronization semantics. A notification would mean "recheck this condition", not necessarily "the operation succeeded".</p>
+<p>I'd eventually move toward event-driven wakeups, but I wouldn't introduce Tokio or migrate managed threads between OS threads to accomplish this. The existing thread-affine GC and managed thread identity model is compatible with a dedicated local scheduler.</p>
+<p>A general-purpose async executor would not automatically solve the difficult VM-specific problems.</p>
+<h2 id="08-what-should-not-become-async">08 · What should not become async</h2>
+<p>There are several areas where an async-everything design would probably be a regression.</p>
+<div class="table-wrap" tabindex="0"><table>
+<thead>
+<tr>
+<th>Area</th>
+<th>Preferred approach</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Ordinary IL instructions</td>
+<td>Synchronous</td>
+</tr>
+<tr>
+<td>Managed method frames</td>
+<td>Explicit VM-managed frames</td>
+</tr>
+<tr>
+<td>GC tracing and mutation</td>
+<td>Scoped synchronous access</td>
+</tr>
+<tr>
+<td>Exception search</td>
+<td>Explicit VM state machine</td>
+</tr>
+<tr>
+<td>Heap and storage locks</td>
+<td>Short synchronous scopes</td>
+</tr>
+<tr>
+<td>Small intrinsics</td>
+<td>Synchronous fast paths</td>
+</tr>
+<tr>
+<td>Operations spanning managed calls or waits</td>
+<td>Async</td>
+</tr>
+</tbody>
+</table></div>
+<p>In particular, <strong>do not represent every managed method as a Rust future</strong>.</p>
+<p>Managed frames are already efficient continuations. They support stack inspection, tail calls, exception filters, byref frame homes and GC tracing. Rust futures would be a poor substitute for that representation.</p>
+<p>Similarly, managed exception handling deserves special care. A simplistic implementation such as:</p>
+<div class="code-frame"><div class="code-caption"><span>RUST</span><span>Illustrative excerpt</span></div><div class="codehilite"><pre tabindex="0"><span></span><code><span class="n">execute_child</span><span class="p">().</span><span class="k">await</span><span class="o">?</span><span class="p">;</span>
+</code></pre></div></div>
+
+<p>followed by ordinary Rust cleanup would not reproduce CLR-style exception filters and two-phase unwinding.</p>
+<p>The existing distinctions between transparent and capturing native boundaries should remain intact.</p>
+<div class="note"><strong>Design constraint:</strong> Remove incidental state machines, not the state machines that represent essential CLR semantics.</div>
+
+<h2 id="09-improve-safety-and-ergonomics-of-async-access">09 · Improve safety and ergonomics of async access</h2>
+<p>One smaller improvement would be to provide a closure-oriented access primitive.</p>
+<p>Currently, code often looks like:</p>
+<div class="code-frame"><div class="code-caption"><span>RUST</span><span>Illustrative excerpt</span></div><div class="codehilite"><pre tabindex="0"><span></span><code><span class="kd">let</span><span class="w"> </span><span class="n">result</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="kd">let</span><span class="w"> </span><span class="k">mut</span><span class="w"> </span><span class="n">access</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">fx</span><span class="p">.</span><span class="n">vm</span><span class="p">().</span><span class="k">await</span><span class="o">?</span><span class="p">;</span>
+<span class="w">    </span><span class="n">access</span><span class="p">.</span><span class="n">with</span><span class="p">(</span><span class="o">|</span><span class="n">region</span><span class="o">|</span><span class="w"> </span><span class="cm">/* ... */</span><span class="p">)</span><span class="o">??</span>
+<span class="p">};</span>
+</code></pre></div></div>
+
+<p>A convenience interface could express the same boundary as:</p>
+<div class="code-frame"><div class="code-caption"><span>RUST</span><span>Illustrative excerpt</span></div><div class="codehilite"><pre tabindex="0"><span></span><code><span class="kd">let</span><span class="w"> </span><span class="n">result</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">fx</span><span class="p">.</span><span class="n">with_vm</span><span class="p">(</span><span class="o">|</span><span class="n">region</span><span class="o">|</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="c1">// Synchronous, branded VM access.</span>
+<span class="w">    </span><span class="c1">// Only owned or properly rooted values can escape.</span>
+<span class="p">}).</span><span class="k">await</span><span class="o">?</span><span class="p">;</span>
+</code></pre></div></div>
+
+<p>This would reduce boilerplate and discourage unnecessarily long access scopes.</p>
+<p>Longer term, there is an interesting question of whether VM access could be represented entirely as scoped requests executed by the driver, eliminating the lifetime-erased poll adapter.</p>
+<p>That's worth exploring, but not where I'd start. The current adapter has explicit invariants, compile-fail tests and documented Miri coverage. Replacing it with additional allocation and request/reply machinery for every heap access could produce a worse design overall.</p>
+<h2 id="10-suggested-migration-plan">10 · Suggested migration plan</h2>
+<p>Implement this incrementally, with each stage independently useful.</p>
+<div class="table-wrap" tabindex="0"><table>
+<thead>
+<tr>
+<th>Phase</th>
+<th>Change</th>
+<th>Benefit</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>1</td>
+<td>Generalize native activations into VM operations</td>
+<td>Make VM-internal async bodies first-class</td>
+</tr>
+<tr>
+<td>2</td>
+<td>Allow operations to own their entire workflow</td>
+<td>Remove specialized <code>NativeCompletion</code> cases</td>
+</tr>
+<tr>
+<td>3</td>
+<td>Unify invocation and return destinations</td>
+<td>Eliminate staged redispatch and simplify nested calls</td>
+</tr>
+<tr>
+<td>4</td>
+<td>Convert synchronized entry, construction and reflection slow paths</td>
+<td>Exercise architecture against real VM complexity</td>
+</tr>
+<tr>
+<td>5</td>
+<td>Separate engine scheduling outcomes from instruction results</td>
+<td>Simplify <code>Executor::run_inner</code></td>
+</tr>
+<tr>
+<td>6</td>
+<td>Consolidate wait registration and notification</td>
+<td>Reduce specialized parking logic and enable host async integration</td>
+</tr>
+<tr>
+<td>7</td>
+<td>Optimize root storage, activation allocation and immediate completion</td>
+<td>Minimize overhead on frequent operations</td>
+</tr>
+</tbody>
+</table></div>
+<h3 id="first-proof-of-concept-static-field-access">First proof of concept: static field access</h3>
+<p>Static field accesses are a good target because they already have:</p>
+<ul>
+<li>A synchronous fast path.</li>
+<li>An async initialization service.</li>
+<li>GC-sensitive operands.</li>
+<li>A special native completion variant.</li>
+<li>Exception and initialization correctness tests.</li>
+</ul>
+<p>A successful redesign should remove <code>NativeCompletion::StaticField</code> and its associated completion logic, without adding another field-specific continuation somewhere else or slowing initialized field accesses.</p>
+<p>Follow that with method invocation preflight, which should expose whether the proposed abstraction actually generalizes.</p>
+<h3 id="validation">Validation</h3>
+<p>For performance validation, track <code>dispatch</code>, <code>stack</code>, <code>reflection</code>, <code>string</code>, allocation throughput and the existing native-effect workloads. The project's history of code-placement sensitivity means instruction counts as well as wall-clock measurements would be useful.</p>
+<p>Preserve the GC root and scoped access invariants, exception/filter behavior, exactly-once operand transfer and completion, synchronized ownership, and existing ST/MT behavior. Use the existing differential tests, compile-fail tests and Miri coverage as regression gates.</p>
+<h2 id="conclusion">Conclusion</h2>
+<p>The existing runtime already proves that Rust futures are an effective way of expressing VM continuations. The most promising next step is to make that mechanism available throughout the VM, rather than treating it as a specialized subsystem for suspending intrinsics.</p>
+<p>If done well, I would expect the largest returns in <strong>method dispatch, construction, initialization and reflection</strong>, with a simpler executor and fewer manually maintained continuations as secondary benefits.</p>
+<p>Prioritize this over making the runtime more generally async or introducing a new threading model.</p>
+<div class="takeaway final-takeaway"><span class="eyebrow">Architectural principle</span><p>Synchronous state manipulation. Async orchestration. Explicit scheduling.</p></div>
+    <footer class="footer"><span>Source-based architectural review · No new benchmarks or code changes</span><a href="#top">Back to top ↑</a></footer>
+  </article></main>
+</div>
+<script>
+(() => {
+  const links = Array.from(document.querySelectorAll('nav a[href^="#"]'));
+  const sections = links.map(link => document.getElementById(decodeURIComponent(link.hash.slice(1))));
+  let ticking = false;
+  function update() {
+    const current = sections.reduce((last, section, index) =>
+      section && section.getBoundingClientRect().top <= 120 ? index : last, 0);
+    links.forEach((link, i) => {
+      link.classList.toggle('active', i === current);
+      if (i === current) link.setAttribute('aria-current', 'location');
+      else link.removeAttribute('aria-current');
+    });
+    ticking = false;
+  }
+  function onScroll() { if (!ticking) { requestAnimationFrame(update); ticking = true; } }
+  window.addEventListener('scroll', onScroll, {passive:true});
+  window.addEventListener('resize', onScroll);
+  update();
+})();
+</script>
+</body>
+</html>

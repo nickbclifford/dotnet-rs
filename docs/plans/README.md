@@ -10,6 +10,12 @@ Newest first. Each plan's own `Status:` line is the only record of its status.
 
 | ID | Plan | Note |
 |---|---|---|
+| 34 | [Optimize VM operation execution](34-vm-operation-performance.md) | Conditional on measurement after 33; not a prerequisite for accepting 29–33 |
+| 33 | [Unify async wait registration and notification](33-async-wait-notification.md) | Common parking and wakeup integration for existing wait conditions |
+| 32 | [Separate engine execution from scheduling](32-engine-scheduling-boundary.md) | Explicit engine outcomes, segment eligibility and owned park tickets |
+| 31 | [Move suspending VM workflows into async operations](31-async-vm-workflows.md) | Construction, synchronized entry, canonical resolution and reflection |
+| 30 | [Unify invocation, return destinations and the call trampoline](30-unified-invocation.md) | Common call ownership and completion protocol, including method initialization |
+| 29 | [VM operation capability and lifecycle](29-vm-operation-foundation.md) | Whole-operation static field proof and scoped internal VM access |
 | 28b | [Act on the re-trace findings](28b-trace-remediation.md) | Complete. Eight findings dispositioned, combined validation verified, and [baselines archived](evidence/28b-remediation.md#closure-artifact-index). |
 | 28a | [Re-trace every benchmark suite and record findings](28a-trace-capture.md) | Complete; captured/dispositioned suite, rewrote findings and populated 28b |
 | 27b | [Consolidate tests around intended contracts](27b-test-consolidation.md) | Complete; audit findings resolved with behavior and safety coverage preserved |
@@ -43,6 +49,14 @@ Newest first. Each plan's own `Status:` line is the only record of its status.
 
 Plan IDs normally follow dependency order. Never reuse an ID; a repair or prerequisite found
 while executing a plan gets the next free ID, even when it must precede that plan.
+
+Plans 29–34 follow the [async runtime review](../async-runtime-review.html). Plans 29–31 make
+futures useful for implementing VM workflows; plans 32–33 make the driver and scheduler consume
+those operations through explicit execution and wait boundaries. Each plan must leave its new
+production path enabled and independently validated before the next begins. Plan 34 is conditional
+on evidence of an actionable remaining cost: it does not defer correctness or fast-path regression
+gates from the five core plans. The interpreter remains synchronous and batched; the series does
+not change guest threading or exception semantics or relax GC root and scoped-access invariants.
 
 ## Not yet planned
 
