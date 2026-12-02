@@ -1,6 +1,9 @@
 # VM operation capability and lifecycle: static field proof
 
-**Status:** Not started
+**Status:** Complete
+
+**Evidence:** The static-field operation and costs are summarized in the [performance record](evidence/29-performance-completion.md), with the descriptor-corrected final-build gate in the [final cost evidence](evidence/29-final-build-cost.md).
+
 **Outcome:** The existing effect driver executes whole VM-internal static field operations
 (load, store and address), with no `NativeCompletion::StaticField` or replacement
 field-specific continuation, while initialized accesses still complete without an activation.
@@ -12,24 +15,25 @@ systems and the cost of adding async-specific backend methods. Plans
 [08](08-async-effects.md), [10](10-async-effects-hardening.md),
 [13](13-async-intrinsic-api.md) and [16](16-retire-legacy-continuations.md)
 already establish the effect/control protocols and the body-only intrinsic API. Extend those
-mechanisms, not replace them. This is the first plan of the migration; there is no outstanding
-implementation prerequisite. Plan 30 consumes this capability for invocation, and later plans
+mechanisms, not replace them. This is the first plan of the migration. Plan 30 will consume this
+capability for invocation, and later plans
 address the other workflows, scheduling, waits and measured costs.
 
-In `instructions/objects/fields.rs`, `ldsfld`, `stsfld` and `ldsflda` resolve a
-field to an owned `StaticFieldAction`. In `stack/native_effects.rs`,
-`VesContext::start_static_field_effect` checks initialization. On the slow path
-`start_native_inner` creates a future that only runs `ensure_initialized`;
-`InstructionCompletion` in `stack/context.rs` retains the field-specific action and store
-operand. The driver subsequently pushes the operand back onto the caller stack and runs
-`complete_static_field`. The next step belongs to the future, not the driver.
+Before Plan 29, `ldsfld`, `stsfld` and `ldsflda` resolved a field to an owned
+`StaticFieldAction`. The slow path created a future that only ran
+`ensure_initialized`; `InstructionCompletion` retained the field-specific action
+and store operand, and the driver staged the operand back onto the caller stack to
+finish the access. Plan 29 moves that second half into the operation future; the
+current ownership and performance evidence is in the [completion record](evidence/29-performance-completion.md).
 
 The proof is deliberately limited to static field IL instructions. Keep the resolve/initialization
 rules (ECMA-335 §II.10.5.3.3, §III.4 static field instructions), existing intrinsic-field
 bypass, generic and thread-static storage keys, volatile ordering, storage codecs, pointer
 validation and failure behavior. Existing static-storage provenance/alignment limitations
-listed in the [queue](README.md#not-yet-planned) are separate work; do not expand supported
-unsafe memory behavior.
+listed in the [queue](README.md#not-yet-planned) remain separate work beyond the alignment
+fix and exact ObjectRef pointer-atomic transport needed by this proof. The existing
+reflection intrinsic still owns its own initializer and boxing workflow, but its static
+reads and writes use the same synchronous storage leaf as IL, not separate field I/O.
 
 ## Design
 
@@ -51,44 +55,53 @@ Add `VmEffects::with_vm` as a convenience over `vm().await?` and `VmAccess::with
 used by the proof; consuming one access grant and dropping access before returning must be
 equivalent to that spelling. Preserve the narrow public facade.
 
-A concrete way to implement the trusted internal access, respecting the
-`dotnet-vm-data` ← `dotnet-vm-ops` ← `dotnet-vm` dependency direction:
+The trusted internal access respects the `dotnet-vm-data` ← `dotnet-vm-ops` ←
+`dotnet-vm` dependency direction:
 
-- Keep the only live adapter installation in `poll_native_impl`, and the existing
-  `NativeControl::enter` access/entered gates. `dotnet-vm` provides a concrete typed adapter
-  family for the existing `Adapter<'a, 'b, 'gc>` (split borrows of `VesContext`, operands,
-  outputs and entry metadata). A family is a static marker with a lifetime-indexed associated
-  backend type, not a type-erased payload for the guest.
-- Extend the host-side `NativeRegion` construction/access boundary once with typed family
-  registration and a higher-ranked reborrow callback. At construction tie the family marker
-  (e.g. `TypeId` of the marker, never of a branded value) to the actual associated backend
-  type used to make the existing trait-object reference. At reborrow validate the marker,
-  under the existing entered guard, before recovering that concrete backend from the *current
-  exclusive trait-object borrow*. Keep the conversion at this boundary with a reviewed exact
-  family/type/lifetime proof. Do not retain a second independently accessible raw pointer to
-  the VM context or cache a concrete adapter in the future. Ordinary mock regions without a
-  typed family remain on the narrow path; a mismatch is an internal error, not a cast.
-  A more strongly typed implementation of the same single-slot bridge is preferable if it
-  avoids a cast. Any host-only unsafe trait or API introduced must document the exact
-  lifetime/type-family premise, with corresponding invariant registry entries and Miri.
-- The private VM wrapper invokes the typed callback only through a live `VmAccess` grant;
-  borrow the typed backend for that callback, with fresh lifetimes, and expose a private scoped
-  region providing root/fetch and synchronous leaf operations. Root access uses the same
-  activation's `DynamicRootSet` and mutation as `NativeRegion`, not a downcast or fabrication
-  of branded values. The callback's return type is independent of the fresh lifetimes.
-  Public intrinsic authors never get a VM context, adapter token, frame-stack access, or
-  methods for arbitrary dispatch or SEH mutation.
-- The shared bridge API belongs in `dotnet-vm-ops`, which must not import
-  `VesContext` or any VM service from `dotnet-vm`. The typed adapter and all new leaf
-  service methods belong in `dotnet-vm`. Do not add a `NativeBackend` method or
-  an erased request type for each internal workflow. Leave unrelated public backend methods
-  alone until their real consumers migrate.
+- The only live adapter installation remains in `poll_native_impl`, with the existing
+  `NativeControl::enter` access/entered gates. `dotnet-vm` implements a static
+  `AdapterFamily` whose lifetime-indexed backend is `Adapter<'a, 'b, 'gc>` with
+  `'gc: 'b, 'b: 'a`. Its trusted family implementation certifies one concrete
+  representation across lifetime instantiations; the family is not a type-erased guest
+  payload.
+- `NativeRegion::new_family` registers the marker against the exact associated backend
+  that supplies the existing trait object. Under the entered guard, `with_family` checks
+  the private marker and projects the *current exclusive trait-object reborrow*. It keeps
+  no second backend pointer and caches no concrete adapter in the future. Ordinary mock
+  regions without a family remain on the narrow path; a family mismatch is an internal
+  error. The reviewed type/lifetime premise is recorded by `F6.NativeBackendFamily`.
+- `NativeFamilyOperation::run` is explicitly generic over the family's backing-borrow
+  lifetimes and arena brand, with their original outlives bounds. Its associated output
+  cannot depend on those lifetimes. `VmAccess::with_family` exposes the backend and the
+  disjoint root view only during the entered access; roots use the same activation root set
+  and mutation, without downcasting or fabricating branded values. Intrinsic authors never
+  receive a VM context, adapter token, frame-stack access, or arbitrary dispatch/SEH methods.
+- The shared bridge API belongs in `dotnet-vm-ops`, which imports no `VesContext` or VM
+  service from `dotnet-vm`. The typed adapter and leaf services belong in `dotnet-vm`; no
+  per-workflow `NativeBackend` method or erased request type is added. Unrelated public
+  backend methods remain for their unmigrated consumers.
+
+**Step 2 resolution.** The initial two-lifetime family and ordinary
+higher-ranked closure did not express the production adapter's independent
+backing-context borrow, adapter borrow, and arena brand. The implemented bridge
+uses the three-lifetime `NativeBackendFamily::Backend<'a, 'b, 'gc>` with
+`'gc: 'b, 'b: 'a`, and the explicitly generic `NativeFamilyOperation::run`
+method. Its output is independent of these lifetimes. A safe constructor
+registers the marker only against its exact associated backend; the trusted
+family implementation certifies that the representation varies only in
+lifetimes. Entered access checks the marker and projects the current trait-object
+reborrow without fabricating a `VesContext` with shortened backing references.
+The disjoint root view shares the installed region's mutation and root set. This
+resolved the lifetime-expression blocker without changing the VM context layout
+or adding another poll slot. See `F6.NativeBackendFamily` in the invariant registry and the
+[bridge-slice evidence](evidence/29-static-field-bridge.md) for validation and the
+subsequent static-storage alignment and ObjectRef transport fixes.
 
 This is a scoped reborrow refinement of the approved poll bridge, not a general async backend,
 an independent second poll adapter, or a request/response hop for every synchronous heap
-access. Validate that exclusivity remains true under Tree Borrows, including panic/reset and
-the lifetime of the trait-object projection. Do not use a lifetime transmute of a branded
-value to construct a static future.
+access. The final Tree Borrows matrix covers scoped projection, panic/reset, and poll lifecycle
+selectors; it is bounded evidence, not a general soundness or strict-provenance proof. No
+lifetime transmute of a branded value constructs a static future.
 
 ### Operation entry, ownership and transitions
 
@@ -244,12 +257,45 @@ invariant citations on implementation.
   Preserve the accepted initialized/recursive no-activation fast path from
   [08 slice 4](08-async-effects/slice-4-static-initialization.md).
 
-Done when the shared leaves serve both paths, the driver contains no field-specific
-terminal action, capability ownership/cleanup and static load/store/address tests pass
-the gates above, intrinsic authors still use their existing API, and there is no
-unresolved regression in initialized field access. Report measured costs and limits;
-do not predeclare an improvement. Proceed to the common invocation plan only after
-this proof has exercised actual suspension, execution and cleanup.
+Implemented and validated: the shared leaf serves both the synchronous wrapper and
+whole-operation slow path. The driver contains no field-specific terminal action, the
+initialized and recursive paths complete without an activation, and intrinsic authors
+retain their API. The [final real-context Tree Borrows matrix](evidence/29-static-field-bridge.md#final-real-context-tree-borrows-matrix)
+records the operation-produced thread-static byref through MT owner retirement and lease
+cleanup, the real typed-callback grant/leak/revoke lifecycle, and exact static success,
+abandonment and leaf-failure selectors in each applicable lane. In the
+[rebuilt merge-candidate recheck](evidence/29-final-build-cost.md#merge-candidate-fixed-work-recheck),
+setup-inclusive `instructions:u` means changed +0.80% ST and +0.84% MT for the repeated
+static-field process, and GC/cold counts differed by at most 0.10%. The descriptor-corrected
+Criterion window was contaminated by unrelated CPU-bound host work and is excluded from
+wall-time inference. Earlier paired timings on the descriptor-corrected binaries had
+overlapping warm static-field CIs and no reproducible cold
+first-use regression. This evidence establishes neither zero overhead nor a blanket
+no-material-regression bound.
+
+## Completion evidence
+
+- [Typed bridge and static-storage alignment](evidence/29-static-field-bridge.md)
+  records the generic-family reborrow proof, lifecycle, Tree Borrows matrix and
+  documented provenance boundary.
+- [Initializer differential evidence](evidence/29-initializer-differential.md)
+  records the CLR field, cctor failure and circular-initialization comparisons.
+- [Performance and continuation verification](evidence/29-performance-completion.md)
+  records the ST/MT baseline comparison, fresh-state cold workload, and absence of the
+  field-specific continuation in the runtime.
+- [Final-build cost gate](evidence/29-final-build-cost.md) records descriptor-corrected
+  executable identities and matched ST/MT measurements, including the contaminated final
+  Criterion window and the qualified cost disposition; it does not claim zero overhead or
+  a blanket no-material-regression guarantee.
+
+The focused cases exercise actual suspension, leaf execution and cleanup.
+
+### Closure validation
+
+On 2026-12-02, `bash scripts/check_doc_drift.sh` passed 60/60 checks,
+`python3 scripts/tests/test_ci_cross_arena_manifest.py` passed 4/4 tests, and
+`git diff --check` passed. These documentation, manifest and whitespace checks add no
+runtime guarantee beyond the bounded test and measurement evidence linked above.
 
 ## Non-goals and decisions needing evidence
 

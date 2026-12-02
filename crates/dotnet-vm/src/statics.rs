@@ -742,7 +742,10 @@ impl StaticStorageManager {
                 )]
                 Arc::new(StaticStorage {
                     initialization: shared.initialization.clone(),
-                    storage: FieldStorage::new(layout.clone(), vec![0; layout.size().as_usize()]),
+                    storage: FieldStorage::new_aligned(
+                        layout.clone(),
+                        vec![0; layout.size().as_usize()],
+                    ),
                     failure: RwLock::new(None),
                     init_cond: shared.init_cond.clone(),
                     init_mutex: shared.init_mutex.clone(),
@@ -951,7 +954,7 @@ impl StaticStorageManager {
                         cond: init_cond.clone(),
                         mutex: init_mutex.clone(),
                     }),
-                    storage: FieldStorage::new(layout, data),
+                    storage: FieldStorage::new_aligned(layout, data),
                     failure: RwLock::new(None),
                     init_cond: init_cond.clone(),
                     init_mutex,

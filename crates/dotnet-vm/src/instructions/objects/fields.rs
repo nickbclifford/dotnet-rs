@@ -99,7 +99,7 @@ fn static_field_thread<'gc, T: VesOps<'gc>>(ctx: &T, field: &FieldDescription) -
         .then(|| ctx.thread_id().as_u64())
 }
 
-pub(crate) fn static_field_storage<'gc, T: VesOps<'gc>>(
+fn static_field_storage<'gc, T: VesOps<'gc>>(
     ctx: &T,
     field: &FieldDescription,
     generics: &GenericLookup,
@@ -333,52 +333,313 @@ pub fn ldsfld<'gc, T: VesOps<'gc>>(
     })
 }
 
-fn complete_load<'gc, T: VesOps<'gc>>(
-    ctx: &mut T,
-    field: FieldDescription,
-    static_lookup: GenericLookup,
-    volatile: bool,
-) -> StepResult {
-    let res_ctx = ctx
-        .current_context()
-        .for_type_with_generics(field.parent.clone(), &static_lookup);
-    let name = &field.field().name;
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ManagedExceptionRequest {
+    pub(crate) type_name: &'static str,
+    pub(crate) message: &'static str,
+}
 
-    let ordering = if volatile {
-        AtomicOrdering::SeqCst
-    } else {
-        AtomicOrdering::Acquire
-    };
+#[derive(Debug)]
+pub(crate) enum StaticFieldLeafError {
+    Host(dotnet_types::error::VmError),
+    Managed(ManagedExceptionRequest),
+}
 
-    // Thread-safe path: use GlobalState
-    let (storage, _) = dotnet_vm_ops::vm_try!(static_field_storage(ctx, &field, &static_lookup));
-    let t = dotnet_vm_ops::vm_try!(res_ctx.make_concrete(&field.field().return_type));
-    let val_bytes = storage
-        .storage
-        .get_field_atomic(field.parent.clone(), name, ordering);
+pub(crate) enum StaticFieldLeafInput<'gc> {
+    Load {
+        field: FieldDescription,
+        generics: GenericLookup,
+        volatile: bool,
+    },
+    Store {
+        field: FieldDescription,
+        generics: GenericLookup,
+        volatile: bool,
+        // Reflection may supply no value to write the zero/default representation.
+        value: Result<Option<StackValue<'gc>>, dotnet_types::error::VmError>,
+    },
+    Address {
+        field: FieldDescription,
+        generics: GenericLookup,
+    },
+}
 
-    // Unmanaged pointer fields occupy one native word in storage and live on the
-    // evaluation stack as a native int, exactly as `ldfld` reads them. Routing them
-    // through the CTS codec would build a `ManagedPtr` value instead.
-    if matches!(t.get(), BaseType::ValuePointer(..)) {
-        let Ok(word) = <[u8; size_of::<isize>()]>::try_from(val_bytes.as_slice()) else {
-            return ctx.throw_by_name_with_message(
-                "System.AccessViolationException",
-                ACCESS_VIOLATION_MSG,
-            );
-        };
-        ctx.push(StackValue::NativeInt(isize::from_ne_bytes(word)));
-        return StepResult::Continue;
+pub(crate) enum StaticFieldLeafResult<'gc> {
+    Load(StackValue<'gc>),
+    Store,
+    Address(StackValue<'gc>),
+}
+
+fn static_object_ref_offset(
+    storage: &dotnet_value::storage::FieldStorage,
+    owner: dotnet_types::TypeDescription,
+    name: &str,
+) -> Option<usize> {
+    let layout = storage.layout();
+    let field = layout.get_field(owner, name)?;
+    matches!(
+        field.layout.as_ref(),
+        LayoutManager::Scalar(Scalar::ObjectRef)
+    )
+    .then(|| field.position.as_usize())
+}
+
+/// Reads a direct object-reference slot with pointer atomics so the stored provenance is retained.
+fn load_static_object_ref_pointer(
+    storage: &dotnet_value::storage::FieldStorage,
+    owner: dotnet_types::TypeDescription,
+    name: &str,
+    ordering: AtomicOrdering,
+) -> Option<*mut u8> {
+    let offset = static_object_ref_offset(storage, owner, name)?;
+    if Scalar::ObjectRef.size_const() != size_of::<*mut u8>() {
+        return None;
     }
+    Some(storage.with_data(|data| {
+        let end = offset
+            .checked_add(size_of::<*mut u8>())
+            .expect("static ObjectRef field range overflow");
+        let slot = data
+            .get(offset..end)
+            .expect("static ObjectRef field lies within its storage")
+            .as_ptr()
+            .cast_mut();
+        // SAFETY: F10.RawMemoryAccessValid — the checked slice proves this initialized pointer
+        // slot is in-bounds; the storage read guard excludes writers, and pointer atomics retain
+        // the slot's stored provenance. Static storage remains traced by its manager at STW.
+        unsafe { dotnet_utils::atomic::PointerAtomicOp::Load(ordering).execute(slot) }
+            .expect("pointer loads are supported for initialized ObjectRef slots")
+            .0
+    }))
+}
 
-    let value = dotnet_vm_ops::vm_try!(res_ctx.read_cts_value(
-        &t,
-        &val_bytes,
-        ctx.gc_with_token(&ctx.no_active_borrows_token())
-    ));
+/// Writes a direct object-reference slot without converting its pointer to integer bytes.
+fn store_static_object_ref_pointer(
+    storage: &dotnet_value::storage::FieldStorage,
+    owner: dotnet_types::TypeDescription,
+    name: &str,
+    value: *mut u8,
+    ordering: AtomicOrdering,
+) -> bool {
+    let Some(offset) = static_object_ref_offset(storage, owner, name) else {
+        return false;
+    };
+    if Scalar::ObjectRef.size_const() != size_of::<*mut u8>() {
+        return false;
+    }
+    storage.with_data_mut(|data| {
+        let end = offset
+            .checked_add(size_of::<*mut u8>())
+            .expect("static ObjectRef field range overflow");
+        let slot = data
+            .get_mut(offset..end)
+            .expect("static ObjectRef field lies within its storage")
+            .as_mut_ptr();
+        // SAFETY: F10.RawMemoryAccessValid — the checked mutable slice proves this initialized
+        // pointer slot is in-bounds; the storage write guard excludes concurrent access. The value
+        // is null or a live ObjectRef storage pointer subsequently traced as a static root.
+        unsafe { dotnet_utils::atomic::PointerAtomicOp::Store(value, ordering).execute(slot) }
+            .expect("pointer stores are supported for initialized ObjectRef slots");
+    });
+    true
+}
 
-    ctx.push(value.into_stack());
-    StepResult::Continue
+macro_rules! static_field_try {
+    ($expression:expr) => {
+        match $expression {
+            Ok(value) => value,
+            Err(error) => {
+                return Err(StaticFieldLeafError::Host(error.into()));
+            }
+        }
+    };
+}
+
+pub(crate) fn static_field_leaf<'gc, T: VesOps<'gc>>(
+    ctx: &T,
+    input: StaticFieldLeafInput<'gc>,
+) -> Result<StaticFieldLeafResult<'gc>, StaticFieldLeafError> {
+    match input {
+        StaticFieldLeafInput::Load {
+            field,
+            generics,
+            volatile,
+        } => {
+            let res_ctx = ctx
+                .current_context()
+                .for_type_with_generics(field.parent.clone(), &generics);
+            let name = &field.field().name;
+            let ordering = if volatile {
+                AtomicOrdering::SeqCst
+            } else {
+                AtomicOrdering::Acquire
+            };
+
+            // Thread-safe path: use GlobalState.
+            let (storage, _) = static_field_try!(static_field_storage(ctx, &field, &generics));
+            let t = static_field_try!(res_ctx.make_concrete(&field.field().return_type));
+            if let Some(pointer) = load_static_object_ref_pointer(
+                &storage.storage,
+                field.parent.clone(),
+                name,
+                ordering,
+            ) {
+                // SAFETY: F5.TracesEveryGcRef — the manager retains this static storage and
+                // traces this ObjectRef slot at STW, keeping its referent live for this mutation;
+                // the pointer atomic returns the original provenance-bearing storage pointer.
+                let value = unsafe { ObjectRef::from_storage_ptr(pointer) };
+                return Ok(StaticFieldLeafResult::Load(StackValue::ObjectRef(value)));
+            }
+
+            let val_bytes = storage
+                .storage
+                .get_field_atomic(field.parent.clone(), name, ordering);
+
+            // Unmanaged pointer fields occupy one native word in storage and live on the
+            // evaluation stack as a native int, exactly as `ldfld` reads them. Routing them
+            // through the CTS codec would build a `ManagedPtr` value instead.
+            if matches!(t.get(), BaseType::ValuePointer(..)) {
+                let Ok(word) = <[u8; size_of::<isize>()]>::try_from(val_bytes.as_slice()) else {
+                    return Err(StaticFieldLeafError::Managed(ManagedExceptionRequest {
+                        type_name: "System.AccessViolationException",
+                        message: ACCESS_VIOLATION_MSG,
+                    }));
+                };
+                return Ok(StaticFieldLeafResult::Load(StackValue::NativeInt(
+                    isize::from_ne_bytes(word),
+                )));
+            }
+
+            let value = static_field_try!(res_ctx.read_cts_value(
+                &t,
+                &val_bytes,
+                ctx.gc_with_token(&ctx.no_active_borrows_token())
+            ));
+            Ok(StaticFieldLeafResult::Load(value.into_stack()))
+        }
+        StaticFieldLeafInput::Store {
+            field,
+            generics,
+            volatile,
+            value,
+        } => {
+            let name = &field.field().name;
+            let res_ctx = ctx
+                .current_context()
+                .for_type_with_generics(field.parent.clone(), &generics);
+            let ordering = if volatile {
+                AtomicOrdering::SeqCst
+            } else {
+                AtomicOrdering::Release
+            };
+
+            // Thread-safe path: use GlobalState.
+            let (storage, _) = static_field_try!(static_field_storage(ctx, &field, &generics));
+            let layout = storage.layout();
+            let field_layout = layout
+                .get_field(field.parent.clone(), name.as_ref())
+                .expect("field was resolved from field.parent by locate_field, so it exists in that type's layout");
+            let mut val_bytes = vec![0u8; field_layout.layout.size().as_usize()];
+            if !matches!(value, Ok(None)) {
+                let t = static_field_try!(res_ctx.make_concrete(&field.field().return_type));
+                if matches!(t.get(), BaseType::ValuePointer(..)) {
+                    // Pointer statics hold a single native word, not a serialized ManagedPtr.
+                    let address = value.ok().flatten().and_then(|value| {
+                        dotnet_value::cts_cli_conversion::CliToCts::pointer_slot_address(value).ok()
+                    });
+                    let (Some(address), true) = (address, val_bytes.len() == size_of::<usize>())
+                    else {
+                        return Err(StaticFieldLeafError::Managed(ManagedExceptionRequest {
+                            type_name: "System.AccessViolationException",
+                            message: ACCESS_VIOLATION_MSG,
+                        }));
+                    };
+                    val_bytes.copy_from_slice(&address.to_ne_bytes());
+                } else {
+                    let value = value
+                        .map_err(StaticFieldLeafError::Host)?
+                        .expect("non-default store");
+                    let converted = static_field_try!(ctx.new_cts_value(&t, value));
+                    if let CTSValue::Ref(reference) = &converted
+                        && store_static_object_ref_pointer(
+                            &storage.storage,
+                            field.parent.clone(),
+                            name,
+                            reference.to_storage_ptr(),
+                            ordering,
+                        )
+                    {
+                        return Ok(StaticFieldLeafResult::Store);
+                    }
+                    converted.write(&mut val_bytes);
+                }
+            } else if store_static_object_ref_pointer(
+                &storage.storage,
+                field.parent.clone(),
+                name,
+                ptr::null_mut(),
+                ordering,
+            ) {
+                return Ok(StaticFieldLeafResult::Store);
+            }
+
+            storage
+                .storage
+                .set_field_atomic(field.parent, name, &val_bytes, ordering);
+            Ok(StaticFieldLeafResult::Store)
+        }
+        StaticFieldLeafInput::Address { field, generics } => {
+            let res_ctx = ctx
+                .current_context()
+                .for_type_with_generics(field.parent.clone(), &generics);
+            let name = &field.field().name;
+
+            let (storage, thread_id) =
+                static_field_try!(static_field_storage(ctx, &field, &generics));
+            let base_ptr = storage.storage.observe_data_base_for_pointer();
+
+            let layout = storage.layout();
+            let field_layout = layout
+                .get_field(field.parent.clone(), name.as_ref())
+                .expect("field was resolved from field.parent by locate_field, so it exists in that type's layout");
+            // SAFETY: F10.RawMemoryAccessValid — `field_layout.position` was resolved from this static storage's own layout, so the
+            // derived field address remains within its fixed backing allocation.
+            let field_ptr = unsafe { base_ptr.add(field_layout.position.as_usize()) };
+
+            let t = static_field_try!(res_ctx.get_field_type(field.clone()));
+            let target_type = static_field_try!(ctx.loader().find_concrete_type(t));
+
+            Ok(StaticFieldLeafResult::Address(StackValue::ManagedPtr(
+                ManagedPtr::new_static_for_thread(
+                    NonNull::new(field_ptr),
+                    target_type,
+                    field.parent,
+                    generics,
+                    thread_id,
+                    false,
+                    field_layout.position,
+                )
+                .into(),
+            )))
+        }
+    }
+}
+
+fn complete_static_field_leaf<'gc, T: VesOps<'gc>>(
+    ctx: &mut T,
+    result: Result<StaticFieldLeafResult<'gc>, StaticFieldLeafError>,
+) -> StepResult {
+    match result {
+        Ok(StaticFieldLeafResult::Load(value) | StaticFieldLeafResult::Address(value)) => {
+            ctx.push(value);
+            StepResult::Continue
+        }
+        Ok(StaticFieldLeafResult::Store) => StepResult::Continue,
+        Err(StaticFieldLeafError::Host(error)) => StepResult::Error(error),
+        Err(StaticFieldLeafError::Managed(request)) => {
+            ctx.throw_by_name_with_message(request.type_name, request.message)
+        }
+    }
 }
 
 #[dotnet_instruction(StoreStaticField { param0, volatile })]
@@ -395,55 +656,6 @@ pub fn stsfld<'gc, T: VesOps<'gc>>(
         generics: static_lookup,
         kind: StaticFieldKind::Store { volatile },
     })
-}
-
-fn complete_store<'gc, T: VesOps<'gc>>(
-    ctx: &mut T,
-    field: FieldDescription,
-    static_lookup: GenericLookup,
-    volatile: bool,
-) -> StepResult {
-    let value = vm_pop!(ctx);
-    let name = &field.field().name;
-    let res_ctx = ctx
-        .current_context()
-        .for_type_with_generics(field.parent.clone(), &static_lookup);
-
-    let ordering = if volatile {
-        AtomicOrdering::SeqCst
-    } else {
-        AtomicOrdering::Release
-    };
-
-    // Thread-safe path: use GlobalState
-    let (storage, _) = dotnet_vm_ops::vm_try!(static_field_storage(ctx, &field, &static_lookup));
-    let t = dotnet_vm_ops::vm_try!(res_ctx.make_concrete(&field.field().return_type));
-
-    let layout = storage.layout();
-    let field_layout = layout
-        .get_field(field.parent.clone(), name.as_ref())
-        .expect("field was resolved from field.parent by locate_field, so it exists in that type's layout");
-    let mut val_bytes = vec![0u8; field_layout.layout.size().as_usize()];
-    if matches!(t.get(), BaseType::ValuePointer(..)) {
-        // See `complete_load`: pointer statics hold a single native word, like
-        // instance pointer fields, never a serialized `ManagedPtr`.
-        let address = dotnet_value::cts_cli_conversion::CliToCts::pointer_slot_address(value);
-        let (Ok(address), true) = (address, val_bytes.len() == size_of::<usize>()) else {
-            return ctx.throw_by_name_with_message(
-                "System.AccessViolationException",
-                ACCESS_VIOLATION_MSG,
-            );
-        };
-        val_bytes.copy_from_slice(&address.to_ne_bytes());
-    } else {
-        dotnet_vm_ops::vm_try!(ctx.new_cts_value(&t, value)).write(&mut val_bytes);
-    }
-
-    storage
-        .storage
-        .set_field_atomic(field.parent, name, &val_bytes, ordering);
-
-    StepResult::Continue
 }
 
 #[dotnet_instruction(LoadFieldAddress(param0))]
@@ -623,60 +835,30 @@ pub fn ldsflda<'gc, T: VesOps<'gc>>(ctx: &mut T, param0: &FieldSource) -> StepRe
     })
 }
 
-fn complete_address<'gc, T: VesOps<'gc>>(
-    ctx: &mut T,
-    field: FieldDescription,
-    static_lookup: GenericLookup,
-) -> StepResult {
-    let res_ctx = ctx
-        .current_context()
-        .for_type_with_generics(field.parent.clone(), &static_lookup);
-    let name = &field.field().name;
-
-    let (storage, thread_id) =
-        dotnet_vm_ops::vm_try!(static_field_storage(ctx, &field, &static_lookup));
-    // SAFETY: F10.RawMemoryAccessValid; F6.ThreadStaticRoot — the Arc keeps the fixed
-    // allocation live for this observation. The descriptor re-resolves it for later access.
-    let base_ptr = unsafe { storage.storage.raw_data_ptr() };
-
-    let layout = storage.layout();
-    let field_layout = layout
-        .get_field(field.parent.clone(), name.as_ref())
-        .expect("field was resolved from field.parent by locate_field, so it exists in that type's layout");
-    // SAFETY: F10.RawMemoryAccessValid — `field_layout.position` was resolved from this static storage's own layout, so the
-    // derived field address remains within its fixed backing allocation.
-    let field_ptr = unsafe { base_ptr.add(field_layout.position.as_usize()) };
-
-    let t = dotnet_vm_ops::vm_try!(res_ctx.get_field_type(field.clone()));
-    let target_type = dotnet_vm_ops::vm_try!(ctx.loader().find_concrete_type(t));
-
-    ctx.push(StackValue::ManagedPtr(
-        ManagedPtr::new_static_for_thread(
-            NonNull::new(field_ptr),
-            target_type,
-            field.parent,
-            static_lookup,
-            thread_id,
-            false,
-            field_layout.position,
-        )
-        .into(),
-    ));
-
-    StepResult::Continue
-}
-
 pub(crate) fn complete_static_field<'gc, T: VesOps<'gc>>(
     ctx: &mut T,
     action: StaticFieldAction,
 ) -> StepResult {
-    match action.kind {
-        StaticFieldKind::Load { volatile } => {
-            complete_load(ctx, action.field, action.generics, volatile)
-        }
+    let input = match action.kind {
+        StaticFieldKind::Load { volatile } => StaticFieldLeafInput::Load {
+            field: action.field,
+            generics: action.generics,
+            volatile,
+        },
         StaticFieldKind::Store { volatile } => {
-            complete_store(ctx, action.field, action.generics, volatile)
+            let value = vm_pop!(ctx);
+            StaticFieldLeafInput::Store {
+                field: action.field,
+                generics: action.generics,
+                volatile,
+                value: Ok(Some(value)),
+            }
         }
-        StaticFieldKind::Address => complete_address(ctx, action.field, action.generics),
-    }
+        StaticFieldKind::Address => StaticFieldLeafInput::Address {
+            field: action.field,
+            generics: action.generics,
+        },
+    };
+    let result = static_field_leaf(ctx, input);
+    complete_static_field_leaf(ctx, result)
 }

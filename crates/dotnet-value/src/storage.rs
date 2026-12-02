@@ -25,7 +25,77 @@ const FIELD_STORAGE_MAGIC: u64 = 0x5AFE_F1E1_D500_0000;
 static TRACE_GC_PTR_READ: LazyLock<bool> =
     LazyLock::new(|| std::env::var("DOTNET_TRACE_GC_PTR_READ").is_ok());
 
-type FieldStorageData = RwLock<Vec<u8>>;
+type FieldStorageData = RwLock<FieldBytes>;
+
+// Keep the ordinary Vec and its allocation identity intact. Box the aligned
+// descriptor so the uncommon representation does not grow every FieldStorage.
+enum FieldBytes {
+    Ordinary(Vec<u8>),
+    Aligned(Box<AlignedBytes>),
+}
+
+struct AlignedBytes {
+    allocation: Vec<u8>,
+    offset: usize,
+}
+
+#[cfg(all(not(loom), target_pointer_width = "64"))]
+const _: () = assert!(size_of::<FieldBytes>() == size_of::<Vec<u8>>());
+
+impl FieldBytes {
+    fn parts(&self) -> (&Vec<u8>, usize) {
+        match self {
+            Self::Ordinary(data) => (data, 0),
+            Self::Aligned(data) => (&data.allocation, data.offset),
+        }
+    }
+
+    fn parts_mut(&mut self) -> (&mut Vec<u8>, usize) {
+        match self {
+            Self::Ordinary(data) => (data, 0),
+            Self::Aligned(data) => (&mut data.allocation, data.offset),
+        }
+    }
+
+    fn payload(&self) -> &[u8] {
+        let (data, offset) = self.parts();
+        &data[offset..]
+    }
+
+    fn payload_mut(&mut self) -> &mut [u8] {
+        let (data, offset) = self.parts_mut();
+        &mut data[offset..]
+    }
+
+    fn block(&self) -> (*const u8, usize) {
+        let (data, offset) = self.parts();
+        (data.as_ptr().wrapping_add(offset), data.len() - offset)
+    }
+}
+
+fn allocate_aligned_bytes(bytes: Vec<u8>, alignment: usize) -> AlignedBytes {
+    assert!(alignment.is_power_of_two());
+    assert!(alignment > 1);
+    let len = bytes.len();
+    let padding = alignment - 1;
+    let allocation_len = len
+        .checked_add(padding)
+        .expect("FieldStorage allocation size overflow");
+    let mut allocation = Vec::with_capacity(allocation_len);
+    allocation.resize(allocation_len, 0);
+    let offset = allocation.as_ptr().align_offset(alignment);
+    assert_ne!(offset, usize::MAX, "FieldStorage alignment is unsupported");
+    let end = offset
+        .checked_add(len)
+        .expect("FieldStorage aligned range overflow");
+    assert!(
+        end <= allocation.len(),
+        "FieldStorage aligned range out of bounds"
+    );
+    allocation[offset..end].copy_from_slice(&bytes);
+    allocation.truncate(end);
+    AlignedBytes { allocation, offset }
+}
 
 pub type FieldDataReadGuard<'a> = MappedRwLockReadGuard<'a, [u8]>;
 pub type FieldDataWriteGuard<'a> = MappedRwLockWriteGuard<'a, [u8]>;
@@ -89,12 +159,14 @@ pub struct FieldStorage {
 impl Clone for FieldStorage {
     fn clone(&self) -> Self {
         self.validate_magic();
-        let cloned_data = self.with_data(|data| data.to_vec());
-        Self {
-            #[cfg(any(feature = "memory-validation", debug_assertions))]
-            magic: ValidationTag::new(FIELD_STORAGE_MAGIC),
-            layout: self.layout.clone(),
-            data: RwLock::new(cloned_data),
+        let data = self.data.read();
+        let cloned_data = data.payload().to_vec();
+        let aligned = matches!(&*data, FieldBytes::Aligned(_));
+        drop(data);
+        if aligned {
+            Self::new_aligned(self.layout.clone(), cloned_data)
+        } else {
+            Self::new(self.layout.clone(), cloned_data)
         }
     }
 }
@@ -113,9 +185,8 @@ impl PartialEq for FieldStorage {
 
 impl Drop for FieldStorage {
     fn drop(&mut self) {
-        let data: &mut Vec<u8> = self.data.get_mut();
-
-        remove_atomic_locations_in_range(data.as_ptr(), data.len());
+        let (base, len) = self.data.get_mut().block();
+        remove_atomic_locations_in_range(base, len);
     }
 }
 
@@ -125,7 +196,27 @@ impl FieldStorage {
             #[cfg(any(feature = "memory-validation", debug_assertions))]
             magic: ValidationTag::new(FIELD_STORAGE_MAGIC),
             layout,
-            data: RwLock::new(data),
+            data: RwLock::new(FieldBytes::Ordinary(data)),
+        }
+    }
+
+    /// Creates field storage with a backing payload aligned for the layout and
+    /// native 8-byte atomic field access. `data` must have exactly the layout's
+    /// total size. The logical byte range and layout are unchanged; the aligned
+    /// prefix is recorded separately from the logical layout.
+    ///
+    /// # Panics
+    /// Panics if `data` does not match the layout size or the aligned allocation
+    /// size overflows.
+    pub fn new_aligned(layout: Arc<FieldLayoutManager>, data: Vec<u8>) -> Self {
+        let alignment = layout.alignment.max(size_of::<u64>());
+        assert_eq!(data.len(), layout.total_size);
+        let data = allocate_aligned_bytes(data, alignment);
+        Self {
+            #[cfg(any(feature = "memory-validation", debug_assertions))]
+            magic: ValidationTag::new(FIELD_STORAGE_MAGIC),
+            layout,
+            data: RwLock::new(FieldBytes::Aligned(Box::new(data))),
         }
     }
 
@@ -181,16 +272,16 @@ impl FieldStorage {
     pub fn with_data<T>(&self, f: impl FnOnce(&[u8]) -> T) -> T {
         self.validate_magic();
 
-        f(&self.data.read())
+        f(self.data.read().payload())
     }
 
     pub fn with_data_mut<T>(&self, f: impl FnOnce(&mut [u8]) -> T) -> T {
         self.validate_magic();
 
-        f(&mut self.data.write())
+        f(self.data.write().payload_mut())
     }
 
-    /// Returns the length of the backing byte vector while excluding concurrent field writers.
+    /// Returns the logical payload length while excluding concurrent field writers.
     ///
     /// This reads Vec metadata only; it does not construct a slice over the payload bytes.
     pub(crate) fn data_len(&self) -> usize {
@@ -203,12 +294,13 @@ impl FieldStorage {
         // SAFETY: F10.BorrowedStorageStable — The read guard prevents writers from changing Vec
         // metadata while its length is read.
         let data_ptr = unsafe { self.data.data_ptr() };
-        // SAFETY: F10.RawMemoryAccessValid — `data_ptr` points to the Vec protected by `self.data`;
-        // reading its length does not construct a reference to the payload bytes.
-        unsafe { (*data_ptr).len() }
+        // SAFETY: F10.RawMemoryAccessValid — `data_ptr` points to the backing descriptor protected by `_guard`;
+        // the reference is used only to read its length and aligned payload offset.
+        let data = unsafe { &*data_ptr };
+        data.block().1
     }
 
-    /// Snapshots the allocation base while excluding concurrent field writers.
+    /// Snapshots the logical payload base while excluding concurrent field writers.
     /// The returned pointer retains neither the guard nor permission to access bytes.
     pub(crate) fn observe_data_base(&self) -> *const u8 {
         self.validate_magic();
@@ -219,15 +311,16 @@ impl FieldStorage {
         )]
         // SAFETY: F10.BorrowedStorageStable — The read guard excludes changes to the Vec.
         let data_ptr = unsafe { self.data.data_ptr() };
-        // SAFETY: F10.RawMemoryAccessValid — The guard protects this Vec descriptor; as_ptr
-        // obtains its allocation base without constructing a payload slice.
-        unsafe { (*data_ptr).as_ptr() }
+        // SAFETY: F10.RawMemoryAccessValid — the guard protects this backing descriptor; reading its
+        // allocation pointer does not access payload bytes.
+        let data = unsafe { &*data_ptr };
+        data.block().0
     }
 
-    /// Snapshots the allocation base and payload length together while excluding concurrent
-    /// field writers, without constructing a payload slice. The base comes from the Vec's own
-    /// allocation pointer, so it carries provenance for the whole payload; the snapshot retains
-    /// neither the guard nor permission to access bytes.
+    /// Snapshots the logical payload base and length together while excluding concurrent field
+    /// writers, without constructing a payload slice. The base is derived from the Vec's own
+    /// allocation pointer, so it carries provenance for the payload; the snapshot retains neither
+    /// the guard nor permission to access bytes.
     pub fn observe_data_block(&self) -> (*const u8, usize) {
         self.validate_magic();
         let _guard = self.data.read();
@@ -237,13 +330,21 @@ impl FieldStorage {
         )]
         // SAFETY: F10.BorrowedStorageStable — The read guard excludes changes to the Vec.
         let data_ptr = unsafe { self.data.data_ptr() };
-        // SAFETY: F10.RawMemoryAccessValid — The guard protects this Vec descriptor; as_ptr
-        // obtains its allocation base without constructing a payload slice.
-        let base = unsafe { (*data_ptr).as_ptr() };
-        // SAFETY: F10.RawMemoryAccessValid — The same guard protects the descriptor; reading its
-        // length does not construct a reference to the payload bytes.
-        let len = unsafe { (*data_ptr).len() };
-        (base, len)
+        // SAFETY: F10.RawMemoryAccessValid — the guard protects this backing descriptor; reading its
+        // allocation pointer and length does not access payload bytes.
+        let data = unsafe { &*data_ptr };
+        data.block()
+    }
+
+    /// Snapshots the logical base with writable allocation provenance, without
+    /// borrowing the payload bytes. Use this when an observed address may later
+    /// be exposed as an unmanaged pointer. The snapshot retains neither the
+    /// storage owner nor the lock; it does not authorize any payload access.
+    pub fn observe_data_base_for_pointer(&self) -> *mut u8 {
+        self.validate_magic();
+        let mut guard = self.data.write();
+        let (data, offset) = guard.parts_mut();
+        data.as_mut_ptr().wrapping_add(offset)
     }
 
     /// Invokes `f` with exactly the requested in-bounds byte range, without
@@ -284,12 +385,10 @@ impl FieldStorage {
         // SAFETY: F10.BorrowedStorageStable — The read guard prevents field writers from changing
         // the backing Vec or its allocation during range validation and the callback.
         let data_ptr = unsafe { self.data.data_ptr() };
-        // SAFETY: F10.RawMemoryAccessValid — `data_ptr` addresses the Vec protected by `_guard`;
-        // reading its length does not construct a payload reference.
-        let len = unsafe { (*data_ptr).len() };
-        // SAFETY: F10.RawMemoryAccessValid — `data_ptr` addresses the Vec protected by `_guard`;
-        // `as_ptr` returns the allocation base without constructing a payload slice.
-        let base = unsafe { (*data_ptr).as_ptr() };
+        // SAFETY: F10.RawMemoryAccessValid — `data_ptr` addresses the backing descriptor protected by `_guard`;
+        // its metadata and allocation pointer are read without accessing payload bytes.
+        let data = unsafe { &*data_ptr };
+        let (base, len) = data.block();
         let available = len.checked_sub(offset)?;
         let size = if allow_short {
             requested_size.min(available)
@@ -324,7 +423,7 @@ impl FieldStorage {
         let alignment = field.layout.alignment();
         let range = field.as_range();
 
-        let guard = RwLockReadGuard::map(self.data.read(), |v| &v[range]);
+        let guard = RwLockReadGuard::map(self.data.read(), |v| &v.payload()[range]);
         debug_assert!(
             is_ptr_aligned_to_field(guard.as_ptr(), alignment),
             "Alignment violation: FieldStorage::get_field_local: ptr {:p} is not aligned to {} bytes",
@@ -344,7 +443,7 @@ impl FieldStorage {
         let alignment = field.layout.alignment();
         let range = field.as_range();
 
-        let guard = RwLockWriteGuard::map(self.data.write(), |v| &mut v[range]);
+        let guard = RwLockWriteGuard::map(self.data.write(), |v| &mut v.payload_mut()[range]);
         debug_assert!(
             is_ptr_aligned_to_field(guard.as_ptr(), alignment),
             "Alignment violation: FieldStorage::get_field_mut_local: ptr {:p} is not aligned to {} bytes",
@@ -370,7 +469,7 @@ impl FieldStorage {
 
         self.validate_magic();
         let range = field.as_range();
-        let guard = RwLockReadGuard::map(self.data.read(), |v| &v[range]);
+        let guard = RwLockReadGuard::map(self.data.read(), |v| &v.payload()[range]);
         let field_ptr = guard.as_ptr();
         debug_assert!(
             is_ptr_aligned_to_field(field_ptr, alignment),
@@ -405,7 +504,7 @@ impl FieldStorage {
 
         self.validate_magic();
         let range = field.as_range();
-        let mut guard = RwLockWriteGuard::map(self.data.write(), |v| &mut v[range]);
+        let mut guard = RwLockWriteGuard::map(self.data.write(), |v| &mut v.payload_mut()[range]);
         let field_ptr = guard.as_mut_ptr();
         debug_assert!(
             is_ptr_aligned_to_field(field_ptr, alignment),
@@ -433,11 +532,12 @@ impl FieldStorage {
         self.validate_magic();
         // SAFETY: F10.BorrowedStorageStable — this function's `# Safety` contract excludes writers and reallocation while the returned slice is live, which the unguarded `data_ptr` read requires.
         let data_ptr = unsafe { self.data.data_ptr() };
-        // SAFETY: F10.RawMemoryAccessValid — `data_ptr` points to the storage protected by `self.data`.
-        unsafe { &*data_ptr }
+        // SAFETY: F10.RawMemoryAccessValid — `data_ptr` points to the backing descriptor protected by `self.data`.
+        let data = unsafe { &*data_ptr };
+        data.payload()
     }
 
-    /// Returns the raw data allocation base without acquiring a field access guard.
+    /// Returns the logical payload base without acquiring a field access guard.
     /// The address retains neither the owner/root nor a borrow/lock and does not
     /// itself authorize payload access.
     ///
@@ -452,8 +552,11 @@ impl FieldStorage {
     pub unsafe fn raw_data_ptr(&self) -> *mut u8 {
         // SAFETY: F10.BorrowedStorageStable — this function's `# Safety` contract excludes writers and reallocation while the pointer is used; here it is dereferenced only for the base lookup below.
         let data_ptr = unsafe { self.data.data_ptr() };
-        // SAFETY: F10.RawMemoryAccessValid — `data_ptr` points to the storage protected by `self.data`.
-        unsafe { (*data_ptr).as_mut_ptr() }
+        // SAFETY: F10.RawMemoryAccessValid — `data_ptr` points to the backing descriptor, which
+        // the caller's synchronization keeps exclusive for this lookup. Vec::as_mut_ptr does
+        // not borrow the payload bytes.
+        let (data, offset) = unsafe { (*data_ptr).parts_mut() };
+        data.as_mut_ptr().wrapping_add(offset)
     }
 
     pub fn resurrect<'gc>(
@@ -532,6 +635,120 @@ mod alignment_tests {
         });
 
         FieldStorage::new(layout, data)
+    }
+
+    #[test]
+    fn aligned_storage_preserves_allocation_alignment_and_layout_offsets() {
+        let owner = TypeDescription::NULL;
+        let layout = Arc::new(FieldLayoutManager {
+            fields: [
+                (
+                    FieldKey {
+                        owner: owner.clone(),
+                        name: "prefix".to_string(),
+                    },
+                    FieldLayout {
+                        position: crate::ByteOffset::new(0),
+                        layout: Arc::new(LayoutManager::Scalar(Scalar::UInt8)),
+                    },
+                ),
+                (
+                    FieldKey {
+                        owner: owner.clone(),
+                        name: "word".to_string(),
+                    },
+                    FieldLayout {
+                        position: crate::ByteOffset::new(8),
+                        layout: Arc::new(LayoutManager::Scalar(Scalar::Int64)),
+                    },
+                ),
+            ]
+            .into_iter()
+            .collect(),
+            total_size: 16,
+            alignment: 8,
+            gc_desc: GcDesc::default(),
+            has_ref_fields: false,
+        });
+        let bytes = (0..16).collect::<Vec<u8>>();
+        let storage = FieldStorage::new_aligned(layout.clone(), bytes.clone());
+
+        let (base, len) = storage.observe_data_block();
+        assert_eq!(base.addr() % 8, 0);
+        assert_eq!(len, bytes.len());
+        assert!(Arc::ptr_eq(storage.layout(), &layout));
+        assert_eq!(
+            storage
+                .layout()
+                .get_field(owner.clone(), "prefix")
+                .unwrap()
+                .position
+                .as_usize(),
+            0
+        );
+        assert_eq!(
+            storage
+                .layout()
+                .get_field(owner.clone(), "word")
+                .unwrap()
+                .position
+                .as_usize(),
+            8
+        );
+        assert_eq!(storage.with_data(|data| data.to_vec()), bytes);
+        assert_eq!(
+            storage.get_field_atomic(owner, "word", Ordering::Acquire),
+            bytes[8..16]
+        );
+
+        let cloned = storage.clone();
+        assert_eq!(cloned.observe_data_block().0.addr() % 8, 0);
+        assert_eq!(cloned.with_data(|data| data.to_vec()), bytes);
+        let writable = cloned.observe_data_base_for_pointer();
+        // SAFETY: F10.RawMemoryAccessValid — the clone is local to this test and
+        // has at least one initialized byte. No access or borrow overlaps this write.
+        unsafe { writable.write(42) };
+        assert_eq!(cloned.with_data(|data| data[0]), 42);
+
+        let mut ordinary_bytes = Vec::with_capacity(32);
+        ordinary_bytes.extend_from_slice(&bytes);
+        let ordinary_base = ordinary_bytes.as_ptr();
+        let ordinary = FieldStorage::new(layout, ordinary_bytes);
+        assert_eq!(ordinary.observe_data_base(), ordinary_base);
+        assert_eq!(ordinary.with_data(|data| data.to_vec()), bytes);
+
+        // Arrange for the ordinary allocation's length to match the size of a
+        // logically unrelated aligned payload plus its would-be prefix.
+        // A second live allocation ensures at least one can be selected even
+        // when an allocator happens to return a highly aligned address.
+        let mut buffers = (0..16)
+            .map(|_| Vec::<u8>::with_capacity(4097))
+            .collect::<Vec<_>>();
+        let (mut ordinary_bytes, alignment, prefix) = buffers
+            .drain(..)
+            .find_map(|data| {
+                let base = data.as_ptr();
+                let alignment = (1usize << (base.addr().trailing_zeros() + 1)).max(8);
+                let prefix = base.align_offset(alignment);
+                (prefix < data.capacity()).then_some((data, alignment, prefix))
+            })
+            .expect("one allocation has a nonzero alignment prefix that fits");
+        let base = ordinary_bytes.as_ptr();
+        ordinary_bytes.resize(prefix + 1, 0xA5);
+        let layout = Arc::new(FieldLayoutManager {
+            fields: Default::default(),
+            total_size: 1,
+            alignment,
+            gc_desc: GcDesc::default(),
+            has_ref_fields: false,
+        });
+        let storage = FieldStorage::new(layout, ordinary_bytes);
+        assert_eq!(storage.observe_data_block(), (base, prefix + 1));
+        assert_eq!(
+            storage.with_data(|data| data.to_vec()),
+            vec![0xA5; prefix + 1]
+        );
+        assert_eq!(storage.clone().data_len(), prefix + 1);
     }
 
     #[test]
@@ -642,7 +859,7 @@ mod safe_api_tests {
             length: 2,
         }));
         Arc::make_mut(&mut outer.layout).total_size = width * 2;
-        *outer.data.write() = vec![0; width * 2];
+        *outer.data.write() = FieldBytes::Ordinary(vec![0; width * 2]);
         assert!(outer.field_at_offset::<ObjectRef>(0).is_some());
         assert!(outer.field_at_offset::<ObjectRef>(width).is_some());
         assert!(outer.field_at_offset::<ObjectRef>(1).is_none());

@@ -1,4 +1,3 @@
-use crate::stack::ops::StaticFieldAction;
 use crate::{
     MethodInfo, ResolutionContext, StepResult,
     resolution::{TypeResolutionExt, ValueResolution},
@@ -38,6 +37,8 @@ pub(crate) enum NativeOutput {
     Object,
     ValueType,
     ByRef,
+    StaticLoad,
+    StaticAddress,
     Unsupported,
 }
 
@@ -67,7 +68,7 @@ pub(crate) struct NativeActivation<'gc> {
     pub roots: gc_arena::DynamicRootSet<'gc>,
     pub operands: Vec<StackValue<'gc>>,
     pub outputs: Vec<StackValue<'gc>>,
-    pub completion: NativeCompletion<'gc>,
+    pub completion: NativeCompletion,
     pub id: dotnet_vm_data::NativeId,
     pub method: crate::CollectableMethodDescription,
     #[collect(require_static)]
@@ -84,14 +85,12 @@ pub(crate) struct NativeActivation<'gc> {
 }
 
 #[derive(Collect)]
-#[collect(no_drop, gc_lifetime = 'gc)]
-pub(crate) enum NativeCompletion<'gc> {
+#[collect(require_static)]
+pub(crate) enum NativeCompletion {
     /// Deliver the native result through its ordinary frame or caller destination.
     Normal,
     /// Retry the interrupted instruction with its entry operands and IP unchanged.
     Retry,
-    /// Finish a static-field operation after initialization, retaining any store value as a root.
-    StaticField(InstructionCompletion<'gc>),
     /// Redispatch a resolved method after top-level initialization completes.
     Dispatch {
         #[collect(require_static)]
@@ -103,15 +102,6 @@ pub(crate) enum NativeCompletion<'gc> {
     },
     /// Let an already staged native parent resume its redirected call.
     ReturnToParent,
-}
-
-#[derive(Collect)]
-#[collect(no_drop, gc_lifetime = 'gc)]
-pub(crate) struct InstructionCompletion<'gc> {
-    #[collect(require_static)]
-    pub action: StaticFieldAction,
-    // INVARIANT: F1.GcHandleRooted — the traced activation retains a store value until completion.
-    pub operand: Option<StackValue<'gc>>,
 }
 
 #[derive(Collect, Default)]

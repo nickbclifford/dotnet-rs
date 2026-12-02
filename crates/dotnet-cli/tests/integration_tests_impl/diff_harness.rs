@@ -426,6 +426,56 @@ diff_test!(
     statics_cctor_field_operations_matches_dotnet,
     "tests/fixtures/statics/cctor_field_operations_42.cs"
 );
+diff_test!(
+    statics_cctor_failure_matches_dotnet,
+    "tests/fixtures/statics/cctor_failure_42.cs"
+);
+diff_test!(
+    statics_circular_init_matches_dotnet,
+    "tests/fixtures/statics/circular_init_42.cs"
+);
+#[cfg(all(feature = "multithreading", not(feature = "fuzzing")))]
+#[test]
+fn statics_circular_init_mt_matches_dotnet() {
+    use crate::integration_tests_impl::harness::TestHarness;
+    use std::{path::Path, process::Command, time::Duration};
+
+    let harness = TestHarness::get();
+    let fixture = harness.ensure_dll(Path::new("tests/fixtures/statics/circular_init_mt_42.cs"));
+    let launcher = harness
+        .build(Path::new(
+            "tests/debug_fixtures/circular_init_mt_clr_driver.cs",
+        ))
+        .expect("build CLR circular-initialization driver");
+
+    // Invoke both entry points in one CLR process so their type initialization state is shared,
+    // matching the VM's two-entry multi-arena control.
+    let (clr, timed_out) = output_with_deadline(
+        Command::new("dotnet").arg(&launcher).arg(&fixture),
+        Duration::from_secs(5),
+    );
+    assert!(
+        !timed_out,
+        "CLR cross-thread type initialization timed out; stdout: {}, stderr: {}",
+        String::from_utf8_lossy(&clr.stdout),
+        String::from_utf8_lossy(&clr.stderr)
+    );
+    assert_eq!(
+        clr.status.code(),
+        Some(42),
+        "CLR stderr: {}",
+        String::from_utf8_lossy(&clr.stderr)
+    );
+    assert_eq!(clr.stdout, b"42,42\n");
+
+    harness.run_multi_arena_fixture(
+        &fixture,
+        2,
+        42,
+        crate::integration_tests_impl::harness::get_test_timeout(60),
+        "statics_circular_init_mt_matches_dotnet",
+    );
+}
 #[cfg(feature = "multithreading")]
 diff_test!(
     statics_cctor_wait_success_matches_dotnet,

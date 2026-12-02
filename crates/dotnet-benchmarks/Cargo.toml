@@ -55,6 +55,10 @@ name = "static_fields"
 harness = false
 
 [[bench]]
+name = "static_fields_cold"
+harness = false
+
+[[bench]]
 name = "runtime_type"
 harness = false
 

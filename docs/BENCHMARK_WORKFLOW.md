@@ -5,8 +5,11 @@ This document defines local benchmark execution paths for `dotnet-rs`, including
 ## Matched Trace and Timing Captures
 
 The quick-validation commands below are not paired performance evidence. For matched captures,
-use the complete [Protocol M](../REVIEW.md#protocol-m-used-verbatim-by-all-capture-steps) and
-record results and retained-artifact indexes in the [28b evidence ledger](plans/evidence/28b-remediation.md).
+follow the exact-selector, host-quality, and artifact-reporting pattern in the
+[28b evidence ledger](plans/evidence/28b-remediation.md); the Plan 29 settings and results are
+recorded in its [performance completion report](plans/evidence/29-performance-completion.md), with
+the descriptor-corrected capture and rebuilt candidate's fixed-work recheck in its
+[final cost evidence](plans/evidence/29-final-build-cost.md).
 Keep the `profile_perf.sh` trace separate from the unprofiled Criterion mean/95% CI and fixed-work
 instruction repetitions; a Criterion summary emitted during a trace is not the unprofiled timing
 result.
@@ -25,7 +28,33 @@ cargo bench --profile bench-fat -p dotnet-benchmarks --bench end_to_end -- --sam
 ```
 
 Other bench targets in `crates/dotnet-benchmarks/Cargo.toml` are `cold_start`, `metadata_load`,
-`static_fields`, `substring`, `runtime_type`, `runtime_primitives` and `managed_ptr_serde`.
+`static_fields`, `static_fields_cold`, `substring`, `runtime_type`, `runtime_primitives` and
+`managed_ptr_serde`.
+
+`static_fields` is the repeated load/store/address workload. `static_fields_cold` separates VM setup
+from one first-use load, store or address operation. Each Criterion iteration starts a fresh executor
+(and static-initialization state); `cold_setup_{load,store,address}` measures the matching setup,
+while `cold_first_use_{load,store,address}` times the fixture entry point after setup. Run one exact
+selector in each feature lane, prewarming its fixture first with `--test`:
+
+```bash
+CARGO_TARGET_DIR=target/plan29-cold-mt cargo bench --profile bench-fat -p dotnet-benchmarks \
+  --bench static_fields_cold -- cold_first_use_load --exact --test
+CARGO_TARGET_DIR=target/plan29-cold-mt cargo bench --profile bench-fat -p dotnet-benchmarks \
+  --bench static_fields_cold -- cold_first_use_load --exact \
+  --sample-size 20 --warm-up-time 0.1 --measurement-time 0.3
+
+CARGO_TARGET_DIR=target/plan29-cold-st cargo bench --profile bench-fat -p dotnet-benchmarks \
+  --no-default-features --bench static_fields_cold -- cold_first_use_load --exact --test
+CARGO_TARGET_DIR=target/plan29-cold-st cargo bench --profile bench-fat -p dotnet-benchmarks \
+  --no-default-features --bench static_fields_cold -- cold_first_use_load --exact \
+  --sample-size 20 --warm-up-time 0.1 --measurement-time 0.3
+```
+
+The short cold-target sample window keeps repeated fresh-VM setup inside the process's managed
+thread-ID bound; use the same workload, settings and setup controls on both sides of a comparison.
+See the [Plan 29 static-field baseline](plans/evidence/29-static-field-baseline.md) for the retained
+fixture semantics, exact selectors, capture settings and baseline artifacts.
 
 End-to-end case names are the `name:` fields of `BENCHMARK_CASES` in
 `crates/dotnet-benchmarks/src/lib.rs` (except `load_dominated`, which `cold_start` runs);
@@ -366,8 +395,9 @@ Recording writes `perf.data`, `recording.json` and content-addressed symbol copi
 raw data, the executable, live symbol paths and retained copies before processing offline; copies
 are for recovery and are not substituted automatically. Restore the recorded paths and matching
 cache when needed. Each replay needs a new directory and writes `process.log` and `processed.json`;
-a successful recording alone is not a quality-reviewed profile. Use the current Protocol M for
-resource limits and scheduling; `--record-only` is not supported by samply.
+a successful recording alone is not a quality-reviewed profile. Use the host-quality and
+artifact-retention guidance in the [28b evidence ledger](plans/evidence/28b-remediation.md) when
+scheduling captures; `--record-only` is not supported by samply.
 
 ### Trace Artifacts
 

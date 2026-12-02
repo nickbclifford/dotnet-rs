@@ -1936,6 +1936,65 @@ fn native_activation_unregistered_pending_is_terminal() {
 }
 
 #[test]
+fn real_typed_callbacks_resume_after_the_access_grant_quantum() {
+    let mut executor = executor();
+    crate::stack::native_effects::reset_real_typed_callback_count();
+    assert_eq!(
+        start_native_with_weak_source(
+            &mut executor,
+            crate::stack::native_effects::test_typed_callback_quantum,
+        ),
+        StepResult::Yield
+    );
+    assert_eq!(
+        crate::stack::native_effects::real_typed_callback_count(),
+        dotnet_vm_ops::effects::VM_ACCESS_QUANTUM - 1,
+        "the initial operand grant consumes one slot in the executor turn"
+    );
+    let mut complete = false;
+    for _ in 0..4 {
+        let result = resume(&mut executor);
+        assert!(!matches!(result, StepResult::Error(_)), "{result:?}");
+        if executor
+            .with_arena(|arena| {
+                arena.mutate(|_, engine| engine.stack.execution.call_state.native.is_empty())
+            })
+            .unwrap()
+        {
+            complete = true;
+            break;
+        }
+    }
+    assert!(complete, "typed callback body did not finish");
+    assert_eq!(
+        crate::stack::native_effects::real_typed_callback_count(),
+        33
+    );
+    assert_native_source_released(&mut executor);
+}
+
+#[test]
+fn real_typed_callback_leaked_scope_is_rejected_at_poll_boundary() {
+    let mut executor = executor();
+    crate::stack::native_effects::reset_real_typed_callback_count();
+    let result = start_native_with_weak_source(
+        &mut executor,
+        crate::stack::native_effects::test_typed_callback_leaked_scope,
+    );
+    assert!(
+        matches!(result, StepResult::Error(VmError::Execution(
+            ExecutionError::InternalError(ref message)
+        )) if message.contains("invalid native poll result")),
+        "{result:?}"
+    );
+    assert_eq!(crate::stack::native_effects::real_typed_callback_count(), 1);
+    executor
+        .with_arena(|arena| arena.mutate(|_, engine| engine.stack.local.active_borrows.set(0)))
+        .unwrap();
+    assert_native_source_released(&mut executor);
+}
+
+#[test]
 fn native_activation_poll_panic_unwinds_and_releases_roots() {
     let mut executor = executor();
     assert_eq!(
@@ -3604,6 +3663,7 @@ fn boundary_executor_with_initializer(
         "Exception",
         "ArgumentException",
         "ArgumentOutOfRangeException",
+        "AccessViolationException",
         "Enum",
         "ValueType",
         "Byte",
@@ -4026,6 +4086,14 @@ fn static_store_operand_collection(complete: bool) {
         index,
         Field::static_member(
             Accessibility::Public,
+            "Prefix",
+            MemberType::Base(Box::new(BaseType::UInt8)),
+        ),
+    );
+    assembly.push_field(
+        index,
+        Field::static_member(
+            Accessibility::Public,
             "Value",
             MemberType::Base(Box::new(BaseType::Object)),
         ),
@@ -4042,7 +4110,7 @@ fn static_store_operand_collection(complete: bool) {
     assembly.push_method(index, cctor);
     let assembly = executor.shared.loader.register_owned_assembly(assembly);
     let subject = TypeDescription::new(assembly.clone(), index);
-    let field = FieldDescription::new(subject, assembly, 0);
+    let field = FieldDescription::new(subject, assembly, 1);
     let result = executor
         .with_arena(|arena| {
             arena.mutate_root(|gc, engine| {
@@ -4054,20 +4122,40 @@ fn static_store_operand_collection(complete: bool) {
                     .shared
                     .gc_handles
                     .alloc(object, GCHandleType::Weak);
+                engine.stack.local.heap.needs_full_collect.set(true);
                 let mut ctx = engine.ves_context(gc);
                 ctx.push(StackValue::ObjectRef(object));
                 ctx.start_static_field(StaticFieldAction {
-                    field,
+                    field: field.clone(),
                     generics: GenericLookup::default(),
                     kind: StaticFieldKind::Store { volatile: false },
                 })
             })
         })
         .unwrap();
+    assert_eq!(
+        result,
+        StepResult::Yield,
+        "GC blocks the first access grant"
+    );
+    collect(&mut executor);
+    executor
+        .with_arena(|arena| {
+            arena.mutate(|_, engine| {
+                let execution = &engine.stack.execution;
+                let work = execution.call_state.native.last().unwrap();
+                assert!(matches!(work.operands.as_slice(), [StackValue::ObjectRef(object)] if object.0.is_some()));
+                assert!(work.outputs.is_empty());
+                assert!(execution.evaluation_stack.stack.is_empty());
+                assert_eq!(execution.frame_stack.current_frame().state.ip, work.caller_ip);
+            })
+        })
+        .unwrap();
+    let result = resume(&mut executor);
     assert!(
         matches!(
             result,
-            StepResult::NativeSuspended(_) | StepResult::FramePushed
+            StepResult::FramePushed | StepResult::NativeSuspended(_)
         ),
         "{result:?}"
     );
@@ -4083,12 +4171,22 @@ fn static_store_operand_collection(complete: bool) {
                         .0
                         .is_some()
                 );
+                let storage = engine
+                    .stack
+                    .shared
+                    .statics
+                    .get(field.parent.clone(), &GenericLookup::default());
+                let layout = storage.layout();
+                let value_layout = layout.get_field(field.parent.clone(), "Value").unwrap();
+                let (base, _) = storage.storage.observe_data_block();
+                assert_eq!(value_layout.position.as_usize(), 8);
+                assert_eq!(base.addr() % 8, 0);
                 let work = engine.stack.execution.call_state.native.last().unwrap();
-                assert!(matches!(
-                    &work.completion,
-                    crate::stack::context::NativeCompletion::StaticField(instruction)
-                        if matches!(instruction.operand, Some(StackValue::ObjectRef(_)))
-                ));
+                assert!(
+                    work.operands.is_empty(),
+                    "store operand transferred to future root"
+                );
+                assert!(work.outputs.is_empty());
                 assert_eq!(work.caller_ip, 0);
             })
         })
@@ -4109,6 +4207,18 @@ fn static_store_operand_collection(complete: bool) {
         executor
             .with_arena(|arena| {
                 arena.mutate(|_, engine| {
+                    let statics = &engine.stack.shared.statics;
+                    assert_eq!(
+                        statics.get_init_state(field.parent.clone(), &GenericLookup::default()),
+                        crate::statics::InitState::Failed
+                    );
+                    let storage = statics.get(field.parent.clone(), &GenericLookup::default());
+                    assert!(
+                        storage
+                            .storage
+                            .with_data(|bytes| bytes.iter().all(|byte| *byte == 0)),
+                        "abandonment must not publish the store"
+                    );
                     assert!(
                         // SAFETY: F1.GcHandleRooted — the active arena mutation confines the witness to this operation.
                         unsafe { engine.stack.shared.gc_handles.get(0) }
@@ -4149,7 +4259,17 @@ fn static_store_operand_collection(complete: bool) {
     collect(&mut executor);
     executor
         .with_arena(|arena| {
-            arena.mutate(|_, engine| {
+            arena.mutate_root(|gc, engine| {
+                // SAFETY: F1.GcHandleRooted — engine is the live mutation root.
+                let gc = unsafe { test_gc_handle(gc, engine) };
+                // SAFETY: F1.GcHandleRooted — witness is used only in this mutation.
+                let witness = unsafe { engine.stack.shared.gc_handles.get(0) }.unwrap().0;
+                let reflected = ObjectRef::new(gc, HeapStorage::Str(CLRString::from("reflected")));
+                engine
+                    .stack
+                    .shared
+                    .gc_handles
+                    .alloc(reflected, GCHandleType::Weak);
                 assert!(
                     // SAFETY: F1.GcHandleRooted — the active arena mutation confines the witness to this operation.
                     unsafe { engine.stack.shared.gc_handles.get(0) }
@@ -4158,9 +4278,277 @@ fn static_store_operand_collection(complete: bool) {
                         .0
                         .is_some()
                 );
+                let mut ctx = engine.ves_context(gc);
+                assert_eq!(
+                    ctx.start_static_field(StaticFieldAction {
+                        field: field.clone(),
+                        generics: GenericLookup::default(),
+                        kind: StaticFieldKind::Load { volatile: false },
+                    }),
+                    StepResult::Continue
+                );
+                assert!(matches!(ctx.pop(), StackValue::ObjectRef(value) if value == witness));
+
+                dotnet_intrinsics_reflection::ReflectionStaticFieldHost::reflection_static_write(
+                    &ctx,
+                    &field,
+                    &GenericLookup::default(),
+                    Some(StackValue::ObjectRef(reflected)),
+                )
+                .expect("reflection static reference write");
             })
         })
         .unwrap();
+    collect(&mut executor);
+    executor
+        .with_arena(|arena| {
+            arena.mutate_root(|gc, engine| {
+                // SAFETY: F1.GcHandleRooted — engine is the live mutation root.
+                let gc = unsafe { test_gc_handle(gc, engine) };
+                // SAFETY: F1.GcHandleRooted — the weak witness is read only in this mutation.
+                let reflected = unsafe { engine.stack.shared.gc_handles.get(1) }
+                    .expect("reflected weak witness")
+                    .0;
+                assert!(reflected.0.is_some(), "the reflected static slot is traced");
+                let mut ctx = engine.ves_context(gc);
+                let reflected_read =
+                    dotnet_intrinsics_reflection::ReflectionStaticFieldHost::reflection_static_read(
+                        &ctx,
+                        &field,
+                        &GenericLookup::default(),
+                    )
+                    .expect("reflection static reference read");
+                assert!(
+                    matches!(reflected_read, StackValue::ObjectRef(value) if value == reflected)
+                );
+                assert_eq!(
+                    ctx.start_static_field(StaticFieldAction {
+                        field: field.clone(),
+                        generics: GenericLookup::default(),
+                        kind: StaticFieldKind::Load { volatile: false },
+                    }),
+                    StepResult::Continue
+                );
+                assert!(matches!(ctx.pop(), StackValue::ObjectRef(value) if value == reflected));
+            })
+        })
+        .unwrap();
+}
+
+#[test]
+fn static_reference_field_round_trip_and_trace() {
+    static_store_operand_collection(true);
+}
+
+/// Byte storage isolates the real typed backend for all three cold leaf shapes
+/// from reference-field atomic transport.
+#[test]
+fn cold_static_field_operations_complete_on_typed_backend() {
+    use crate::stack::ops::StaticFieldKind;
+    for kind in [
+        StaticFieldKind::Load { volatile: true },
+        StaticFieldKind::Store { volatile: true },
+        StaticFieldKind::Address,
+    ] {
+        cold_static_field_operation(kind, None, false);
+    }
+    // A pointer slot can observe signed, out-of-bounds static displacements
+    // without dereferencing them. A cold store must not reject that value.
+    cold_static_field_operation(StaticFieldKind::Store { volatile: false }, None, true);
+}
+
+#[test]
+fn cold_static_store_unrootable_operand_fails_after_initializer() {
+    cold_static_field_operation(
+        crate::stack::ops::StaticFieldKind::Store { volatile: false },
+        Some(ColdStoreFailure::Host),
+        false,
+    );
+}
+
+#[test]
+fn cold_static_store_raises_access_violation_after_initializer() {
+    cold_static_field_operation(
+        crate::stack::ops::StaticFieldKind::Store { volatile: false },
+        Some(ColdStoreFailure::AccessViolation),
+        false,
+    );
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ColdStoreFailure {
+    Host,
+    AccessViolation,
+}
+
+fn cold_static_field_operation(
+    kind: crate::stack::ops::StaticFieldKind,
+    failure: Option<ColdStoreFailure>,
+    store_displaced_static_pointer: bool,
+) {
+    use crate::stack::ops::{
+        RawMemoryOps, StaticFieldAction, StaticFieldKind, ThreadOps, VmResolutionOps, VmStaticsOps,
+    };
+    use dotnet_types::members::FieldDescription;
+    use dotnet_value::pointer::ManagedPtr;
+    let (mut executor, _) = boundary_executor_with_initializer(false, true);
+    let pointer_field =
+        store_displaced_static_pointer || failure == Some(ColdStoreFailure::AccessViolation);
+    let mut assembly = Resolution::new(Module::new("ColdStatic.dll"));
+    assembly.assembly = Some(Assembly::new("ColdStatic"));
+    let index = assembly.push_type_definition(TypeDefinition::new(None, "Subject"));
+    assembly.push_field(
+        index,
+        Field::static_member(
+            Accessibility::Public,
+            "Value",
+            MemberType::Base(Box::new(if pointer_field {
+                BaseType::ValuePointer(vec![], None)
+            } else {
+                BaseType::UInt8
+            })),
+        ),
+    );
+    let mut signature = parameterless_i32_signature();
+    signature.return_type = ReturnType(vec![], None);
+    let mut cctor = Method::new(
+        Accessibility::Private,
+        signature,
+        ".cctor",
+        Some(make_test_method!(max_stack: 0, instructions: vec![Instruction::Return])),
+    );
+    cctor.runtime_special_name = true;
+    assembly.push_method(index, cctor);
+    let source_index = assembly.push_type_definition(TypeDefinition::new(None, "Source"));
+    assembly.push_field(
+        source_index,
+        Field::static_member(
+            Accessibility::Public,
+            "Value",
+            MemberType::Base(Box::new(BaseType::UInt8)),
+        ),
+    );
+    let assembly = executor.shared.loader.register_owned_assembly(assembly);
+    let source = TypeDescription::new(assembly.clone(), source_index);
+    let subject = TypeDescription::new(assembly.clone(), index);
+    let field = FieldDescription::new(subject.clone(), assembly, 0);
+    let mut expected_pointer = 0usize;
+    let result = executor
+        .with_arena(|arena| {
+            arena.mutate_root(|gc, engine| {
+                // SAFETY: F1.GcHandleRooted — engine is the live arena root.
+                let gc = unsafe { test_gc_handle(gc, engine) };
+                let mut ctx = engine.ves_context(gc);
+                if matches!(kind, StaticFieldKind::Store { .. }) {
+                    ctx.push(match failure {
+                        Some(ColdStoreFailure::Host) => StackValue::UninitializedTypedRef,
+                        Some(ColdStoreFailure::AccessViolation) => StackValue::NativeFloat(0.0),
+                        None if store_displaced_static_pointer => {
+                            let generics = GenericLookup::default();
+                            let resolution = ctx
+                                .current_context()
+                                .for_type_with_generics(source.clone(), &generics);
+                            let statics = &ctx.shared.statics;
+                            assert!(matches!(
+                                statics.init(source.clone(), &resolution, ctx.thread_id()),
+                                Ok(crate::statics::StaticInitResult::Initialized)
+                            ));
+                            let (base, _) = statics
+                                .get(source.clone(), &generics)
+                                .storage
+                                .observe_data_block();
+                            let pointer = ManagedPtr::new_static(
+                                std::ptr::NonNull::new(base.cast_mut()),
+                                TypeDescription::NULL,
+                                source.clone(),
+                                generics,
+                                false,
+                                crate::ByteOffset::new(0),
+                            )
+                            .checked_offset(-1)
+                            .unwrap();
+                            expected_pointer = pointer.observe_address().unwrap().as_ptr().addr();
+                            StackValue::ManagedPtr(pointer.into())
+                        }
+                        None => StackValue::Int32(42),
+                    });
+                }
+                ctx.start_static_field(StaticFieldAction {
+                    field: field.clone(),
+                    generics: GenericLookup::default(),
+                    kind: kind.clone(),
+                })
+            })
+        })
+        .unwrap();
+    assert!(
+        matches!(
+            result,
+            StepResult::NativeSuspended(_) | StepResult::FramePushed
+        ),
+        "{result:?}"
+    );
+    let mut observed = None;
+    for _ in 0..16 {
+        let result = resume(&mut executor);
+        observed = match result {
+            StepResult::Error(_) => Some(ColdStoreFailure::Host),
+            StepResult::MethodThrew(exception) => {
+                assert_eq!(exception.type_name, "System.AccessViolationException");
+                Some(ColdStoreFailure::AccessViolation)
+            }
+            _ => None,
+        };
+        if observed.is_some() {
+            break;
+        }
+        if executor
+            .with_arena(|arena| {
+                arena.mutate(|_, engine| engine.stack.execution.call_state.native.is_empty())
+            })
+            .unwrap()
+        {
+            break;
+        }
+    }
+    assert_eq!(observed, failure);
+    executor.with_arena(|arena| arena.mutate_root(|gc, engine| {
+            // SAFETY: F1.GcHandleRooted — engine is the live arena root.
+            let gc = unsafe { test_gc_handle(gc, engine) };
+            let mut ctx = engine.ves_context(gc);
+            assert!(ctx.call_state.native.is_empty());
+            if failure == Some(ColdStoreFailure::AccessViolation) {
+                assert!(ctx.frame_stack.is_empty(), "the unhandled leaf exception unwinds the entry");
+            } else {
+                assert_eq!(ctx.frame_stack.current_frame().state.ip, usize::from(failure.is_none()));
+            }
+            assert_eq!(ctx.shared.statics.get_init_state(subject.clone(), &GenericLookup::default()), crate::statics::InitState::Initialized);
+            match kind {
+                StaticFieldKind::Load { .. } => assert!(matches!(ctx.pop(), StackValue::Int32(0))),
+                StaticFieldKind::Store { .. } => {
+                    let storage = ctx.shared.statics.get(subject.clone(), &GenericLookup::default());
+                    let expected = if pointer_field {
+                        expected_pointer.to_ne_bytes().to_vec()
+                    } else {
+                        vec![if failure.is_some() { 0 } else { 42 }]
+                    };
+                    assert_eq!(storage.storage.get_field_atomic(subject.clone(), "Value", std::sync::atomic::Ordering::Acquire), expected);
+                }
+                StaticFieldKind::Address => {
+                    let StackValue::ManagedPtr(pointer) = ctx.pop() else {
+                        panic!("address operation did not return a managed pointer");
+                    };
+                    assert!(matches!(pointer.origin(), dotnet_value::pointer::PointerOrigin::Static(metadata) if metadata.type_desc == subject));
+                    let offset = pointer.byte_offset().unwrap();
+                    // SAFETY: F10.RawMemoryAccessValid; F6.ThreadStaticRoot — the byref
+                    // designates the live, initialized byte field in this arena.
+                    unsafe { ctx.write_bytes(pointer.origin().clone(), offset, &[42]) }.unwrap();
+                    let storage = ctx.shared.statics.get(subject.clone(), &GenericLookup::default());
+                    assert_eq!(storage.storage.get_field_atomic(subject.clone(), "Value", std::sync::atomic::Ordering::Acquire), vec![42]);
+                }
+            }
+            assert!(ctx.evaluation_stack.stack.is_empty());
+        })).unwrap();
 }
 
 #[test]
@@ -6992,6 +7380,74 @@ fn native_future_owner_revokes_control_before_drop() {
     assert!(rejected.get(), "future destructor must see revoked control");
 }
 
+#[test]
+fn real_typed_callback_control_is_revoked_before_abandoned_future_drop() {
+    use dotnet_vm_ops::effects::{NativeControl, NativeFuture, NativeInvocation};
+    use std::{cell::Cell, rc::Rc};
+
+    struct Witness {
+        inner: NativeFuture,
+        control: Rc<NativeControl>,
+        rejected: Rc<Cell<bool>>,
+    }
+    impl Future for Witness {
+        type Output = dotnet_vm_ops::effects::NativeResult;
+        fn poll(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Self::Output> {
+            self.inner.as_mut().poll(cx)
+        }
+    }
+    impl Drop for Witness {
+        fn drop(&mut self) {
+            self.rejected.set(
+                self.control
+                    .effects(NativeInvocation {
+                        start: 0,
+                        length: 0,
+                        parameter_count: 0,
+                    })
+                    .is_err(),
+            );
+        }
+    }
+
+    let mut executor = executor();
+    crate::stack::native_effects::reset_real_typed_callback_count();
+    assert_eq!(
+        start_native_with_weak_source(
+            &mut executor,
+            crate::stack::native_effects::test_typed_callback_then_yield,
+        ),
+        StepResult::Yield
+    );
+    assert_eq!(crate::stack::native_effects::real_typed_callback_count(), 1);
+    let rejected = Rc::new(Cell::new(false));
+    executor
+        .with_arena(|arena| {
+            arena.mutate_root(|_, engine| {
+                let execution = &mut engine.stack.execution;
+                let work = execution.call_state.native.last_mut().unwrap();
+                let inner = work.owner.future.take().unwrap();
+                work.owner.future = Some(Box::pin(Witness {
+                    inner,
+                    control: work.owner.control.clone(),
+                    rejected: rejected.clone(),
+                }));
+                execution
+                    .call_state
+                    .cleanup_native(&mut execution.frame_stack, &mut execution.evaluation_stack);
+            })
+        })
+        .unwrap();
+    assert!(
+        rejected.get(),
+        "the real callback future must observe revoked access"
+    );
+    assert_native_source_released(&mut executor);
+}
+
 #[cfg(feature = "multithreading")]
 #[test]
 fn worker_teardown_cleans_native_before_retiring_caller() {
@@ -8445,6 +8901,216 @@ fn resumed_native_reflection_rejects_surplus_lookup_after_child() {
         })
         .unwrap();
     CALL_TARGET.with(|slot| *slot.borrow_mut() = None);
+}
+
+#[cfg(feature = "multithreading")]
+#[test]
+fn operation_thread_static_byref_rejects_retired_owner_and_lease() {
+    use crate::stack::ops::{StaticFieldAction, StaticFieldKind, VmStaticsOps};
+    use dotnet_types::error::PointerDeserializationError;
+    use dotnet_types::members::FieldDescription;
+    use dotnet_value::pointer::{ManagedPtr, PointerOrigin};
+    use std::time::{Duration, Instant};
+
+    struct Shutdown(Arc<SharedGlobalState>);
+    impl Drop for Shutdown {
+        fn drop(&mut self) {
+            self.0.shutdown_workers();
+        }
+    }
+
+    let (mut executor, _) = boundary_executor(false);
+    let shared = executor.shared.clone();
+    let _shutdown = Shutdown(shared.clone());
+    let caller = executor
+        .with_arena_ref(|arena| {
+            arena.mutate(|_, engine| {
+                engine
+                    .stack
+                    .execution
+                    .frame_stack
+                    .current_frame()
+                    .state
+                    .info_handle
+                    .source
+                    .clone()
+            })
+        })
+        .unwrap();
+
+    let mut assembly = Resolution::new(Module::new("OperationThreadStatic.dll"));
+    assembly.assembly = Some(Assembly::new("OperationThreadStatic"));
+    let attribute_type = assembly.push_type_definition(TypeDefinition::new(
+        Some("System".into()),
+        "ThreadStaticAttribute",
+    ));
+    let attribute_ctor = assembly.push_method(
+        attribute_type,
+        Method::constructor(Accessibility::Public, vec![], None),
+    );
+    let subject_index = assembly.push_type_definition(TypeDefinition::new(None, "Subject"));
+    let field_index = assembly.push_field(
+        subject_index,
+        Field::static_member(
+            Accessibility::Public,
+            "Value",
+            MemberType::Base(Box::new(BaseType::UInt8)),
+        ),
+    );
+    assembly[field_index].attributes.push(Attribute::new(
+        attribute_ctor.into(),
+        CustomAttributeData {
+            constructor_args: vec![],
+            named_args: vec![],
+        },
+    ));
+    let mut cctor_signature = parameterless_i32_signature();
+    cctor_signature.return_type = ReturnType(vec![], None);
+    let mut cctor = Method::new(
+        Accessibility::Private,
+        cctor_signature,
+        ".cctor",
+        Some(make_test_method!(max_stack: 0, instructions: vec![Instruction::Return])),
+    );
+    cctor.runtime_special_name = true;
+    assembly.push_method(subject_index, cctor);
+    let assembly = shared.loader.register_owned_assembly(assembly);
+    let subject = TypeDescription::new(assembly.clone(), subject_index);
+    let field = FieldDescription::new(subject.clone(), assembly, 0);
+    let worker_field = field.clone();
+    let worker_state = shared.clone();
+    let worker_subject = subject.clone();
+    let (send, receive) = mpsc::channel();
+    let (release, wait_for_release) = mpsc::channel();
+    let completion = shared.workers.spawn_owner(move |running| {
+        WORKER_START_TEST_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move |worker| {
+                let start = worker
+                    .with_arena(|arena| {
+                        arena.mutate_root(|gc, engine| {
+                            // SAFETY: F1.GcHandleRooted — the active mutation owns the worker arena.
+                            let gc = unsafe { test_gc_handle(gc, engine) };
+                            engine
+                                .ves_context(gc)
+                                .start_static_field(StaticFieldAction {
+                                    field: worker_field,
+                                    generics: GenericLookup::default(),
+                                    kind: StaticFieldKind::Address,
+                                })
+                        })
+                    })
+                    .unwrap();
+                assert!(
+                    matches!(
+                        start,
+                        StepResult::NativeSuspended(_) | StepResult::FramePushed
+                    ),
+                    "{start:?}"
+                );
+                let mut complete = false;
+                for _ in 0..16 {
+                    let result = resume(worker);
+                    assert!(!matches!(result, StepResult::Error(_)), "{result:?}");
+                    if worker
+                        .with_arena(|arena| {
+                            arena.mutate(|_, engine| {
+                                engine.stack.execution.call_state.native.is_empty()
+                            })
+                        })
+                        .unwrap()
+                    {
+                        complete = true;
+                        break;
+                    }
+                }
+                assert!(complete, "thread-static address operation did not finish");
+                let owner_id = worker.thread_id.as_u64();
+                let encoded = worker
+                    .with_arena(|arena| {
+                        arena.mutate(|_, engine| {
+                            let StackValue::ManagedPtr(pointer) = engine
+                                .stack
+                                .execution
+                                .evaluation_stack
+                                .stack
+                                .last()
+                                .expect("operation-produced static byref")
+                            else {
+                                panic!("address operation returned a non-byref");
+                            };
+                            let PointerOrigin::Static(metadata) = pointer.origin() else {
+                                panic!("address operation returned a non-static origin");
+                            };
+                            assert_eq!(metadata.thread_id, Some(owner_id));
+                            assert_eq!(metadata.type_desc, worker_subject);
+                            let mut encoded = ManagedPtr::serialization_buffer();
+                            pointer.write(&mut encoded);
+                            encoded
+                        })
+                    })
+                    .unwrap();
+                send.send((owner_id, encoded)).unwrap();
+                wait_for_release
+                    .recv_timeout(Duration::from_secs(30))
+                    .expect("main thread releases static byref owner");
+                ExecutorResult::Exited(0)
+            }));
+        });
+        Executor::run_thread_start(worker_state, caller, GenericLookup::default(), running);
+    });
+
+    let (owner_id, encoded) = receive.recv_timeout(Duration::from_secs(30)).unwrap();
+    let live_lease = dotnet_utils::gc::try_acquire_lease(owner_id.into())
+        .expect("operation byref owner remains lease-registered while running");
+    drop(live_lease);
+    release.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while completion.phase() != "retired" {
+        assert!(
+            Instant::now() < deadline,
+            "thread-static owner did not retire"
+        );
+        std::thread::yield_now();
+    }
+    assert!(matches!(
+        completion.take_outcome(),
+        Some(Ok(ExecutorResult::Exited(0)))
+    ));
+    assert!(
+        shared
+            .statics
+            .get_for_thread(subject, &GenericLookup::default(), owner_id, owner_id)
+            .is_err()
+    );
+    let decoded = executor
+        .with_arena(|arena| {
+            arena.mutate_root(|gc, engine| {
+                // SAFETY: F1.GcHandleRooted — the reader mutation owns its arena.
+                let gc = unsafe { test_gc_handle(gc, engine) };
+                let context = engine.ves_context(gc);
+                // SAFETY: F10.RawMemoryAccessValid — the bytes are the exact pointer encoding produced by ManagedPtr::write.
+                unsafe { ManagedPtr::read_resolved_unchecked(&encoded, &context) }
+            })
+        })
+        .unwrap();
+    assert!(matches!(
+        decoded,
+        Err(PointerDeserializationError::UnresolvedStaticStorage)
+    ));
+    executor.start_finalizer_thread();
+    collect(&mut executor);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !matches!(completion.phase(), "released" | "drained") {
+        assert!(
+            Instant::now() < deadline,
+            "retired static byref owner did not release its arena"
+        );
+        std::thread::yield_now();
+    }
+    assert!(
+        dotnet_utils::gc::try_acquire_lease(owner_id.into()).is_none(),
+        "the retired byref must not acquire a lease after owner storage is released"
+    );
 }
 
 #[cfg(feature = "multithreading")]

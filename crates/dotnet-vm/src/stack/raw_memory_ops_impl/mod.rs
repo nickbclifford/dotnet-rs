@@ -541,21 +541,20 @@ impl<'a, 'gc> RawMemoryOps<'gc> for VesContext<'a, 'gc> {
                 let storage = self
                     .static_storage_for_metadata(&metadata)
                     .map_err(CompareExchangeError::Bounds)?;
-                // SAFETY: F10.BorrowedStorageStable; F6.ThreadStaticRoot — the local Arc retains
-                // the fixed allocation for this call, and the atomic operation synchronizes access.
-                let base_ptr = unsafe { storage.storage.raw_data_ptr() };
-                // SAFETY: F10.RawMemoryAccessValid — this function's caller guarantees `offset` (and width) lie within the static
-                // storage; no bounds check is done here.
-                let abs_ptr = unsafe { base_ptr.add(offset.as_usize()) };
-                let abs_ptr =
-                    NonNull::new(abs_ptr).expect("static storage pointer must be non-null");
-                let mut memory = RawMemoryAccess::new(&self.local.heap);
-                // SAFETY: F10.RawMemoryAccessValid — `abs_ptr` lies within the retained static storage (caller contract), and the
-                // atomic operation synchronizes the access.
-                unsafe {
-                    memory
-                        .compare_exchange_atomic_ptr(abs_ptr, expected, new, size, success, failure)
-                }
+                storage.storage.with_data_mut(|data| {
+                    let range = checked_window(offset, size, data.len())
+                        .map_err(CompareExchangeError::Bounds)?;
+                    let abs_ptr =
+                        NonNull::new(data[range].as_mut_ptr()).expect("static slot is non-null");
+                    let mut memory = RawMemoryAccess::new(&self.local.heap);
+                    // SAFETY: F10.BorrowedStorageStable — the write guard synchronizes
+                    // the checked slot with field and byref accesses to this storage.
+                    unsafe {
+                        memory.compare_exchange_atomic_ptr(
+                            abs_ptr, expected, new, size, success, failure,
+                        )
+                    }
+                })
             }
 
             PointerOrigin::FrameHome(serial) => {
@@ -645,18 +644,15 @@ impl<'a, 'gc> RawMemoryOps<'gc> for VesContext<'a, 'gc> {
             }
             PointerOrigin::Static(metadata) => {
                 let storage = self.static_storage_for_metadata(&metadata)?;
-                // SAFETY: F10.BorrowedStorageStable; F6.ThreadStaticRoot — the local Arc retains
-                // the fixed allocation for this call, and the atomic operation synchronizes access.
-                let base_ptr = unsafe { storage.storage.raw_data_ptr() };
-                // SAFETY: F10.RawMemoryAccessValid — this function's caller guarantees `offset` (and width) lie within the static
-                // storage; no bounds check is done here.
-                let abs_ptr = unsafe { base_ptr.add(offset.as_usize()) };
-                let abs_ptr =
-                    NonNull::new(abs_ptr).expect("static storage pointer must be non-null");
-                let mut memory = RawMemoryAccess::new(&self.local.heap);
-                // SAFETY: F10.RawMemoryAccessValid — `abs_ptr` lies within the retained static storage (caller contract), and the
-                // atomic operation synchronizes the access.
-                unsafe { memory.exchange_atomic_ptr(abs_ptr, value, size, ordering) }
+                storage.storage.with_data_mut(|data| {
+                    let range = checked_window(offset, size, data.len())?;
+                    let abs_ptr =
+                        NonNull::new(data[range].as_mut_ptr()).expect("static slot is non-null");
+                    let mut memory = RawMemoryAccess::new(&self.local.heap);
+                    // SAFETY: F10.BorrowedStorageStable — the write guard synchronizes
+                    // the checked slot with field and byref accesses to this storage.
+                    unsafe { memory.exchange_atomic_ptr(abs_ptr, value, size, ordering) }
+                })
             }
 
             PointerOrigin::FrameHome(serial) => {
@@ -734,18 +730,15 @@ impl<'a, 'gc> RawMemoryOps<'gc> for VesContext<'a, 'gc> {
             }
             PointerOrigin::Static(metadata) => {
                 let storage = self.static_storage_for_metadata(&metadata)?;
-                // SAFETY: F10.BorrowedStorageStable; F6.ThreadStaticRoot — the local Arc retains
-                // the fixed allocation for this call, and the atomic operation synchronizes access.
-                let base_ptr = unsafe { storage.storage.raw_data_ptr() };
-                // SAFETY: F10.RawMemoryAccessValid — this function's caller guarantees `offset` (and width) lie within the static
-                // storage; no bounds check is done here.
-                let abs_ptr = unsafe { base_ptr.add(offset.as_usize()) };
-                let abs_ptr =
-                    NonNull::new(abs_ptr).expect("static storage pointer must be non-null");
-                let mut memory = RawMemoryAccess::new(&self.local.heap);
-                // SAFETY: F10.RawMemoryAccessValid — `abs_ptr` lies within the retained static storage (caller contract), and the
-                // atomic operation synchronizes the access.
-                unsafe { memory.exchange_add_atomic_ptr(abs_ptr, value, size, ordering) }
+                storage.storage.with_data_mut(|data| {
+                    let range = checked_window(offset, size, data.len())?;
+                    let abs_ptr =
+                        NonNull::new(data[range].as_mut_ptr()).expect("static slot is non-null");
+                    let mut memory = RawMemoryAccess::new(&self.local.heap);
+                    // SAFETY: F10.BorrowedStorageStable — the write guard synchronizes
+                    // the checked slot with field and byref accesses to this storage.
+                    unsafe { memory.exchange_add_atomic_ptr(abs_ptr, value, size, ordering) }
+                })
             }
 
             PointerOrigin::FrameHome(serial) => {

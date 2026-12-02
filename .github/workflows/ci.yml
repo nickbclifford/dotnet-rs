@@ -772,6 +772,8 @@ jobs:
           - { configuration: multithreading, group: vm-teardown, shard: warning-panic, job_timeout: 45, invocation_timeout: 1800, selector: executor::executor_teardown_tests::ownership::drain_warning_panic_retains_arena }
           - { configuration: no-features, group: native-bridge, shard: home-pointer, job_timeout: 45, invocation_timeout: 1800, selector: effects::tests::rooted_frame_home_descriptor_preserves_aliases_and_rejects_retired_home }
           - { configuration: no-features, group: native-bridge, shard: heap-pointer, job_timeout: 45, invocation_timeout: 1800, selector: effects::tests::rooted_heap_pointer_descriptor_keeps_owner_alive }
+          - { configuration: no-features, group: native-bridge, shard: typed-family, job_timeout: 45, invocation_timeout: 1800, selector: effects::tests::typed_family_requires_exact_registration }
+          - { configuration: no-features, group: native-bridge, shard: typed-panic, job_timeout: 45, invocation_timeout: 1800, selector: effects::tests::typed_family_panic_revokes_access }
           - { configuration: no-features, group: native-bridge, shard: nested, job_timeout: 45, invocation_timeout: 1800, selector: effects::tests::nested_entry_rejected }
           - { configuration: no-features, group: native-bridge, shard: panic, job_timeout: 45, invocation_timeout: 1800, selector: effects::tests::panic_resets_entry_and_installation }
           - { configuration: no-features, group: native-bridge, shard: wait-replies, job_timeout: 45, invocation_timeout: 1800, selector: effects::tests::condition_replies_require_matching_effect_and_generation }
@@ -788,7 +790,16 @@ jobs:
           - { configuration: no-features, group: vm-native, shard: capture, job_timeout: 45, invocation_timeout: 1800, selector: executor::native_substring_tests::native_capture_filters_and_child_cleanup_precede_outer_search }
           - { configuration: no-features, group: vm-native, shard: initializer-failure, job_timeout: 45, invocation_timeout: 1800, selector: executor::native_substring_tests::native_initializer_failure_is_published_with_original_inner }
           - { configuration: no-features, group: vm-native, shard: initializer-error-retirement, job_timeout: 45, invocation_timeout: 1800, selector: executor::native_substring_tests::native_error_retires_initializer_frame_before_future_drop }
+          - { configuration: no-features, group: vm-native, shard: cold-static, job_timeout: 45, invocation_timeout: 1800, selector: executor::native_substring_tests::cold_static_field_operations_complete_on_typed_backend }
           - { configuration: no-features, group: vm-native, shard: static-store, job_timeout: 45, invocation_timeout: 1800, selector: executor::native_substring_tests::static_store_operand_released_after_abandonment }
+          - { configuration: no-features, group: vm-native, shard: static-store-success, job_timeout: 45, invocation_timeout: 1800, selector: executor::native_substring_tests::static_store_operand_survives_initializer_and_collection }
+          - { configuration: no-features, group: vm-native, shard: static-reference, job_timeout: 45, invocation_timeout: 1800, selector: executor::native_substring_tests::static_reference_field_round_trip_and_trace }
+          - { configuration: no-features, group: vm-native, shard: static-leaf-host-failure, job_timeout: 45, invocation_timeout: 1800, selector: executor::native_substring_tests::cold_static_store_unrootable_operand_fails_after_initializer }
+          - { configuration: no-features, group: vm-native, shard: static-leaf-managed-failure, job_timeout: 45, invocation_timeout: 1800, selector: executor::native_substring_tests::cold_static_store_raises_access_violation_after_initializer }
+          - { configuration: no-features, group: vm-native, shard: typed-grant-quantum, job_timeout: 45, invocation_timeout: 1800, selector: executor::native_substring_tests::real_typed_callbacks_resume_after_the_access_grant_quantum }
+          - { configuration: no-features, group: vm-native, shard: typed-leaked-scope, job_timeout: 45, invocation_timeout: 1800, selector: executor::native_substring_tests::real_typed_callback_leaked_scope_is_rejected_at_poll_boundary }
+          - { configuration: no-features, group: vm-native, shard: static-fast-initialized, job_timeout: 45, invocation_timeout: 1800, selector: executor::native_substring_tests::initialized_static_fields_complete_without_activation }
+          - { configuration: no-features, group: vm-native, shard: static-fast-recursive, job_timeout: 45, invocation_timeout: 1800, selector: executor::native_substring_tests::recursive_static_fields_complete_without_activation }
           - { configuration: no-features, group: vm-native, shard: call-return, job_timeout: 45, invocation_timeout: 1800, selector: executor::native_substring_tests::native_activation_nested_return_is_copied }
           - { configuration: no-features, group: vm-native, shard: nested-call, job_timeout: 45, invocation_timeout: 1800, selector: executor::native_substring_tests::native_activation_calls_suspending_intrinsic }
           - { configuration: no-features, group: vm-native, shard: wrong-root, job_timeout: 45, invocation_timeout: 1800, selector: executor::native_substring_tests::native_activation_rejects_reply_from_wrong_root_set }
@@ -796,8 +807,11 @@ jobs:
           - { configuration: no-features, group: vm-native, shard: pending, job_timeout: 45, invocation_timeout: 1800, selector: executor::native_substring_tests::native_activation_unregistered_pending_is_terminal }
           - { configuration: no-features, group: vm-native, shard: caller, job_timeout: 45, invocation_timeout: 1800, selector: executor::native_substring_tests::native_activation_rejects_each_changed_caller_component }
           - { configuration: no-features, group: vm-native, shard: panic, job_timeout: 45, invocation_timeout: 1800, selector: executor::native_substring_tests::native_activation_poll_panic_unwinds_and_releases_roots }
+          - { configuration: no-features, group: vm-native, shard: typed-revoke-drop, job_timeout: 45, invocation_timeout: 1800, selector: executor::native_substring_tests::real_typed_callback_control_is_revoked_before_abandoned_future_drop }
           - { configuration: multithreading, group: native-bridge, shard: home-pointer, job_timeout: 45, invocation_timeout: 1800, selector: effects::tests::rooted_frame_home_descriptor_preserves_aliases_and_rejects_retired_home }
           - { configuration: multithreading, group: native-bridge, shard: heap-pointer, job_timeout: 45, invocation_timeout: 1800, selector: effects::tests::rooted_heap_pointer_descriptor_keeps_owner_alive }
+          - { configuration: multithreading, group: native-bridge, shard: typed-family, job_timeout: 45, invocation_timeout: 1800, selector: effects::tests::typed_family_requires_exact_registration }
+          - { configuration: multithreading, group: native-bridge, shard: typed-panic, job_timeout: 45, invocation_timeout: 1800, selector: effects::tests::typed_family_panic_revokes_access }
           - { configuration: multithreading, group: native-bridge, shard: nested, job_timeout: 45, invocation_timeout: 1800, selector: effects::tests::nested_entry_rejected }
           - { configuration: multithreading, group: native-bridge, shard: panic, job_timeout: 45, invocation_timeout: 1800, selector: effects::tests::panic_resets_entry_and_installation }
           - { configuration: multithreading, group: native-bridge, shard: wait-replies, job_timeout: 45, invocation_timeout: 1800, selector: effects::tests::condition_replies_require_matching_effect_and_generation }
@@ -817,7 +831,17 @@ jobs:
           - { configuration: multithreading, group: vm-native, shard: initializer-failure, job_timeout: 45, invocation_timeout: 1800, selector: executor::native_substring_tests::native_initializer_failure_is_published_with_original_inner }
           - { configuration: multithreading, group: vm-native, shard: initializer-error-retirement, job_timeout: 45, invocation_timeout: 1800, selector: executor::native_substring_tests::native_error_retires_initializer_frame_before_future_drop }
           - { configuration: multithreading, group: vm-native, shard: worker-native-teardown, job_timeout: 45, invocation_timeout: 1800, selector: executor::native_substring_tests::worker_teardown_cleans_native_before_retiring_caller }
+          - { configuration: multithreading, group: vm-native, shard: cold-static, job_timeout: 45, invocation_timeout: 1800, selector: executor::native_substring_tests::cold_static_field_operations_complete_on_typed_backend }
           - { configuration: multithreading, group: vm-native, shard: static-store, job_timeout: 45, invocation_timeout: 1800, selector: executor::native_substring_tests::static_store_operand_released_after_abandonment }
+          - { configuration: multithreading, group: vm-native, shard: static-store-success, job_timeout: 45, invocation_timeout: 1800, selector: executor::native_substring_tests::static_store_operand_survives_initializer_and_collection }
+          - { configuration: multithreading, group: vm-native, shard: static-reference, job_timeout: 45, invocation_timeout: 1800, selector: executor::native_substring_tests::static_reference_field_round_trip_and_trace }
+          - { configuration: multithreading, group: vm-native, shard: static-thread-byref-retired, job_timeout: 45, invocation_timeout: 1800, selector: executor::native_substring_tests::operation_thread_static_byref_rejects_retired_owner_and_lease }
+          - { configuration: multithreading, group: vm-native, shard: static-leaf-host-failure, job_timeout: 45, invocation_timeout: 1800, selector: executor::native_substring_tests::cold_static_store_unrootable_operand_fails_after_initializer }
+          - { configuration: multithreading, group: vm-native, shard: static-leaf-managed-failure, job_timeout: 45, invocation_timeout: 1800, selector: executor::native_substring_tests::cold_static_store_raises_access_violation_after_initializer }
+          - { configuration: multithreading, group: vm-native, shard: typed-grant-quantum, job_timeout: 45, invocation_timeout: 1800, selector: executor::native_substring_tests::real_typed_callbacks_resume_after_the_access_grant_quantum }
+          - { configuration: multithreading, group: vm-native, shard: typed-leaked-scope, job_timeout: 45, invocation_timeout: 1800, selector: executor::native_substring_tests::real_typed_callback_leaked_scope_is_rejected_at_poll_boundary }
+          - { configuration: multithreading, group: vm-native, shard: static-fast-initialized, job_timeout: 45, invocation_timeout: 1800, selector: executor::native_substring_tests::initialized_static_fields_complete_without_activation }
+          - { configuration: multithreading, group: vm-native, shard: static-fast-recursive, job_timeout: 45, invocation_timeout: 1800, selector: executor::native_substring_tests::recursive_static_fields_complete_without_activation }
           - { configuration: multithreading, group: vm-native, shard: initializer-retired, job_timeout: 45, invocation_timeout: 1800, selector: executor::native_substring_tests::native_initializer_failure_survives_owner_retirement_and_collection }
           - { configuration: multithreading, group: vm-native, shard: initializer-cycle, job_timeout: 45, invocation_timeout: 1800, selector: executor::native_substring_tests::native_initializer_wait_rechecks_cycle_after_real_collection }
           - { configuration: multithreading, group: vm-native, shard: initializer-stop, job_timeout: 45, invocation_timeout: 1800, selector: executor::native_substring_tests::native_initializer_wait_replies_before_collection_when_owner_is_busy }
@@ -831,6 +855,7 @@ jobs:
           - { configuration: multithreading, group: vm-native, shard: pending, job_timeout: 45, invocation_timeout: 1800, selector: executor::native_substring_tests::native_activation_unregistered_pending_is_terminal }
           - { configuration: multithreading, group: vm-native, shard: caller, job_timeout: 45, invocation_timeout: 1800, selector: executor::native_substring_tests::native_activation_rejects_each_changed_caller_component }
           - { configuration: multithreading, group: vm-native, shard: panic, job_timeout: 45, invocation_timeout: 1800, selector: executor::native_substring_tests::native_activation_poll_panic_unwinds_and_releases_roots }
+          - { configuration: multithreading, group: vm-native, shard: typed-revoke-drop, job_timeout: 45, invocation_timeout: 1800, selector: executor::native_substring_tests::real_typed_callback_control_is_revoked_before_abandoned_future_drop }
           - { configuration: multithreading, group: vm-native, shard: foreign, job_timeout: 45, invocation_timeout: 1800, selector: executor::native_substring_tests::foreign_source_survives_coordinated_collections_between_chunks }
           - { configuration: multithreading, group: vm-native, shard: monitor-heap, job_timeout: 45, invocation_timeout: 1800, selector: executor::native_substring_tests::condition_wait_tests::monitor_heap_byref_survives_collection_and_writes_owner }
           - { configuration: multithreading, group: vm-native, shard: monitor-contended-home, job_timeout: 45, invocation_timeout: 1800, selector: executor::native_substring_tests::condition_wait_tests::monitor_byref_contended_dispatch_survives_collection }
@@ -928,6 +953,7 @@ jobs:
                 singleton codec-boundaries-control dotnet-value object::tests::codec_short_storage
               fi
               singleton publication-model dotnet-value object_tests::tests::publication_root_barrier_control
+              singleton static-storage-alignment dotnet-value storage::alignment_tests::aligned_storage_preserves_allocation_alignment_and_layout_offsets
               singleton origin-aba dotnet-value pointer::tests::arena_identity_origin_aba
               if [ '${{ matrix.configuration }}' = multithreading ]; then
                 singleton transport-runtime dotnet-utils gc::cross_arena::tests::arena_lifetime_transport_permissive_control

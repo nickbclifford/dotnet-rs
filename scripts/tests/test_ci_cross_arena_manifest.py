@@ -40,6 +40,7 @@ MT_TEARDOWN = {
 GUARD = 'test result: ok. 1 passed; 0 failed; 0 ignored;'
 
 LIBRARY_BOTH = {
+    ('dotnet-value', 'storage::alignment_tests::aligned_storage_preserves_allocation_alignment_and_layout_offsets'),
     ('dotnet-value', 'object_tests::tests::publication_root_barrier_control'),
     ('dotnet-value', 'pointer::tests::arena_identity_origin_aba'),
 }
@@ -58,6 +59,7 @@ LIBRARY_MT = LIBRARY_BOTH | {
 
 BRIDGE = {'effects::tests::' + name for name in (
     'nested_entry_rejected', 'panic_resets_entry_and_installation',
+    'typed_family_requires_exact_registration', 'typed_family_panic_revokes_access',
     'condition_replies_require_matching_effect_and_generation',
     'initializer_replies_require_matching_effect_and_generation',
     'continuation_polls_share_one_turn_grant_budget',
@@ -77,6 +79,16 @@ NATIVE = {'executor::native_substring_tests::' + name for name in (
     'native_initializer_failure_is_published_with_original_inner',
     'native_error_retires_initializer_frame_before_future_drop',
     'static_store_operand_released_after_abandonment',
+    'static_store_operand_survives_initializer_and_collection',
+    'cold_static_field_operations_complete_on_typed_backend',
+    'cold_static_store_unrootable_operand_fails_after_initializer',
+    'cold_static_store_raises_access_violation_after_initializer',
+    'static_reference_field_round_trip_and_trace',
+    'real_typed_callbacks_resume_after_the_access_grant_quantum',
+    'real_typed_callback_leaked_scope_is_rejected_at_poll_boundary',
+    'real_typed_callback_control_is_revoked_before_abandoned_future_drop',
+    'initialized_static_fields_complete_without_activation',
+    'recursive_static_fields_complete_without_activation',
     'native_activation_calls_suspending_intrinsic',
     'native_activation_rejects_reply_from_wrong_root_set',
     'native_activation_forgotten_access_is_terminal',
@@ -98,6 +110,7 @@ FOREIGN = {'executor::native_substring_tests::' + name for name in (
     'native_activation_foreign_child_return_survives_collection',
     'native_foreign_byref_owner_survives_collection_and_child_call',
     'native_cross_arena_byref_owner_survives_collection_and_child_call',
+    'operation_thread_static_byref_rejects_retired_owner_and_lease',
     'foreign_short_weak_handle_clears_before_the_owner_finalizes',
     'thread_static_gc_on_worker_exit',
     'condition_wait_tests::dedicated_finalizer_thread_claims_runs_and_completes_collected_finalizer')}

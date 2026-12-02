@@ -1,8 +1,6 @@
 use super::{
     VesContext,
-    context::{
-        InstructionCompletion, NativeActivation, NativeCompletion, NativeFutureOwner, NativeOutput,
-    },
+    context::{NativeActivation, NativeCompletion, NativeFutureOwner, NativeOutput},
     exception_ops_impl::ExceptionStringField,
     ops::*,
 };
@@ -23,19 +21,24 @@ use dotnet_value::{
 use dotnet_vm_ops::SupportSlotOps;
 use dotnet_vm_ops::effects::{
     NativeBackend, NativeCall, NativeControl, NativeDispatchMode, NativeEffect, NativeFailure,
-    NativeFuture, NativeInitClaim, NativeInitProbe, NativeIntrinsicHost, NativeInvocation,
-    NativeOperandView, NativePrepareError, NativeRegion, NativeSelection, NativeSelector,
-    NativeSyncHandler, NativeValue, VmEffects, poll_native, poll_native_continuation,
+    NativeFamilyOperation, NativeFuture, NativeInitClaim, NativeInitProbe, NativeIntrinsicHost,
+    NativeInvocation, NativeOperandView, NativeOperationRoots, NativePrepareError, NativeRegion,
+    NativeResult, NativeSelection, NativeSelector, NativeSyncHandler, NativeValue, RootedValue,
+    VmEffects, poll_native, poll_native_continuation,
 };
 use dotnetdll::prelude::{BaseType, MethodType, ParameterType};
 use gc_arena::DynamicRootSet;
 use std::task::Poll;
 
-enum NativeEntry<'gc> {
+enum NativeEntry {
     Intrinsic(fn(VmEffects) -> NativeFuture),
-    Instruction(StaticFieldAction),
+    Operation {
+        count: usize,
+        output: NativeOutput,
+        body: Box<dyn FnOnce(OperationEffects) -> NativeFuture>,
+    },
     /// Initialize a type, then apply the caller's completion choice.
-    Initializer(TypeDescription, GenericLookup, NativeCompletion<'gc>),
+    Initializer(TypeDescription, GenericLookup, NativeCompletion),
     /// Wait for the canonical service to publish a key, then retry the interrupted instruction.
     #[cfg_attr(not(feature = "multithreading"), allow(dead_code))]
     Canonical(dotnet_vm_ops::effects::CanonicalKey),
@@ -329,6 +332,271 @@ struct Adapter<'a, 'b, 'gc> {
     outputs: &'a mut Vec<StackValue<'gc>>,
     entry_generics: &'a GenericLookup,
     entry_method: &'a MethodDescription,
+}
+
+struct AdapterFamily;
+
+// SAFETY: F6.NativeBackendFamily — each instantiation is exactly Adapter with
+// different lifetimes. 'a is the borrow of the context, operand/output buffers
+// and entry metadata; 'b is the lifetime of the context's own borrows; 'gc is
+// the invariant arena brand shared with the mutation and activation roots.
+// A callback needs only 'gc: 'b and 'b: 'a, not equality of these lifetimes.
+unsafe impl dotnet_vm_ops::effects::NativeBackendFamily for AdapterFamily {
+    type Backend<'a, 'b, 'gc>
+        = Adapter<'a, 'b, 'gc>
+    where
+        'gc: 'b,
+        'b: 'a;
+}
+
+struct OperationEffects(VmEffects);
+
+#[cfg(test)]
+thread_local! {
+    static REAL_TYPED_CALLBACK_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_real_typed_callback_count() {
+    REAL_TYPED_CALLBACK_COUNT.with(|count| count.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn real_typed_callback_count() -> usize {
+    REAL_TYPED_CALLBACK_COUNT.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+struct RealTypedCallback {
+    leak_scope: bool,
+}
+
+#[cfg(test)]
+impl NativeFamilyOperation<AdapterFamily> for RealTypedCallback {
+    type Output = ();
+
+    fn run<'x, 'b, 'gc>(self, adapter: &mut Adapter<'x, 'b, 'gc>, _: NativeOperationRoots<'_, 'gc>)
+    where
+        'gc: 'b,
+        'b: 'x,
+    {
+        let _owner = adapter.context.thread_id();
+        REAL_TYPED_CALLBACK_COUNT.with(|count| count.set(count.get() + 1));
+        if self.leak_scope {
+            adapter
+                .context
+                .local
+                .active_borrows
+                .set(adapter.context.local.active_borrows.get() + 1);
+        }
+    }
+}
+
+/// Exercise production AdapterFamily callbacks from native activation tests.
+#[cfg(test)]
+pub(crate) fn test_typed_callback_quantum(
+    mut fx: VmEffects,
+) -> dotnet_vm_ops::effects::NativeFuture {
+    Box::pin(async move {
+        let parameter_count = fx.invocation().parameter_count;
+        let source = {
+            let mut vm = fx.vm().await?;
+            vm.discard_scalars(parameter_count)?;
+            vm.pop_string()?
+        };
+        let mut effects = OperationEffects(fx);
+        for _ in 0..=dotnet_vm_ops::effects::VM_ACCESS_QUANTUM {
+            effects
+                .access(RealTypedCallback { leak_scope: false })
+                .await?;
+        }
+        let mut vm = effects.0.vm().await?;
+        let mut chars = Vec::new();
+        vm.string(&source).copy_chunk(0, 3, &mut chars)?;
+        vm.push_new_string(chars)?;
+        Ok(())
+    })
+}
+
+/// Return with a real backend scope deliberately left active for poll validation.
+#[cfg(test)]
+pub(crate) fn test_typed_callback_leaked_scope(
+    mut fx: VmEffects,
+) -> dotnet_vm_ops::effects::NativeFuture {
+    Box::pin(async move {
+        let parameter_count = fx.invocation().parameter_count;
+        {
+            let mut vm = fx.vm().await?;
+            vm.discard_scalars(parameter_count)?;
+            vm.pop_string()?;
+        }
+        OperationEffects(fx)
+            .access(RealTypedCallback { leak_scope: true })
+            .await?;
+        Ok(())
+    })
+}
+
+/// Reach a real typed callback and then suspend so activation cleanup drops its future.
+#[cfg(test)]
+pub(crate) fn test_typed_callback_then_yield(
+    mut fx: VmEffects,
+) -> dotnet_vm_ops::effects::NativeFuture {
+    Box::pin(async move {
+        let parameter_count = fx.invocation().parameter_count;
+        {
+            let mut vm = fx.vm().await?;
+            vm.discard_scalars(parameter_count)?;
+            vm.pop_string()?;
+        }
+        let mut effects = OperationEffects(fx);
+        effects
+            .access(RealTypedCallback { leak_scope: false })
+            .await?;
+        effects.0.yield_now().await?;
+        Ok(())
+    })
+}
+
+struct RootStoreOperand;
+impl NativeFamilyOperation<AdapterFamily> for RootStoreOperand {
+    type Output = Result<RootedValue, VmError>;
+    fn run<'x, 'b, 'gc>(
+        self,
+        adapter: &mut Adapter<'x, 'b, 'gc>,
+        roots: NativeOperationRoots<'_, 'gc>,
+    ) -> Self::Output
+    where
+        'gc: 'b,
+        'b: 'x,
+    {
+        let value = adapter.operands.pop().expect("committed store operand");
+        roots.root(value)
+    }
+}
+
+// A root descriptor deliberately does not retain a static storage address. The
+// synchronous store leaf may need to observe it for unmanaged pointer conversion;
+// recover it from the live, mutation-retained block, never from a stale cached pointer.
+fn restore_static_store_address<'gc>(
+    context: &VesContext<'_, 'gc>,
+    value: StackValue<'gc>,
+) -> StackValue<'gc> {
+    use dotnet_value::pointer::{ManagedPtr, ManagedPtrInfo, PointerOffset, PointerOrigin};
+    let StackValue::ManagedPtr(pointer) = &value else {
+        return value;
+    };
+    let PointerOrigin::Static(metadata) = pointer.origin() else {
+        return value;
+    };
+    let PointerOffset::Managed(displacement) = pointer.pointer_offset() else {
+        return value;
+    };
+    let Ok(storage) = context.static_storage_for_metadata(metadata) else {
+        return value;
+    };
+    let base = storage.storage.observe_data_base_for_pointer();
+    // Observation for unmanaged pointer conversion is wrapping, just like the
+    // synchronous path. It never authorizes a dereference.
+    StackValue::ManagedPtr(
+        ManagedPtr::from_info_full(
+            ManagedPtrInfo {
+                address: std::ptr::NonNull::new(base.wrapping_offset(displacement as isize)),
+                origin: pointer.origin().clone(),
+                offset: pointer.pointer_offset(),
+            },
+            pointer.inner_type(),
+            pointer.is_pinned(),
+        )
+        .into(),
+    )
+}
+
+struct ExecuteStaticField {
+    action: StaticFieldAction,
+    operand: Option<Result<RootedValue, VmError>>,
+}
+impl NativeFamilyOperation<AdapterFamily> for ExecuteStaticField {
+    type Output = NativeResult;
+    fn run<'x, 'b, 'gc>(
+        self,
+        adapter: &mut Adapter<'x, 'b, 'gc>,
+        roots: NativeOperationRoots<'_, 'gc>,
+    ) -> Self::Output
+    where
+        'gc: 'b,
+        'b: 'x,
+    {
+        use crate::instructions::objects::fields::{
+            StaticFieldLeafError as Error, StaticFieldLeafInput as Input,
+            StaticFieldLeafResult as Output, static_field_leaf,
+        };
+        let action = self.action;
+        let mut operand = self.operand;
+        let input = match action.kind {
+            StaticFieldKind::Load { volatile } => Input::Load {
+                field: action.field,
+                generics: action.generics,
+                volatile,
+            },
+            StaticFieldKind::Store { volatile } => Input::Store {
+                field: action.field,
+                generics: action.generics,
+                volatile,
+                value: {
+                    match operand.as_mut().expect("committed store operand") {
+                        Ok(root) => roots.fetch(root, adapter).map(|value| {
+                            Some(restore_static_store_address(adapter.context, value))
+                        }),
+                        // Move only the error out; keep a successful root through the leaf.
+                        Err(_) => Err(operand.take().unwrap().unwrap_err()),
+                    }
+                },
+            },
+            StaticFieldKind::Address => Input::Address {
+                field: action.field,
+                generics: action.generics,
+            },
+        };
+        match static_field_leaf(adapter.context, input) {
+            Ok(Output::Load(value) | Output::Address(value)) => Ok(adapter.push_output(value)?),
+            Ok(Output::Store) => Ok(()),
+            Err(Error::Host(error)) => Err(NativeFailure::Host(error)),
+            Err(Error::Managed(request)) => {
+                let exception = adapter.exception(request.type_name, request.message, None)?;
+                Err(NativeFailure::Managed(
+                    roots.root(StackValue::ObjectRef(exception))?,
+                ))
+            }
+        }
+    }
+}
+
+impl OperationEffects {
+    async fn access<O: NativeFamilyOperation<AdapterFamily>>(
+        &mut self,
+        operation: O,
+    ) -> Result<O::Output, NativeFailure> {
+        Ok(self
+            .0
+            .vm()
+            .await?
+            .with_family::<AdapterFamily, _>(operation)?)
+    }
+
+    async fn static_field(mut self, action: StaticFieldAction) -> NativeResult {
+        let operand = if matches!(action.kind, StaticFieldKind::Store { .. }) {
+            // If an invalid operand cannot become a root, defer its error until
+            // the leaf, so initialization still precedes operand classification.
+            Some(self.access(RootStoreOperand).await?)
+        } else {
+            None
+        };
+        self.0
+            .ensure_initialized(action.field.parent.clone(), action.generics.clone())
+            .await?;
+        self.access(ExecuteStaticField { action, operand }).await?
+    }
 }
 
 fn event_method(
@@ -1652,7 +1920,15 @@ impl<'gc> VesContext<'_, 'gc> {
             &generics,
             None,
             None,
-            NativeEntry::Instruction(action),
+            NativeEntry::Operation {
+                count: usize::from(matches!(action.kind, StaticFieldKind::Store { .. })),
+                output: match action.kind {
+                    StaticFieldKind::Load { .. } => NativeOutput::StaticLoad,
+                    StaticFieldKind::Store { .. } => NativeOutput::Void,
+                    StaticFieldKind::Address => NativeOutput::StaticAddress,
+                },
+                body: Box::new(move |fx| Box::pin(fx.static_field(action))),
+            },
             NativeDispatchMode::InlineCall,
         )
     }
@@ -1667,7 +1943,7 @@ impl<'gc> VesContext<'_, 'gc> {
         &mut self,
         description: TypeDescription,
         generics: &GenericLookup,
-        completion: NativeCompletion<'gc>,
+        completion: NativeCompletion,
     ) -> StepResult {
         // Static storage is keyed per type instantiation: trim call-site generics to the
         // declaring type's arity so keys stay stable.
@@ -1718,14 +1994,12 @@ impl<'gc> VesContext<'_, 'gc> {
         generics: &GenericLookup,
         selector: Option<NativeSelector<'gc, Self>>,
         fallback: Option<NativeSyncHandler<Self>>,
-        mut entry: NativeEntry<'gc>,
+        mut entry: NativeEntry,
         mode: NativeDispatchMode,
     ) -> StepResult {
         let signature = method.signature();
         let count = match &entry {
-            NativeEntry::Instruction(action) => {
-                usize::from(matches!(action.kind, StaticFieldKind::Store { .. }))
-            }
+            NativeEntry::Operation { count, .. } => *count,
             NativeEntry::Initializer(..) | NativeEntry::Canonical(_) => 0,
             NativeEntry::Intrinsic(_) => {
                 signature.parameters.len()
@@ -1810,9 +2084,11 @@ impl<'gc> VesContext<'_, 'gc> {
             )
         {
             NativeOutput::Object
+        } else if let NativeEntry::Operation { output, .. } = &entry {
+            *output
         } else if matches!(
             entry,
-            NativeEntry::Instruction(_) | NativeEntry::Initializer(..) | NativeEntry::Canonical(_)
+            NativeEntry::Initializer(..) | NativeEntry::Canonical(_)
         ) {
             NativeOutput::Void
         } else {
@@ -1880,7 +2156,10 @@ impl<'gc> VesContext<'_, 'gc> {
                 dotnet_value::pointer::ManagedPtr::new(address, ty, None, false, None).into(),
             );
         }
-        if matches!(&entry, NativeEntry::Intrinsic(_)) {
+        if matches!(
+            &entry,
+            NativeEntry::Intrinsic(_) | NativeEntry::Operation { .. }
+        ) {
             for value in &mut operands {
                 if let StackValue::ManagedPtr(pointer) = value
                     && matches!(
@@ -1919,18 +2198,8 @@ impl<'gc> VesContext<'_, 'gc> {
                 });
                 (future, completion)
             }
-            NativeEntry::Instruction(action) => {
-                let description = action.field.parent.clone();
-                let generics = action.generics.clone();
-                let future: NativeFuture = Box::pin(async move {
-                    let mut fx = fx;
-                    fx.ensure_initialized(description, generics).await
-                });
-                let operand = operands.pop();
-                (
-                    future,
-                    NativeCompletion::StaticField(InstructionCompletion { action, operand }),
-                )
+            NativeEntry::Operation { body, .. } => {
+                (body(OperationEffects(fx)), NativeCompletion::Normal)
             }
             NativeEntry::Intrinsic(entry) => (entry(fx), NativeCompletion::Normal),
         };
@@ -2390,7 +2659,8 @@ impl<'gc> VesContext<'_, 'gc> {
                 entry_generics: &work.generics,
                 entry_method: &work.method.0,
             };
-            let mut region = NativeRegion::new(gc.mutation(), work.roots, &mut adapter);
+            let mut region =
+                NativeRegion::new_family::<AdapterFamily>(gc.mutation(), work.roots, &mut adapter);
             if new_turn {
                 poll_native(&work.owner.control, future.as_mut(), &mut region)
             } else {
@@ -2560,6 +2830,9 @@ impl<'gc> VesContext<'_, 'gc> {
                         }
                         NativeOutput::ByRef => matches!(work.outputs.as_slice(),
                             [StackValue::ManagedPtr(pointer)] if native_pointer_origin_supported(pointer.origin())),
+                        NativeOutput::StaticLoad => work.outputs.len() == 1,
+                        NativeOutput::StaticAddress => matches!(work.outputs.as_slice(),
+                            [StackValue::ManagedPtr(pointer)] if matches!(pointer.origin(), dotnet_value::pointer::PointerOrigin::Static(_))),
                         NativeOutput::Unsupported => false,
                     };
                 if !valid {
@@ -2595,22 +2868,6 @@ impl<'gc> VesContext<'_, 'gc> {
                         *self.original_stack_height = saved_height;
                         return if result == StepResult::Continue {
                             StepResult::Jump(caller_ip + 1)
-                        } else {
-                            result
-                        };
-                    }
-                    NativeCompletion::StaticField(instruction) => {
-                        if let Some(value) = instruction.operand {
-                            self.push(value);
-                        }
-                        let result = crate::instructions::objects::fields::complete_static_field(
-                            self,
-                            instruction.action,
-                        );
-                        let next = work.caller_ip + 1;
-                        work.cleanup();
-                        return if result == StepResult::Continue {
-                            StepResult::Jump(next)
                         } else {
                             result
                         };

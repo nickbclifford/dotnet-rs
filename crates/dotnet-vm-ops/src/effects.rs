@@ -685,11 +685,141 @@ impl<'gc> From<dotnet_types::error::TypeResolutionError> for NativePrepareError<
     }
 }
 
+/// Host-only registration of a lifetime-indexed backend family.
+///
+/// # Safety
+/// Every instantiation must be the same concrete type modulo lifetimes, not
+/// merely layout-compatible. The parameters must account for the backend's
+/// borrows and arena brand, in the order shown; no hidden borrow or brand may
+/// depend on them. An exclusive borrow of an instantiation, paired with roots
+/// from its arena, must be valid as the argument of a callback universally
+/// quantified over those actual lifetimes, with only the declared outlives
+/// bounds. In particular, registration does not permit extending a borrow,
+/// changing the arena, or assuming either backing lifetime equals another.
+///
+/// Implementations are trusted host code, not intrinsic author extension points.
+#[doc(hidden)]
+pub unsafe trait NativeBackendFamily: 'static {
+    type Backend<'a, 'b, 'gc>: NativeBackend<'gc>
+    where
+        'gc: 'b,
+        'b: 'a;
+}
+
+/// A scoped operation over the registered family's existential lifetimes.
+///
+/// The operation cannot return a value carrying the live arena brand:
+///
+/// ```compile_fail
+/// use dotnet_vm_ops::effects::{NativeBackend, NativeBackendFamily, NativeFamilyOperation, NativeOperationRoots};
+/// use dotnet_value::StackValue;
+/// struct Escape;
+/// impl<F: NativeBackendFamily> NativeFamilyOperation<F> for Escape {
+///     type Output = StackValue<'static>;
+///     fn run<'a, 'b, 'gc>(
+///         self, backend: &mut F::Backend<'a, 'b, 'gc>, _: NativeOperationRoots<'_, 'gc>,
+///     ) -> Self::Output where 'gc: 'b, 'b: 'a {
+///         backend.operands().pop().unwrap()
+///     }
+/// }
+/// ```
+///
+/// Neither a loan of the backend nor a future carrying scoped roots can escape:
+///
+/// ```compile_fail
+/// use dotnet_vm_ops::effects::{NativeBackendFamily, NativeFamilyOperation, NativeOperationRoots};
+/// struct Escape;
+/// impl<F: NativeBackendFamily> NativeFamilyOperation<F> for Escape {
+///     type Output = &'static mut F::Backend<'static, 'static, 'static>;
+///     fn run<'a, 'b, 'gc>(
+///         self, backend: &mut F::Backend<'a, 'b, 'gc>, _: NativeOperationRoots<'_, 'gc>,
+///     ) -> Self::Output where 'gc: 'b, 'b: 'a {
+///         backend
+///     }
+/// }
+/// ```
+///
+/// ```compile_fail
+/// use dotnet_vm_ops::effects::{NativeBackendFamily, NativeFamilyOperation, NativeOperationRoots, NativeFuture};
+/// use dotnet_value::StackValue;
+/// struct Escape;
+/// impl<F: NativeBackendFamily> NativeFamilyOperation<F> for Escape {
+///     type Output = NativeFuture;
+///     fn run<'a, 'b, 'gc>(
+///         self, _: &mut F::Backend<'a, 'b, 'gc>, roots: NativeOperationRoots<'_, 'gc>,
+///     ) -> Self::Output where 'gc: 'b, 'b: 'a {
+///         Box::pin(async move {
+///             std::future::ready(()).await;
+///             roots.root(StackValue::Int32(0))?;
+///             Ok(())
+///         })
+///     }
+/// }
+/// ```
+///
+/// Nor can the callback equate the two backing borrows:
+///
+/// ```compile_fail,E0623
+/// use dotnet_vm_ops::effects::{NativeBackendFamily, NativeFamilyOperation, NativeOperationRoots};
+/// struct Equal;
+/// impl<F: NativeBackendFamily> NativeFamilyOperation<F> for Equal {
+///     type Output = ();
+///     fn run<'a, 'b, 'gc>(
+///         self, backend: &mut F::Backend<'a, 'b, 'gc>, _: NativeOperationRoots<'_, 'gc>,
+///     ) where 'gc: 'b, 'b: 'a, 'a: 'b {}
+/// }
+/// ```
+///
+/// The backing borrow also cannot be equated with the arena brand:
+///
+/// ```compile_fail,E0623
+/// use dotnet_vm_ops::effects::{NativeBackendFamily, NativeFamilyOperation, NativeOperationRoots};
+/// struct Equal;
+/// impl<F: NativeBackendFamily> NativeFamilyOperation<F> for Equal {
+///     type Output = ();
+///     fn run<'a, 'b, 'gc>(
+///         self, _: &mut F::Backend<'a, 'b, 'gc>, _: NativeOperationRoots<'_, 'gc>,
+///     ) where 'gc: 'b, 'b: 'a, 'b: 'gc {}
+/// }
+/// ```
+#[doc(hidden)]
+pub trait NativeFamilyOperation<F: NativeBackendFamily> {
+    type Output;
+    fn run<'x, 'b, 'gc>(
+        self,
+        backend: &mut F::Backend<'x, 'b, 'gc>,
+        roots: NativeOperationRoots<'_, 'gc>,
+    ) -> Self::Output
+    where
+        'gc: 'b,
+        'b: 'x;
+}
+
+/// Root access split from the exclusive backend borrow.
+#[doc(hidden)]
+pub struct NativeOperationRoots<'a, 'gc> {
+    mc: &'a Mutation<'gc>,
+    roots: DynamicRootSet<'gc>,
+}
+impl<'gc> NativeOperationRoots<'_, 'gc> {
+    pub fn root(&self, value: StackValue<'gc>) -> Result<RootedValue, VmError> {
+        RootedValue::stash(self.mc, self.roots, value)
+    }
+    pub fn fetch(
+        &self,
+        value: &RootedValue,
+        backend: &dyn NativeBackend<'gc>,
+    ) -> Result<StackValue<'gc>, VmError> {
+        value.fetch(self.roots, backend)
+    }
+}
+
 /// Branded synchronous access, never retained across a poll.
 pub struct NativeRegion<'gc, 'a> {
     mc: &'a Mutation<'gc>,
     roots: DynamicRootSet<'gc>,
     backend: &'a mut dyn NativeBackend<'gc>,
+    family: Option<std::any::TypeId>,
 }
 impl<'gc, 'a> NativeRegion<'gc, 'a> {
     pub fn class_constructor_target(
@@ -708,7 +838,58 @@ impl<'gc, 'a> NativeRegion<'gc, 'a> {
         roots: DynamicRootSet<'gc>,
         backend: &'a mut dyn NativeBackend<'gc>,
     ) -> Self {
-        Self { mc, roots, backend }
+        Self {
+            mc,
+            roots,
+            backend,
+            family: None,
+        }
+    }
+    #[doc(hidden)]
+    pub fn new_family<'x, 'b, F: NativeBackendFamily>(
+        mc: &'a Mutation<'gc>,
+        roots: DynamicRootSet<'gc>,
+        backend: &'a mut F::Backend<'x, 'b, 'gc>,
+    ) -> Self
+    where
+        'gc: 'b,
+        'b: 'x,
+        'x: 'a,
+    {
+        Self {
+            mc,
+            roots,
+            backend,
+            family: Some(std::any::TypeId::of::<F>()),
+        }
+    }
+
+    fn with_family<F: NativeBackendFamily, O: NativeFamilyOperation<F>>(
+        &mut self,
+        f: O,
+    ) -> Result<O::Output, VmError> {
+        if self.family != Some(std::any::TypeId::of::<F>()) {
+            return Err(internal("native backend family mismatch"));
+        }
+        let p = ptr::from_mut(&mut *self.backend).cast::<()>();
+        // SAFETY: F6.NativeBackendFamily — new_family is the only way to set the
+        // private marker, and its argument is the exact associated backend. The
+        // marker check occurs inside NativeControl::enter. The data pointer comes
+        // from the current exclusive trait-object reborrow (no saved alias).
+        // NativeFamilyOperation::run is generic over the adapter's two borrow
+        // lifetimes and arena brand, with only their original outlives relations.
+        // Treat those lifetimes as existential: the operation cannot assume they
+        // are equal, extend any borrow, or put a shorter borrow into the backend.
+        // Its output is independent of all three and the callback borrow, so no
+        // branded value or backend reference can survive the entered guard.
+        // The root view uses the same mutation and set, disjoint from the backend.
+        Ok(f.run(
+            unsafe { &mut *p.cast::<F::Backend<'_, '_, 'gc>>() },
+            NativeOperationRoots {
+                mc: self.mc,
+                roots: self.roots,
+            },
+        ))
     }
     pub fn request_full_collection(&mut self) -> Result<(), VmError> {
         self.backend.request_full_collection()
@@ -1952,6 +2133,13 @@ impl<'fx> VmAccess<'fx> {
     ) -> Result<R, VmError> {
         self.fx.control.enter(f)
     }
+    #[doc(hidden)]
+    pub fn with_family<F: NativeBackendFamily, O: NativeFamilyOperation<F>>(
+        &mut self,
+        f: O,
+    ) -> Result<O::Output, VmError> {
+        self.with(|region| region.with_family::<F, O>(f))?
+    }
     pub fn prepare_multicast(&mut self) -> Result<(RootedValue, Vec<RootedValue>), NativeFailure> {
         Ok(self.with(|region| region.prepare_multicast())??)
     }
@@ -2328,6 +2516,110 @@ mod tests {
             Ok(())
         }
     }
+    struct MockFamily;
+    struct OtherFamily;
+
+    // SAFETY: F6.NativeBackendFamily — the mock has only the arena brand.
+    unsafe impl NativeBackendFamily for MockFamily {
+        type Backend<'a, 'b, 'gc>
+            = Mock<'gc>
+        where
+            'gc: 'b,
+            'b: 'a;
+    }
+    // SAFETY: F6.NativeBackendFamily — same concrete mock, distinct family marker.
+    unsafe impl NativeBackendFamily for OtherFamily {
+        type Backend<'a, 'b, 'gc>
+            = Mock<'gc>
+        where
+            'gc: 'b,
+            'b: 'a;
+    }
+    struct Probe;
+    impl<F: NativeBackendFamily> NativeFamilyOperation<F> for Probe {
+        type Output = ();
+        fn run<'a, 'b, 'gc>(
+            self,
+            backend: &mut F::Backend<'a, 'b, 'gc>,
+            _: NativeOperationRoots<'_, 'gc>,
+        ) where
+            'gc: 'b,
+            'b: 'a,
+        {
+            backend.operands().push(StackValue::Int32(42));
+        }
+    }
+
+    #[test]
+    fn typed_family_requires_exact_registration() {
+        arena().mutate(|mc, roots| {
+            for registered in [false, true] {
+                let control = NativeControl::new();
+                let mut fx = control.effects(invocation()).unwrap();
+                let mut future = Box::pin(async move {
+                    let mut vm = fx.vm().await?;
+                    assert!(vm.with_family::<OtherFamily, _>(Probe).is_err());
+                    assert_eq!(vm.with_family::<MockFamily, _>(Probe).is_ok(), registered);
+                    Ok(())
+                });
+                let mut backend = mock();
+                let mut region = if registered {
+                    NativeRegion::new_family::<MockFamily>(mc, *roots, &mut backend)
+                } else {
+                    NativeRegion::new(mc, *roots, &mut backend)
+                };
+                assert!(matches!(
+                    poll_native(&control, future.as_mut(), &mut region),
+                    Ok(Poll::Ready(Ok(())))
+                ));
+                assert_eq!(backend.operands.len(), usize::from(registered));
+            }
+        });
+    }
+
+    struct PanicProbe(Rc<NativeControl>);
+    impl NativeFamilyOperation<MockFamily> for PanicProbe {
+        type Output = ();
+        fn run<'a, 'b, 'gc>(self, _: &mut Mock<'gc>, _: NativeOperationRoots<'_, 'gc>)
+        where
+            'gc: 'b,
+            'b: 'a,
+        {
+            assert!(
+                self.0.enter(|_| ()).is_err(),
+                "typed entry remains exclusive"
+            );
+            panic!("typed callback panic");
+        }
+    }
+
+    #[test]
+    fn typed_family_panic_revokes_access() {
+        arena().mutate(|mc, roots| {
+            let control = NativeControl::new();
+            let nested = control.clone();
+            let mut fx = control.effects(invocation()).unwrap();
+            let mut future = Box::pin(async move {
+                fx.vm()
+                    .await?
+                    .with_family::<MockFamily, _>(PanicProbe(nested))?;
+                Ok(())
+            });
+            let mut backend = mock();
+            let mut region = NativeRegion::new_family::<MockFamily>(mc, *roots, &mut backend);
+            let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                poll_native(&control, future.as_mut(), &mut region)
+            }))
+            .unwrap_err();
+            assert_eq!(panic.downcast_ref::<&str>(), Some(&"typed callback panic"));
+            assert!(control.adapter.get().is_null());
+            assert!(!control.entered.get());
+            assert_eq!(control.accesses.get(), 0);
+            assert!(matches!(*control.state.borrow(), ControlState::Disabled));
+            assert!(control.enter(|_| ()).is_err());
+        });
+    }
+
     fn invocation() -> NativeInvocation {
         NativeInvocation {
             start: 0,

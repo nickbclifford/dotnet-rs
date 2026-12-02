@@ -74,8 +74,23 @@ dotnet-value = {{ path = "{ROOT / 'crates/dotnet-value'}", default-features = fa
         env.setdefault("CARGO_TARGET_DIR", str(ROOT / "target"))
 
         positive_control = """\
-use dotnet_vm_ops::effects::{NativeFuture, VmEffects};
+use dotnet_value::StackValue;
+use dotnet_vm_ops::effects::{NativeBackendFamily, NativeFamilyOperation, NativeFuture,
+    NativeOperationRoots, RootedValue, VmAccess, VmEffects};
 
+struct RootScalar;
+impl<F: NativeBackendFamily> NativeFamilyOperation<F> for RootScalar {
+    type Output = RootedValue;
+    fn run<'a, 'b, 'gc>(
+        self, _: &mut F::Backend<'a, 'b, 'gc>, roots: NativeOperationRoots<'_, 'gc>,
+    ) -> Self::Output where 'gc: 'b, 'b: 'a {
+        roots.root(StackValue::Int32(1)).unwrap()
+    }
+}
+
+fn use_typed_access<F: NativeBackendFamily>(vm: &mut VmAccess<'_>) {
+    let _ = vm.with_family::<F, _>(RootScalar);
+}
 fn use_effects(_: Option<VmEffects>) {}
 fn use_future(_: Option<NativeFuture>) {}
 """
