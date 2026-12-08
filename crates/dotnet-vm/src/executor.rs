@@ -419,9 +419,6 @@ impl Executor {
                         .collect(),
                 };
 
-                if let Some(err) = ctx.managed_frame_abort_error(&info) {
-                    return Err(err);
-                }
                 ctx.entrypoint_frame(info, Default::default(), entrypoint_args)?;
                 Ok(())
             })
@@ -848,9 +845,6 @@ impl Executor {
                 };
                 let mut ctx = c.ves_context(gc_handle);
 
-                if let Some(err) = ctx.managed_frame_abort_error(&info) {
-                    return Err(err);
-                }
                 ctx.entrypoint_frame(info, generic_inst, args)?;
                 Ok(())
             })

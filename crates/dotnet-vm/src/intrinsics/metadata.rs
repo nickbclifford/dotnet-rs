@@ -51,6 +51,9 @@ pub struct IntrinsicMetadata {
     /// The handler ID that implements this intrinsic
     pub handler: MethodIntrinsicId,
 
+    /// Native entry owns fallback selection and retention; direct handlers do not.
+    pub uses_native_entry: bool,
+
     /// Human-readable explanation of why this method is intrinsic.
     /// Should explain the technical reason (e.g., "VM internal representation",
     /// "performance optimization", "no BCL implementation available")
@@ -71,6 +74,7 @@ impl IntrinsicMetadata {
         Self {
             kind,
             handler,
+            uses_native_entry: false,
             reason,
             signature_filter: None,
         }
@@ -86,6 +90,7 @@ impl IntrinsicMetadata {
         Self {
             kind,
             handler,
+            uses_native_entry: false,
             reason,
             signature_filter: Some(filter),
         }
@@ -126,13 +131,23 @@ pub type ClassificationResult = Option<IntrinsicMetadata>;
 /// # Returns
 /// `Some(IntrinsicMetadata)` if the method is intrinsic, `None` otherwise.
 pub fn classify_intrinsic(
-    method: MethodDescription,
+    method: &MethodDescription,
     loader: &AssemblyLoader,
     registry: Option<&IntrinsicRegistry>,
 ) -> ClassificationResult {
+    classify_intrinsic_with_signature(method, loader, registry, method.signature())
+}
+
+/// Reuse the decoded target signature when the invocation also needs its operand/result shape.
+pub(crate) fn classify_intrinsic_with_signature(
+    method: &MethodDescription,
+    loader: &AssemblyLoader,
+    registry: Option<&IntrinsicRegistry>,
+    signature: &dotnetdll::prelude::ManagedMethod<dotnetdll::prelude::MethodType>,
+) -> ClassificationResult {
     // 1. Check registry first if available (most efficient and now source of truth)
     if let Some(registry) = registry
-        && let Some(metadata) = registry.get_metadata(&method, loader)
+        && let Some(metadata) = registry.get_metadata_with_signature(method, loader, signature)
     {
         return Some(metadata);
     }
@@ -141,7 +156,7 @@ pub fn classify_intrinsic(
     if method.method().internal_call {
         // We still check registry.get(&method) in case it's registered without full metadata
         if let Some(registry) = registry
-            && let Some(handler) = registry.get(&method, loader)
+            && let Some(handler) = registry.get(method, loader)
         {
             return Some(IntrinsicMetadata::static_intrinsic(
                 handler,
@@ -171,7 +186,7 @@ pub fn classify_intrinsic(
             // running those would recurse until the stack overflows, so they stay missing, as does
             // a method without a body.
             if let Some(body) = method.body()
-                && !body_calls_itself(&method, body)
+                && !body_calls_itself(method, body)
             {
                 return None;
             }
@@ -289,7 +304,7 @@ mod tests {
                 })
                 .find(|method| accept(method))
                 .unwrap();
-            classify_intrinsic(method, &loader, Some(&registry)).map(|m| m.handler)
+            classify_intrinsic(&method, &loader, Some(&registry)).map(|m| m.handler)
         };
 
         // `ReadBarrier() => ReadBarrier();` only works when the JIT expands it.
@@ -392,7 +407,7 @@ mod tests {
                     continue;
                 }
 
-                match classify_intrinsic(method.clone(), &loader, Some(&registry)) {
+                match classify_intrinsic(&method, &loader, Some(&registry)) {
                     Some(metadata) if metadata.handler != MethodIntrinsicId::Missing => {}
                     Some(metadata) => missing.push(format!(
                         "{type_name}::{} {:?} classified as {:?}",

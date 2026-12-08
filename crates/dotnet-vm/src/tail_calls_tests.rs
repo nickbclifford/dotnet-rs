@@ -72,7 +72,11 @@ fn get_mock_loader() -> Arc<AssemblyLoader> {
     MOCK_LOADER.with(|l| l.clone())
 }
 
-fn run_tail_chain_and_measure_max_depth(tail_call: bool, chain_len: usize) -> usize {
+fn run_tail_chain_and_measure_max_depth(
+    tail_call: bool,
+    chain_len: usize,
+    decline_tail: bool,
+) -> usize {
     let loader = get_mock_loader();
     #[allow(
         clippy::arc_with_non_send_sync,
@@ -116,6 +120,16 @@ fn run_tail_chain_and_measure_max_depth(tail_call: bool, chain_len: usize) -> us
                 Instruction::Call {
                     tail_call,
                     param0: MethodSource::User(UserMethod::Definition(next_method_idx)),
+                },
+                if decline_tail {
+                    Instruction::LoadConstantInt32(1)
+                } else {
+                    Instruction::Return
+                },
+                if decline_tail {
+                    Instruction::Pop
+                } else {
+                    Instruction::Return
                 },
                 Instruction::Return,
             ],
@@ -199,6 +213,10 @@ fn run_tail_chain_and_measure_max_depth(tail_call: bool, chain_len: usize) -> us
 
     let mut max_depth = 0usize;
     let mut returned = false;
+    let mut tail_destination = None;
+    let mut last_tail_frame = None;
+    let mut observed_tail_replacement = false;
+    let mut observed_tail_decline = false;
     for _ in 0..(chain_len.saturating_mul(5) + 10_000) {
         let step_res = arena.mutate_root(|gc, engine| {
             let gc_handle = GCHandle::new(
@@ -213,7 +231,36 @@ fn run_tail_chain_and_measure_max_depth(tail_call: bool, chain_len: usize) -> us
             );
 
             max_depth = max_depth.max(engine.stack.execution.frame_stack.len());
-            engine.step(gc_handle)
+            let result = engine.step(gc_handle);
+            if tail_call && engine.stack.execution.frame_stack.len() == 2 {
+                let frame = engine.stack.execution.frame_stack.current_frame();
+                let destination = frame
+                    .return_destination
+                    .expect("tail replacement keeps a managed return destination");
+                if let Some(expected) = tail_destination {
+                    assert_eq!(destination, expected);
+                } else {
+                    tail_destination = Some(destination);
+                }
+                if let Some(previous) = last_tail_frame
+                    && previous != frame.identity
+                {
+                    observed_tail_replacement = true;
+                }
+                last_tail_frame = Some(frame.identity);
+            }
+            if tail_call && decline_tail && engine.stack.execution.frame_stack.len() >= 3 {
+                let frames = &engine.stack.execution.frame_stack.frames;
+                let caller = &frames[frames.len() - 2];
+                let child = frames.last().unwrap();
+                assert!(matches!(
+                    child.return_destination,
+                    Some(dotnet_vm_data::FrameReturnDestination::Caller { address, .. })
+                        if address.frame == caller.identity && address.segment == caller.segment
+                ));
+                observed_tail_decline = true;
+            }
+            result
         });
 
         match step_res {
@@ -237,12 +284,25 @@ fn run_tail_chain_and_measure_max_depth(tail_call: bool, chain_len: usize) -> us
         returned,
         "tail_call={tail_call} chain of length {chain_len} did not return within its step bound"
     );
+    if tail_call && !decline_tail {
+        assert!(tail_destination.is_some());
+        assert!(
+            observed_tail_replacement,
+            "tail calls must install fresh frame identities"
+        );
+    }
+    if tail_call && decline_tail {
+        assert!(
+            observed_tail_decline,
+            "declined tail calls must use an ordinary caller destination"
+        );
+    }
     max_depth
 }
 
 #[test]
 fn tail_call_chain_keeps_frame_depth_bounded() {
-    let max_depth = run_tail_chain_and_measure_max_depth(true, 200);
+    let max_depth = run_tail_chain_and_measure_max_depth(true, 200, false);
     assert!(
         max_depth <= 3,
         "tail-call chain should not grow the call stack; observed max depth {max_depth}"
@@ -250,8 +310,14 @@ fn tail_call_chain_keeps_frame_depth_bounded() {
 }
 
 #[test]
+fn declined_tail_call_keeps_an_ordinary_caller_destination() {
+    let depth = run_tail_chain_and_measure_max_depth(true, 1, true);
+    assert!(depth >= 3, "declined tail call keeps both managed frames");
+}
+
+#[test]
 fn non_tail_call_chain_grows_frame_depth() {
-    let max_depth = run_tail_chain_and_measure_max_depth(false, 200);
+    let max_depth = run_tail_chain_and_measure_max_depth(false, 200, false);
     assert!(
         max_depth >= 50,
         "non-tail call chain should grow the call stack; observed max depth {max_depth}"

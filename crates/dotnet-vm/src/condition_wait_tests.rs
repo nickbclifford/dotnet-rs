@@ -86,7 +86,7 @@ fn condition_wait_ready_monitor_and_finalizers_use_driver() {
                 assert_eq!(
                     ctx.start_native(
                         monitor_method,
-                        NativeDispatchMode::InlineCall,
+                        NativeDispatchMode::Call,
                         &Default::default(),
                         None,
                         Some(native_test_fallback),
@@ -100,7 +100,7 @@ fn condition_wait_ready_monitor_and_finalizers_use_driver() {
                 assert_eq!(
                     ctx.start_native(
                         finalizers_method,
-                        NativeDispatchMode::InlineCall,
+                        NativeDispatchMode::Call,
                         &Default::default(),
                         None,
                         Some(native_test_fallback),
@@ -137,7 +137,7 @@ fn condition_wait_release_before_recheck_keeps_ownership() {
                 assert_eq!(
                     ctx.start_native(
                         method,
-                        NativeDispatchMode::InlineCall,
+                        NativeDispatchMode::Call,
                         &Default::default(),
                         None,
                         Some(native_test_fallback),
@@ -172,7 +172,7 @@ fn finalizer_wait_dispatch<'gc>(
 }
 
 #[test]
-fn finalizer_wait_ready_and_non_inline_dispatch() {
+fn finalizer_wait_ready_uses_common_dispatch() {
     use dotnet_vm_ops::effects::NativeDispatchMode;
     let mut executor = executor();
     let method = condition_wait_method(&executor, false);
@@ -184,18 +184,8 @@ fn finalizer_wait_ready_and_non_inline_dispatch() {
                 assert_eq!(
                     finalizer_wait_dispatch(
                         &mut engine.ves_context(gc),
-                        method.clone(),
-                        NativeDispatchMode::Other
-                    ),
-                    StepResult::not_implemented(format!(
-                        "async intrinsic {method:?} reached through non-inline dispatch"
-                    ))
-                );
-                assert_eq!(
-                    finalizer_wait_dispatch(
-                        &mut engine.ves_context(gc),
                         method,
-                        NativeDispatchMode::InlineCall
+                        NativeDispatchMode::Call
                     ),
                     StepResult::Jump(1)
                 );
@@ -313,18 +303,7 @@ fn finalizer_wait_executor(test_self_wait: bool, cctor: bool) {
                     finalizer_wait_dispatch(
                         &mut engine.ves_context(gc),
                         method.clone(),
-                        NativeDispatchMode::Other
-                    ),
-                    StepResult::not_implemented(format!(
-                        "async intrinsic {method:?} reached through non-inline dispatch"
-                    ))
-                );
-                assert!(engine.stack.execution.call_state.native.is_empty());
-                assert_eq!(
-                    finalizer_wait_dispatch(
-                        &mut engine.ves_context(gc),
-                        method.clone(),
-                        NativeDispatchMode::InlineCall
+                        NativeDispatchMode::Call
                     ),
                     StepResult::Yield
                 );
@@ -361,35 +340,27 @@ fn finalizer_wait_executor(test_self_wait: bool, cctor: bool) {
                         );
                     }
                     let ip = engine.stack.execution.frame_stack.current_frame().state.ip;
-                    for mode in [NativeDispatchMode::InlineCall, NativeDispatchMode::Other] {
-                        assert_eq!(
-                            finalizer_wait_dispatch(
-                                &mut engine.ves_context(gc),
-                                method.clone(),
-                                mode
-                            ),
-                            if mode == NativeDispatchMode::InlineCall {
-                                StepResult::Jump(ip + 1)
-                            } else {
-                                StepResult::not_implemented(format!(
-                                    "async intrinsic {method:?} reached through non-inline dispatch"
-                                ))
-                            }
-                        );
-                        assert!(engine.stack.local.heap.processing_finalizer.get());
-                        assert!(engine.stack.execution.call_state.native.is_empty());
-                        assert_eq!(
-                            engine.stack.execution.frame_stack.current_frame().state.ip,
-                            ip
-                        );
-                        assert!(
-                            engine
-                                .ves_context(gc)
-                                .prepare_pending_finalizer()
-                                .unwrap()
-                                .is_none()
-                        );
-                    }
+                    assert_eq!(
+                        finalizer_wait_dispatch(
+                            &mut engine.ves_context(gc),
+                            method.clone(),
+                            NativeDispatchMode::Call
+                        ),
+                        StepResult::Jump(ip + 1)
+                    );
+                    assert!(engine.stack.local.heap.processing_finalizer.get());
+                    assert!(engine.stack.execution.call_state.native.is_empty());
+                    assert_eq!(
+                        engine.stack.execution.frame_stack.current_frame().state.ip,
+                        ip
+                    );
+                    assert!(
+                        engine
+                            .ves_context(gc)
+                            .prepare_pending_finalizer()
+                            .unwrap()
+                            .is_none()
+                    );
                     if cctor {
                         let frames = &mut engine.stack.execution.frame_stack;
                         let initializer = frames.pop().unwrap();
@@ -461,7 +432,7 @@ fn start_condition_monitor(
                 install(block.clone());
                 let result = ctx.start_native(
                     method,
-                    NativeDispatchMode::InlineCall,
+                    NativeDispatchMode::Call,
                     &Default::default(),
                     None,
                     Some(native_test_fallback),
@@ -589,7 +560,7 @@ fn condition_wait_cancel_does_not_manufacture_finalizer_readiness() {
                 assert_eq!(
                     engine.ves_context(gc).start_native(
                         method,
-                        NativeDispatchMode::InlineCall,
+                        NativeDispatchMode::Call,
                         &Default::default(),
                         None,
                         Some(native_test_fallback),
@@ -961,7 +932,7 @@ fn condition_wait_foreign_monitor_owner_survives_collection() {
                 assert_eq!(
                     ctx.start_native(
                         method,
-                        NativeDispatchMode::InlineCall,
+                        NativeDispatchMode::Call,
                         &Default::default(),
                         None,
                         Some(native_test_fallback),
@@ -1115,7 +1086,7 @@ fn monitor_byref_dispatch_writes_frame_home() {
                 ctx.push(StackValue::ManagedPtr(pointer.into()));
                 let result = crate::intrinsics::dispatch_method_intrinsic(
             crate::intrinsics::MethodIntrinsicId::System_Threading_Monitor_Enter_cf1115d21714f8ee,
-            &mut ctx, method, &Default::default(), NativeDispatchMode::InlineCall,
+            &mut ctx, method, &Default::default(), NativeDispatchMode::Call,
         );
                 assert_eq!(result, StepResult::Jump(1));
                 // SAFETY: F10.FrameHomeChecked — this live one-byte block was allocated above and remains frame-owned.
@@ -1176,7 +1147,7 @@ fn monitor_byref_contended_dispatch_survives_collection() {
                 ctx.push(StackValue::ManagedPtr(pointer.into()));
                 assert_eq!(crate::intrinsics::dispatch_method_intrinsic(
             crate::intrinsics::MethodIntrinsicId::System_Threading_Monitor_Enter_cf1115d21714f8ee,
-            &mut ctx, method, &Default::default(), NativeDispatchMode::InlineCall,
+            &mut ctx, method, &Default::default(), NativeDispatchMode::Call,
         ), StepResult::Yield);
                 (block, serial)
             })
@@ -1355,7 +1326,7 @@ fn static_descriptor_survives_collection_and_resolves_raw_access() {
                 assert_eq!(
                     ctx.start_native(
                         method.clone(),
-                        NativeDispatchMode::InlineCall,
+                        NativeDispatchMode::Call,
                         &Default::default(),
                         None,
                         None,
@@ -1425,7 +1396,7 @@ fn monitor_static_byref_inline_and_out_of_bounds() {
             ctx.push(StackValue::ManagedPtr(pointer.into()));
             let result = crate::intrinsics::dispatch_method_intrinsic(
                 crate::intrinsics::MethodIntrinsicId::System_Threading_Monitor_TryEnter_a8f16726fa8c35c7,
-                &mut ctx, method.clone(), &Default::default(), NativeDispatchMode::InlineCall,
+                &mut ctx, method.clone(), &Default::default(), NativeDispatchMode::Call,
             );
             if out_of_bounds {
                 assert!(matches!(result, StepResult::Error(_)));
@@ -1469,7 +1440,7 @@ fn monitor_static_operand_is_addressless_during_initial_gc_stop() {
         ctx.push(StackValue::ManagedPtr(pointer.into()));
         assert_eq!(crate::intrinsics::dispatch_method_intrinsic(
             crate::intrinsics::MethodIntrinsicId::System_Threading_Monitor_TryEnter_a8f16726fa8c35c7,
-            &mut ctx, method.clone(), &Default::default(), NativeDispatchMode::InlineCall,
+            &mut ctx, method.clone(), &Default::default(), NativeDispatchMode::Call,
         ), StepResult::Yield);
         let activation = ctx.call_state.native.last().unwrap();
         let StackValue::ManagedPtr(pointer) = &activation.operands[2] else { panic!("expected static pointer") };
@@ -1526,7 +1497,7 @@ fn monitor_static_timed_wait_survives_collection_and_writes_result() {
             ctx.push(StackValue::ManagedPtr(pointer.into()));
             assert_eq!(crate::intrinsics::dispatch_method_intrinsic(
                 crate::intrinsics::MethodIntrinsicId::System_Threading_Monitor_TryEnter_a8f16726fa8c35c7,
-                &mut ctx, method.clone(), &Default::default(), NativeDispatchMode::InlineCall,
+                &mut ctx, method.clone(), &Default::default(), NativeDispatchMode::Call,
             ), StepResult::Yield);
             let Some(PendingWait::Monitor(wait)) = &ctx.call_state.native.last().unwrap().wait else { panic!("monitor wait missing") };
             (block, wait.deadline.unwrap())
@@ -1609,7 +1580,7 @@ fn monitor_unmanaged_timed_wait_survives_collection_and_writes_result() {
             ctx.push(StackValue::ManagedPtr(pointer.into()));
             assert_eq!(crate::intrinsics::dispatch_method_intrinsic(
                 crate::intrinsics::MethodIntrinsicId::System_Threading_Monitor_TryEnter_a8f16726fa8c35c7,
-                &mut ctx, method.clone(), &Default::default(), NativeDispatchMode::InlineCall,
+                &mut ctx, method.clone(), &Default::default(), NativeDispatchMode::Call,
             ), StepResult::Yield);
             let Some(PendingWait::Monitor(wait)) = &ctx.call_state.native.last().unwrap().wait else { panic!("monitor wait missing") };
             (block, wait.deadline.unwrap())
@@ -1741,7 +1712,7 @@ fn monitor_timed_byref_alias_writes_once_for_timeout_and_acquisition() {
             MONITOR_FLAG_WRITES.with(|writes| assert!(writes.borrow_mut().replace(Vec::new()).is_none()));
             assert_eq!(crate::intrinsics::dispatch_method_intrinsic(
                 crate::intrinsics::MethodIntrinsicId::System_Threading_Monitor_TryEnter_a8f16726fa8c35c7,
-                &mut ctx, method.clone(), &Default::default(), NativeDispatchMode::InlineCall,
+                &mut ctx, method.clone(), &Default::default(), NativeDispatchMode::Call,
             ), StepResult::Yield);
             (block, contention)
         })).unwrap();
@@ -1847,7 +1818,7 @@ fn monitor_timed_byref_writes_result_and_preserves_ownership() {
             ctx.push(StackValue::ManagedPtr(pointer.clone().into()));
             let result = crate::intrinsics::dispatch_method_intrinsic(
                 crate::intrinsics::MethodIntrinsicId::System_Threading_Monitor_TryEnter_a8f16726fa8c35c7,
-                &mut ctx, method.clone(), &Default::default(), NativeDispatchMode::InlineCall,
+                &mut ctx, method.clone(), &Default::default(), NativeDispatchMode::Call,
             );
             assert_eq!(result, StepResult::Jump(1));
             // SAFETY: F10.FrameHomeChecked — this live one-byte block remains owned by the current frame.
@@ -1916,7 +1887,7 @@ fn monitor_heap_byref_survives_collection_and_writes_owner() {
                 ctx.push(StackValue::ManagedPtr(pointer.into()));
                 assert_eq!(crate::intrinsics::dispatch_method_intrinsic(
             crate::intrinsics::MethodIntrinsicId::System_Threading_Monitor_Enter_cf1115d21714f8ee,
-            &mut ctx, method, &Default::default(), NativeDispatchMode::InlineCall,
+            &mut ctx, method, &Default::default(), NativeDispatchMode::Call,
         ), StepResult::Yield);
                 block
             })
@@ -2010,7 +1981,7 @@ fn monitor_byref_rejects_out_of_range_before_acquisition() {
                 ctx.push(StackValue::ManagedPtr(pointer.into()));
                 assert!(matches!(crate::intrinsics::dispatch_method_intrinsic(
             crate::intrinsics::MethodIntrinsicId::System_Threading_Monitor_Enter_cf1115d21714f8ee,
-            &mut ctx, method, &Default::default(), NativeDispatchMode::InlineCall,
+            &mut ctx, method, &Default::default(), NativeDispatchMode::Call,
         ), StepResult::Error(_)));
                 assert!(ctx.call_state.native.is_empty());
                 assert!(!block.exit(thread));
@@ -2074,7 +2045,7 @@ fn monitor_heap_byref_survives_stop_before_dispatch() {
                 ctx.push(StackValue::ManagedPtr(pointer.into()));
                 assert_eq!(crate::intrinsics::dispatch_method_intrinsic(
             crate::intrinsics::MethodIntrinsicId::System_Threading_Monitor_Enter_cf1115d21714f8ee,
-            &mut ctx, method, &Default::default(), NativeDispatchMode::InlineCall,
+            &mut ctx, method, &Default::default(), NativeDispatchMode::Call,
         ), StepResult::Yield);
                 block
             })
@@ -2150,7 +2121,7 @@ fn monitor_wait_rejects_retired_frame_home_without_unlocking() {
                 ctx.push(StackValue::ManagedPtr(pointer.into()));
                 assert_eq!(crate::intrinsics::dispatch_method_intrinsic(
             crate::intrinsics::MethodIntrinsicId::System_Threading_Monitor_Enter_cf1115d21714f8ee,
-            &mut ctx, method, &Default::default(), NativeDispatchMode::InlineCall,
+            &mut ctx, method, &Default::default(), NativeDispatchMode::Call,
         ), StepResult::Yield);
                 ctx.frame_stack.current_frame_mut().homes.release();
                 assert!(ctx.frame_stack.home_block(serial).is_none());
@@ -2194,7 +2165,7 @@ fn monitor_timed_dispatch_keeps_deadline_across_collection() {
         ctx.push(StackValue::ManagedPtr(pointer.into()));
         assert_eq!(crate::intrinsics::dispatch_method_intrinsic(
             crate::intrinsics::MethodIntrinsicId::System_Threading_Monitor_TryEnter_a8f16726fa8c35c7,
-            &mut ctx, method, &Default::default(), NativeDispatchMode::InlineCall,
+            &mut ctx, method, &Default::default(), NativeDispatchMode::Call,
         ), StepResult::Yield);
         let Some(PendingWait::Monitor(wait)) = &ctx.call_state.native.last().unwrap().wait else { panic!("monitor wait missing") };
         (block, serial, wait.deadline.unwrap())
@@ -2485,11 +2456,14 @@ fn finalizer_wait_rechecks_after_another_owner_finishes() {
         waiter
             .with_arena(|arena| {
                 arena.mutate_root(|gc, engine| {
-                    engine.stack.execution.frame_stack.push_frame(
+                    let frames = &mut engine.stack.execution.frame_stack;
+                    let segment = frames.segment_id();
+                    frames.install_frame(
                         BasePointer::default(),
                         info,
                         Default::default(),
                         Default::default(),
+                        Some(dotnet_vm_data::FrameReturnDestination::SegmentRoot(segment)),
                     );
                     WAIT_TEST_HOOK.with(|hook| {
                         *hook.borrow_mut() = Some(Box::new(move |point| {
@@ -2503,7 +2477,7 @@ fn finalizer_wait_rechecks_after_another_owner_finishes() {
                     let gc = unsafe { test_gc_handle(gc, engine) };
                     let result = engine.ves_context(gc).start_native(
                         method,
-                        NativeDispatchMode::InlineCall,
+                        NativeDispatchMode::Call,
                         &Default::default(),
                         None,
                         Some(native_test_fallback),
@@ -2556,7 +2530,7 @@ fn start_sleep(
                 ctx.push(StackValue::Int32(0));
                 ctx.start_native(
                     method,
-                    NativeDispatchMode::InlineCall,
+                    NativeDispatchMode::Call,
                     &Default::default(),
                     None,
                     Some(native_test_fallback),
@@ -2703,7 +2677,7 @@ fn start_pulse_wait(
                 hook(block.clone());
                 let result = ctx.start_native(
                     method,
-                    NativeDispatchMode::InlineCall,
+                    NativeDispatchMode::Call,
                     &Default::default(),
                     None,
                     Some(native_test_fallback),
@@ -2878,7 +2852,7 @@ fn native_monitor_wait_timeout_restores_recursion() {
                     &mut ctx,
                     method,
                     &Default::default(),
-                    NativeDispatchMode::InlineCall,
+                    NativeDispatchMode::Call,
                 );
                 assert_eq!(result, StepResult::Jump(1));
                 assert_eq!(
@@ -2922,7 +2896,7 @@ fn native_monitor_wait_pulse_restores_recursion_after_suspension() {
                     &mut ctx,
                     method,
                     &Default::default(),
-                    NativeDispatchMode::InlineCall,
+                    NativeDispatchMode::Call,
                 );
                 assert_eq!(result, StepResult::Yield);
                 block
@@ -2982,7 +2956,7 @@ fn monitor_wait_infinite_in_single_thread_reports_deadlock() {
                 ctx.push(StackValue::ObjectRef(source));
                 let result = ctx.start_native(
                     method,
-                    NativeDispatchMode::InlineCall,
+                    NativeDispatchMode::Call,
                     &Default::default(),
                     None,
                     Some(native_test_fallback),
@@ -3207,7 +3181,7 @@ fn monitor_enter_aliases_validate_before_acquiring() {
                             &mut ctx,
                             method,
                             &Default::default(),
-                            NativeDispatchMode::InlineCall,
+                            NativeDispatchMode::Call,
                         );
                         assert_validation_exception(&mut ctx, result, expected, message, None);
                         // SAFETY: F10.FrameHomeChecked — the frame still owns this one-byte home.
@@ -3269,7 +3243,7 @@ fn monitor_wait_validates_before_releasing_or_registering() {
             if owned { assert!(block.try_enter(thread)); }
             ctx.push(StackValue::ObjectRef(if null { ObjectRef(None) } else { object }));
             ctx.push(StackValue::Int32(timeout));
-            let result = crate::intrinsics::dispatch_method_intrinsic(crate::intrinsics::MethodIntrinsicId::System_Threading_Monitor_Wait_4a9ebf54fa5e8a7, &mut ctx, method, &Default::default(), NativeDispatchMode::InlineCall);
+            let result = crate::intrinsics::dispatch_method_intrinsic(crate::intrinsics::MethodIntrinsicId::System_Threading_Monitor_Wait_4a9ebf54fa5e8a7, &mut ctx, method, &Default::default(), NativeDispatchMode::Call);
             assert_validation_exception(&mut ctx, result, expected, message, None);
             assert_eq!(block.is_owned(thread), owned);
             if owned { assert!(block.exit(thread)); }
@@ -3314,72 +3288,13 @@ fn sleep_invalid_timeout_throws_without_waiting() {
         let mut ctx = engine.ves_context(gc);
         ctx.frame_stack.current_frame_mut().state.info_handle.exceptions = vec![Arc::new(boundary_section(dotnet_vm_data::exceptions::HandlerKind::Filter { clause_offset: 1 }, 0..1, 1..2))];
         ctx.push(StackValue::Int32(-2));
-        let result = crate::intrinsics::dispatch_method_intrinsic(crate::intrinsics::MethodIntrinsicId::System_Threading_Thread_Sleep_34c7990db73fe738, &mut ctx, method, &Default::default(), NativeDispatchMode::InlineCall);
+        let result = crate::intrinsics::dispatch_method_intrinsic(crate::intrinsics::MethodIntrinsicId::System_Threading_Thread_Sleep_34c7990db73fe738, &mut ctx, method, &Default::default(), NativeDispatchMode::Call);
         assert_validation_exception(&mut ctx, result, "System.ArgumentOutOfRangeException", "The timeout must be greater than or equal to -1.", None);
     })).unwrap();
 }
 
 #[test]
-fn non_inline_dispatch_preserves_optional_fallback_contract() {
-    for name in ["Yield", "SpinWait", "Sleep"] {
-        let mut executor = executor();
-        let mut res = Resolution::new(Module::new("HostThread.dll"));
-        res.assembly = Some(Assembly::new("HostThread"));
-        let mut ty = TypeDefinition::new(None, "Thread");
-        ty.namespace = Some("System.Threading".into());
-        ty.flags.before_field_init = true;
-        let ty_index = res.push_type_definition(ty);
-        let mut signature = parameterless_i32_signature();
-        signature.return_type = ReturnType(
-            vec![],
-            (name == "Yield").then_some(ParameterType::Value(MethodType::Base(Box::new(
-                BaseType::Boolean,
-            )))),
-        );
-        if name != "Yield" {
-            signature.parameters.push(Parameter(
-                vec![],
-                ParameterType::Value(MethodType::Base(Box::new(BaseType::Int32))),
-            ));
-        }
-        res.push_method(
-            ty_index,
-            Method::new(Accessibility::Public, signature, name, None),
-        );
-        let res = executor.shared.loader.register_owned_assembly(res);
-        let method = MethodDescription::new(
-            TypeDescription::new(res.clone(), ty_index),
-            GenericLookup::default(),
-            res.clone(),
-            MethodMemberIndex::Method(0),
-        );
-        let expected = StepResult::not_implemented(format!(
-            "async intrinsic {method:?} reached through non-inline dispatch"
-        ));
-        executor
-            .with_arena(|arena| {
-                arena.mutate_root(|gc, engine| {
-                    // SAFETY: F1.GcHandleRooted — the engine is the live arena root for this mutation.
-                    let gc = unsafe { test_gc_handle(gc, engine) };
-                    // A sentinel below the argument window must survive either host API.
-                    engine.ves_context(gc).push(StackValue::Int32(73));
-                    if name != "Yield" {
-                        engine.ves_context(gc).push(StackValue::Int32(0));
-                    }
-                    let before = engine.stack.execution.evaluation_stack.stack.clone();
-                    let lookup = GenericLookup::default();
-                    let result = engine.ves_context(gc).dispatch_method(method, lookup);
-                    assert_eq!(result, expected, "{name}");
-                    assert_eq!(engine.stack.execution.evaluation_stack.stack, before);
-                    assert!(engine.stack.execution.call_state.native.is_empty());
-                })
-            })
-            .unwrap();
-    }
-}
-
-#[test]
-fn absent_fallback_other_preserves_operands_and_inline_selection_is_invariant_error() {
+fn selector_fallback_without_handler_preserves_operands() {
     use dotnet_vm_ops::effects::{
         NativeDispatchMode, NativeIntrinsicHost, NativeOperandView, NativeSelection,
     };
@@ -3391,43 +3306,34 @@ fn absent_fallback_other_preserves_operands_and_inline_selection_is_invariant_er
     ) -> NativeSelection {
         NativeSelection::Fallback
     }
-    for mode in [NativeDispatchMode::Other, NativeDispatchMode::InlineCall] {
-        let mut executor = executor();
-        let method = condition_wait_method(&executor, false);
-        let expected = if mode == NativeDispatchMode::Other {
-            StepResult::not_implemented(format!(
-                "async intrinsic {method:?} reached through non-inline dispatch"
-            ))
-        } else {
-            StepResult::internal_error(
-                "native selector requested a fallback but none is registered",
-            )
-        };
-        executor
-            .with_arena(|arena| {
-                arena.mutate_root(|gc, engine| {
-                    // SAFETY: F1.GcHandleRooted — the engine is the live arena root for this mutation.
-                    let gc = unsafe { test_gc_handle(gc, engine) };
-                    let mut ctx = engine.ves_context(gc);
-                    ctx.push(StackValue::Int32(17));
-                    let before = ctx.evaluation_stack.stack.clone();
-                    assert_eq!(
-                        ctx.start_native(
-                            method,
-                            mode,
-                            &GenericLookup::default(),
-                            Some(fallback_selector),
-                            None,
-                            condition_finalizer_body
-                        ),
-                        expected
-                    );
-                    assert_eq!(ctx.evaluation_stack.stack, before);
-                    assert!(ctx.call_state.native.is_empty());
-                })
+    let mut executor = executor();
+    let method = condition_wait_method(&executor, false);
+    executor
+        .with_arena(|arena| {
+            arena.mutate_root(|gc, engine| {
+                // SAFETY: F1.GcHandleRooted — the engine is the live arena root for this mutation.
+                let gc = unsafe { test_gc_handle(gc, engine) };
+                let mut ctx = engine.ves_context(gc);
+                ctx.push(StackValue::Int32(17));
+                let before = ctx.evaluation_stack.stack.clone();
+                assert_eq!(
+                    ctx.start_native(
+                        method,
+                        NativeDispatchMode::Call,
+                        &GenericLookup::default(),
+                        Some(fallback_selector),
+                        None,
+                        condition_finalizer_body
+                    ),
+                    StepResult::internal_error(
+                        "native selector requested a fallback but none is registered",
+                    )
+                );
+                assert_eq!(ctx.evaluation_stack.stack, before);
+                assert!(ctx.call_state.native.is_empty());
             })
-            .unwrap();
-    }
+        })
+        .unwrap();
 }
 
 #[test]
@@ -3459,7 +3365,7 @@ fn transient_monitor_byref_is_rejected_before_commitment() {
         assert_eq!(ctx.evaluation_stack.stack, before);
         let result = crate::intrinsics::dispatch_method_intrinsic(
             crate::intrinsics::MethodIntrinsicId::System_Threading_Monitor_ReliableEnter_21c46da698e3163c,
-            &mut ctx, method, &Default::default(), NativeDispatchMode::InlineCall,
+            &mut ctx, method, &Default::default(), NativeDispatchMode::Call,
         );
         assert_validation_exception(&mut ctx, result, "System.InvalidProgramException", "Common Language Runtime detected an invalid program.", None);
     })).unwrap();
@@ -3505,136 +3411,73 @@ fn threading_selectors_reject_malformed_operand_shapes() {
 }
 
 #[test]
-fn fallback_free_monitor_other_preserves_operands() {
-    use crate::intrinsics::MethodIntrinsicId::*;
-    use dotnet_vm_ops::effects::NativeDispatchMode;
-    for (id, timed) in [
-        (System_Threading_Monitor_Enter_79ae3ba8ce743b48, false),
-        (System_Threading_Monitor_TryEnter_362323e1917a246a, true),
-        (System_Threading_Monitor_Wait_4a9ebf54fa5e8a7, true),
-        (
-            System_Threading_Monitor_TryEnter_FastPath_WithTimeout_cbf93f3b6e7975a8,
-            true,
-        ),
-    ] {
-        let mut executor = executor();
-        let method = validation_method(&executor, timed, false, timed);
-        let expected = StepResult::not_implemented(format!(
-            "async intrinsic {method:?} reached through non-inline dispatch"
-        ));
-        executor
-            .with_arena(|arena| {
-                arena.mutate_root(|gc, engine| {
-                    // SAFETY: F1.GcHandleRooted — the engine is the live arena root for this mutation.
-                    let gc = unsafe { test_gc_handle(gc, engine) };
-                    let mut ctx = engine.ves_context(gc);
-                    ctx.push(StackValue::Int32(73));
-                    ctx.push(StackValue::ObjectRef(ObjectRef(None)));
-                    if timed {
-                        ctx.push(StackValue::Int32(-2));
-                    }
-                    let before = ctx.evaluation_stack.stack.clone();
-                    assert_eq!(
-                        crate::intrinsics::dispatch_method_intrinsic(
-                            id,
-                            &mut ctx,
-                            method,
-                            &Default::default(),
-                            NativeDispatchMode::Other
-                        ),
-                        expected
-                    );
-                    assert_eq!(ctx.evaluation_stack.stack, before);
-                    assert!(ctx.call_state.native.is_empty());
-                })
-            })
-            .unwrap();
-    }
-}
-
-#[test]
-fn inline_unmanaged_monitor_succeeds_and_non_inline_preserves_operands() {
+fn unmanaged_monitor_uses_common_dispatch() {
     use crate::sync::SyncBlockOps;
     use dotnet_intrinsics_threading::MonitorHost;
     use dotnet_value::pointer::ManagedPtr;
     use dotnetdll::binary::signature::kinds::CallingConvention;
-    for unified in [false, true] {
-        let mut executor = executor();
-        let thread = executor.thread_id;
-        let mut res = Resolution::new(Module::new("HostMonitor.dll"));
-        res.assembly = Some(Assembly::new("HostMonitor"));
-        let mut ty = TypeDefinition::new(None, "Monitor");
-        ty.namespace = Some("System.Threading".into());
-        ty.flags.before_field_init = true;
-        let ty_index = res.push_type_definition(ty);
-        let signature = MethodSignature {
-            instance: false,
-            explicit_this: false,
-            calling_convention: CallingConvention::Default,
-            parameters: vec![
-                Parameter(
-                    vec![],
-                    ParameterType::Value(MethodType::Base(Box::new(BaseType::Object))),
-                ),
-                Parameter(
-                    vec![],
-                    ParameterType::Ref(MethodType::Base(Box::new(BaseType::Boolean))),
-                ),
-            ],
-            return_type: ReturnType(vec![], None),
-            varargs: None,
-        };
-        res.push_method(
-            ty_index,
-            Method::new(Accessibility::Public, signature, "Enter", None),
-        );
-        let res = executor.shared.loader.register_owned_assembly(res);
-        let method = MethodDescription::new(
-            TypeDescription::new(res.clone(), ty_index),
-            GenericLookup::default(),
-            res.clone(),
-            MethodMemberIndex::Method(0),
-        );
-        let mut flag = Box::new(0u8);
-        let address = std::ptr::NonNull::from(flag.as_mut());
-        executor
-            .with_arena(|arena| {
-                arena.mutate_root(|gc, engine| {
-                    // SAFETY: F1.GcHandleRooted — the engine is the live arena root for this mutation.
-                    let gc = unsafe { test_gc_handle(gc, engine) };
-                    let object =
-                        ObjectRef::new(gc, HeapStorage::Str(CLRString::from("host monitor")));
-                    let mut ctx = engine.ves_context(gc);
-                    let block = ctx.monitor_get_or_create_sync_block_for_object(object, gc);
-                    ctx.push(StackValue::Int32(73));
-                    ctx.push(StackValue::ObjectRef(object));
-                    let ptr =
-                        ManagedPtr::new(Some(address), TypeDescription::NULL, None, false, None);
-                    ctx.push(StackValue::ManagedPtr(ptr.into()));
-                    let lookup = GenericLookup::default();
-                    let expected = StepResult::not_implemented(format!(
-                        "async intrinsic {method:?} reached through non-inline dispatch"
-                    ));
-                    let before = ctx.evaluation_stack.stack.clone();
-                    let result = if unified {
-                        ctx.dispatch_method_inline(method, lookup)
-                    } else {
-                        ctx.dispatch_method(method, lookup)
-                    };
-                    if unified {
-                        assert_eq!(result, StepResult::Jump(1));
-                        assert_eq!(ctx.evaluation_stack.stack, vec![StackValue::Int32(73)]);
-                        assert!(block.exit(thread));
-                    } else {
-                        assert_eq!(result, expected);
-                        assert_eq!(ctx.evaluation_stack.stack, before);
-                    }
-                    assert!(ctx.call_state.native.is_empty());
-                })
+
+    let mut executor = executor();
+    let thread = executor.thread_id;
+    let mut res = Resolution::new(Module::new("HostMonitor.dll"));
+    res.assembly = Some(Assembly::new("HostMonitor"));
+    let mut ty = TypeDefinition::new(None, "Monitor");
+    ty.namespace = Some("System.Threading".into());
+    ty.flags.before_field_init = true;
+    let ty_index = res.push_type_definition(ty);
+    let signature = MethodSignature {
+        instance: false,
+        explicit_this: false,
+        calling_convention: CallingConvention::Default,
+        parameters: vec![
+            Parameter(
+                vec![],
+                ParameterType::Value(MethodType::Base(Box::new(BaseType::Object))),
+            ),
+            Parameter(
+                vec![],
+                ParameterType::Ref(MethodType::Base(Box::new(BaseType::Boolean))),
+            ),
+        ],
+        return_type: ReturnType(vec![], None),
+        varargs: None,
+    };
+    res.push_method(
+        ty_index,
+        Method::new(Accessibility::Public, signature, "Enter", None),
+    );
+    let res = executor.shared.loader.register_owned_assembly(res);
+    let method = MethodDescription::new(
+        TypeDescription::new(res.clone(), ty_index),
+        GenericLookup::default(),
+        res.clone(),
+        MethodMemberIndex::Method(0),
+    );
+    let mut flag = Box::new(0u8);
+    let address = std::ptr::NonNull::from(flag.as_mut());
+    executor
+        .with_arena(|arena| {
+            arena.mutate_root(|gc, engine| {
+                // SAFETY: F1.GcHandleRooted — the engine is the live arena root for this mutation.
+                let gc = unsafe { test_gc_handle(gc, engine) };
+                let object = ObjectRef::new(gc, HeapStorage::Str(CLRString::from("host monitor")));
+                let mut ctx = engine.ves_context(gc);
+                let block = ctx.monitor_get_or_create_sync_block_for_object(object, gc);
+                ctx.push(StackValue::Int32(73));
+                ctx.push(StackValue::ObjectRef(object));
+                let ptr = ManagedPtr::new(Some(address), TypeDescription::NULL, None, false, None);
+                ctx.push(StackValue::ManagedPtr(ptr.into()));
+                assert_eq!(
+                    ctx.dispatch_method(method, GenericLookup::default()),
+                    StepResult::Jump(1)
+                );
+                assert_eq!(ctx.evaluation_stack.stack, vec![StackValue::Int32(73)]);
+                assert!(block.exit(thread));
+                assert!(ctx.call_state.native.is_empty());
             })
-            .unwrap();
-        assert_eq!(*flag, u8::from(unified));
-    }
+        })
+        .unwrap();
+    assert_eq!(*flag, 1);
 }
 
 #[cfg(feature = "multithreading")]
@@ -3923,7 +3766,7 @@ fn start_rooted_event_wait(executor: &mut Executor) -> StepResult {
                 ctx.push(StackValue::ObjectRef(source));
                 ctx.start_native(
                     method,
-                    NativeDispatchMode::InlineCall,
+                    NativeDispatchMode::Call,
                     &Default::default(),
                     None,
                     Some(native_test_fallback),
@@ -4257,7 +4100,7 @@ fn join_timeout_survives_collection() {
                 ctx.push(StackValue::Int32(50));
                 assert_eq!(crate::intrinsics::dispatch_method_intrinsic(
             crate::intrinsics::MethodIntrinsicId::System_Threading_Thread_Join_29405bd0fb2c031a,
-            &mut ctx, method, &Default::default(), NativeDispatchMode::InlineCall,
+            &mut ctx, method, &Default::default(), NativeDispatchMode::Call,
         ), StepResult::Yield);
             })
         })

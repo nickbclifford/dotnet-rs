@@ -24,6 +24,7 @@ pub struct StaticIntrinsicEntry {
     #[allow(dead_code)]
     pub arity: u16,
     pub is_static: bool,
+    pub uses_native_entry: bool,
     pub handler: StaticIntrinsicHandler,
     pub filter: Option<SignatureFilter>,
 }

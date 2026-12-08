@@ -4,6 +4,10 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
+# Keep probe clean builds isolated from the workspace target and its perf artifacts.
+CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT_DIR/target}/build-script-probes"
+export CARGO_TARGET_DIR
+
 LOG_DIR="${TMPDIR:-/tmp}/dotnet-rs-build-script-probes"
 mkdir -p "$LOG_DIR"
 
@@ -55,7 +59,7 @@ assert_vm_rerun_marker_present() {
 }
 
 support_dll_path() {
-    find target -path '*/build/dotnet-assemblies-*/out/support.dll' -type f | head -n1
+    find "$CARGO_TARGET_DIR" -path '*/build/dotnet-assemblies-*/out/support.dll' -type f | head -n1
 }
 
 assert_generated_support_slot_artifacts() {
@@ -184,7 +188,7 @@ assert_async_intrinsic_wiring() (
     log_step "Probe 4/4: async intrinsic scanner, selector and dispatch wiring"
     run_logged "$LOG_DIR/async-baseline.log" cargo build -p dotnet-vm --no-default-features
     local generated
-    generated="$(find target/debug/build -path '*/out/intrinsics_dispatch.rs' -printf '%T@ %p\n' | sort -nr | head -1 | cut -d' ' -f2-)"
+    generated="$(find "$CARGO_TARGET_DIR/debug/build" -path '*/out/intrinsics_dispatch.rs' -printf '%T@ %p\n' | sort -nr | head -1 | cut -d' ' -f2-)"
     sed -n '/pub fn dispatch_method_intrinsic/,/^}/p' "$generated" > "$LOG_DIR/async-baseline-arms"
 
     printf '\npub mod async_build_probe;\n' >> "$lib"
@@ -199,7 +203,7 @@ use dotnetdll::prelude::MethodMemberIndex;
 pub fn nested<'gc, T: VesOps<'gc>>(ctx: &mut T, method: MethodDescription, generics: &GenericLookup) -> StepResult {
     let index = method.parent.definition().methods.iter().position(|m| m.name == "Unselected").unwrap();
     let target = MethodDescription::new(method.parent.clone(), method.parent_generics.clone(), method.resolution(), MethodMemberIndex::Method(index));
-    ctx.dispatch_method(target, generics.clone())
+    ctx.redirect_method(target, generics.clone())
 }
 EOF
     cat > "$probe" <<'EOF'
@@ -243,7 +247,7 @@ EOF
         local -a features=(--no-default-features)
         [[ "$config" == st ]] || features+=(--features multithreading)
         run_logged "$LOG_DIR/async-$config.log" cargo build -p dotnet-vm "${features[@]}"
-        generated="$(find target/debug/build -path '*/out/intrinsics_dispatch.rs' -printf '%T@ %p\n' | sort -nr | head -1 | cut -d' ' -f2-)"
+        generated="$(find "$CARGO_TARGET_DIR/debug/build" -path '*/out/intrinsics_dispatch.rs' -printf '%T@ %p\n' | sort -nr | head -1 | cut -d' ' -f2-)"
         rg -q 'Some\(dotnet_intrinsics_string::async_build_probe::selected_native_selector\)' "$generated" || fail "missing selected wiring ($config)"
         [[ "$(grep -c 'fn selector().*Some(dotnet_intrinsics_string::async_build_probe::selected_native_selector)' "$generated")" == 2 ]] || fail "expected two selector providers ($config)"
         [[ "$(grep -A1 'for NativeSelector_DotnetRs_AsyncProbe_' "$generated" | grep -c 'fn selector().*{ None }')" == 4 ]] || fail "expected four unselected providers ($config)"

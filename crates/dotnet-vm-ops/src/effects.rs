@@ -2333,7 +2333,7 @@ pub fn poll_native(
     poll_native_impl(control, future, region, true)
 }
 
-/// Continue an inline effect without replenishing the turn's access grants.
+/// Continue a native effect without replenishing the turn's access grants.
 pub fn poll_native_continuation(
     control: &NativeControl,
     future: Pin<&mut dyn Future<Output = NativeResult>>,
@@ -2396,13 +2396,29 @@ fn poll_native_impl(
 /// Read-only evaluation-stack access while choosing an intrinsic path.
 pub struct NativeOperandView<'a, 'gc> {
     stack: &'a dyn crate::EvalStackOps<'gc>,
+    length: Option<usize>,
 }
 impl<'a, 'gc> NativeOperandView<'a, 'gc> {
     pub fn new(stack: &'a dyn crate::EvalStackOps<'gc>) -> Self {
-        Self { stack }
+        Self {
+            stack,
+            length: None,
+        }
+    }
+
+    /// Construct a view restricted to an operand window already checked by the VM dispatcher.
+    pub fn checked_window(stack: &'a dyn crate::EvalStackOps<'gc>, length: usize) -> Self {
+        Self {
+            stack,
+            length: Some(length),
+        }
     }
 
     pub fn peek_at(&self, offset: usize) -> StackValue<'gc> {
+        assert!(
+            self.length.is_none_or(|length| offset < length),
+            "native selector read outside its checked operand window"
+        );
         self.stack.peek_stack_at(offset)
     }
 }
@@ -2441,15 +2457,13 @@ pub trait NativeSelectorProvider<'gc, T> {
     fn fallback() -> Option<NativeSyncHandler<T>>;
 }
 
-/// Inline calls and intrinsic `newobj` can suspend. `Other` covers the
-/// managed-body-only cctor and span equality routes;
-/// it uses the optional fallback or returns `NotImplemented` before consuming operands.
+/// Intrinsic calls and intrinsic `newobj` can suspend through the common invocation driver.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NativeDispatchMode {
-    InlineCall,
+    /// An ordinary call; managed, intrinsic and redirected paths share one driver.
+    Call,
     /// A `newobj` intrinsic, with the result shape determined by its receiver.
     Constructor(NativeConstructorKind),
-    Other,
 }
 
 /// Operand and result convention for intrinsic `newobj`.
@@ -2460,31 +2474,21 @@ pub enum NativeConstructorKind {
     Object,
 }
 
-/// Host entry hook. Non-inline calls use the optional synchronous fallback, or return
-/// `NotImplemented` without selecting or consuming operands. Inline calls require a driver.
+/// Host entry hook for one native implementation; the VM driver owns selection, commitment and resumption.
 pub trait NativeIntrinsicHost<'gc> {
     fn start_native(
         &mut self,
-        method: dotnet_types::members::MethodDescription,
-        mode: NativeDispatchMode,
-        generics: &dotnet_types::generics::GenericLookup,
+        _method: dotnet_types::members::MethodDescription,
+        _mode: NativeDispatchMode,
+        _generics: &dotnet_types::generics::GenericLookup,
         _selector: Option<NativeSelector<'gc, Self>>,
-        fallback: Option<NativeSyncHandler<Self>>,
+        _fallback: Option<NativeSyncHandler<Self>>,
         _entry: fn(VmEffects) -> NativeFuture,
     ) -> dotnet_vm_data::StepResult
     where
         Self: Sized,
     {
-        if mode == NativeDispatchMode::Other {
-            match fallback {
-                Some(handler) => handler(self, method, generics),
-                None => dotnet_vm_data::StepResult::not_implemented(format!(
-                    "async intrinsic {method:?} reached through non-inline dispatch"
-                )),
-            }
-        } else {
-            dotnet_vm_data::StepResult::internal_error("native effects driver unavailable")
-        }
+        dotnet_vm_data::StepResult::internal_error("native effects driver unavailable")
     }
 }
 
@@ -2902,21 +2906,12 @@ mod tests {
 
     impl NativeIntrinsicHost<'static> for MinimalHost {}
 
-    fn minimal_host_fallback(
-        host: &mut MinimalHost,
-        _method: dotnet_types::members::MethodDescription,
-        _generics: &dotnet_types::generics::GenericLookup,
-    ) -> dotnet_vm_data::StepResult {
-        host.fallback_calls += 1;
-        dotnet_vm_data::StepResult::Continue
-    }
-
     fn unused_native_entry(_: VmEffects) -> NativeFuture {
         Box::pin(async { Ok(()) })
     }
 
     #[test]
-    fn default_native_host_runs_fallback_for_non_inline_mode() {
+    fn default_native_host_requires_the_vm_driver() {
         use dotnetdll::prelude::MethodMemberIndex;
 
         let mut host = MinimalHost::default();
@@ -2926,32 +2921,16 @@ mod tests {
             dotnet_types::resolution::ResolutionS::NULL,
             MethodMemberIndex::Method(0),
         );
-        let inline_method = method.clone();
         let result = host.start_native(
             method,
-            NativeDispatchMode::Other,
+            NativeDispatchMode::Call,
             &dotnet_types::generics::GenericLookup::default(),
             None,
-            Some(minimal_host_fallback),
-            unused_native_entry,
-        );
-
-        assert_eq!(result, dotnet_vm_data::StepResult::Continue);
-        assert_eq!(host.fallback_calls, 1);
-
-        let inline_result = host.start_native(
-            inline_method,
-            NativeDispatchMode::InlineCall,
-            &dotnet_types::generics::GenericLookup::default(),
             None,
-            Some(minimal_host_fallback),
             unused_native_entry,
         );
-        assert!(matches!(
-            inline_result,
-            dotnet_vm_data::StepResult::Error(_)
-        ));
-        assert_eq!(host.fallback_calls, 1);
+        assert!(matches!(result, dotnet_vm_data::StepResult::Error(_)));
+        assert_eq!(host.fallback_calls, 0);
     }
 
     #[test]

@@ -323,14 +323,14 @@ pub fn handle_make_generic_type<'gc, T: ReflectionIntrinsicHost<'gc>>(
     ctx: &mut T,
     _generics: &GenericLookup,
 ) -> StepResult {
-    let gc = ctx.gc_with_token(&ctx.no_active_borrows_token());
-    let parameters = ctx.pop_obj();
-    let target = ctx.pop_obj();
-
+    // A synchronous stop must leave the committed operand window intact for retry.
     if ctx.check_gc_safe_point() {
         return StepResult::Yield;
     }
 
+    let gc = ctx.gc_with_token(&ctx.no_active_borrows_token());
+    let parameters = ctx.pop_obj();
+    let target = ctx.pop_obj();
     let target_rt = dotnet_vm_ops::vm_try!(crate::common::resolve_runtime_type(ctx, target));
 
     if let RuntimeType::Type(td) | RuntimeType::Generic(td, _) = target_rt {

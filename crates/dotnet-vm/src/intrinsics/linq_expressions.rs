@@ -38,7 +38,7 @@ fn dispatch_support_static<'gc, T: VmCallOps<'gc> + VmLoaderOps>(
         ty.resolution.clone(),
         MethodMemberIndex::Method(index),
     );
-    ctx.dispatch_method(method, GenericLookup::default())
+    ctx.redirect_method(method, GenericLookup::default())
 }
 
 /// `DelegateHelpers.CanEmitObjectArrayDelegate` is false, the value NativeAOT's trimmer substitutes.
@@ -119,5 +119,5 @@ pub fn object_array_delegate_create_emitted<'gc, T: VmCallOps<'gc> + VmLoaderOps
         resolution,
         MethodMemberIndex::Method(index),
     );
-    ctx.dispatch_method(method, GenericLookup::default())
+    ctx.redirect_method(method, GenericLookup::default())
 }

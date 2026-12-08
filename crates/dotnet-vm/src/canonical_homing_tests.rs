@@ -294,11 +294,14 @@ fn canonical_homing_token_objects_owner_and_race() {
     let mut main = Executor::new(state.clone());
     main.with_arena(|arena| {
         arena.mutate_root(|_, engine| {
-            engine.stack.execution.frame_stack.push_frame(
+            let frames = &mut engine.stack.execution.frame_stack;
+            let segment = frames.segment_id();
+            frames.install_frame(
                 BasePointer::default(),
                 info,
                 Default::default(),
                 Default::default(),
+                Some(dotnet_vm_data::FrameReturnDestination::SegmentRoot(segment)),
             );
         })
     })

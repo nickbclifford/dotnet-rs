@@ -81,8 +81,7 @@ fn allocate_aligned_bytes(bytes: Vec<u8>, alignment: usize) -> AlignedBytes {
     let allocation_len = len
         .checked_add(padding)
         .expect("FieldStorage allocation size overflow");
-    let mut allocation = Vec::with_capacity(allocation_len);
-    allocation.resize(allocation_len, 0);
+    let mut allocation = vec![0; allocation_len];
     let offset = allocation.as_ptr().align_offset(alignment);
     assert_ne!(offset, usize::MAX, "FieldStorage alignment is unsupported");
     let end = offset

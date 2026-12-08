@@ -261,12 +261,16 @@ A thread stops for a collection only between the `mutate_root` calls made by the
 The interpreter returns to that loop, usually with `StepResult::Yield`, when a poll observes a
 pending request:
 
-- **Dispatch loop.** `ExecutionEngine::run` (`crates/dotnet-vm/src/dispatch/mod.rs`) polls
-  `CallStack::check_gc_safe_point` on entry and before each exception-handling step. Inside an
-  instruction batch it polls every `DOTNET_SAFE_POINT_POLL_INTERVAL` instructions (32 by
-  default; 64 and 128 are also accepted). Branches stay inside the batch. A batch ends after 128
-  instructions, or earlier at any result other than `Continue` (for example a call that pushes a
-  frame, a yield or an exception), and control returns to the executor loop.
+- **Dispatch loop.** `ExecutionEngine::run` (`crates/dotnet-vm/src/dispatch/mod.rs`) checks
+  abort and `CallStack::check_gc_safe_point` before each driver iteration: every non-instruction
+  transition, and each burst of at most 8 consecutive ordinary instructions (which the driver
+  re-checks stay ordinary and debits individually). A quantum admits up
+  to 32 transitions, shared by IL execution, queued redirects, exception and return work, and
+  native resumption. Delegate, span slow-path and abstract-virtual redirects retain traced operands
+  and the original return destination until this driver dispatches them. The same bounded driver
+  serves `ExecutionEngine::run`, `ExecutionEngine::step`, and `VesOps::run`. It yields at exhaustion
+  or earlier for an explicit yield or observed stop. The fixed burst bound replaces
+  `DOTNET_SAFE_POINT_POLL_INTERVAL` (formerly 32, 64 or 128 instructions).
 - **Long-running operations.** Chunked intrinsics and handlers (string, span, `Unsafe`/`Buffer`
   block operations, `cpblk`/`initblk`, array operations, some reflection) call the scope-aware
   `RawMemoryOps::check_gc_safe_point` on `VesContext` between chunks and yield.

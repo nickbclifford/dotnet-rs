@@ -89,10 +89,12 @@ Keep direct handler tests for local instruction contracts.
 
 Bound both instruction batches and chains of no-IL transitions, including immediate returns,
 redirects, exception processing and ready replies. Carry plan 30's shared transition budget
-across nested calls. Preserve `dispatch_safe_point_poll_interval`, existing access-grant
-quantum and GC/abort observation frequency (or stronger); no new unbounded loop between
-safepoints. Preserve fuzz exhaustion guarantees and instruction-IP capture, trace indentation,
-opcode/native-effect metrics, ring buffer snapshots before stop/error/timeout, and periodic
+across nested calls. Preserve the existing access-grant quantum and GC/abort observation frequency
+(or stronger). The current driver polls before every non-instruction action and every burst of at
+most eight ordinary instructions. This fixed bound supersedes `DOTNET_SAFE_POINT_POLL_INTERVAL`:
+it polls more often than any of the former settings (32, 64 or 128 instructions). Do not introduce
+an unbounded loop between safepoints. Preserve fuzz exhaustion guarantees and instruction-IP capture,
+trace indentation, opcode/native-effect metrics, ring buffer snapshots before stop/error/timeout, and periodic
 diagnostic publication; define accounting in terms of executed instructions and engine turns,
 not incidental new enum matches. Do not add a mutex/snapshot or heap allocation per opcode.
 Do not remove `original_ip`/stack-height bookkeeping on the assumption that it is write-only.

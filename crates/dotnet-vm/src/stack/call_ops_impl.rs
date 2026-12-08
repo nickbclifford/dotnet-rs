@@ -4,7 +4,7 @@ use crate::{
     stack::{
         context::VesContext,
         ops::{
-            ArgumentOps, CallArgumentBufferOps, EvalStackOps, ExceptionOps, LoaderOps,
+            ArgumentOps, CallArgumentBufferOps, EvalStackOps, ExceptionOps, LoaderOps, ThreadOps,
             UnifiedDispatchTarget, VmCallOps, VmLoaderOps, VmResolutionOps,
         },
         receiver_object_generics,
@@ -27,7 +27,8 @@ use dotnet_vm_ops::NULL_REF_MSG;
 use dotnetdll::prelude::{
     BaseType, CallingConvention, Instruction, Kind, MethodSource, TypeSource, UserType,
 };
-use std::{fmt::Write as _, sync::OnceLock};
+#[cfg(feature = "validation-all")]
+use std::sync::OnceLock;
 
 // invariant: VM internal state is inconsistent; continuing would be unsafe.
 vm_cold_panic!(
@@ -123,72 +124,6 @@ fn concrete_from_method_parent(method: &MethodDescription) -> ConcreteType {
             value_kind: None,
         },
     )
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ResolvedMethodDispatchMode {
-    VmContext,
-    InlineCall,
-}
-
-const DEFAULT_MANAGED_FRAME_LIMIT: usize = 65_536;
-const MANAGED_FRAME_ABORT_WINDOW: usize = 8;
-
-fn managed_frame_limit() -> Option<usize> {
-    static LIMIT: OnceLock<Option<usize>> = OnceLock::new();
-    *LIMIT.get_or_init(|| {
-        let Ok(raw) = std::env::var("DOTNET_RS_MANAGED_FRAME_LIMIT") else {
-            return Some(DEFAULT_MANAGED_FRAME_LIMIT);
-        };
-        let raw = raw.trim();
-        if raw.is_empty() || raw == "0" || raw.eq_ignore_ascii_case("off") {
-            return None;
-        }
-        raw.parse::<usize>()
-            .ok()
-            .and_then(|limit| (limit > 0).then_some(limit))
-            .or(Some(DEFAULT_MANAGED_FRAME_LIMIT))
-    })
-}
-
-fn managed_frame_abort(
-    ctx: &VesContext<'_, '_>,
-    method: &MethodInfo<'static>,
-) -> Option<crate::error::VmError> {
-    let limit = managed_frame_limit()?;
-
-    let depth_before = ctx.frame_stack.frames.len();
-    let depth_after = depth_before.saturating_add(1);
-    if depth_after <= limit {
-        return None;
-    }
-
-    let mut top_frames = String::new();
-    let start = depth_before.saturating_sub(MANAGED_FRAME_ABORT_WINDOW);
-    for (idx, frame) in ctx.frame_stack.frames.iter().enumerate().skip(start) {
-        let source = &frame.state.info_handle.source;
-        let _ = writeln!(
-            top_frames,
-            "\n    #{idx} {}.{} ip={} stack_height={}",
-            source.parent.type_name(),
-            source.method().name,
-            frame.state.ip,
-            frame.stack_height.as_usize()
-        );
-    }
-
-    let message = format!(
-        "managed frame depth budget exceeded: limit={limit} depth_before={depth_before} depth_after={depth_after} eval_slots={} heap_live={} target={}.{} top_frames:{}",
-        ctx.evaluation_stack.stack.len(),
-        ctx.local.heap.live_object_count(),
-        method.source.parent.type_name(),
-        method.source.method().name,
-        top_frames,
-    );
-
-    Some(crate::error::VmError::Execution(
-        crate::error::ExecutionError::Aborted(message.into()),
-    ))
 }
 
 impl<'a, 'gc> CallArgumentBufferOps<'gc> for VesContext<'a, 'gc> {
@@ -324,6 +259,8 @@ impl<'a, 'gc> VmCallOps<'gc> for VesContext<'a, 'gc> {
             && work.constructor
             && work.method.0 == *method
             && work.caller_depth == self.frame_stack.len()
+            && self.frame_stack.current_frame().segment == work.caller_frame.segment
+            && self.frame_stack.current_frame().identity == work.caller_frame.frame
             && work.caller_ip == self.frame_stack.state().ip
         {
             assert!(work.constructor_result.is_none());
@@ -386,96 +323,44 @@ impl<'a, 'gc> VmCallOps<'gc> for VesContext<'a, 'gc> {
         method: MethodInfo<'static>,
         generic_inst: GenericLookup,
     ) -> Result<(), TypeResolutionError> {
-        let _gc = self.gc;
-        // The CLR resolves type tokens while preparing a method, before its body and handlers
-        // run. Validate them before modifying the caller's stack or installing the new frame.
-        let resolution_context = ResolutionContext {
-            generics: &generic_inst,
-            state: self.shared.resolution_shared(),
-            resolution: method.source.resolution(),
-            type_owner: None,
-            method_owner: None,
-        };
-        for instruction in method.instructions {
-            if let Instruction::LoadTokenType(ty) = instruction
-                && let Ok(concrete) = resolution_context.make_concrete(ty)
-                && matches!(concrete.get(), BaseType::Type { .. })
-                && matches!(
-                    self.loader().find_concrete_type(concrete),
-                    Err(TypeResolutionError::SynchronizedValueType)
-                )
-            {
-                return Err(TypeResolutionError::SynchronizedValueType);
-            }
-        }
-        self.trace_method_entry_for_call_frame(&method);
-
         let num_args = method.signature.instance as usize + method.signature.parameters.len();
         let Some(argument_base) = self.evaluation_stack.top_of_stack().checked_sub(num_args) else {
             panic_not_enough_values_for_call(&method, num_args);
         };
-
-        let locals_base = self.evaluation_stack.top_of_stack();
-        let local_slot_count = method.locals.len();
-        self.evaluation_stack
-            .reserve_slots(locals_base.as_usize() + local_slot_count + method.max_stack);
-        let pinned_locals = self.init_locals(
-            &method.source,
-            method.locals,
-            method.homes.as_deref(),
-            &generic_inst,
-            locals_base,
-        )?;
-        let homes = allocate_frame_homes(self.frame_stack, &method)?;
-
-        let stack_base = locals_base + pinned_locals.len();
-
-        // Canonicalize 'this' for value type instance methods
-        if method.signature.instance {
-            let this_val = self.evaluation_stack.get_slot(argument_base);
-            if let StackValue::ObjectRef(obj) = this_val {
-                let td = method.source.parent.clone();
-                if td.is_value_type(&self.current_context())? {
-                    // Unbox this to a managed pointer. This is required when a virtual call
-                    // on a boxed value type reaches a value type override.
-                    let ptr = obj.as_heap_storage(|storage| match storage {
-                        // SAFETY: F1.GcHandleRooted — The active object borrow keeps the matched instance storage
-                        // stable while its base address is captured into an owner-backed ManagedPtr.
-                        HeapStorage::Boxed(o) | HeapStorage::Obj(o) => unsafe {
-                            o.instance_storage.raw_data_ptr()
-                        },
-                        _ => panic_expected_boxed_value_type_in_unbox_canonicalization(),
-                    });
-                    let managed_ptr = ManagedPtr::new(
-                        std::ptr::NonNull::new(ptr),
-                        td,
-                        Some(obj),
-                        false,
-                        Some(ByteOffset::new(0)),
-                    );
-                    self.evaluation_stack
-                        .set_slot_at(argument_base, StackValue::ManagedPtr(managed_ptr.into()));
-                }
+        let caller_destination = self.frame_stack.frames.last().map(|caller| {
+            let stack_height = caller
+                .stack_height
+                .checked_sub(num_args)
+                .expect("call arguments exceed the caller evaluation-stack window");
+            dotnet_vm_data::FrameReturnDestination::Caller {
+                address: dotnet_vm_data::FrameAddress {
+                    segment: caller.segment,
+                    frame: caller.identity,
+                },
+                instruction: caller.state.ip,
+                stack_height,
+                stack_base: argument_base,
             }
-        }
-
-        if let Some(frame) = self.frame_stack.current_frame_opt_mut() {
-            frame.stack_height = frame.stack_height.checked_sub(num_args).expect(
-                "call argument consumption exceeded current frame stack height: VM invariant violated",
-            );
-        }
-
-        self.frame_stack.push_frame(
-            BasePointer {
-                arguments: argument_base,
-                locals: locals_base,
-                stack: stack_base,
-            },
+        });
+        let operation_destination = self
+            .take_native_frame_destination()
+            .map(dotnet_vm_data::FrameReturnDestination::Native);
+        let return_destination = self
+            .call_state
+            .replacement_destination
+            .take()
+            .or(operation_destination)
+            .or(caller_destination)
+            .unwrap_or_else(|| {
+                dotnet_vm_data::FrameReturnDestination::SegmentRoot(self.frame_stack.segment_id())
+            });
+        self.install_invocation_frame(
             method,
             generic_inst,
-            pinned_locals,
-        );
-        self.install_frame_homes(homes)
+            argument_base,
+            return_destination,
+            true,
+        )
     }
 
     #[inline]
@@ -485,50 +370,26 @@ impl<'a, 'gc> VmCallOps<'gc> for VesContext<'a, 'gc> {
         generic_inst: GenericLookup,
         args: Vec<StackValue<'gc>>,
     ) -> Result<(), TypeResolutionError> {
-        let _gc = self.gc;
         let argument_base = self.evaluation_stack.top_of_stack();
-        let arg_count = args.len();
-        let local_slot_count = method.locals.len();
-        self.evaluation_stack.reserve_slots(
-            argument_base.as_usize() + arg_count + local_slot_count + method.max_stack,
-        );
-        for a in args {
-            self.push(a);
+        for arg in args {
+            self.push(arg);
         }
-        let locals_base = self.evaluation_stack.top_of_stack();
-        let pinned_locals = self.init_locals(
-            &method.source,
-            method.locals,
-            method.homes.as_deref(),
-            &generic_inst,
-            locals_base,
-        )?;
-        let homes = allocate_frame_homes(self.frame_stack, &method)?;
-        let stack_base = locals_base + pinned_locals.len();
-
-        self.frame_stack.push_frame(
-            BasePointer {
-                arguments: argument_base,
-                locals: locals_base,
-                stack: stack_base,
-            },
+        let segment = self.frame_stack.segment_id();
+        self.install_invocation_frame(
             method,
             generic_inst,
-            pinned_locals,
-        );
-        self.install_frame_homes(homes)
+            argument_base,
+            dotnet_vm_data::FrameReturnDestination::SegmentRoot(segment),
+            false,
+        )
     }
 
     fn dispatch_method(&mut self, method: MethodDescription, lookup: GenericLookup) -> StepResult {
-        self.dispatch_method_with_mode(method, lookup, ResolvedMethodDispatchMode::VmContext)
+        VesContext::dispatch_method(self, method, lookup)
     }
 
-    fn dispatch_method_inline(
-        &mut self,
-        method: MethodDescription,
-        lookup: GenericLookup,
-    ) -> StepResult {
-        VesContext::dispatch_method_inline(self, method, lookup)
+    fn redirect_method(&mut self, method: MethodDescription, lookup: GenericLookup) -> StepResult {
+        self.queue_redirect(method, lookup)
     }
 
     #[inline]
@@ -543,7 +404,7 @@ impl<'a, 'gc> VmCallOps<'gc> for VesContext<'a, 'gc> {
             this_type,
             ctx,
             "unified_dispatch",
-            Self::dispatch_method_inline,
+            Self::dispatch_method_with_arguments_known,
         )
     }
 
@@ -559,7 +420,7 @@ impl<'a, 'gc> VmCallOps<'gc> for VesContext<'a, 'gc> {
             this_type,
             ctx,
             "unified_dispatch_tail",
-            Self::dispatch_method_tail,
+            |ctx, method, lookup, _| ctx.dispatch_method_tail(method, lookup),
         )
     }
 
@@ -604,65 +465,353 @@ impl<'a, 'gc> VmCallOps<'gc> for VesContext<'a, 'gc> {
 }
 
 impl<'a, 'gc> VesContext<'a, 'gc> {
-    pub(crate) fn dispatch_method_with_mode(
+    fn install_invocation_frame(
+        &mut self,
+        method: MethodInfo<'static>,
+        generic_inst: GenericLookup,
+        argument_base: crate::StackSlotIndex,
+        return_destination: dotnet_vm_data::FrameReturnDestination,
+        consume_caller_arguments: bool,
+    ) -> Result<(), TypeResolutionError> {
+        let _gc = self.gc;
+        let resolution_context = ResolutionContext {
+            generics: &generic_inst,
+            state: self.shared.resolution_shared(),
+            resolution: method.source.resolution(),
+            type_owner: None,
+            method_owner: None,
+        };
+        for instruction in method.instructions {
+            if let Instruction::LoadTokenType(ty) = instruction
+                && let Ok(concrete) = resolution_context.make_concrete(ty)
+                && matches!(concrete.get(), BaseType::Type { .. })
+                && matches!(
+                    self.loader().find_concrete_type(concrete),
+                    Err(TypeResolutionError::SynchronizedValueType)
+                )
+            {
+                return Err(TypeResolutionError::SynchronizedValueType);
+            }
+        }
+        self.trace_method_entry_for_call_frame(&method);
+
+        let num_args = method.signature.instance as usize + method.signature.parameters.len();
+        if self.evaluation_stack.top_of_stack().as_usize() < argument_base.as_usize() + num_args {
+            return Err(TypeResolutionError::InvalidHandle);
+        }
+        let locals_base = self.evaluation_stack.top_of_stack();
+        self.evaluation_stack
+            .reserve_slots(locals_base.as_usize() + method.locals.len() + method.max_stack);
+        let pinned_locals = self.init_locals(
+            &method.source,
+            method.locals,
+            method.homes.as_deref(),
+            &generic_inst,
+            locals_base,
+        )?;
+        let homes = allocate_frame_homes(self.frame_stack, &method)?;
+        let stack_base = locals_base + pinned_locals.len();
+
+        if consume_caller_arguments && method.signature.instance {
+            let this_val = self.evaluation_stack.get_slot(argument_base);
+            if let StackValue::ObjectRef(obj) = this_val {
+                let td = method.source.parent.clone();
+                if td.is_value_type(&self.current_context())? {
+                    let ptr = obj.as_heap_storage(|storage| match storage {
+                        // SAFETY: F1.GcHandleRooted — The active object borrow keeps the matched instance storage
+                        // stable while its base address is captured into an owner-backed ManagedPtr.
+                        HeapStorage::Boxed(o) | HeapStorage::Obj(o) => unsafe {
+                            o.instance_storage.raw_data_ptr()
+                        },
+                        _ => panic_expected_boxed_value_type_in_unbox_canonicalization(),
+                    });
+                    let managed_ptr = ManagedPtr::new(
+                        std::ptr::NonNull::new(ptr),
+                        td,
+                        Some(obj),
+                        false,
+                        Some(ByteOffset::new(0)),
+                    );
+                    self.evaluation_stack
+                        .set_slot_at(argument_base, StackValue::ManagedPtr(managed_ptr.into()));
+                }
+            }
+        }
+
+        if consume_caller_arguments && let Some(frame) = self.frame_stack.current_frame_opt_mut() {
+            frame.stack_height = frame.stack_height.checked_sub(num_args).expect(
+                "call argument consumption exceeded current frame stack height: VM invariant violated",
+            );
+        }
+        self.frame_stack.install_frame(
+            BasePointer {
+                arguments: argument_base,
+                locals: locals_base,
+                stack: stack_base,
+            },
+            method,
+            generic_inst,
+            pinned_locals,
+            Some(return_destination),
+        );
+        self.install_frame_homes(homes)
+    }
+
+    pub(crate) fn dispatch_method(
         &mut self,
         method: MethodDescription,
         lookup: GenericLookup,
-        mode: ResolvedMethodDispatchMode,
+    ) -> StepResult {
+        self.dispatch_method_with_arguments(method, lookup, None)
+    }
+
+    /// Dispatch `method`, using an operand count the caller already read from its signature.
+    pub(crate) fn dispatch_method_with_arguments(
+        &mut self,
+        method: MethodDescription,
+        lookup: GenericLookup,
+        known_argument_count: Option<usize>,
     ) -> StepResult {
         let _gc = self.gc;
+        debug_assert!(known_argument_count.is_none_or(|count| {
+            let signature = method.signature();
+            count == signature.parameters.len() + usize::from(signature.instance)
+        }));
+        let destination = match self.invocation_destination(&method, known_argument_count) {
+            Ok(destination) => destination,
+            Err(error) => return StepResult::Error(error),
+        };
+        let previous = self.call_state.dispatch_destination.replace(destination);
+        let initialized = self.prepare_method_initialization(&method, &lookup);
+        let result = if initialized == StepResult::Continue {
+            self.dispatch_resolved_method(method, lookup)
+        } else {
+            initialized
+        };
+        self.call_state.dispatch_destination = previous;
+        result
+    }
 
-        let initialized = self.prepare_method_initialization(&method, &lookup, mode);
-        if initialized != StepResult::Continue {
-            return initialized;
+    fn dispatch_method_with_arguments_known(
+        &mut self,
+        method: MethodDescription,
+        lookup: GenericLookup,
+        argument_count: usize,
+    ) -> StepResult {
+        self.dispatch_method_with_arguments(method, lookup, Some(argument_count))
+    }
+
+    fn invocation_destination(
+        &self,
+        method: &MethodDescription,
+        known_argument_count: Option<usize>,
+    ) -> Result<dotnet_vm_data::FrameReturnDestination, crate::error::VmError> {
+        if let Some(destination) = self.call_state.replacement_destination {
+            return Ok(destination);
+        }
+        if let Some(destination) = self
+            .call_state
+            .installing_native_destination
+            .or(self.call_state.installing_native_child_destination)
+        {
+            return Ok(dotnet_vm_data::FrameReturnDestination::Native(destination));
         }
 
-        self.dispatch_resolved_method_with_mode(method, lookup, mode)
+        let Some(caller) = self.frame_stack.frames.last() else {
+            return Ok(dotnet_vm_data::FrameReturnDestination::SegmentRoot(
+                self.frame_stack.segment_id(),
+            ));
+        };
+        let argument_count = known_argument_count.unwrap_or_else(|| {
+            let signature = method.signature();
+            signature.parameters.len() + usize::from(signature.instance)
+        });
+        let stack_base = self
+            .top_of_stack()
+            .checked_sub(argument_count)
+            .ok_or_else(|| {
+                crate::error::ExecutionError::InternalError(
+                    "invocation destination operand window underflow".into(),
+                )
+            })?;
+        let stack_height = caller
+            .stack_height
+            .checked_sub(argument_count)
+            .ok_or_else(|| {
+                crate::error::ExecutionError::InternalError(
+                    "invocation destination escaped caller stack window".into(),
+                )
+            })?;
+        if caller.base.stack + stack_height != stack_base {
+            return Err(crate::error::ExecutionError::InternalError(
+                "invocation destination stack window is inconsistent".into(),
+            )
+            .into());
+        }
+        Ok(dotnet_vm_data::FrameReturnDestination::Caller {
+            address: dotnet_vm_data::FrameAddress {
+                segment: caller.segment,
+                frame: caller.identity,
+            },
+            instruction: caller.state.ip,
+            stack_height,
+            stack_base,
+        })
+    }
+
+    pub(crate) fn queue_redirect(
+        &mut self,
+        method: MethodDescription,
+        generics: GenericLookup,
+    ) -> StepResult {
+        if self.call_state.pending_invocation.is_some() {
+            return StepResult::internal_error("redirect transition already queued");
+        }
+        let Some(destination) = self.call_state.dispatch_destination else {
+            return StepResult::internal_error("redirect has no installed return destination");
+        };
+        let Some(caller) = self.frame_stack.frames.last() else {
+            return StepResult::internal_error("redirect has no live caller frame");
+        };
+        let count = method.signature().parameters.len() + usize::from(method.signature().instance);
+        if caller.stack_height.as_usize() < count {
+            return StepResult::internal_error("redirect argument window underflow");
+        }
+        self.pop_call_args_into_buffer(count);
+        let arguments = std::mem::take(&mut self.call_state.arguments);
+        let caller = self.frame_stack.current_frame();
+        let pending = super::context::PendingInvocation {
+            method: crate::CollectableMethodDescription(method),
+            generics,
+            arguments,
+            destination,
+            caller: dotnet_vm_data::FrameAddress {
+                segment: caller.segment,
+                frame: caller.identity,
+            },
+            caller_depth: self.frame_stack.len(),
+            instruction: caller.state.ip,
+            stack_height: self.top_of_stack(),
+        };
+        self.enqueue_invocation(pending)
+    }
+
+    pub(crate) fn enqueue_invocation(
+        &mut self,
+        invocation: super::context::PendingInvocation<'gc>,
+    ) -> StepResult {
+        if self.call_state.pending_invocation.is_some() {
+            return StepResult::internal_error("redirect transition already queued");
+        }
+        self.call_state.pending_invocation = Some(invocation);
+        StepResult::InvocationQueued
     }
 
     pub(crate) fn prepare_method_initialization(
         &mut self,
         method: &MethodDescription,
         lookup: &GenericLookup,
-        mode: ResolvedMethodDispatchMode,
     ) -> StepResult {
+        let target = match self.method_initialization_target(method, lookup) {
+            Ok(target) => target,
+            Err(error) => return StepResult::Error(error),
+        };
+        let Some(target) = target else {
+            return StepResult::Continue;
+        };
+
+        let native_destination = self
+            .call_state
+            .installing_native_destination
+            .take()
+            .or_else(|| self.call_state.installing_native_child_destination.take());
+        let signature = method.signature();
+        let string_constructor =
+            method.method().name == ".ctor" && method.parent.type_name() == "System.String";
+        let argument_count =
+            signature.parameters.len() + usize::from(signature.instance && !string_constructor);
+        let stack_height = self.top_of_stack();
+        let Some(argument_base) = stack_height.checked_sub(argument_count) else {
+            return StepResult::internal_error("prepared call operand underflow");
+        };
+        let frame = self.frame_stack.current_frame();
+        let destination = self
+            .call_state
+            .dispatch_destination
+            .or_else(|| native_destination.map(dotnet_vm_data::FrameReturnDestination::Native))
+            .unwrap_or_else(|| {
+                let remaining_height = frame
+                    .stack_height
+                    .checked_sub(argument_count)
+                    .expect("prepared call arguments belong to the current caller");
+                dotnet_vm_data::FrameReturnDestination::Caller {
+                    address: dotnet_vm_data::FrameAddress {
+                        segment: frame.segment,
+                        frame: frame.identity,
+                    },
+                    instruction: frame.state.ip,
+                    stack_height: remaining_height,
+                    stack_base: argument_base,
+                }
+            });
+        let contract = super::context::PreparedCallContract {
+            caller: dotnet_vm_data::FrameAddress {
+                segment: frame.segment,
+                frame: frame.identity,
+            },
+            instruction: frame.state.ip,
+            stack_height,
+            argument_count,
+            has_return: string_constructor || signature.return_type.1.is_some(),
+            destination,
+        };
+        let result = self.initialize_type_then(
+            target,
+            lookup,
+            super::context::NativeCompletion::PreparedCall {
+                target: dotnet_vm_ops::prepared_call::CallTarget::new(
+                    method.clone(),
+                    lookup.clone(),
+                ),
+                contract,
+            },
+        );
+        if result == StepResult::Continue {
+            self.call_state.installing_native_destination = native_destination;
+            self.call_state.installing_native_child_destination = native_destination;
+        }
+        result
+    }
+
+    pub(crate) fn method_initialization_target(
+        &self,
+        method: &MethodDescription,
+        lookup: &GenericLookup,
+    ) -> Result<Option<TypeDescription>, crate::error::VmError> {
         // ECMA-335 §II.10.5.3.3: initialize before static, value-type instance,
         // and constructor calls when the type is not beforefieldinit.
-        if !method.parent.before_field_init() {
-            let is_static = !method.signature().instance;
-            let is_value_type = dotnet_vm_ops::vm_try!(
-                method.parent.clone().is_value_type(&self.current_context())
-            );
-            if is_static || is_value_type || method.method().name == ".ctor" {
-                // The initializer runs as an `ensure_initialized` effect; the dispatch resumes
-                // from its operands once it completes.
-                return self.initialize_type_then(
-                    method.parent.clone(),
-                    lookup,
-                    super::context::NativeCompletion::Dispatch {
-                        method: method.clone(),
-                        generics: lookup.clone(),
-                        mode,
-                    },
-                );
-            }
+        if method.parent.before_field_init() {
+            return Ok(None);
         }
-        StepResult::Continue
-    }
-
-    pub(crate) fn dispatch_method_inline(
-        &mut self,
-        method: MethodDescription,
-        lookup: GenericLookup,
-    ) -> StepResult {
-        self.dispatch_method_with_mode(method, lookup, ResolvedMethodDispatchMode::InlineCall)
-    }
-
-    pub(crate) fn managed_frame_abort_error(
-        &self,
-        method: &MethodInfo<'static>,
-    ) -> Option<crate::error::VmError> {
-        managed_frame_abort(self, method)
+        let is_static = !method.signature().instance;
+        let is_value_type = method
+            .parent
+            .clone()
+            .is_value_type(&self.current_context())?;
+        if !(is_static || is_value_type || method.method().name == ".ctor") {
+            return Ok(None);
+        }
+        let state = self
+            .shared
+            .statics
+            .get_init_state(method.parent.clone(), lookup);
+        if state == crate::statics::InitState::Initialized
+            || state == crate::statics::InitState::Initializing(self.thread_id().as_u64())
+        {
+            Ok(None)
+        } else {
+            Ok(Some(method.parent.clone()))
+        }
     }
 
     fn method_info_for_dispatch(
@@ -707,18 +856,72 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
         lookup: GenericLookup,
     ) -> StepResult {
         let info = dotnet_vm_ops::vm_try!(self.method_info_for_dispatch(method, &lookup));
-        if let Some(err) = self.managed_frame_abort_error(&info) {
-            return StepResult::Error(err);
-        }
         dotnet_vm_ops::vm_try!(self.call_frame(info, lookup));
         StepResult::FramePushed
     }
 
-    fn dispatch_resolved_method_with_mode(
+    fn complete_immediate_dispatch(
+        &self,
+        destination: Option<dotnet_vm_data::FrameReturnDestination>,
+        stack_base: crate::StackSlotIndex,
+        has_return: bool,
+    ) -> StepResult {
+        let expected_top = stack_base.as_usize() + usize::from(has_return);
+        if self.top_of_stack().as_usize() != expected_top {
+            return StepResult::internal_error("synchronous invocation result shape mismatch");
+        }
+        match destination {
+            Some(dotnet_vm_data::FrameReturnDestination::Caller {
+                address,
+                instruction,
+                stack_height,
+                stack_base: expected_base,
+            }) => {
+                let Some(caller) = self.frame_stack.frames.last() else {
+                    return StepResult::internal_error(
+                        "synchronous caller destination disappeared",
+                    );
+                };
+                if address.segment != caller.segment
+                    || address.frame != caller.identity
+                    || instruction != caller.state.ip
+                    || expected_base != stack_base
+                    || caller.base.stack + stack_height != stack_base
+                    || caller.stack_height.as_usize()
+                        != stack_height.as_usize() + usize::from(has_return)
+                {
+                    return StepResult::internal_error(
+                        "synchronous invocation return destination changed",
+                    );
+                }
+            }
+            Some(dotnet_vm_data::FrameReturnDestination::Native(destination)) => {
+                let Some((expected_return, base)) = self.native_return_contract(destination) else {
+                    return StepResult::internal_error(
+                        "synchronous invocation native destination changed",
+                    );
+                };
+                if expected_return != has_return || base != stack_base {
+                    return StepResult::internal_error(
+                        "synchronous invocation native result contract changed",
+                    );
+                }
+            }
+            Some(dotnet_vm_data::FrameReturnDestination::SegmentRoot(segment))
+                if segment != self.frame_stack.segment_id() =>
+            {
+                return StepResult::internal_error("synchronous root destination changed");
+            }
+            Some(dotnet_vm_data::FrameReturnDestination::SegmentRoot(_)) => {}
+            None => {}
+        }
+        StepResult::Continue
+    }
+
+    pub(crate) fn dispatch_resolved_method(
         &mut self,
         method: MethodDescription,
         lookup: GenericLookup,
-        mode: ResolvedMethodDispatchMode,
     ) -> StepResult {
         // Preflight already ran. An owned, bodied .cctor with no possible interceptor
         // can go straight to the managed frame path.
@@ -726,47 +929,99 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
             return self.dispatch_managed_method_frame(method, lookup);
         }
 
-        let intrinsic_metadata = crate::intrinsics::classify_intrinsic(
-            method.clone(),
+        let signature = method.signature();
+        let intrinsic_metadata = crate::intrinsics::classify_intrinsic_with_signature(
+            &method,
             self.loader(),
             Some(&self.shared.caches.intrinsic_registry),
+            signature,
         );
         // Instrumented benchmarks for current workloads report intrinsic_call_total=0.
         if vm_unlikely!(intrinsic_metadata.is_some()) {
             let metadata = intrinsic_metadata.expect("intrinsic metadata must exist");
-            return crate::intrinsics::dispatch_method_intrinsic(
-                metadata.handler,
-                self,
-                method,
-                &lookup,
-                if mode == ResolvedMethodDispatchMode::InlineCall {
-                    dotnet_vm_ops::effects::NativeDispatchMode::InlineCall
-                } else {
-                    dotnet_vm_ops::effects::NativeDispatchMode::Other
-                },
-            );
-        }
-
-        if method.method().pinvoke.is_some() {
-            let shared = self.shared.clone();
-            return dotnet_pinvoke::external_call(self, method, &shared.pinvoke);
-        }
-
-        if method.body().is_none() {
-            if mode == ResolvedMethodDispatchMode::InlineCall
-                && let Some(result) = self.try_start_multicast(method.clone(), &lookup)
-            {
-                return result;
+            let argument_count = signature.parameters.len() + usize::from(signature.instance);
+            let Some(base) = self.top_of_stack().checked_sub(argument_count) else {
+                return StepResult::internal_error("synchronous invocation operand underflow");
+            };
+            let stack_base = base;
+            let has_return = signature.return_type.1.is_some();
+            let destination = self.call_state.dispatch_destination;
+            #[cfg(test)]
+            if crate::intrinsics::method_intrinsic_has_sync_retry(metadata.handler) {
+                crate::stack::native_effects::SYNC_INVOCATION_SELECTIONS
+                    .with(|selections| selections.set(selections.get() + 1));
             }
-            let delegate_result = if mode == ResolvedMethodDispatchMode::InlineCall {
-                dotnet_intrinsics_delegates::helpers::try_delegate_dispatch_inline(
+            // Native entry selects and parks its own synchronous fallback. Only a direct
+            // synchronous handler needs the dispatcher to retain a descriptor for retry.
+            let result = if metadata.uses_native_entry {
+                crate::intrinsics::dispatch_method_intrinsic(
+                    metadata.handler,
+                    self,
+                    method,
+                    &lookup,
+                    dotnet_vm_ops::effects::NativeDispatchMode::Call,
+                )
+            } else {
+                let native_depth = self.call_state.native.len();
+                let result = crate::intrinsics::dispatch_method_intrinsic(
+                    metadata.handler,
                     self,
                     method.clone(),
                     &lookup,
-                )
-            } else {
-                dotnet_intrinsics_delegates::try_delegate_dispatch(self, method.clone(), &lookup)
+                    dotnet_vm_ops::effects::NativeDispatchMode::Call,
+                );
+                if matches!(result, StepResult::Yield)
+                    && self.call_state.native.len() == native_depth
+                    && self.call_state.selected_sync_candidate.is_none()
+                {
+                    if self.top_of_stack().as_usize() != base.as_usize() + argument_count {
+                        return StepResult::internal_error(
+                            "yielded synchronous intrinsic changed its operand window",
+                        );
+                    }
+                    self.call_state.selected_sync_candidate = Some(self.selected_sync_backend(
+                        method,
+                        &lookup,
+                        metadata.handler,
+                        argument_count,
+                        has_return,
+                        stack_base,
+                    ));
+                }
+                result
             };
+            return match result {
+                StepResult::Continue => {
+                    self.complete_immediate_dispatch(destination, stack_base, has_return)
+                }
+                other => other,
+            };
+        }
+
+        if method.method().pinvoke.is_some() {
+            let argument_count = signature.parameters.len() + usize::from(signature.instance);
+            let Some(base) = self.top_of_stack().checked_sub(argument_count) else {
+                return StepResult::internal_error("P/Invoke operand underflow");
+            };
+            let stack_base = base;
+            let destination = self.call_state.dispatch_destination;
+            let has_return = signature.return_type.1.is_some();
+            let shared = self.shared.clone();
+            let result = dotnet_pinvoke::external_call(self, method, &shared.pinvoke);
+            return match result {
+                StepResult::Continue => {
+                    self.complete_immediate_dispatch(destination, stack_base, has_return)
+                }
+                other => other,
+            };
+        }
+
+        if method.body().is_none() {
+            if let Some(result) = self.try_start_multicast(method.clone(), &lookup) {
+                return result;
+            }
+            let delegate_result =
+                dotnet_intrinsics_delegates::try_delegate_dispatch(self, method.clone(), &lookup);
             if let Some(result) = delegate_result {
                 return result;
             }
@@ -775,7 +1030,7 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
             // virtual/interface slot. Resolve those like a last-chance callvirt
             // instead of executing the declaration itself.
             if let Some(result) =
-                self.try_dispatch_no_body_abstract_virtual(method.clone(), lookup.clone(), mode)
+                self.try_dispatch_no_body_abstract_virtual(method.clone(), lookup.clone())
             {
                 return result;
             }
@@ -790,7 +1045,6 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
         &mut self,
         method: MethodDescription,
         lookup: GenericLookup,
-        mode: ResolvedMethodDispatchMode,
     ) -> Option<StepResult> {
         if !method.signature().instance
             || !method.method().virtual_member
@@ -852,7 +1106,9 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
         }
 
         self.rebind_lookup_to_resolved_method(&mut dispatch_lookup, &resolved);
-        Some(self.dispatch_method_with_mode(resolved, dispatch_lookup, mode))
+        #[cfg(test)]
+        crate::dispatch::ABSTRACT_REDIRECTS.with(|count| count.set(count.get() + 1));
+        Some(self.queue_redirect(resolved, dispatch_lookup))
     }
 
     fn try_interface_method_not_found_invalid_cast(
@@ -892,7 +1148,7 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
         this_type: Option<TypeDescription>,
         ctx: Option<&ResolutionContext<'_>>,
         dispatch_label: &str,
-        dispatch_fn: fn(&mut Self, MethodDescription, GenericLookup) -> StepResult,
+        dispatch_fn: fn(&mut Self, MethodDescription, GenericLookup, usize) -> StepResult,
     ) -> StepResult {
         let context = ctx.cloned().unwrap_or_else(|| self.current_context());
 
@@ -913,7 +1169,10 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
             UnifiedDispatchTarget::Resolved(method, lookup) => (method, lookup),
         };
 
-        if resolved.signature().calling_convention == CallingConvention::Vararg {
+        let resolved_signature = resolved.signature();
+        let argument_count =
+            resolved_signature.parameters.len() + usize::from(resolved_signature.instance);
+        if resolved_signature.calling_convention == CallingConvention::Vararg {
             return self.throw_by_name_with_message(
                 "System.InvalidProgramException",
                 "Vararg calling convention not supported.",
@@ -986,7 +1245,7 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
             }
         }
 
-        dispatch_fn(self, final_method, lookup)
+        dispatch_fn(self, final_method, lookup, argument_count)
     }
 
     fn rebind_lookup_to_resolved_method(
@@ -1062,7 +1321,10 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
         // in `return_frame()` (cctor initialization, finalizer processing, native returns, etc.).
         if frame.state.info_handle.is_cctor
             || frame.is_finalizer
-            || frame.native_return.is_some()
+            || matches!(
+                frame.return_destination,
+                Some(dotnet_vm_data::FrameReturnDestination::Native(_))
+            )
             || frame.constructor_result.is_some()
         {
             return false;
@@ -1105,43 +1367,40 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
     ) -> StepResult {
         // If we can't safely tail-call, fall back to the regular call path.
         if crate::intrinsics::classify_intrinsic(
-            method.clone(),
+            &method,
             self.loader(),
             Some(&self.shared.caches.intrinsic_registry),
         )
         .is_some()
         {
-            return self.dispatch_method_inline(method, lookup);
+            return self.dispatch_method(method, lookup);
         }
         if method.method().pinvoke.is_some() {
-            let shared = self.shared.clone();
-            return dotnet_pinvoke::external_call(self, method, &shared.pinvoke);
+            return self.dispatch_method(method, lookup);
         }
 
         if method.body().is_none() {
             // Delegate dispatch may emulate a call without a managed body; do not attempt to
             // tail-call optimize it.
-            return self.dispatch_method_inline(method, lookup);
+            return self.dispatch_method(method, lookup);
         }
 
         let info = dotnet_vm_ops::vm_try!(self.method_info_for_dispatch(method, &lookup));
 
         let arg_count = info.signature.instance as usize + info.signature.parameters.len();
         if !self.should_honor_tail_call(arg_count) {
-            if let Some(err) = self.managed_frame_abort_error(&info) {
-                return StepResult::Error(err);
-            }
             dotnet_vm_ops::vm_try!(self.call_frame(info, lookup));
             return StepResult::FramePushed;
         }
 
         // Preserve the call arguments.
-        let (args_base, clear_from, old_top) = {
+        let (args_base, clear_from, old_top, inherited_destination) = {
             let frame = self.frame_stack.current_frame();
             (
                 frame.base.stack,
                 frame.base.arguments,
                 self.evaluation_stack.top_of_stack(),
+                frame.return_destination,
             )
         };
         self.copy_slots_into_call_args_buffer(args_base, arg_count);
@@ -1171,10 +1430,10 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
         }
         self.call_state.arguments = args;
 
-        if let Some(err) = self.managed_frame_abort_error(&info) {
-            return StepResult::Error(err);
-        }
-        dotnet_vm_ops::vm_try!(self.call_frame(info, lookup));
+        self.call_state.replacement_destination = inherited_destination;
+        let installed = self.call_frame(info, lookup);
+        self.call_state.replacement_destination = None;
+        dotnet_vm_ops::vm_try!(installed);
         StepResult::FramePushed
     }
 
@@ -1258,7 +1517,11 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
             .current_frame_mut()
             .constructor_result
             .take();
-        let native_return = self.frame_stack.current_frame_mut().native_return.take();
+        let return_destination = self
+            .frame_stack
+            .current_frame_mut()
+            .return_destination
+            .take();
 
         // Discard the current frame and its locals/eval stack
         let old_top = self.evaluation_stack.top_of_stack();
@@ -1282,12 +1545,11 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
         // Push new frame
         let info = dotnet_vm_ops::vm_try!(self.method_info_for_dispatch(method, &lookup));
 
-        if let Some(err) = self.managed_frame_abort_error(&info) {
-            return StepResult::Error(err);
-        }
-        dotnet_vm_ops::vm_try!(self.call_frame(info, lookup));
+        self.call_state.replacement_destination = return_destination;
+        let installed = self.call_frame(info, lookup);
+        self.call_state.replacement_destination = None;
+        dotnet_vm_ops::vm_try!(installed);
         self.frame_stack.current_frame_mut().constructor_result = constructor_result;
-        self.frame_stack.current_frame_mut().native_return = native_return;
         StepResult::FramePushed
     }
 }

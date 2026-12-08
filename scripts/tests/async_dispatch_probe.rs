@@ -57,29 +57,19 @@ fn async_probe_dispatch_modes() {
                     })
                 })
                 .unwrap();
-            let non_inline_async =
-                matches!(name, "BodyOnly" | "SelectorOnly") && mode == "vm-context";
-            let async_started = matches!(mode, "inline" | "tail") && name != "Nested";
-            assert_eq!(
-                result,
-                if non_inline_async {
-                    StepResult::not_implemented(format!(
-                        "async intrinsic {method:?} reached through non-inline dispatch"
-                    ))
-                } else if async_started {
-                    StepResult::Yield
-                } else {
-                    StepResult::Continue
-                },
-                "{name} {mode}"
-            );
+            // A synchronous forwarding intrinsic queues its target instead of entering
+            // another intrinsic on the Rust stack. The driver owns the child's first poll.
+            if name == "Nested" {
+                assert_eq!(result, StepResult::InvocationQueued, "{name} {mode}");
+                assert_eq!(resume(&mut executor), StepResult::Yield, "{name} {mode}");
+            } else {
+                assert_eq!(result, StepResult::Yield, "{name} {mode}");
+            }
             executor
                 .with_arena(|arena| {
                     arena.mutate(|_, engine| {
-                        assert_eq!(
-                            !engine.stack.execution.call_state.native.is_empty(),
-                            async_started
-                        );
+                        assert!(!engine.stack.execution.call_state.native.is_empty());
+                        assert!(engine.stack.execution.call_state.pending_invocation.is_none());
                         assert!(engine.stack.execution.evaluation_stack.stack.is_empty());
                     })
                 })
@@ -186,7 +176,17 @@ fn async_probe_il_routes() {
                 })
             })
             .unwrap();
-        assert_eq!(resume(&mut executor), StepResult::Yield, "{route}");
+        // A direct call reports the started activation. The abstract route first queues its
+        // redirect, so the same step also starts and polls the activation to its yield.
+        let first = resume(&mut executor);
+        if route == "abstract" {
+            assert_eq!(first, StepResult::Yield, "{route}");
+        } else {
+            assert!(
+                matches!(first, StepResult::NativeSuspended(_)),
+                "{route} {first:?}"
+            );
+        }
         executor
             .with_arena(|arena| {
                 arena.mutate(|_, engine| {
@@ -225,6 +225,10 @@ fn async_probe_il_routes() {
                 })
             })
             .unwrap();
+        if route != "abstract" {
+            // The first poll of the started activation reaches its explicit yield.
+            assert_eq!(resume(&mut executor), StepResult::Yield, "{route}");
+        }
         assert_eq!(resume(&mut executor), StepResult::Continue, "{route}");
         executor
             .with_arena(|arena| {

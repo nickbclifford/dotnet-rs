@@ -270,12 +270,34 @@ mod tests {
         });
         let mut max_depth = 0usize;
         let mut final_int = None;
+        let mut inherited_root_destination = false;
         for _ in 0..1000 {
             let step_res = arena.mutate_root(|gc, engine| {
                 // SAFETY: F1.GcHandleRooted — engine is the live arena root and the handle stays within this mutation.
                 let gc_handle = unsafe { test_gc_handle(gc, engine) };
                 max_depth = max_depth.max(engine.stack.execution.frame_stack.len());
                 let res = engine.step(gc_handle);
+                if matches!(res, StepResult::FramePushed)
+                    && engine
+                        .stack
+                        .execution
+                        .frame_stack
+                        .current_frame()
+                        .state
+                        .info_handle
+                        .source
+                        .method()
+                        .name
+                        == "Target"
+                {
+                    let frame = engine.stack.execution.frame_stack.current_frame();
+                    let segment = engine.stack.execution.frame_stack.segment_id();
+                    assert_eq!(
+                        frame.return_destination,
+                        Some(dotnet_vm_data::FrameReturnDestination::SegmentRoot(segment)),
+                    );
+                    inherited_root_destination = true;
+                }
                 if let StepResult::Return = res {
                     let val = engine.stack.execution.evaluation_stack.pop();
                     if let dotnet_value::StackValue::Int32(v) = val {
@@ -290,6 +312,7 @@ mod tests {
         }
         assert_eq!(final_int, Some(52));
         assert_eq!(max_depth, 1);
+        assert!(inherited_root_destination);
     }
     #[test]
     fn test_jmp_invalid_stack() {

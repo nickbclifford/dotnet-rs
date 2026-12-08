@@ -4,6 +4,9 @@ use std::{collections::HashMap, ffi::OsStr, fs, path::Path};
 pub fn generate_instruction_table(out_dir: &OsStr, entries: &[InstructionEntry]) {
     let dest_path = Path::new(out_dir).join("instruction_dispatch.rs");
     let mut table_code = String::new();
+    // Inlined into each driver loop: an out-of-line table costs a call and result spill per
+    // interpreted instruction.
+    table_code.push_str("#[inline(always)]\n");
     table_code.push_str("pub fn dispatch_monomorphic<'gc, T: crate::stack::ops::VesOps<'gc>>(\n");
     table_code.push_str("    ctx: &mut T,\n");
     table_code.push_str("    instr: &Instruction,\n");
@@ -190,6 +193,47 @@ pub fn generate_intrinsic_phf(out_dir: &OsStr, entries: &[IntrinsicEntry]) {
     dispatch_code.push_str("    }\n");
     dispatch_code.push_str("}\n\n");
 
+    let mut selected_sync_entries: Vec<_> = sorted_entries
+        .iter()
+        .filter(|entry| !entry.is_field)
+        .collect();
+    selected_sync_entries.sort_by(|left, right| left.variant_name.cmp(&right.variant_name));
+    selected_sync_entries.dedup_by(|left, right| left.variant_name == right.variant_name);
+    dispatch_code.push_str(
+        "#[cfg(test)]\npub fn method_intrinsic_has_sync_retry(id: MethodIntrinsicId) -> bool {\n    match id {\n",
+    );
+    for entry in &selected_sync_entries {
+        let eligible = !entry.is_async || entry.fallback.is_some();
+        dispatch_code.push_str(&format!(
+            "        MethodIntrinsicId::{} => {},\n",
+            entry.variant_name, eligible
+        ));
+    }
+    dispatch_code.push_str("        _ => false,\n    }\n}\n\n");
+    dispatch_code.push_str(
+        "pub fn dispatch_selected_sync_intrinsic<'gc, T: crate::stack::ops::VesOps<'gc>>(\n",
+    );
+    dispatch_code.push_str("    id: MethodIntrinsicId,\n    ctx: &mut T,\n    method: dotnet_types::members::MethodDescription,\n    generics: &dotnet_types::generics::GenericLookup,\n) -> crate::StepResult {\n    match id {\n");
+    for entry in selected_sync_entries {
+        let selected_handler = if entry.is_async {
+            if entry.fallback.is_some() {
+                format!(
+                    "{}_native_fallback(ctx, method, generics)",
+                    entry.original_handler_path
+                )
+            } else {
+                "crate::StepResult::internal_error(\"selected intrinsic has no synchronous fallback\")".to_string()
+            }
+        } else {
+            format!("{}(ctx, method, generics)", entry.original_handler_path)
+        };
+        dispatch_code.push_str(&format!(
+            "        MethodIntrinsicId::{} => {},\n",
+            entry.variant_name, selected_handler
+        ));
+    }
+    dispatch_code.push_str("        _ => crate::StepResult::internal_error(\"selected synchronous intrinsic identity changed\"),\n    }\n}\n\n");
+
     dispatch_code
         .push_str("pub fn dispatch_field_intrinsic<'gc, T: crate::stack::ops::VesOps<'gc>>(\n");
     dispatch_code.push_str("    id: FieldIntrinsicId,\n");
@@ -244,8 +288,8 @@ pub fn generate_intrinsic_phf(out_dir: &OsStr, entries: &[IntrinsicEntry]) {
             None => "None".to_string(),
         };
         table_code.push_str(&format!(
-            "    StaticIntrinsicEntry {{ type_name: \"{}\", member_name: \"{}\", arity: {}, is_static: {}, handler: {}, filter: {} }},\n",
-            entry.type_name, entry.member_name, entry.arity, entry.is_static, handler_kind, filter
+            "    StaticIntrinsicEntry {{ type_name: \"{}\", member_name: \"{}\", arity: {}, is_static: {}, uses_native_entry: {}, handler: {}, filter: {} }},\n",
+            entry.type_name, entry.member_name, entry.arity, entry.is_static, entry.is_async, handler_kind, filter
         ));
     }
     table_code.push_str("];\n\n");

@@ -198,7 +198,7 @@ fn run(case: ReturnCase) -> (StepResult, bool, Vec<StackValue<'static>>, usize) 
                 ctx.push(StackValue::Int32(99));
                 let result = ctx.start_native(
                     method,
-                    NativeDispatchMode::InlineCall,
+                    NativeDispatchMode::Call,
                     &GenericLookup::default(),
                     None,
                     Some(native_test_fallback),
@@ -247,6 +247,53 @@ fn native_activation_scalar_and_enum_returns() {
 }
 
 #[test]
+fn public_step_resumes_native_activation_through_the_bounded_driver() {
+    use dotnet_vm_ops::effects::{NativeDispatchMode, NativeIntrinsicHost};
+
+    let mut executor = executor();
+    let method = method(&executor, ReturnCase::Int32);
+    CASE.set(ReturnCase::Int32);
+    let result = executor
+        .with_arena(|arena| {
+            arena.mutate_root(|gc, engine| {
+                // SAFETY: F1.GcHandleRooted — the engine remains the live arena root.
+                let gc = unsafe { test_gc_handle(gc, engine) };
+                let mut ctx = engine.ves_context(gc);
+                ctx.push(StackValue::Int32(99));
+                ctx.call_state.driver_budget = Some(1);
+                let started = ctx.start_native(
+                    method,
+                    NativeDispatchMode::Call,
+                    &GenericLookup::default(),
+                    None,
+                    Some(native_test_fallback),
+                    return_body,
+                );
+                ctx.call_state.driver_budget = None;
+                assert!(
+                    matches!(started, StepResult::NativeSuspended(_)),
+                    "{started:?}"
+                );
+                drop(ctx);
+                engine.step(gc)
+            })
+        })
+        .unwrap();
+    assert_eq!(result, StepResult::Continue);
+    executor
+        .with_arena(|arena| {
+            arena.mutate(|_, engine| {
+                assert!(engine.stack.execution.call_state.native.is_empty());
+                assert_eq!(
+                    engine.stack.execution.evaluation_stack.stack,
+                    [StackValue::Int32(17)]
+                );
+            })
+        })
+        .unwrap();
+}
+
+#[test]
 fn native_activation_unsupported_returns_preserve_operands() {
     let (result, entered, stack, height) = run(ReturnCase::Aggregate);
     assert!(matches!(result, StepResult::Error(_)));
@@ -288,7 +335,7 @@ fn native_activation_byref_return_preserves_alias_and_rejects_invalid_results() 
                 assert_eq!(
                     ctx.start_native(
                         method,
-                        NativeDispatchMode::InlineCall,
+                        NativeDispatchMode::Call,
                         &GenericLookup::default(),
                         None,
                         Some(native_test_fallback),

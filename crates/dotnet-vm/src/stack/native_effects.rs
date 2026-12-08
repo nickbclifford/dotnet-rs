@@ -1,6 +1,9 @@
 use super::{
     VesContext,
-    context::{NativeActivation, NativeCompletion, NativeFutureOwner, NativeOutput},
+    context::{
+        NativeActivation, NativeCompletion, NativeFutureOwner, NativeOutput, PendingSyncInvocation,
+        SelectedSyncBackend,
+    },
     exception_ops_impl::ExceptionStringField,
     ops::*,
 };
@@ -30,7 +33,47 @@ use dotnetdll::prelude::{BaseType, MethodType, ParameterType};
 use gc_arena::DynamicRootSet;
 use std::task::Poll;
 
-enum NativeEntry {
+#[cfg(test)]
+thread_local! {
+    pub(crate) static NATIVE_DRIVER_MAX_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static INVOCATION_ALLOCATIONS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+    pub(crate) static COMMITTED_CALL_TRANSFERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static COMMITTED_TARGET_TRANSFERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static COMMITTED_INITIALIZER_TRANSFERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static COMMITTED_REFLECTION_TRANSFERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static COMMITTED_CALL_STOP_AFTER_TRANSFER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(crate) static PREPARED_CALL_STOP_AFTER_PREFLIGHT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(crate) static SYNC_TARGET_STOP_AT_SAFEPOINT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(crate) static SYNC_TARGET_SAFEPOINT_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static SYNC_INVOCATION_SELECTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static SYNC_INVOCATION_IP_ADVANCES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static NATIVE_DRIVER_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+struct NativeDriverDepthGuard;
+
+#[cfg(test)]
+impl NativeDriverDepthGuard {
+    fn enter() -> Self {
+        let depth = NATIVE_DRIVER_DEPTH.with(|current| {
+            let depth = current.get() + 1;
+            current.set(depth);
+            depth
+        });
+        NATIVE_DRIVER_MAX_DEPTH.with(|maximum| maximum.set(maximum.get().max(depth)));
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for NativeDriverDepthGuard {
+    fn drop(&mut self) {
+        NATIVE_DRIVER_DEPTH.with(|current| current.set(current.get() - 1));
+    }
+}
+
+enum NativeEntry<'gc> {
     Intrinsic(fn(VmEffects) -> NativeFuture),
     Operation {
         count: usize,
@@ -38,7 +81,7 @@ enum NativeEntry {
         body: Box<dyn FnOnce(OperationEffects) -> NativeFuture>,
     },
     /// Initialize a type, then apply the caller's completion choice.
-    Initializer(TypeDescription, GenericLookup, NativeCompletion),
+    Initializer(TypeDescription, GenericLookup, Box<NativeCompletion<'gc>>),
     /// Wait for the canonical service to publish a key, then retry the interrupted instruction.
     #[cfg_attr(not(feature = "multithreading"), allow(dead_code))]
     Canonical(dotnet_vm_ops::effects::CanonicalKey),
@@ -73,9 +116,38 @@ fn reflection_prepare_error<'gc>(
 pub(crate) struct PendingCall {
     pub(super) generation: u64,
     pub(super) capture: bool,
-    call: NativeCall,
-    staged: bool,
-    redirected: Option<(MethodDescription, GenericLookup)>,
+    pub(super) destination: dotnet_vm_data::NativeReturnDestination,
+    request: Option<NativeCall>,
+    continuation: Option<CommittedNativeCall>,
+    initialization_complete: bool,
+}
+
+/// The resolved redirect and rooted operands after ownership has left the request packet.
+pub(crate) struct CommittedNativeCall {
+    method: MethodDescription,
+    generics: GenericLookup,
+    argument_count: usize,
+    arguments: Vec<RootedValue>,
+}
+
+impl PendingCall {
+    fn target(&self) -> Option<(&MethodDescription, &GenericLookup)> {
+        self.continuation
+            .as_ref()
+            .map(|continuation| (&continuation.method, &continuation.generics))
+            .or_else(|| {
+                self.request
+                    .as_ref()
+                    .map(|request| (&request.method, &request.generics))
+            })
+    }
+
+    fn argument_count(&self) -> Option<usize> {
+        self.continuation
+            .as_ref()
+            .map(|continuation| continuation.argument_count)
+            .or_else(|| self.request.as_ref().map(|request| request.arguments.len()))
+    }
 }
 
 #[cfg(test)]
@@ -104,6 +176,12 @@ pub(crate) fn wait_test_hook(point: WaitTestPoint) {
             callback(point);
         }
     });
+}
+
+#[cfg(test)]
+pub(crate) fn test_sync_target_safe_point() -> bool {
+    SYNC_TARGET_SAFEPOINT_CHECKS.with(|checks| checks.set(checks.get() + 1));
+    SYNC_TARGET_STOP_AT_SAFEPOINT.with(|stop| stop.replace(false))
 }
 
 pub(crate) enum PendingWait {
@@ -1875,14 +1953,6 @@ impl<'gc> NativeIntrinsicHost<'gc> for VesContext<'_, 'gc> {
         fallback: Option<NativeSyncHandler<Self>>,
         entry: fn(VmEffects) -> NativeFuture,
     ) -> StepResult {
-        if mode == NativeDispatchMode::Other {
-            return match fallback {
-                Some(handler) => handler(self, method, generics),
-                None => StepResult::not_implemented(format!(
-                    "async intrinsic {method:?} reached through non-inline dispatch"
-                )),
-            };
-        }
         self.start_native_inner(
             method,
             generics,
@@ -1929,21 +1999,22 @@ impl<'gc> VesContext<'_, 'gc> {
                 },
                 body: Box::new(move |fx| Box::pin(fx.static_field(action))),
             },
-            NativeDispatchMode::InlineCall,
+            NativeDispatchMode::Call,
         )
     }
 
     /// Ensure `description` is initialized before the caller proceeds.
     ///
-    /// Returns `Continue` when initialization has completed (or is recursive on this thread).
-    /// Otherwise starts an `ensure_initialized` activation: the initializer runs under a
+    /// If already initialized (or recursive on this thread), let the caller proceed with
+    /// `Continue`, or queue its retained redirect. Otherwise start an `ensure_initialized`
+    /// activation: the initializer runs under a
     /// capturing boundary, so outer filters see the `TypeInitializationException`, never the
     /// original exception, matching the CLR. On success the caller resumes according to `completion`.
     pub(crate) fn initialize_type_then(
         &mut self,
         description: TypeDescription,
         generics: &GenericLookup,
-        completion: NativeCompletion,
+        completion: NativeCompletion<'gc>,
     ) -> StepResult {
         // Static storage is keyed per type instantiation: trim call-site generics to the
         // declaring type's arity so keys stay stable.
@@ -1957,7 +2028,12 @@ impl<'gc> VesContext<'_, 'gc> {
         if state == crate::statics::InitState::Initialized
             || state == crate::statics::InitState::Initializing(self.thread_id().as_u64())
         {
-            return StepResult::Continue;
+            return match completion {
+                NativeCompletion::ResumePendingInvocation(invocation) => {
+                    self.enqueue_invocation(invocation)
+                }
+                _ => StepResult::Continue,
+            };
         }
         let method = self.state().info_handle.source.clone();
         self.start_native_inner(
@@ -1965,8 +2041,8 @@ impl<'gc> VesContext<'_, 'gc> {
             &generics.clone(),
             None,
             None,
-            NativeEntry::Initializer(description, generics, completion),
-            NativeDispatchMode::InlineCall,
+            NativeEntry::Initializer(description, generics, Box::new(completion)),
+            NativeDispatchMode::Call,
         )
     }
 
@@ -1984,8 +2060,219 @@ impl<'gc> VesContext<'_, 'gc> {
             None,
             None,
             NativeEntry::Canonical(key),
-            NativeDispatchMode::InlineCall,
+            NativeDispatchMode::Call,
         )
+    }
+
+    pub(crate) fn selected_sync_backend(
+        &self,
+        method: MethodDescription,
+        generics: &GenericLookup,
+        intrinsic: crate::intrinsics::MethodIntrinsicId,
+        argument_count: usize,
+        has_return: bool,
+        stack_base: crate::StackSlotIndex,
+    ) -> SelectedSyncBackend {
+        let frame = self.frame_stack.current_frame();
+        let destination = self
+            .call_state
+            .dispatch_destination
+            .or(self.call_state.replacement_destination)
+            .or_else(|| {
+                self.call_state
+                    .installing_native_destination
+                    .or(self.call_state.installing_native_child_destination)
+                    .map(dotnet_vm_data::FrameReturnDestination::Native)
+            });
+        SelectedSyncBackend {
+            intrinsic,
+            method: crate::CollectableMethodDescription(method),
+            generics: generics.clone(),
+            destination,
+            argument_count,
+            has_return,
+            caller: dotnet_vm_data::FrameAddress {
+                segment: frame.segment,
+                frame: frame.identity,
+            },
+            caller_depth: self.frame_stack.len(),
+            instruction: frame.state.ip,
+            stack_base,
+        }
+    }
+
+    pub(crate) fn park_selected_sync_invocation(
+        &mut self,
+        backend: SelectedSyncBackend,
+        arguments: Vec<StackValue<'gc>>,
+    ) -> StepResult {
+        if self.call_state.pending_sync_invocation.is_some()
+            || arguments.len() != backend.argument_count
+            || self.frame_stack.len() != backend.caller_depth
+            || self.frame_stack.segment_id() != backend.caller.segment
+            || self.frame_stack.is_empty()
+            || self.frame_stack.current_frame().identity != backend.caller.frame
+            || self.state().ip != backend.instruction
+            || self.top_of_stack() < backend.stack_base
+        {
+            return StepResult::internal_error("selected synchronous invocation contract changed");
+        }
+        self.call_state.pending_sync_invocation =
+            Some(PendingSyncInvocation { backend, arguments });
+        self.evaluation_stack.truncate(
+            self.call_state
+                .pending_sync_invocation
+                .as_ref()
+                .expect("selected synchronous invocation installed")
+                .backend
+                .stack_base,
+        );
+        let frame = self.frame_stack.current_frame_mut();
+        let Some(height) = self
+            .call_state
+            .pending_sync_invocation
+            .as_ref()
+            .expect("selected synchronous invocation installed")
+            .backend
+            .stack_base
+            .checked_sub(frame.base.stack.as_usize())
+        else {
+            self.call_state.pending_sync_invocation = None;
+            return StepResult::internal_error("selected synchronous stack base escaped caller");
+        };
+        frame.stack_height = height;
+        StepResult::Yield
+    }
+
+    pub(crate) fn take_selected_sync_candidate(&mut self) -> Option<SelectedSyncBackend> {
+        self.call_state.selected_sync_candidate.take()
+    }
+
+    /// Called at the instruction boundary by both driver hosts. A selected synchronous
+    /// backend owns its operand window before returning control to the scheduler.
+    pub(crate) fn park_yielded_sync_invocation(&mut self) -> StepResult {
+        let Some(backend) = self.take_selected_sync_candidate() else {
+            return StepResult::Yield;
+        };
+        if self.top_of_stack().as_usize() != backend.stack_base.as_usize() + backend.argument_count
+        {
+            return StepResult::internal_error(
+                "yielded synchronous dispatch lost its operand window",
+            );
+        }
+        let arguments = self.pop_multiple(backend.argument_count);
+        self.park_selected_sync_invocation(backend, arguments)
+    }
+
+    pub(crate) fn resume_pending_sync_invocation(&mut self) -> StepResult {
+        let Some(invocation) = self.call_state.pending_sync_invocation.take() else {
+            return StepResult::internal_error("missing selected synchronous invocation");
+        };
+        let backend = invocation.backend.clone();
+        if self.frame_stack.len() != backend.caller_depth
+            || self.frame_stack.segment_id() != backend.caller.segment
+            || self.frame_stack.is_empty()
+            || self.frame_stack.current_frame().identity != backend.caller.frame
+            || self.state().ip != backend.instruction
+            || self.top_of_stack() != backend.stack_base
+            || self.frame_stack.current_frame().base.stack
+                + self.frame_stack.current_frame().stack_height
+                != backend.stack_base
+        {
+            return StepResult::internal_error("selected synchronous caller changed");
+        }
+        for value in invocation.arguments.iter().cloned() {
+            self.push(value);
+        }
+        let method = backend.method.0.clone();
+        self.set_current_intrinsic(Some(method.clone()));
+        let result = crate::intrinsics::dispatch_selected_sync_intrinsic(
+            backend.intrinsic,
+            self,
+            method,
+            &backend.generics,
+        );
+        self.set_current_intrinsic(None);
+        match result {
+            StepResult::Continue => {
+                let expected = backend.stack_base.as_usize() + usize::from(backend.has_return);
+                if self.top_of_stack().as_usize() != expected {
+                    return StepResult::internal_error(
+                        "synchronous invocation result shape mismatch",
+                    );
+                }
+                match backend.destination {
+                    Some(dotnet_vm_data::FrameReturnDestination::Caller {
+                        address,
+                        instruction,
+                        stack_height,
+                        stack_base,
+                    }) => {
+                        let caller = self.frame_stack.current_frame();
+                        if address != backend.caller
+                            || instruction != backend.instruction
+                            || caller.stack_height.as_usize()
+                                != stack_height.as_usize() + usize::from(backend.has_return)
+                            || stack_base != backend.stack_base
+                            || caller.base.stack + stack_height != backend.stack_base
+                        {
+                            return StepResult::internal_error(
+                                "synchronous invocation return destination changed",
+                            );
+                        }
+                        StepResult::Jump(instruction + 1)
+                    }
+                    Some(dotnet_vm_data::FrameReturnDestination::Native(destination)) => {
+                        let Some((has_return, base)) = self.native_return_contract(destination)
+                        else {
+                            return StepResult::internal_error(
+                                "synchronous invocation native destination changed",
+                            );
+                        };
+                        if has_return != backend.has_return || base != backend.stack_base {
+                            return StepResult::internal_error(
+                                "synchronous invocation native result contract changed",
+                            );
+                        }
+                        let value = backend.has_return.then(|| self.pop());
+                        match self.deliver_native_return(destination, value) {
+                            Ok(()) => StepResult::NativeSuspended(destination.id),
+                            Err(error) => StepResult::Error(error),
+                        }
+                    }
+                    Some(dotnet_vm_data::FrameReturnDestination::SegmentRoot(segment)) => {
+                        if segment != self.frame_stack.segment_id() {
+                            return StepResult::internal_error(
+                                "synchronous invocation segment destination changed",
+                            );
+                        }
+                        StepResult::Return
+                    }
+                    None => StepResult::Continue,
+                }
+            }
+            StepResult::Yield => {
+                if self.top_of_stack().as_usize()
+                    != backend.stack_base.as_usize() + backend.argument_count
+                {
+                    return StepResult::internal_error(
+                        "yielded synchronous invocation changed its operand window",
+                    );
+                }
+                self.evaluation_stack.truncate(backend.stack_base);
+                let frame = self.frame_stack.current_frame_mut();
+                let Some(height) = backend.stack_base.checked_sub(frame.base.stack.as_usize())
+                else {
+                    return StepResult::internal_error(
+                        "yielded synchronous invocation escaped its caller frame",
+                    );
+                };
+                frame.stack_height = height;
+                self.call_state.pending_sync_invocation = Some(invocation);
+                StepResult::Yield
+            }
+            other => other,
+        }
     }
 
     fn start_native_inner(
@@ -1994,13 +2281,17 @@ impl<'gc> VesContext<'_, 'gc> {
         generics: &GenericLookup,
         selector: Option<NativeSelector<'gc, Self>>,
         fallback: Option<NativeSyncHandler<Self>>,
-        mut entry: NativeEntry,
+        entry: NativeEntry<'gc>,
         mode: NativeDispatchMode,
     ) -> StepResult {
         let signature = method.signature();
         let count = match &entry {
             NativeEntry::Operation { count, .. } => *count,
-            NativeEntry::Initializer(..) | NativeEntry::Canonical(_) => 0,
+            NativeEntry::Initializer(_, _, completion) => match completion.as_ref() {
+                NativeCompletion::PreparedCall { contract, .. } => contract.argument_count,
+                _ => 0,
+            },
+            NativeEntry::Canonical(_) => 0,
             NativeEntry::Intrinsic(_) => {
                 signature.parameters.len()
                     + usize::from(
@@ -2020,44 +2311,64 @@ impl<'gc> VesContext<'_, 'gc> {
         {
             return StepResult::internal_error("native call operand underflow");
         }
-        let parent_destination = match self.call_state.native.last_mut() {
-            Some(parent) if parent.caller_depth == self.frame_stack.len() => {
-                let Some(pending) = parent.pending.as_mut().filter(|pending| pending.staged) else {
-                    return StepResult::internal_error("native activation already live at caller");
-                };
-                // A staged parent owns redispatch. Save its resolved target and choose the
-                // child's completion at the same time as its parent destination.
-                if let NativeEntry::Initializer(_, _, completion) = &mut entry
-                    && let NativeCompletion::Dispatch {
-                        method, generics, ..
-                    } = completion
-                {
-                    if pending.call.method != *method {
-                        pending.redirected = Some((method.clone(), generics.clone()));
-                    }
-                    *completion = NativeCompletion::ReturnToParent;
-                }
-                Some(dotnet_vm_data::NativeReturnDestination {
-                    id: parent.id,
-                    generation: pending.generation,
-                })
-            }
-            Some(parent) if parent.caller_depth > self.frame_stack.len() => {
-                return StepResult::internal_error("native caller changed");
-            }
-            _ => None,
-        };
         let invocation = match selector {
-            Some(selector) => match selector(self, NativeOperandView::new(self), &method, generics)
-            {
+            Some(selector) => match selector(
+                self,
+                NativeOperandView::checked_window(self, count),
+                &method,
+                generics,
+            ) {
                 NativeSelection::Async(invocation) => invocation,
                 NativeSelection::Fallback => {
-                    return match fallback {
-                        Some(handler) => handler(self, method, generics),
-                        None => StepResult::internal_error(
+                    let Some(handler) = fallback else {
+                        return StepResult::internal_error(
                             "native selector requested a fallback but none is registered",
-                        ),
+                        );
                     };
+                    let Some(result_base) = self.top_of_stack().as_usize().checked_sub(count)
+                    else {
+                        return StepResult::internal_error("synchronous native operand underflow");
+                    };
+                    let result = handler(self, method.clone(), generics);
+                    let has_result =
+                        mode != NativeDispatchMode::Call || signature.return_type.1.is_some();
+                    if matches!(result, StepResult::Continue)
+                        && self.top_of_stack().as_usize() != result_base + usize::from(has_result)
+                    {
+                        return StepResult::internal_error(
+                            "synchronous native result shape mismatch",
+                        );
+                    }
+                    if matches!(result, StepResult::Yield) {
+                        if self.top_of_stack().as_usize() != result_base + count {
+                            return StepResult::internal_error(
+                                "yielded synchronous native changed its operand window",
+                            );
+                        }
+                        let intrinsic = crate::intrinsics::classify_intrinsic(
+                            &method,
+                            self.loader(),
+                            Some(&self.shared.caches.intrinsic_registry),
+                        )
+                        .map(|metadata| metadata.handler);
+                        if let Some(intrinsic) = intrinsic {
+                            let backend = self.selected_sync_backend(
+                                method,
+                                generics,
+                                intrinsic,
+                                count,
+                                has_result,
+                                crate::StackSlotIndex::new(result_base),
+                            );
+                            if self.call_state.selected_sync_candidate.is_some() {
+                                return StepResult::internal_error(
+                                    "another synchronous selection is already pending",
+                                );
+                            }
+                            self.call_state.selected_sync_candidate = Some(backend);
+                        }
+                    }
+                    return result;
                 }
                 NativeSelection::Reject(error) => return StepResult::Error(error),
                 NativeSelection::InvalidProgram => {
@@ -2134,6 +2445,23 @@ impl<'gc> VesContext<'_, 'gc> {
                 raw_byrefs.push((index + count - signature.parameters.len(), ty));
             }
         }
+        // Selection and all metadata checks are precommit. Only a body that is actually
+        // installed consumes the destination offer; a synchronous fallback still owns it.
+        let parent_destination = if matches!(
+            &entry,
+            NativeEntry::Initializer(..) | NativeEntry::Canonical(_)
+        ) {
+            None
+        } else {
+            self.call_state.installing_native_child_destination.take()
+        };
+        if parent_destination
+            .is_some_and(|destination| destination.segment != self.frame_stack.segment_id())
+        {
+            return StepResult::internal_error(
+                "native child destination belongs to another segment",
+            );
+        }
         let control = NativeControl::new();
         let fx = match control.effects(invocation) {
             Ok(fx) => fx,
@@ -2143,6 +2471,11 @@ impl<'gc> VesContext<'_, 'gc> {
             return StepResult::internal_error("native activation identity exhausted");
         };
         let roots = DynamicRootSet::new(self.gc.mutation());
+        #[cfg(test)]
+        INVOCATION_ALLOCATIONS.with(|counts| {
+            let (futures, root_sets) = counts.get();
+            counts.set((futures, root_sets + 1));
+        });
         let mut operands = self.pop_multiple(count);
         for (index, ty) in raw_byrefs {
             let address = match operands[index] {
@@ -2159,6 +2492,10 @@ impl<'gc> VesContext<'_, 'gc> {
         if matches!(
             &entry,
             NativeEntry::Intrinsic(_) | NativeEntry::Operation { .. }
+        ) || matches!(
+            &entry,
+            NativeEntry::Initializer(_, _, completion)
+                if matches!(completion.as_ref(), NativeCompletion::PreparedCall { .. })
         ) {
             for value in &mut operands {
                 if let StackValue::ManagedPtr(pointer) = value
@@ -2183,6 +2520,15 @@ impl<'gc> VesContext<'_, 'gc> {
                 }
             }
         }
+        let prepared_operands = if matches!(
+            &entry,
+            NativeEntry::Initializer(_, _, completion)
+                if matches!(completion.as_ref(), NativeCompletion::PreparedCall { .. })
+        ) {
+            std::mem::take(&mut operands)
+        } else {
+            Vec::new()
+        };
         let (future, completion) = match entry {
             NativeEntry::Canonical(key) => {
                 let future: NativeFuture = Box::pin(async move {
@@ -2196,14 +2542,23 @@ impl<'gc> VesContext<'_, 'gc> {
                     let mut fx = fx;
                     fx.ensure_initialized(description, generics).await
                 });
-                (future, completion)
+                (future, *completion)
             }
             NativeEntry::Operation { body, .. } => {
                 (body(OperationEffects(fx)), NativeCompletion::Normal)
             }
             NativeEntry::Intrinsic(entry) => (entry(fx), NativeCompletion::Normal),
         };
+        #[cfg(test)]
+        INVOCATION_ALLOCATIONS.with(|counts| {
+            let (futures, root_sets) = counts.get();
+            counts.set((futures + 1, root_sets));
+        });
         self.call_state.last_native_id = next_id;
+        let caller_frame = dotnet_vm_data::FrameAddress {
+            segment: self.frame_stack.segment_id(),
+            frame: self.frame_stack.current_frame().identity,
+        };
         self.call_state.native.push(NativeActivation {
             ambient_exception: None,
             owner: NativeFutureOwner {
@@ -2213,10 +2568,13 @@ impl<'gc> VesContext<'_, 'gc> {
             pending: None,
             wait: None,
             roots,
+            prepared_operands,
             id: dotnet_vm_data::NativeId(
                 std::num::NonZeroU64::new(next_id).expect("native identity is nonzero"),
             ),
+            last_polled_turn: None,
             parent_destination,
+            caller_frame,
             method: crate::CollectableMethodDescription(method.clone()),
             generics: generics.clone(),
             operands,
@@ -2229,54 +2587,78 @@ impl<'gc> VesContext<'_, 'gc> {
             constructor_result: None,
             constructor: matches!(mode, NativeDispatchMode::Constructor(_)),
         });
+        let child_id = dotnet_vm_data::NativeId(
+            std::num::NonZeroU64::new(next_id).expect("native identity is nonzero"),
+        );
         if matches!(mode, NativeDispatchMode::Constructor(_)) {
             return StepResult::Yield;
         }
-        if parent_destination.is_some() {
-            let child_id = dotnet_vm_data::NativeId(
-                std::num::NonZeroU64::new(next_id).expect("native identity is nonzero"),
-            );
-            let depth = self
-                .call_state
-                .native_entry_depth
-                .get_or_insert_with(Default::default)
-                .clone();
-            if depth.get() >= 32 {
-                return StepResult::NativeSuspended(child_id);
-            }
-            depth.set(depth.get() + 1);
-            struct EntryDepth(std::rc::Rc<std::cell::Cell<usize>>);
-            impl Drop for EntryDepth {
-                fn drop(&mut self) {
-                    self.0.set(self.0.get() - 1);
+        if self.call_state.driver_budget.is_some() || self.call_state.native_driver_active {
+            return StepResult::NativeSuspended(child_id);
+        }
+        #[cfg(test)]
+        {
+            // Direct effect tests retain their single-step adapter; Executor always enters
+            // through the shared driver with an active transition budget.
+            match self.advance_native_effect() {
+                StepResult::Continue
+                    if self
+                        .call_state
+                        .native
+                        .last()
+                        .is_some_and(|work| work.id == child_id) =>
+                {
+                    StepResult::NativeSuspended(child_id)
                 }
-            }
-            let _entry = EntryDepth(depth);
-            match self.advance_native_effect_once(true) {
-                StepResult::Continue => StepResult::NativeSuspended(child_id),
                 other => other,
             }
-        } else {
-            self.advance_native_effect()
         }
+        #[cfg(not(test))]
+        StepResult::NativeSuspended(child_id)
     }
 }
 
 impl<'gc> VesContext<'_, 'gc> {
-    pub(crate) fn redirected_native_return(
+    pub(crate) fn take_native_frame_destination(
+        &mut self,
+    ) -> Option<dotnet_vm_data::NativeReturnDestination> {
+        let destination = self.call_state.installing_native_destination?;
+        if destination.segment != self.frame_stack.segment_id() {
+            return None;
+        }
+        self.call_state.installing_native_destination = None;
+        Some(destination)
+    }
+
+    fn native_caller_is_current(&self, work: &NativeActivation<'gc>) -> bool {
+        self.frame_stack.len() == work.caller_depth
+            && self.frame_stack.frames.last().is_some_and(|caller| {
+                caller.segment == work.caller_frame.segment
+                    && caller.identity == work.caller_frame.frame
+                    && caller.state.ip == work.caller_ip
+            })
+    }
+
+    pub(crate) fn native_return_contract(
         &self,
         destination: dotnet_vm_data::NativeReturnDestination,
     ) -> Option<(bool, crate::StackSlotIndex)> {
         let work = self.call_state.native.last()?;
         let pending = work.pending.as_ref()?;
-        if work.id != destination.id
+        let (method, _) = pending.target()?;
+        let argument_count = pending.argument_count()?;
+        if destination != pending.destination
+            || destination.segment != self.frame_stack.segment_id()
+            || work.id != destination.id
             || pending.generation != destination.generation
-            || pending.redirected.is_none()
         {
             return None;
         }
+        let string_constructor = method.method().name == ".ctor"
+            && method.parent.type_name() == "System.String"
+            && argument_count == method.signature().parameters.len();
         Some((
-            pending.call.method.signature().return_type.1.is_some(),
+            string_constructor || method.signature().return_type.1.is_some(),
             work.stack_height,
         ))
     }
@@ -2380,7 +2762,7 @@ impl<'gc> VesContext<'_, 'gc> {
         tracing::debug!(multicast_path = "async", "multicast selection");
         Some(self.start_native(
             method,
-            NativeDispatchMode::InlineCall,
+            NativeDispatchMode::Call,
             generics,
             None,
             None,
@@ -2389,8 +2771,17 @@ impl<'gc> VesContext<'_, 'gc> {
     }
 
     pub(crate) fn advance_native_effect(&mut self) -> StepResult {
-        for completed in 0..32 {
-            let result = self.advance_native_effect_once(completed == 0);
+        if self.call_state.driver_budget.is_some() {
+            return self.advance_native_effect_once();
+        }
+        if !self.call_state.begin_driver_turn() {
+            return StepResult::internal_error("engine turn identity exhausted");
+        }
+        // Direct effect tests keep the standalone access-grant facade; production execution
+        // has an active budget and takes only one transition per shared driver iteration.
+        #[cfg(test)]
+        for _ in 0..dotnet_vm_ops::effects::VM_ACCESS_QUANTUM {
+            let result = self.advance_native_effect_once();
             if result != StepResult::Continue {
                 if matches!(result, StepResult::Error(_)) {
                     self.call_state
@@ -2399,7 +2790,198 @@ impl<'gc> VesContext<'_, 'gc> {
                 return result;
             }
         }
-        StepResult::Yield
+        #[cfg(test)]
+        return StepResult::Yield;
+
+        #[cfg(not(test))]
+        {
+            let result = self.advance_native_effect_once();
+            if matches!(result, StepResult::Error(_)) {
+                self.call_state
+                    .cleanup_native(self.frame_stack, self.evaluation_stack);
+            }
+            result
+        }
+    }
+
+    pub(crate) fn dispatch_pending_invocation(&mut self) -> StepResult {
+        let Some(mut invocation) = self.call_state.pending_invocation.take() else {
+            return StepResult::internal_error("missing queued invocation");
+        };
+        let caller_matches = self.frame_stack.segment_id() == invocation.caller.segment
+            && self.frame_stack.len() == invocation.caller_depth
+            && !self.frame_stack.is_empty()
+            && self.frame_stack.current_frame().segment == invocation.caller.segment
+            && self.frame_stack.current_frame().identity == invocation.caller.frame
+            && self.frame_stack.current_frame().state.ip == invocation.instruction
+            && self.top_of_stack() == invocation.stack_height
+            && self.frame_stack.current_frame().base.stack
+                + self.frame_stack.current_frame().stack_height
+                == invocation.stack_height;
+        if !caller_matches {
+            return StepResult::internal_error("queued invocation caller changed");
+        }
+        let destination_matches = match invocation.destination {
+            dotnet_vm_data::FrameReturnDestination::Caller {
+                address,
+                instruction,
+                stack_height,
+                stack_base,
+            } => {
+                address == invocation.caller
+                    && instruction == invocation.instruction
+                    && self.frame_stack.current_frame().stack_height == stack_height
+                    && stack_base == invocation.stack_height
+            }
+            dotnet_vm_data::FrameReturnDestination::Native(destination) => {
+                destination.segment == invocation.caller.segment
+                    && self.call_state.native.last().is_some_and(|parent| {
+                        parent.id == destination.id
+                            && parent
+                                .pending
+                                .as_ref()
+                                .is_some_and(|pending| pending.destination == destination)
+                    })
+            }
+            dotnet_vm_data::FrameReturnDestination::SegmentRoot(segment) => {
+                segment == invocation.caller.segment
+            }
+        };
+        if !destination_matches {
+            return StepResult::internal_error("queued invocation return destination changed");
+        }
+        let method = invocation.method.0.clone();
+        let argument_count =
+            method.signature().parameters.len() + usize::from(method.signature().instance);
+        if invocation.arguments.len() != argument_count {
+            return StepResult::internal_error("queued invocation operand count changed");
+        }
+        let initialization = match self.method_initialization_target(&method, &invocation.generics)
+        {
+            Ok(target) => target,
+            Err(error) => return StepResult::Error(error),
+        };
+        if let Some(description) = initialization {
+            let generics = invocation.generics.clone();
+            return self.initialize_type_then(
+                description,
+                &generics,
+                NativeCompletion::ResumePendingInvocation(invocation),
+            );
+        }
+
+        for value in invocation.arguments.iter().cloned() {
+            self.push(value);
+        }
+        let previous_dispatch = self
+            .call_state
+            .dispatch_destination
+            .replace(invocation.destination);
+        let previous_replacement = self.call_state.replacement_destination;
+        let previous_native = self.call_state.installing_native_destination;
+        let previous_child = self.call_state.installing_native_child_destination;
+        let native_destination = match invocation.destination {
+            dotnet_vm_data::FrameReturnDestination::Native(destination) => Some(destination),
+            _ => None,
+        };
+        if native_destination.is_some() {
+            self.call_state.installing_native_destination = native_destination;
+            self.call_state.installing_native_child_destination = native_destination;
+            self.call_state.replacement_destination = None;
+        } else {
+            self.call_state.installing_native_destination = None;
+            self.call_state.installing_native_child_destination = None;
+            self.call_state.replacement_destination = Some(invocation.destination);
+        }
+        let native_depth = self.call_state.native.len();
+        let result = self.dispatch_resolved_method(method.clone(), invocation.generics.clone());
+        self.call_state.dispatch_destination = previous_dispatch;
+        self.call_state.replacement_destination = previous_replacement;
+        self.call_state.installing_native_destination = previous_native;
+        self.call_state.installing_native_child_destination = previous_child;
+
+        match result {
+            StepResult::InvocationQueued => StepResult::InvocationQueued,
+            StepResult::FramePushed if self.frame_stack.len() == invocation.caller_depth + 1 => {
+                StepResult::FramePushed
+            }
+            StepResult::FramePushed => {
+                StepResult::internal_error("redirected target did not install one child frame")
+            }
+            StepResult::NativeSuspended(id)
+                if self
+                    .call_state
+                    .native
+                    .iter()
+                    .any(|work| work.id == id && work.caller_frame == invocation.caller) =>
+            {
+                StepResult::NativeSuspended(id)
+            }
+            StepResult::NativeSuspended(_) => {
+                StepResult::internal_error("redirected native activation lost its caller")
+            }
+            StepResult::Continue => {
+                let is_string_constructor = method.method().name == ".ctor"
+                    && method.parent.type_name() == "System.String"
+                    && argument_count == method.signature().parameters.len();
+                let has_return =
+                    is_string_constructor || method.signature().return_type.1.is_some();
+                if self.top_of_stack() != invocation.stack_height + usize::from(has_return) {
+                    return StepResult::internal_error("redirected call result shape mismatch");
+                }
+                match invocation.destination {
+                    dotnet_vm_data::FrameReturnDestination::Native(destination) => {
+                        let value = has_return.then(|| self.pop());
+                        match self.deliver_native_return(destination, value) {
+                            Ok(()) => StepResult::NativeSuspended(destination.id),
+                            Err(error) => StepResult::Error(error),
+                        }
+                    }
+                    dotnet_vm_data::FrameReturnDestination::Caller { instruction, .. } => {
+                        StepResult::Jump(instruction + 1)
+                    }
+                    dotnet_vm_data::FrameReturnDestination::SegmentRoot(_) => StepResult::Return,
+                }
+            }
+            StepResult::Yield
+                if self.frame_stack.len() == invocation.caller_depth
+                    && self.call_state.native.len() == native_depth =>
+            {
+                if let Some(backend) = self.take_selected_sync_candidate() {
+                    if backend.destination != Some(invocation.destination)
+                        || backend.caller != invocation.caller
+                        || backend.instruction != invocation.instruction
+                        || backend.stack_base != invocation.stack_height
+                        || backend.argument_count != invocation.arguments.len()
+                    {
+                        return StepResult::internal_error(
+                            "selected redirect continuation changed destination",
+                        );
+                    }
+                    return self.park_selected_sync_invocation(
+                        backend,
+                        std::mem::take(&mut invocation.arguments),
+                    );
+                }
+                if self.top_of_stack() < invocation.stack_height {
+                    return StepResult::internal_error("yielded redirect escaped its caller stack");
+                }
+                self.evaluation_stack.truncate(invocation.stack_height);
+                let frame = self.frame_stack.current_frame_mut();
+                let Some(height) = invocation
+                    .stack_height
+                    .checked_sub(frame.base.stack.as_usize())
+                else {
+                    return StepResult::internal_error(
+                        "yielded redirect stack contract escaped its caller frame",
+                    );
+                };
+                frame.stack_height = height;
+                self.call_state.pending_invocation = Some(invocation);
+                StepResult::Yield
+            }
+            other => other,
+        }
     }
 
     fn advance_monitor(
@@ -2608,19 +3190,180 @@ impl<'gc> VesContext<'_, 'gc> {
         }
     }
 
-    fn advance_native_effect_once(&mut self, new_turn: bool) -> StepResult {
+    fn advance_native_effect_once(&mut self) -> StepResult {
+        #[cfg(test)]
+        let _depth = NativeDriverDepthGuard::enter();
+        if self.call_state.native_driver_active {
+            return StepResult::internal_error("native driver re-entered while dispatching work");
+        }
+        self.call_state.native_driver_active = true;
+        let result = self.advance_native_effect_step();
+        self.call_state.native_driver_active = false;
+        result
+    }
+
+    fn dispatch_prepared_call(&mut self, mut work: NativeActivation<'gc>) -> StepResult {
+        let (target, contract) = match &work.completion {
+            NativeCompletion::PreparedCallReady { target, contract } => (target.clone(), *contract),
+            _ => return StepResult::internal_error("missing prepared-call continuation"),
+        };
+        let Some(argument_base) = contract.stack_height.checked_sub(contract.argument_count) else {
+            return StepResult::internal_error("prepared-call operand window underflow");
+        };
+        let caller_matches = self.frame_stack.segment_id() == contract.caller.segment
+            && self.frame_stack.len() == work.caller_depth
+            && work.caller_frame == contract.caller
+            && !self.frame_stack.is_empty()
+            && self.frame_stack.current_frame().identity == contract.caller.frame
+            && self.frame_stack.current_frame().state.ip == contract.instruction;
+        if !caller_matches
+            || argument_base != work.stack_height
+            || matches!(
+                contract.destination,
+                dotnet_vm_data::FrameReturnDestination::Caller { address, .. }
+                    if address.segment != contract.caller.segment
+            )
+            || self.top_of_stack() != argument_base
+        {
+            work.cleanup();
+            return StepResult::internal_error("prepared-call operand destination changed");
+        }
+        if work.prepared_operands.len() != contract.argument_count {
+            work.cleanup();
+            return StepResult::internal_error("prepared-call operand count changed");
+        }
+        #[cfg(test)]
+        if PREPARED_CALL_STOP_AFTER_PREFLIGHT.with(|stop| stop.replace(false)) {
+            self.local.heap.needs_full_collect.set(true);
+        }
+        if self.native_collection_pressure() {
+            self.call_state.native.push(work);
+            return StepResult::Yield;
+        }
+        // The initializer has completed and no collection is pending. Materialize this window
+        // only for the final target handoff; the traced activation remains its source of truth.
+        for value in work.prepared_operands.iter().cloned() {
+            self.push(value);
+        }
+        let (method, generics) = target.into_parts();
+        let depth = self.frame_stack.len();
+        let native_depth = self.call_state.native.len();
+        let native_destination = match contract.destination {
+            dotnet_vm_data::FrameReturnDestination::Native(destination) => Some(destination),
+            _ => None,
+        };
+        let previous_dispatch = self
+            .call_state
+            .dispatch_destination
+            .replace(contract.destination);
+        let previous_replacement = self.call_state.replacement_destination;
+        if native_destination.is_none() {
+            self.call_state.replacement_destination = Some(contract.destination);
+        }
+        self.call_state.installing_native_destination = native_destination;
+        self.call_state.installing_native_child_destination = native_destination;
+        let result = self.dispatch_resolved_method(method, generics);
+        self.call_state.dispatch_destination = previous_dispatch;
+        self.call_state.replacement_destination = previous_replacement;
+        self.call_state.installing_native_destination = None;
+        self.call_state.installing_native_child_destination = None;
+        match result {
+            StepResult::FramePushed if self.frame_stack.len() == depth + 1 => {
+                work.cleanup();
+                StepResult::FramePushed
+            }
+            StepResult::InvocationQueued => {
+                work.cleanup();
+                StepResult::InvocationQueued
+            }
+            StepResult::Continue => {
+                let expected = argument_base + usize::from(contract.has_return);
+                if self.top_of_stack() != expected {
+                    work.cleanup();
+                    return StepResult::internal_error("prepared-call result shape mismatch");
+                }
+                work.cleanup();
+                match contract.destination {
+                    dotnet_vm_data::FrameReturnDestination::Native(destination) => {
+                        let value = contract.has_return.then(|| self.pop());
+                        match self.deliver_native_return(destination, value) {
+                            Ok(()) => StepResult::NativeSuspended(destination.id),
+                            Err(error) => StepResult::Error(error),
+                        }
+                    }
+                    dotnet_vm_data::FrameReturnDestination::Caller { .. } => {
+                        StepResult::Jump(contract.instruction + 1)
+                    }
+                    dotnet_vm_data::FrameReturnDestination::SegmentRoot(_) => StepResult::Return,
+                }
+            }
+            StepResult::NativeSuspended(child) => {
+                work.cleanup();
+                StepResult::NativeSuspended(child)
+            }
+            StepResult::Yield
+                if self.frame_stack.len() == depth
+                    && self.call_state.native.len() == native_depth =>
+            {
+                if let Some(backend) = self.take_selected_sync_candidate() {
+                    if backend.destination != Some(contract.destination)
+                        || backend.caller != contract.caller
+                        || backend.instruction != contract.instruction
+                        || backend.stack_base != argument_base
+                        || backend.argument_count != contract.argument_count
+                    {
+                        work.cleanup();
+                        return StepResult::internal_error(
+                            "selected prepared continuation changed destination",
+                        );
+                    }
+                    let arguments = std::mem::take(&mut work.prepared_operands);
+                    work.cleanup();
+                    return self.park_selected_sync_invocation(backend, arguments);
+                }
+                if self.top_of_stack() < argument_base {
+                    work.cleanup();
+                    return StepResult::internal_error(
+                        "yielded prepared target escaped its caller stack window",
+                    );
+                }
+                self.evaluation_stack.truncate(argument_base);
+                let frame = self.frame_stack.current_frame_mut();
+                frame.stack_height = argument_base
+                    .checked_sub(frame.base.stack.as_usize())
+                    .expect("prepared-call argument base belongs to its caller");
+                self.call_state.native.push(work);
+                StepResult::Yield
+            }
+            other => {
+                work.cleanup();
+                other
+            }
+        }
+    }
+
+    fn advance_native_effect_step(&mut self) -> StepResult {
         let Some(mut work) = self.call_state.native.pop() else {
             return StepResult::internal_error("missing native activation");
         };
+        let prepared_call_ready =
+            matches!(&work.completion, NativeCompletion::PreparedCallReady { .. });
         if self.frame_stack.len() != work.caller_depth
             || self.frame_stack.is_empty()
+            || self.frame_stack.segment_id() != work.caller_frame.segment
+            || self.frame_stack.current_frame().identity != work.caller_frame.frame
             || self.state().ip != work.caller_ip
-            || (work.pending.is_none() && self.top_of_stack() != work.stack_height)
+            || (work.pending.is_none()
+                && !prepared_call_ready
+                && self.top_of_stack() != work.stack_height)
         {
             // The caller mismatch can leave a child frame live. Keep its activation
             // on the stack so terminal cleanup retires that frame before the future.
             self.call_state.native.push(work);
             return StepResult::internal_error("native caller changed");
+        }
+        if prepared_call_ready {
+            return self.dispatch_prepared_call(work);
         }
         if let Some(wait) = work.wait.take() {
             return match wait {
@@ -2651,6 +3394,9 @@ impl<'gc> VesContext<'_, 'gc> {
             .take()
             .expect("native activation must own its future");
         let gc = self.gc;
+        let driver_turn = self.call_state.driver_turn;
+        let new_turn = work.last_polled_turn != Some(driver_turn);
+        work.last_polled_turn = Some(driver_turn);
         let poll = {
             let mut adapter = Adapter {
                 context: self,
@@ -2784,24 +3530,33 @@ impl<'gc> VesContext<'_, 'gc> {
                     };
                     // A captured exception must resume the interrupted filter or handler.
                     work.ambient_exception = capture.then_some(*self.exception_mode);
+                    let destination = dotnet_vm_data::NativeReturnDestination {
+                        segment: self.frame_stack.segment_id(),
+                        id: work.id,
+                        generation,
+                    };
                     work.pending = Some(PendingCall {
                         generation,
                         capture,
-                        call,
-                        staged: false,
-                        redirected: None,
+                        destination,
+                        request: Some(call),
+                        continuation: None,
+                        initialization_complete: false,
                     });
                     if self.native_collection_pressure() {
                         self.call_state.native.push(work);
                         StepResult::Yield
                     } else {
-                        self.dispatch_pending_native_call(work)
+                        self.call_state.native.push(work);
+                        StepResult::Continue
                     }
                 }
                 _ => StepResult::internal_error("invalid native effect or unconsumed operands"),
             },
             Ok(Poll::Ready(Ok(()))) => {
-                let valid = work.operands.is_empty()
+                let prepared_call =
+                    matches!(&work.completion, NativeCompletion::PreparedCall { .. });
+                let valid = (work.operands.is_empty() || prepared_call)
                     && match work.output {
                         NativeOutput::Void => work.outputs.is_empty(),
                         NativeOutput::String => {
@@ -2845,32 +3600,40 @@ impl<'gc> VesContext<'_, 'gc> {
                         work.cleanup();
                         return StepResult::Yield;
                     }
-                    NativeCompletion::ReturnToParent => {
-                        debug_assert!(work.parent_destination.is_some());
+                    NativeCompletion::ResumePendingCall(destination) => {
                         work.cleanup();
-                        return StepResult::Yield;
+                        if destination.segment != self.frame_stack.segment_id()
+                            || !self.call_state.native.last().is_some_and(|parent| {
+                                parent.id == destination.id
+                                    && parent.pending.as_ref().is_some_and(|pending| {
+                                        pending.destination == destination
+                                            && pending.request.is_some()
+                                            && pending.continuation.is_none()
+                                            && pending.initialization_complete
+                                    })
+                            })
+                        {
+                            return StepResult::internal_error(
+                                "initializer continuation lost its prepared call",
+                            );
+                        }
+                        return StepResult::NativeSuspended(destination.id);
                     }
-                    NativeCompletion::Dispatch {
-                        method,
-                        generics,
-                        mode,
-                    } => {
-                        debug_assert!(work.parent_destination.is_none());
-                        let caller_ip = work.caller_ip;
-                        let height = work.stack_height;
+                    NativeCompletion::ResumePendingInvocation(invocation) => {
                         work.cleanup();
-                        let saved_ip = *self.original_ip;
-                        let saved_height = *self.original_stack_height;
-                        *self.original_ip = caller_ip;
-                        *self.original_stack_height = height;
-                        let result = self.dispatch_method_with_mode(method, generics, mode);
-                        *self.original_ip = saved_ip;
-                        *self.original_stack_height = saved_height;
-                        return if result == StepResult::Continue {
-                            StepResult::Jump(caller_ip + 1)
-                        } else {
-                            result
-                        };
+                        return self.enqueue_invocation(invocation);
+                    }
+                    NativeCompletion::PreparedCall { target, contract } => {
+                        drop(work.owner.future.take());
+                        work.completion = NativeCompletion::PreparedCallReady { target, contract };
+                        self.call_state.native.push(work);
+                        return StepResult::Continue;
+                    }
+                    NativeCompletion::PreparedCallReady { .. } => {
+                        work.cleanup();
+                        return StepResult::internal_error(
+                            "prepared-call continuation polled as a native future",
+                        );
                     }
                 }
                 if let Some(destination) = work.parent_destination {
@@ -2909,7 +3672,7 @@ impl<'gc> VesContext<'_, 'gc> {
                     drop(rooted);
                     work.cleanup();
                     return match result {
-                        Ok(()) => StepResult::Yield,
+                        Ok(()) => StepResult::NativeSuspended(destination.id),
                         Err(error) => StepResult::Error(error),
                     };
                 }
@@ -2954,145 +3717,332 @@ impl<'gc> VesContext<'_, 'gc> {
             }
         }
     }
+    fn fetch_requested_call_operands(
+        &mut self,
+        work: &mut NativeActivation<'gc>,
+    ) -> Result<Vec<StackValue<'gc>>, VmError> {
+        let request = work
+            .pending
+            .as_ref()
+            .and_then(|pending| pending.request.as_ref())
+            .ok_or_else(|| {
+                dotnet_types::error::ExecutionError::InternalError(
+                    "native call request was transferred more than once".into(),
+                )
+            })?;
+        let gc = self.gc;
+        let mut adapter = Adapter {
+            context: self,
+            operands: &mut work.operands,
+            outputs: &mut work.outputs,
+            entry_generics: &work.generics,
+            entry_method: &work.method.0,
+        };
+        let region = NativeRegion::new(gc.mutation(), work.roots, &mut adapter);
+        request
+            .arguments
+            .iter()
+            .map(|argument| region.fetch(argument))
+            .collect()
+    }
+
+    fn root_committed_call_operands(
+        &mut self,
+        work: &mut NativeActivation<'gc>,
+        values: &[StackValue<'gc>],
+    ) -> Result<Vec<RootedValue>, VmError> {
+        let gc = self.gc;
+        let mut adapter = Adapter {
+            context: self,
+            operands: &mut work.operands,
+            outputs: &mut work.outputs,
+            entry_generics: &work.generics,
+            entry_method: &work.method.0,
+        };
+        let region = NativeRegion::new(gc.mutation(), work.roots, &mut adapter);
+        values
+            .iter()
+            .cloned()
+            .map(|value| region.root(value))
+            .collect()
+    }
+
+    fn fetch_committed_call_operands(
+        &mut self,
+        work: &mut NativeActivation<'gc>,
+    ) -> Result<Vec<StackValue<'gc>>, VmError> {
+        let arguments = work
+            .pending
+            .as_ref()
+            .and_then(|pending| pending.continuation.as_ref())
+            .ok_or_else(|| {
+                dotnet_types::error::ExecutionError::InternalError(
+                    "native call continuation was not committed".into(),
+                )
+            })?
+            .arguments
+            .clone();
+        let gc = self.gc;
+        let mut adapter = Adapter {
+            context: self,
+            operands: &mut work.operands,
+            outputs: &mut work.outputs,
+            entry_generics: &work.generics,
+            entry_method: &work.method.0,
+        };
+        let region = NativeRegion::new(gc.mutation(), work.roots, &mut adapter);
+        arguments
+            .iter()
+            .map(|argument| region.fetch(argument))
+            .collect()
+    }
+
     fn dispatch_pending_native_call(&mut self, mut work: NativeActivation<'gc>) -> StepResult {
-        let pending = work.pending.as_mut().expect("pending native call");
-        let signature = pending.call.method.signature();
-        let string_constructor = pending.call.method.method().name == ".ctor"
-            && pending.call.method.parent.type_name() == "System.String"
-            && pending.call.arguments.len() == signature.parameters.len();
+        let (method, generics, argument_count, initialization_complete, destination) = {
+            let pending = work.pending.as_ref().expect("pending native call");
+            let Some((method, generics)) = pending.target() else {
+                return StepResult::internal_error("native call lost its request and continuation");
+            };
+            let Some(argument_count) = pending.argument_count() else {
+                return StepResult::internal_error("native call lost its operand contract");
+            };
+            (
+                method.clone(),
+                generics.clone(),
+                argument_count,
+                pending.initialization_complete,
+                pending.destination,
+            )
+        };
+        let signature = method.signature();
+        let string_constructor = method.method().name == ".ctor"
+            && method.parent.type_name() == "System.String"
+            && argument_count == signature.parameters.len();
         let expected =
             signature.parameters.len() + usize::from(signature.instance && !string_constructor);
-        if pending.redirected.is_none() && pending.call.arguments.len() != expected {
+        if argument_count != expected {
             return StepResult::internal_error("native call argument count mismatch");
         }
-        if !pending.staged {
-            let gc = self.gc;
-            // INVARIANT: F6.NativeRootTransfer — source roots stay live until their
-            // fetched values enter the traced evaluation stack in this mutation.
-            let values = {
-                let mut adapter = Adapter {
-                    context: self,
-                    operands: &mut work.operands,
-                    outputs: &mut work.outputs,
-                    entry_generics: &work.generics,
-                    entry_method: &work.method.0,
-                };
-                let region = NativeRegion::new(gc.mutation(), work.roots, &mut adapter);
-                pending
-                    .call
-                    .arguments
-                    .iter()
-                    .map(|argument| region.fetch(argument))
-                    .collect::<Result<Vec<_>, _>>()
+
+        if !initialization_complete {
+            let initialization = match self.method_initialization_target(&method, &generics) {
+                Ok(target) => target,
+                Err(error) => return StepResult::Error(error),
             };
-            let values = match values {
+            if let Some(description) = initialization {
+                work.pending
+                    .as_mut()
+                    .expect("pending native call")
+                    .initialization_complete = true;
+                self.call_state.native.push(work);
+                let result = self.initialize_type_then(
+                    description,
+                    &generics,
+                    NativeCompletion::ResumePendingCall(destination),
+                );
+                return if result == StepResult::Continue {
+                    // Another thread may have completed initialization after the preflight
+                    // probe; the retained request is runnable without another caller dispatch.
+                    StepResult::NativeSuspended(destination.id)
+                } else {
+                    result
+                };
+            }
+            work.pending
+                .as_mut()
+                .expect("pending native call")
+                .initialization_complete = true;
+        }
+
+        let already_committed = work
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.continuation.is_some());
+        let dispatch_values = if already_committed {
+            if self.top_of_stack() != work.stack_height {
+                return StepResult::internal_error(
+                    "committed call changed its caller stack window",
+                );
+            }
+            match self.fetch_committed_call_operands(&mut work) {
+                Ok(values) => values,
+                Err(error) => return StepResult::Error(error),
+            }
+        } else {
+            // INVARIANT: F6.NativeRootTransfer — source roots stay live until each fetched
+            // value is copied into the committed continuation's own roots.
+            let values = match self.fetch_requested_call_operands(&mut work) {
                 Ok(values) => values,
                 Err(error) => return StepResult::Error(error),
             };
-            for value in values {
-                self.push(value);
+            let arguments = match self.root_committed_call_operands(&mut work, &values) {
+                Ok(arguments) => arguments,
+                Err(error) => return StepResult::Error(error),
+            };
+            let call = work
+                .pending
+                .as_mut()
+                .expect("pending native call")
+                .request
+                .take()
+                .expect("uncommitted native call request");
+            let NativeCall {
+                method,
+                generics,
+                arguments: _,
+            } = call;
+            #[cfg(test)]
+            {
+                COMMITTED_CALL_TRANSFERS.with(|transfers| transfers.set(transfers.get() + 1));
+                match method.method().name.as_ref() {
+                    ".cctor" => COMMITTED_INITIALIZER_TRANSFERS
+                        .with(|transfers| transfers.set(transfers.get() + 1)),
+                    "Target" => COMMITTED_TARGET_TRANSFERS
+                        .with(|transfers| transfers.set(transfers.get() + 1)),
+                    "GetGenericArguments" => COMMITTED_REFLECTION_TRANSFERS
+                        .with(|transfers| transfers.set(transfers.get() + 1)),
+                    _ => {}
+                }
             }
-            pending.staged = true;
-        }
+            work.pending
+                .as_mut()
+                .expect("pending native call")
+                .continuation = Some(CommittedNativeCall {
+                method,
+                generics,
+                argument_count,
+                arguments,
+            });
+            self.call_state.native.push(work);
+            #[cfg(test)]
+            if COMMITTED_CALL_STOP_AFTER_TRANSFER.with(|stop| stop.replace(false)) {
+                self.local.heap.needs_full_collect.set(true);
+            }
+            // Commitment is a distinct driver action. The next action checks GC/abort
+            // readiness before materializing the final callee operand window.
+            return StepResult::Continue;
+        };
         let depth = self.frame_stack.len();
-        let (method, generics) = pending
-            .redirected
-            .clone()
-            .unwrap_or_else(|| (pending.call.method.clone(), pending.call.generics.clone()));
-        let has_return = string_constructor || method.signature().return_type.1.is_some();
-        let generation = pending.generation;
         let id = work.id;
-        // Keep the activation rooted while dispatch may allocate or enter another native body.
+        if destination.id != id || destination.segment != self.frame_stack.segment_id() {
+            return StepResult::internal_error("stale pending-call destination");
+        }
+        if dispatch_values.len() != argument_count {
+            return StepResult::internal_error("committed call operand count changed");
+        }
+        for value in dispatch_values {
+            self.push(value);
+        }
+        // Keep the committed operands and resolved target traced during dispatch.
         self.call_state.native.push(work);
-        let saved_ip = *self.original_ip;
-        let saved_height = *self.original_stack_height;
-        let ip_before = self.state().ip;
-        *self.original_ip = ip_before;
-        *self.original_stack_height = self.top_of_stack();
+        let previous_dispatch = self
+            .call_state
+            .dispatch_destination
+            .replace(dotnet_vm_data::FrameReturnDestination::Native(destination));
+        self.call_state.installing_native_destination = Some(destination);
+        self.call_state.installing_native_child_destination = Some(destination);
         let result = if string_constructor {
             self.dispatch_intrinsic_constructor(
-                method.clone(),
+                method,
                 &generics,
                 dotnet_vm_ops::effects::NativeConstructorKind::String,
             )
         } else {
-            self.dispatch_method_inline(method.clone(), generics)
+            self.dispatch_resolved_method(method, generics)
         };
-        *self.original_ip = saved_ip;
-        *self.original_stack_height = saved_height;
+        self.call_state.dispatch_destination = previous_dispatch;
+        self.call_state.installing_native_destination = None;
+        self.call_state.installing_native_child_destination = None;
         match result {
             StepResult::FramePushed if self.frame_stack.len() == depth + 1 => {
-                let child = self.frame_stack.current_frame_mut();
-                let source = &child.state.info_handle.source;
-                let requested = source.parent == method.parent
-                    && source.method_resolution == method.method_resolution
-                    && source.method_member_index == method.method_member_index;
-                // An initializer for another target returns before dispatch is retried.
-                if !child.state.info_handle.is_cctor || requested {
-                    child.native_return =
-                        Some(dotnet_vm_data::NativeReturnDestination { id, generation });
-                }
                 StepResult::NativeSuspended(id)
             }
             StepResult::Continue => {
-                let work = self.call_state.native.last().expect("pending native call");
-                let has_return = work
-                    .pending
-                    .as_ref()
-                    .and_then(|pending| pending.redirected.as_ref())
-                    .map_or(has_return, |(target, _)| {
-                        target.signature().return_type.1.is_some()
-                    });
-                let expected_top = work.stack_height + usize::from(has_return);
-                if self.top_of_stack() != expected_top {
+                let Some((has_return, base)) = self.native_return_contract(destination) else {
+                    return StepResult::internal_error("stale native call destination");
+                };
+                if self.top_of_stack() != base + usize::from(has_return) {
                     return StepResult::internal_error("native call result shape mismatch");
                 }
-                let destination = dotnet_vm_data::NativeReturnDestination { id, generation };
-                let final_return = if let Some((final_return, base)) =
-                    self.redirected_native_return(destination)
-                {
-                    if self.top_of_stack() != base + usize::from(final_return) {
-                        return StepResult::internal_error("native call result shape mismatch");
-                    }
-                    final_return
-                } else {
-                    has_return
-                };
-                let value = if final_return { Some(self.pop()) } else { None };
-                match self.deliver_native_return(
-                    dotnet_vm_data::NativeReturnDestination { id, generation },
-                    value,
-                ) {
-                    Ok(()) => StepResult::Continue,
+                let value = has_return.then(|| self.pop());
+                match self.deliver_native_return(destination, value) {
+                    Ok(()) => StepResult::NativeSuspended(id),
                     Err(error) => StepResult::Error(error),
                 }
             }
-            StepResult::NativeSuspended(_) => StepResult::Yield,
+            StepResult::NativeSuspended(child) => StepResult::NativeSuspended(child),
             StepResult::Yield
                 if self.frame_stack.len() == depth
-                    && self
-                        .call_state
-                        .native
-                        .last()
-                        .is_some_and(|work| work.id == id && work.pending.is_some()) =>
+                    && self.call_state.native.last().is_some_and(|activation| {
+                        activation.id == id && activation.pending.is_some()
+                    }) =>
             {
-                let work = self
-                    .call_state
-                    .native
-                    .last_mut()
-                    .expect("pending native call");
-                if work
-                    .pending
-                    .as_ref()
-                    .is_some_and(|pending| pending.redirected.is_some())
-                {
-                    return StepResult::Yield;
+                let mut activation = self.call_state.native.pop().expect("validated native call");
+                if let Some(backend) = self.take_selected_sync_candidate() {
+                    let native_destination = match backend.destination {
+                        Some(dotnet_vm_data::FrameReturnDestination::Native(destination)) => {
+                            Some(destination)
+                        }
+                        _ => None,
+                    };
+                    if native_destination.is_none_or(|destination| {
+                        backend.argument_count
+                            != activation
+                                .pending
+                                .as_ref()
+                                .and_then(|pending| pending.argument_count())
+                                .unwrap_or(usize::MAX)
+                            || backend.stack_base != activation.stack_height
+                            || destination != activation.pending.as_ref().unwrap().destination
+                    }) {
+                        self.call_state.native.push(activation);
+                        return StepResult::internal_error(
+                            "selected native child continuation changed destination",
+                        );
+                    }
+                    if self.top_of_stack().as_usize()
+                        != activation.stack_height.as_usize() + backend.argument_count
+                    {
+                        self.call_state.native.push(activation);
+                        return StepResult::internal_error(
+                            "selected native child lost its operand window",
+                        );
+                    }
+                    let arguments = self.pop_multiple(backend.argument_count);
+                    if let Some(continuation) = activation
+                        .pending
+                        .as_mut()
+                        .and_then(|pending| pending.continuation.as_mut())
+                    {
+                        continuation.arguments.clear();
+                    } else {
+                        self.call_state.native.push(activation);
+                        return StepResult::internal_error(
+                            "selected native child lost its committed operands",
+                        );
+                    }
+                    self.call_state.native.push(activation);
+                    return self.park_selected_sync_invocation(backend, arguments);
                 }
-                let base = work.stack_height;
-                work.pending.as_mut().expect("pending native call").staged = false;
-                self.evaluation_stack.truncate(base);
+                if self.top_of_stack() < activation.stack_height {
+                    self.call_state.native.push(activation);
+                    return StepResult::internal_error(
+                        "yielded call escaped its caller stack window",
+                    );
+                }
+                self.evaluation_stack.truncate(activation.stack_height);
                 let frame = self.frame_stack.current_frame_mut();
-                frame.stack_height = base.saturating_sub_idx(frame.base.stack);
+                let Some(height) = activation
+                    .stack_height
+                    .checked_sub(frame.base.stack.as_usize())
+                else {
+                    self.call_state.native.push(activation);
+                    return StepResult::internal_error(
+                        "yielded call stack contract escaped its caller frame",
+                    );
+                };
+                frame.stack_height = height;
+                self.call_state.native.push(activation);
                 StepResult::Yield
             }
             other => other,
@@ -3104,25 +4054,35 @@ impl<'gc> VesContext<'_, 'gc> {
         destination: dotnet_vm_data::NativeReturnDestination,
         exception: ObjectRef<'gc>,
     ) -> Result<(), VmError> {
-        let mut work = self
-            .call_state
-            .native
-            .pop()
-            .expect("missing native capture destination");
-        if work.id != destination.id
-            || !work.pending.as_ref().is_some_and(|pending| {
-                pending.capture && pending.generation == destination.generation
-            })
-        {
-            work.cleanup();
+        let matches = self.call_state.native.last().is_some_and(|work| {
+            destination.segment == self.frame_stack.segment_id()
+                && self.native_caller_is_current(work)
+                && work.stack_height >= self.frame_stack.current_frame().base.stack
+                && work.stack_height <= self.top_of_stack()
+                && work.id == destination.id
+                && work.pending.as_ref().is_some_and(|pending| {
+                    pending.capture
+                        && pending.generation == destination.generation
+                        && pending.destination == destination
+                })
+        });
+        if !matches {
             return Err(dotnet_types::error::ExecutionError::InternalError(
                 "stale native capture destination".into(),
             )
             .into());
         }
+        let mut work = self
+            .call_state
+            .native
+            .pop()
+            .expect("validated native capture destination");
         self.evaluation_stack.truncate(work.stack_height);
         let frame = self.frame_stack.current_frame_mut();
-        frame.stack_height = work.stack_height.saturating_sub_idx(frame.base.stack);
+        frame.stack_height = work
+            .stack_height
+            .checked_sub(frame.base.stack.as_usize())
+            .expect("validated native capture window");
         let gc = self.gc;
         // INVARIANT: F6.NativeRootTransfer — the exception remains traced by the
         // unwind state until it is copied into the waiting activation's root set.
@@ -3154,20 +4114,40 @@ impl<'gc> VesContext<'_, 'gc> {
         destination: dotnet_vm_data::NativeReturnDestination,
         value: Option<StackValue<'gc>>,
     ) -> Result<(), VmError> {
-        let Some(mut work) = self.call_state.native.pop() else {
-            return Err(dotnet_types::error::ExecutionError::InternalError(
-                "missing native return destination".into(),
-            )
-            .into());
-        };
-        if work.id != destination.id
-            || work.pending.as_ref().map(|p| p.generation) != Some(destination.generation)
-        {
+        let matches = self.call_state.native.last().is_some_and(|work| {
+            destination.segment == self.frame_stack.segment_id()
+                && self.native_caller_is_current(work)
+                && self.top_of_stack() == work.stack_height
+                && {
+                    let caller = self.frame_stack.current_frame();
+                    caller.base.stack + caller.stack_height == work.stack_height
+                }
+                && work.id == destination.id
+                && work
+                    .pending
+                    .as_ref()
+                    .is_some_and(|pending| pending.destination == destination)
+        });
+        if !matches {
             return Err(dotnet_types::error::ExecutionError::InternalError(
                 "stale native return destination".into(),
             )
             .into());
         }
+        if self
+            .native_return_contract(destination)
+            .is_none_or(|(has_return, _)| has_return != value.is_some())
+        {
+            return Err(dotnet_types::error::ExecutionError::InternalError(
+                "native return result shape mismatch".into(),
+            )
+            .into());
+        }
+        let mut work = self
+            .call_state
+            .native
+            .pop()
+            .expect("validated native return destination");
         let gc = self.gc;
         // INVARIANT: F6.NativeRootTransfer — the frame result is copied into the waiting
         // activation's set in the same mutation, before a collection can intervene.

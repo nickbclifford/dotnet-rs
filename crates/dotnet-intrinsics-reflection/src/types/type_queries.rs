@@ -1174,6 +1174,8 @@ pub fn handle_get_generic_arguments<'gc, T: ReflectionIntrinsicHost<'gc>>(
     };
 
     if ctx.check_gc_safe_point() {
+        // A synchronous retry must preserve the receiver on the interpreter stack.
+        ctx.push_obj(obj);
         return StepResult::Yield;
     }
 
@@ -1186,6 +1188,7 @@ pub fn handle_get_generic_arguments<'gc, T: ReflectionIntrinsicHost<'gc>>(
         .enumerate()
     {
         if (i & 0x0f) == 0 && ctx.check_gc_safe_point() {
+            ctx.push_obj(obj);
             return StepResult::Yield;
         }
         let arg_obj = crate::common::get_runtime_type(ctx, arg);

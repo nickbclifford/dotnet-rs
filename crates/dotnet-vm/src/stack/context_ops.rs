@@ -337,15 +337,9 @@ impl<'a, 'gc> dotnet_intrinsics_delegates::DelegateInvokeHost<'gc> for VesContex
         method: MethodDescription,
         lookup: GenericLookup,
     ) -> StepResult {
-        self.dispatch_method(method, lookup)
-    }
-
-    fn delegate_dispatch_method_inline(
-        &mut self,
-        method: MethodDescription,
-        lookup: GenericLookup,
-    ) -> StepResult {
-        self.dispatch_method_inline(method, lookup)
+        #[cfg(test)]
+        crate::dispatch::DELEGATE_REDIRECTS.with(|count| count.set(count.get() + 1));
+        self.queue_redirect(method, lookup)
     }
 }
 
@@ -462,7 +456,9 @@ impl<'a, 'gc> dotnet_intrinsics_span::SpanRuntimeHost<'gc> for VesContext<'a, 'g
         method: MethodDescription,
         lookup: GenericLookup,
     ) -> StepResult {
-        self.dispatch_method(method, lookup)
+        #[cfg(test)]
+        crate::dispatch::SPAN_REDIRECTS.with(|count| count.set(count.get() + 1));
+        self.queue_redirect(method, lookup)
     }
 }
 
@@ -1057,13 +1053,18 @@ impl<'a, 'gc> VesInternals<'gc> for VesContext<'a, 'gc> {
 
     fn native_boundaries(
         &self,
-    ) -> Vec<(usize, dotnet_vm_data::NativeId, MethodDescription, usize)> {
+    ) -> Vec<(
+        dotnet_vm_data::FrameAddress,
+        dotnet_vm_data::NativeId,
+        MethodDescription,
+        usize,
+    )> {
         self.call_state
             .native
             .iter()
             .map(|work| {
                 (
-                    work.caller_depth,
+                    work.caller_frame,
                     work.id,
                     work.method.0.clone(),
                     work.caller_ip,
@@ -1072,15 +1073,20 @@ impl<'a, 'gc> VesInternals<'gc> for VesContext<'a, 'gc> {
             .collect()
     }
 
-    fn native_capture_at(&self, depth: usize) -> Option<dotnet_vm_data::NativeReturnDestination> {
+    fn native_capture_at(
+        &self,
+        caller: dotnet_vm_data::FrameAddress,
+    ) -> Option<dotnet_vm_data::NativeReturnDestination> {
         self.call_state.native.iter().rev().find_map(|work| {
+            if work.caller_frame != caller {
+                return None;
+            }
             let pending = work.pending.as_ref()?;
-            (work.caller_depth == depth && pending.capture).then_some(
-                dotnet_vm_data::NativeReturnDestination {
-                    id: work.id,
-                    generation: pending.generation,
-                },
-            )
+            (pending.capture
+                && pending.destination.segment == caller.segment
+                && pending.destination.id == work.id
+                && pending.destination.generation == pending.generation)
+                .then_some(pending.destination)
         })
     }
 
@@ -1092,8 +1098,8 @@ impl<'a, 'gc> VesInternals<'gc> for VesContext<'a, 'gc> {
         self.deliver_native_exception(destination, exception)
     }
 
-    fn unwind_native_at(&mut self, depth: usize) {
-        self.unwind_native_at(depth);
+    fn unwind_native_at(&mut self, caller: dotnet_vm_data::FrameAddress) {
+        self.unwind_native_at(caller);
     }
 
     fn suspend_native_above(&mut self, frame_index: usize) {
@@ -1196,73 +1202,19 @@ impl<'a, 'gc> VmPInvokeContext<'gc> for VesContext<'a, 'gc> {}
 impl<'a, 'gc> VesOps<'gc> for VesContext<'a, 'gc> {
     #[inline]
     fn run(&mut self) -> StepResult {
-        let _gc = self.gc;
-        loop {
-            let res = match self.exception_mode {
-                dotnet_vm_data::ExceptionState::None
-                | dotnet_vm_data::ExceptionState::ExecutingHandler(_)
-                | dotnet_vm_data::ExceptionState::Filtering(_) => {
-                    let mut last_res = StepResult::Continue;
-                    for _ in 0..128 {
-                        let ip = self.state().ip;
-                        let i = &self.state().info_handle.instructions[ip];
-
-                        last_res = crate::dispatch::InstructionRegistry::dispatch(self, i);
-                        if matches!(
-                            last_res,
-                            StepResult::Error(dotnet_types::error::VmError::TypeResolution(
-                                dotnet_types::error::TypeResolutionError::SynchronizedValueType
-                            ))
-                        ) {
-                            last_res = self.throw_by_name_with_message(
-                                "System.TypeLoadException",
-                                "Synchronized Method in Value Type.",
-                            );
-                        }
-
-                        match last_res {
-                            StepResult::Continue => {
-                                self.increment_ip();
-                            }
-                            StepResult::Jump(target) => {
-                                self.branch(target);
-                                last_res = StepResult::Continue;
-                            }
-                            StepResult::Yield => {
-                                break;
-                            }
-                            StepResult::Return => {
-                                last_res = self.handle_return();
-                                break;
-                            }
-                            _ => break,
-                        }
-                    }
-                    // Poll safe-point between instruction chunks and cooperatively yield.
-                    if last_res == StepResult::Continue && self.check_gc_safe_point() {
-                        StepResult::Yield
-                    } else {
-                        last_res
-                    }
-                }
-                _ => {
-                    let res = self.handle_exception();
-                    match res {
-                        StepResult::Jump(target) => {
-                            self.branch(target);
-                            StepResult::Continue
-                        }
-                        StepResult::Return => self.handle_return(),
-                        _ => res,
-                    }
-                }
-            };
-
-            if res == StepResult::Exception {
-                continue;
-            }
-
-            return res;
+        let result = crate::dispatch::drive_segment::<false, _>(self, self.gc);
+        if matches!(
+            result,
+            StepResult::Error(dotnet_types::error::VmError::TypeResolution(
+                dotnet_types::error::TypeResolutionError::SynchronizedValueType
+            ))
+        ) {
+            self.throw_by_name_with_message(
+                "System.TypeLoadException",
+                "Synchronized Method in Value Type.",
+            )
+        } else {
+            result
         }
     }
 
@@ -1358,9 +1310,6 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
                 self.shared
                     .caches
                     .get_method_info(finalizer, &generics, self.shared.clone())?;
-            if let Some(err) = self.managed_frame_abort_error(&method_info) {
-                return Err(err);
-            }
             return Ok(Some((instance, method_info, generics)));
         }
 

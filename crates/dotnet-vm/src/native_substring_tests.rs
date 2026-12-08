@@ -116,16 +116,245 @@ fn executor() -> Executor {
     executor
         .with_arena(|arena| {
             arena.mutate_root(|_, engine| {
-                engine.stack.execution.frame_stack.push_frame(
+                let frames = &mut engine.stack.execution.frame_stack;
+                let segment = frames.segment_id();
+                frames.install_frame(
                     BasePointer::default(),
                     info,
                     Default::default(),
                     Default::default(),
+                    Some(dotnet_vm_data::FrameReturnDestination::SegmentRoot(segment)),
                 );
             })
         })
         .unwrap();
     executor
+}
+
+fn queue_test_redirect(executor: &mut Executor) -> StepResult {
+    use crate::stack::ops::EvalStackOps;
+    use dotnet_vm_data::{FrameAddress, FrameReturnDestination};
+
+    executor
+        .with_arena(|arena| {
+            arena.mutate_root(|gc, engine| {
+                // SAFETY: F1.GcHandleRooted — the engine remains the live arena root.
+                let gc = unsafe { test_gc_handle(gc, engine) };
+                let root = engine.stack.execution.frame_stack.current_frame_mut();
+                root.state.info_handle.instructions = &[
+                    Instruction::Pop,
+                    Instruction::Pop,
+                    Instruction::LoadConstantInt32(0),
+                    Instruction::Return,
+                ];
+                let source = root.state.info_handle.source.clone();
+                let caller = FrameAddress {
+                    segment: root.segment,
+                    frame: root.identity,
+                };
+                let destination = FrameReturnDestination::Caller {
+                    address: caller,
+                    instruction: root.state.ip,
+                    stack_height: crate::StackSlotIndex::new(0),
+                    stack_base: crate::StackSlotIndex::new(0),
+                };
+                let method = MethodDescription::new(
+                    source.parent.clone(),
+                    GenericLookup::default(),
+                    source.resolution().clone(),
+                    MethodMemberIndex::Method(1),
+                );
+                let string =
+                    ObjectRef::new(gc, HeapStorage::Str(CLRString::from("redirect packet")));
+                let mut ctx = engine.ves_context(gc);
+                ctx.push(StackValue::ObjectRef(string));
+                ctx.call_state.dispatch_destination = Some(destination);
+                let result = ctx.queue_redirect(method, GenericLookup::default());
+                ctx.call_state.dispatch_destination = None;
+                result
+            })
+        })
+        .unwrap()
+}
+
+#[test]
+fn redirect_packet_survives_collection_and_gc_stop_precedes_dispatch() {
+    use dotnet_vm_data::StepResult;
+
+    let mut executor = executor();
+    assert_eq!(
+        queue_test_redirect(&mut executor),
+        StepResult::InvocationQueued
+    );
+    collect(&mut executor);
+    executor
+        .with_arena(|arena| {
+            arena.mutate(|_, engine| {
+                let pending = engine
+                    .stack
+                    .execution
+                    .call_state
+                    .pending_invocation
+                    .as_ref()
+                    .expect("redirect remains queued across collection");
+                let [StackValue::ObjectRef(ObjectRef(Some(object)))] = pending.arguments.as_slice()
+                else {
+                    panic!("redirect operands were not retained as a traced string");
+                };
+                assert!(matches!(&object.borrow().storage, HeapStorage::Str(_)));
+            })
+        })
+        .unwrap();
+
+    #[cfg(feature = "multithreading")]
+    {
+        let thread_manager = executor.shared.thread_manager.clone();
+        let stop = thread_manager.request_stop_the_world();
+        let (result, work, still_queued) = executor
+            .with_arena(|arena| {
+                arena.mutate_root(|gc, engine| {
+                    // SAFETY: F1.GcHandleRooted — the engine remains rooted for this mutation.
+                    let gc = unsafe { test_gc_handle(gc, engine) };
+                    let result = engine.run(gc);
+                    (
+                        result,
+                        engine.stack.execution.call_state.driver_work_used,
+                        engine
+                            .stack
+                            .execution
+                            .call_state
+                            .pending_invocation
+                            .is_some(),
+                    )
+                })
+            })
+            .unwrap();
+        drop(stop);
+        assert_eq!(result, StepResult::Yield);
+        assert_eq!(work, 0, "GC stop precedes every driver transition");
+        assert!(
+            still_queued,
+            "the queued invocation remains traced at the stop"
+        );
+    }
+
+    let result = executor
+        .with_arena(|arena| {
+            arena.mutate_root(|gc, engine| {
+                // SAFETY: F1.GcHandleRooted — the engine remains rooted for this mutation.
+                let gc = unsafe { test_gc_handle(gc, engine) };
+                engine.run(gc)
+            })
+        })
+        .unwrap();
+    assert_eq!(result, StepResult::Return);
+    executor
+        .with_arena(|arena| {
+            arena.mutate(|_, engine| {
+                assert!(
+                    engine
+                        .stack
+                        .execution
+                        .call_state
+                        .pending_invocation
+                        .is_none()
+                );
+                assert_eq!(
+                    engine.stack.execution.evaluation_stack.stack,
+                    [StackValue::Int32(0)]
+                );
+            })
+        })
+        .unwrap();
+}
+
+#[test]
+fn redirect_packet_is_not_dispatched_after_abort() {
+    use dotnet_vm_data::StepResult;
+
+    let mut executor = executor();
+    assert_eq!(
+        queue_test_redirect(&mut executor),
+        StepResult::InvocationQueued
+    );
+    executor.shared.abort_signal().request_abort();
+    let (result, work, still_queued) = executor
+        .with_arena(|arena| {
+            arena.mutate_root(|gc, engine| {
+                // SAFETY: F1.GcHandleRooted — the engine remains rooted for this mutation.
+                let gc = unsafe { test_gc_handle(gc, engine) };
+                let result = engine.run(gc);
+                (
+                    result,
+                    engine.stack.execution.call_state.driver_work_used,
+                    engine
+                        .stack
+                        .execution
+                        .call_state
+                        .pending_invocation
+                        .is_some(),
+                )
+            })
+        })
+        .unwrap();
+    assert_eq!(result, StepResult::Yield);
+    assert_eq!(work, 0, "abort precedes every driver transition");
+    assert!(still_queued, "abort cannot consume the committed redirect");
+}
+
+#[test]
+fn direct_frame_return_rejects_a_recycled_caller_identity() {
+    let mut executor = executor();
+    executor
+        .with_arena(|arena| {
+            arena.mutate_root(|gc, engine| {
+                // SAFETY: F1.GcHandleRooted — the engine is rooted throughout this mutation.
+                let gc = unsafe { test_gc_handle(gc, engine) };
+                let execution = &mut engine.stack.execution;
+                let (parent_id, segment, method) = {
+                    let parent = execution.frame_stack.current_frame();
+                    (
+                        parent.identity,
+                        parent.segment,
+                        parent.state.info_handle.clone(),
+                    )
+                };
+                let recycled_id = execution.frame_stack.install_frame(
+                    BasePointer::default(),
+                    method.clone(),
+                    GenericLookup::default(),
+                    Default::default(),
+                    None,
+                );
+                let recycled = execution.frame_stack.pop().unwrap();
+                execution.frame_stack.recycle_frame(recycled);
+                let destination = dotnet_vm_data::FrameReturnDestination::Caller {
+                    address: dotnet_vm_data::FrameAddress {
+                        segment,
+                        frame: parent_id,
+                    },
+                    instruction: 0,
+                    stack_height: crate::StackSlotIndex::new(0),
+                    stack_base: crate::StackSlotIndex::new(0),
+                };
+                let child_id = execution.frame_stack.install_frame(
+                    BasePointer::default(),
+                    method,
+                    GenericLookup::default(),
+                    Default::default(),
+                    Some(destination),
+                );
+                assert_ne!(child_id, parent_id);
+                assert_ne!(child_id, recycled_id);
+                assert_eq!(execution.frame_stack.current_frame().segment, segment);
+                execution.frame_stack.frames[0].identity = child_id;
+                assert_eq!(engine.step(gc), StepResult::Continue);
+                let result = engine.step(gc);
+                assert!(matches!(result, StepResult::Error(_)), "{result:?}");
+                assert!(format!("{result:?}").contains("stale managed frame return destination"));
+            })
+        })
+        .unwrap();
 }
 
 fn payload_len(length: usize) -> Vec<u16> {
@@ -240,43 +469,6 @@ fn rooted_progress_survives_real_collections_and_completes_once() {
                     unsafe { handles.get(0) }.unwrap().0.0.is_none(),
                     "source should no longer be rooted"
                 );
-            })
-        })
-        .unwrap();
-}
-
-#[test]
-fn unsupported_dispatch_preserves_operands_before_fallback() {
-    use dotnet_vm_ops::effects::{NativeDispatchMode, NativeIntrinsicHost};
-    let mut executor = executor();
-    let method = substring_method(&executor, true);
-    assert_eq!(offer_len(&mut executor, false, LENGTH), None);
-    let result = executor
-        .with_arena(|arena| {
-            arena.mutate_root(|gc, engine| {
-                // SAFETY: F1.GcHandleRooted — the engine is the live arena root for this mutation.
-                let gc = unsafe { test_gc_handle(gc, engine) };
-                let mut ctx = engine.ves_context(gc);
-                let before = ctx.evaluation_stack.stack.clone();
-                let result = ctx.start_native(
-                    method,
-                    NativeDispatchMode::Other,
-                    &GenericLookup::default(),
-                    Some(native_test_reject_selector),
-                    Some(native_test_fallback),
-                    native_test_body,
-                );
-                assert_eq!(ctx.evaluation_stack.stack, before);
-                result
-            })
-        })
-        .unwrap();
-    assert_eq!(result, StepResult::Continue);
-    executor
-        .with_arena(|arena| {
-            arena.mutate(|_, engine| {
-                assert!(engine.stack.execution.call_state.native.is_empty());
-                assert_eq!(engine.stack.execution.evaluation_stack.stack.len(), 3);
             })
         })
         .unwrap();
@@ -422,6 +614,7 @@ pub(crate) fn native_substring_gc_control() {
 #[test]
 fn pending_finalizer_runs_in_separate_segment_during_copy() {
     let mut executor = executor();
+    let mut caller_segment = None;
     // A minimal corlib type lets the production virtual-finalizer resolver run.
     let mut res = Resolution::new(Module::new("mscorlib.dll"));
     res.assembly = Some(Assembly::new("mscorlib"));
@@ -454,6 +647,7 @@ fn pending_finalizer_runs_in_separate_segment_during_copy() {
             arena.mutate_root(|gc, engine| {
                 // SAFETY: F1.GcHandleRooted — the engine is the live arena root for this mutation.
                 let gc = unsafe { test_gc_handle(gc, engine) };
+                caller_segment = Some(engine.stack.execution.frame_stack.segment_id());
                 let layout = dotnet_value::layout::FieldLayoutManager {
                     fields: Default::default(),
                     total_size: 0,
@@ -490,6 +684,20 @@ fn pending_finalizer_runs_in_separate_segment_during_copy() {
                         .is_finalizer
                 );
                 let caller = engine.stack.parked_finalizer_caller.as_ref().unwrap();
+                let finalizer_segment = engine.stack.execution.frame_stack.segment_id();
+                assert_ne!(finalizer_segment, caller.frame_stack.segment_id());
+                assert_eq!(caller.frame_stack.segment_id(), caller_segment.unwrap());
+                assert_eq!(
+                    engine
+                        .stack
+                        .execution
+                        .frame_stack
+                        .current_frame()
+                        .return_destination,
+                    Some(dotnet_vm_data::FrameReturnDestination::SegmentRoot(
+                        finalizer_segment
+                    )),
+                );
                 assert_eq!(caller.frame_stack.len(), 1);
                 assert_eq!(caller.frame_stack.current_frame().state.ip, 0);
                 assert_eq!(caller.call_state.native.len(), 1);
@@ -510,6 +718,10 @@ fn pending_finalizer_runs_in_separate_segment_during_copy() {
                 assert_eq!(engine.step(gc), StepResult::Continue);
                 assert_eq!(engine.step(gc), StepResult::Continue);
                 assert!(engine.stack.parked_finalizer_caller.is_none());
+                assert_eq!(
+                    engine.stack.execution.frame_stack.segment_id(),
+                    caller_segment.unwrap()
+                );
                 assert_eq!(engine.stack.execution.frame_stack.len(), 1);
                 assert_eq!(
                     engine.stack.execution.frame_stack.current_frame().state.ip,
@@ -738,10 +950,10 @@ fn substring_selector_rejects_malformed_scalar_operands() {
 }
 
 #[test]
-fn substring_dispatch_admits_only_inline_calls() {
+fn substring_dispatch_and_tail_calls_use_common_driver() {
     use crate::stack::ops::{UnifiedDispatchTarget, VmCallOps};
     for explicit_length in [false, true] {
-        for entry in ["inline", "tail"] {
+        for entry in ["call", "tail"] {
             let mut executor = executor();
             let method = substring_method(&executor, explicit_length);
             let result = executor
@@ -760,7 +972,7 @@ fn substring_dispatch_admits_only_inline_calls() {
                             ctx.push(StackValue::Int32(LENGTH as i32));
                         }
                         match entry {
-                            "inline" => ctx.unified_dispatch(
+                            "call" => ctx.unified_dispatch(
                                 UnifiedDispatchTarget::Resolved(method, GenericLookup::default()),
                                 None,
                                 None,
@@ -1228,7 +1440,7 @@ fn foreign_byref_owner_survives_collection_and_child_call(cross_origin: bool) {
                 ctx.push(StackValue::Int32(0));
                 ctx.start_native(
                     method,
-                    NativeDispatchMode::InlineCall,
+                    NativeDispatchMode::Call,
                     &GenericLookup::default(),
                     None,
                     Some(native_test_fallback),
@@ -1294,20 +1506,216 @@ fn native_test_body(
 
 fn native_test_fallback<'gc>(
     ctx: &mut crate::stack::VesContext<'_, 'gc>,
-    _: MethodDescription,
+    method: MethodDescription,
     _: &GenericLookup,
 ) -> StepResult {
-    assert_eq!(ctx.top_of_stack().as_usize(), 3);
+    let signature = method.signature();
+    let argument_count = signature.parameters.len() + usize::from(signature.instance);
+    for _ in 0..argument_count {
+        ctx.pop();
+    }
+    if signature.return_type.1.is_some() {
+        ctx.push(StackValue::null());
+    }
     StepResult::Continue
 }
 
-fn native_test_reject_selector<'a, 'gc>(
-    _: &crate::stack::VesContext<'a, 'gc>,
-    _: dotnet_vm_ops::effects::NativeOperandView<'_, 'gc>,
-    _: &MethodDescription,
+fn native_test_fallback_without_result<'gc>(
+    ctx: &mut crate::stack::VesContext<'_, 'gc>,
+    method: MethodDescription,
     _: &GenericLookup,
-) -> dotnet_vm_ops::effects::NativeSelection {
-    panic!("unsupported modes must not run the selector")
+) -> StepResult {
+    let argument_count =
+        method.signature().parameters.len() + usize::from(method.signature().instance);
+    for _ in 0..argument_count {
+        ctx.pop();
+    }
+    StepResult::Continue
+}
+
+fn native_test_fallback_with_surplus_results<'gc>(
+    ctx: &mut crate::stack::VesContext<'_, 'gc>,
+    method: MethodDescription,
+    _: &GenericLookup,
+) -> StepResult {
+    let argument_count =
+        method.signature().parameters.len() + usize::from(method.signature().instance);
+    for _ in 0..argument_count {
+        ctx.pop();
+    }
+    ctx.push(StackValue::null());
+    ctx.push(StackValue::null());
+    StepResult::Continue
+}
+
+#[test]
+fn ordinary_managed_invocations_do_not_allocate_native_state() {
+    use crate::stack::{native_effects::INVOCATION_ALLOCATIONS, ops::VmCallOps};
+    use dotnet_vm_ops::effects::{NativeDispatchMode, NativeIntrinsicHost};
+
+    fn complete_void(_: dotnet_vm_ops::effects::VmEffects) -> dotnet_vm_ops::effects::NativeFuture {
+        Box::pin(async { Ok(()) })
+    }
+
+    let mut executor = executor();
+    let mut resolution = Resolution::new(Module::new("InvocationAllocationControl.dll"));
+    resolution.assembly = Some(Assembly::new("InvocationAllocationControl"));
+    let mut ty = TypeDefinition::new(None, "InvocationAllocationControl");
+    ty.flags.before_field_init = true;
+    let type_index = resolution.push_type_definition(ty);
+
+    let mut target_signature = parameterless_i32_signature();
+    target_signature.return_type = ReturnType(
+        vec![],
+        Some(ParameterType::Value(MethodType::Base(Box::new(
+            BaseType::Int32,
+        )))),
+    );
+    let target_index = resolution.push_method(
+        type_index,
+        Method::new(
+            Accessibility::Public,
+            target_signature,
+            "ManagedTarget",
+            Some(make_test_method!(
+                max_stack: 1,
+                instructions: vec![Instruction::LoadConstantInt32(7), Instruction::Return]
+            )),
+        ),
+    );
+
+    let mut caller_signature = parameterless_i32_signature();
+    caller_signature.return_type = ReturnType(
+        vec![],
+        Some(ParameterType::Value(MethodType::Base(Box::new(
+            BaseType::Int32,
+        )))),
+    );
+    resolution.push_method(
+        type_index,
+        Method::new(
+            Accessibility::Public,
+            caller_signature,
+            "ManagedCaller",
+            Some(make_test_method!(
+                max_stack: 1,
+                instructions: vec![
+                    Instruction::Call {
+                        tail_call: false,
+                        param0: MethodSource::User(UserMethod::Definition(target_index)),
+                    },
+                    Instruction::Return,
+                ]
+            )),
+        ),
+    );
+
+    let mut native_signature = parameterless_i32_signature();
+    native_signature.return_type = ReturnType(vec![], None);
+    resolution.push_method(
+        type_index,
+        Method::new(
+            Accessibility::Public,
+            native_signature,
+            "NativeControl",
+            None,
+        ),
+    );
+
+    let resolution = executor.shared.loader.register_owned_assembly(resolution);
+    let ty = TypeDescription::new(resolution.clone(), type_index);
+    let native_index = ty
+        .definition()
+        .methods
+        .iter()
+        .position(|method| method.name == "NativeControl")
+        .unwrap();
+    let caller_member_index = ty
+        .definition()
+        .methods
+        .iter()
+        .position(|method| method.name == "ManagedCaller")
+        .unwrap();
+    let method = |index| {
+        MethodDescription::new(
+            ty.clone(),
+            GenericLookup::default(),
+            resolution.clone(),
+            MethodMemberIndex::Method(index),
+        )
+    };
+    let caller_info = executor
+        .shared
+        .caches
+        .get_method_info(
+            method(caller_member_index),
+            &GenericLookup::default(),
+            executor.shared.clone(),
+        )
+        .unwrap();
+    let native_method = method(native_index);
+
+    let (native_result, positive_control_counts) = executor
+        .with_arena(|arena| {
+            arena.mutate_root(|gc, engine| {
+                // SAFETY: F1.GcHandleRooted — the engine is the live arena root for this mutation.
+                let gc = unsafe { test_gc_handle(gc, engine) };
+                INVOCATION_ALLOCATIONS.with(|counts| counts.set((0, 0)));
+                let result = engine.ves_context(gc).start_native(
+                    native_method,
+                    NativeDispatchMode::Call,
+                    &GenericLookup::default(),
+                    None,
+                    None,
+                    complete_void,
+                );
+                let counts = INVOCATION_ALLOCATIONS.with(std::cell::Cell::get);
+                (result, counts)
+            })
+        })
+        .unwrap();
+    assert!(
+        !matches!(native_result, StepResult::Error(_)),
+        "{native_result:?}"
+    );
+    assert_eq!(positive_control_counts, (1, 1), "native slow-path control");
+
+    let (managed_result, after_managed_call) = executor
+        .with_arena(|arena| {
+            arena.mutate_root(|gc, engine| {
+                // SAFETY: F1.GcHandleRooted — the engine is the live arena root for this mutation.
+                let gc = unsafe { test_gc_handle(gc, engine) };
+                engine
+                    .ves_context(gc)
+                    .call_frame(caller_info, GenericLookup::default())
+                    .unwrap();
+                let mut result = StepResult::Continue;
+                for _ in 0..4 {
+                    result = engine.step(gc);
+                    assert!(
+                        matches!(result, StepResult::Continue | StepResult::FramePushed),
+                        "{result:?}"
+                    );
+                }
+                let counts = INVOCATION_ALLOCATIONS.with(std::cell::Cell::get);
+                (result, counts)
+            })
+        })
+        .unwrap();
+    assert_eq!(managed_result, StepResult::Continue, "{managed_result:?}");
+    assert_eq!(after_managed_call, positive_control_counts);
+    executor
+        .with_arena(|arena| {
+            arena.mutate(|_, engine| {
+                assert!(engine.stack.execution.call_state.native.is_empty());
+                assert_eq!(engine.stack.execution.frame_stack.len(), 1);
+                assert!(matches!(
+                    engine.stack.execution.evaluation_stack.stack.last(),
+                    Some(StackValue::Int32(7))
+                ));
+            })
+        })
+        .unwrap();
 }
 
 #[test]
@@ -1325,20 +1733,9 @@ fn native_activation_real_context_and_collection() {
                 ctx.push(StackValue::ObjectRef(source));
                 ctx.push(StackValue::Int32(0));
                 ctx.push(StackValue::Int32(3));
-                assert_eq!(
-                    ctx.start_native(
-                        method.clone(),
-                        NativeDispatchMode::Other,
-                        &GenericLookup::default(),
-                        Some(native_test_reject_selector),
-                        Some(native_test_fallback),
-                        native_test_body
-                    ),
-                    StepResult::Continue
-                );
                 ctx.start_native(
                     method,
-                    NativeDispatchMode::InlineCall,
+                    NativeDispatchMode::Call,
                     &GenericLookup::default(),
                     None,
                     Some(native_test_fallback),
@@ -1383,16 +1780,29 @@ fn native_activation_real_context_and_collection() {
     }
     assert_eq!(executor.collection_check().unwrap(), (true, true));
     executor.perform_full_gc().unwrap();
-    let result = executor
-        .with_arena(|arena| {
-            arena.mutate_root(|gc, engine| {
-                // SAFETY: F1.GcHandleRooted — the engine is the live arena root for this mutation.
-                let gc = unsafe { test_gc_handle(gc, engine) };
-                engine.run(gc)
+    let mut complete = false;
+    for _ in 0..8 {
+        let result = executor
+            .with_arena(|arena| {
+                arena.mutate_root(|gc, engine| {
+                    // SAFETY: F1.GcHandleRooted — the engine remains the live arena root for this mutation.
+                    let gc = unsafe { test_gc_handle(gc, engine) };
+                    engine.step(gc)
+                })
             })
-        })
-        .unwrap();
-    assert_eq!(result, StepResult::Continue);
+            .unwrap();
+        assert!(!matches!(result, StepResult::Error(_)), "{result:?}");
+        if executor
+            .with_arena(|arena| {
+                arena.mutate(|_, engine| engine.stack.execution.call_state.native.is_empty())
+            })
+            .unwrap()
+        {
+            complete = true;
+            break;
+        }
+    }
+    assert!(complete, "native activation did not finish");
     executor
         .with_arena(|arena| {
             arena.mutate(|_, engine| {
@@ -1460,6 +1870,219 @@ fn native_test_host_failure(
     })
 }
 
+fn malformed_managed_return(
+    name: &'static str,
+    returns_value: bool,
+    instructions: Vec<Instruction>,
+    clear_destination: bool,
+) -> StepResult {
+    let mut executor = executor();
+    let (mut resolution, _, owner) =
+        make_test_assembly!("ManagedReturnShape.dll", "ManagedReturnShape", "Caller");
+    let mut signature = parameterless_i32_signature();
+    if !returns_value {
+        signature.return_type = ReturnType(vec![], None);
+    }
+    let index = resolution.push_method(
+        owner,
+        Method::new(
+            Accessibility::Public,
+            signature,
+            name,
+            Some(make_test_method!(max_stack: 2, instructions: instructions)),
+        ),
+    );
+    let resolution = executor.shared.loader.register_owned_assembly(resolution);
+    let owner = TypeDescription::new(resolution.clone(), owner);
+    let method_index = owner
+        .definition()
+        .methods
+        .iter()
+        .position(|method| std::ptr::eq(method, &resolution.definition()[index]))
+        .unwrap();
+    let method = MethodDescription::new(
+        owner,
+        GenericLookup::default(),
+        resolution,
+        MethodMemberIndex::Method(method_index),
+    );
+    let info = executor
+        .shared
+        .caches
+        .get_method_info(method, &GenericLookup::default(), executor.shared.clone())
+        .unwrap();
+    executor
+        .with_arena(|arena| {
+            arena.mutate_root(|gc, engine| {
+                // SAFETY: F1.GcHandleRooted — the engine remains rooted throughout this mutation.
+                let gc = unsafe { test_gc_handle(gc, engine) };
+                {
+                    let mut ctx = engine.ves_context(gc);
+                    ctx.entrypoint_frame(info, GenericLookup::default(), vec![])
+                        .unwrap();
+                    if clear_destination {
+                        ctx.frame_stack.current_frame_mut().return_destination = None;
+                    }
+                }
+                engine.run(gc)
+            })
+        })
+        .unwrap()
+}
+
+/// Bursts of ordinary instructions still debit the quantum one transition each.
+#[test]
+fn engine_run_bursts_of_instructions_respect_the_32_action_quantum() {
+    let mut executor = executor();
+    let mut instructions = vec![Instruction::NoOperation; 40];
+    instructions.push(Instruction::LoadConstantInt32(42));
+    instructions.push(Instruction::Return);
+    let instructions = Box::leak(instructions.into_boxed_slice());
+    let first = executor
+        .with_arena(|arena| {
+            arena.mutate_root(|gc, engine| {
+                // SAFETY: F1.GcHandleRooted — the engine remains rooted throughout this mutation.
+                let gc = unsafe { test_gc_handle(gc, engine) };
+                engine
+                    .stack
+                    .execution
+                    .frame_stack
+                    .current_frame_mut()
+                    .state
+                    .info_handle
+                    .instructions = instructions;
+                let result = engine.run(gc);
+                (
+                    result,
+                    engine.stack.execution.call_state.driver_work_used,
+                    engine.stack.state().ip,
+                )
+            })
+        })
+        .unwrap();
+    assert_eq!(first, (StepResult::Yield, 32, 32));
+    let second = executor
+        .with_arena(|arena| {
+            arena.mutate_root(|gc, engine| {
+                // SAFETY: F1.GcHandleRooted — the engine remains rooted throughout this mutation.
+                let gc = unsafe { test_gc_handle(gc, engine) };
+                let result = engine.run(gc);
+                (result, engine.stack.execution.call_state.driver_work_used)
+            })
+        })
+        .unwrap();
+    assert_eq!(second, (StepResult::Return, 10));
+    executor
+        .with_arena(|arena| {
+            arena.mutate(|_, engine| {
+                assert_eq!(
+                    engine.stack.shared.last_instructions.lock().dump(),
+                    engine.ring_buffer.dump(),
+                    "terminal outcomes publish the final instruction snapshot"
+                );
+                assert!(engine.stack.execution.frame_stack.is_empty());
+                assert_eq!(
+                    engine.stack.execution.evaluation_stack.stack,
+                    [StackValue::Int32(42)]
+                );
+            })
+        })
+        .unwrap();
+}
+
+#[test]
+fn ves_ops_run_uses_the_shared_32_action_quantum() {
+    use crate::stack::ops::VesOps;
+
+    let mut executor = executor();
+    let mut instructions = vec![Instruction::NoOperation; 40];
+    instructions.push(Instruction::LoadConstantInt32(42));
+    instructions.push(Instruction::Return);
+    let instructions = Box::leak(instructions.into_boxed_slice());
+    let first = executor
+        .with_arena(|arena| {
+            arena.mutate_root(|gc, engine| {
+                // SAFETY: F1.GcHandleRooted — the engine remains rooted throughout this mutation.
+                let gc = unsafe { test_gc_handle(gc, engine) };
+                engine
+                    .stack
+                    .execution
+                    .frame_stack
+                    .current_frame_mut()
+                    .state
+                    .info_handle
+                    .instructions = instructions;
+                VesOps::run(&mut engine.ves_context(gc))
+            })
+        })
+        .unwrap();
+    assert_eq!(first, StepResult::Yield);
+    executor
+        .with_arena(|arena| {
+            arena.mutate(|_, engine| {
+                assert_eq!(engine.stack.execution.call_state.driver_work_used, 32);
+                assert_eq!(engine.stack.state().ip, 32);
+            })
+        })
+        .unwrap();
+    let second = executor
+        .with_arena(|arena| {
+            arena.mutate_root(|gc, engine| {
+                // SAFETY: F1.GcHandleRooted — the engine remains rooted throughout this mutation.
+                let gc = unsafe { test_gc_handle(gc, engine) };
+                VesOps::run(&mut engine.ves_context(gc))
+            })
+        })
+        .unwrap();
+    assert_eq!(second, StepResult::Return);
+    executor
+        .with_arena(|arena| {
+            arena.mutate(|_, engine| {
+                assert!(engine.stack.execution.frame_stack.is_empty());
+                assert_eq!(
+                    engine.stack.execution.evaluation_stack.stack,
+                    [StackValue::Int32(42)]
+                );
+            })
+        })
+        .unwrap();
+}
+
+#[test]
+fn managed_returns_require_one_installed_destination_and_exact_result_shape() {
+    for (name, returns_value, instructions, clear_destination, expected) in [
+        (
+            "VoidWithExtraValue",
+            false,
+            vec![Instruction::LoadConstantInt32(1), Instruction::Return],
+            false,
+            "managed return result shape mismatch",
+        ),
+        (
+            "ValueWithExtraValue",
+            true,
+            vec![
+                Instruction::LoadConstantInt32(1),
+                Instruction::LoadConstantInt32(2),
+                Instruction::Return,
+            ],
+            false,
+            "managed return result shape mismatch",
+        ),
+        (
+            "MissingDestination",
+            false,
+            vec![Instruction::Return],
+            true,
+            "managed frame has no installed return destination",
+        ),
+    ] {
+        let result = malformed_managed_return(name, returns_value, instructions, clear_destination);
+        assert!(matches!(result, StepResult::Error(_)), "{result:?}");
+        assert!(format!("{result:?}").contains(expected), "{result:?}");
+    }
+}
+
 #[test]
 fn native_activation_selection_and_failure() {
     use dotnet_vm_ops::effects::{NativeDispatchMode, NativeIntrinsicHost};
@@ -1488,7 +2111,7 @@ fn native_activation_selection_and_failure() {
                     };
                     ctx.start_native(
                         method,
-                        NativeDispatchMode::InlineCall,
+                        NativeDispatchMode::Call,
                         &GenericLookup::default(),
                         Some(selector),
                         Some(native_test_fallback),
@@ -1508,7 +2131,9 @@ fn native_activation_selection_and_failure() {
                     let execution = &engine.stack.execution;
                     assert_eq!(
                         execution.evaluation_stack.top_of_stack().as_usize(),
-                        if case == "sync" || case == "reject" {
+                        if case == "sync" {
+                            1
+                        } else if case == "reject" {
                             3
                         } else {
                             0
@@ -1519,6 +2144,68 @@ fn native_activation_selection_and_failure() {
             })
             .unwrap();
     }
+}
+
+#[test]
+fn synchronous_native_completion_rejects_missing_result() {
+    use dotnet_vm_ops::effects::{NativeDispatchMode, NativeIntrinsicHost};
+
+    let mut executor = executor();
+    let method = substring_method(&executor, true);
+    let result = executor
+        .with_arena(|arena| {
+            arena.mutate_root(|gc, engine| {
+                // SAFETY: F1.GcHandleRooted — the engine remains rooted during this mutation.
+                let gc = unsafe { test_gc_handle(gc, engine) };
+                let source = ObjectRef::new(gc, HeapStorage::Str(CLRString::from("abc")));
+                let mut ctx = engine.ves_context(gc);
+                ctx.push(StackValue::ObjectRef(source));
+                ctx.push(StackValue::Int32(0));
+                ctx.push(StackValue::Int32(3));
+                ctx.start_native(
+                    method,
+                    NativeDispatchMode::Call,
+                    &GenericLookup::default(),
+                    Some(native_test_select_sync),
+                    Some(native_test_fallback_without_result),
+                    native_test_body,
+                )
+            })
+        })
+        .unwrap();
+    assert!(matches!(result, StepResult::Error(_)), "{result:?}");
+    assert!(format!("{result:?}").contains("synchronous native result shape mismatch"));
+}
+
+#[test]
+fn synchronous_native_completion_rejects_surplus_results() {
+    use dotnet_vm_ops::effects::{NativeDispatchMode, NativeIntrinsicHost};
+
+    let mut executor = executor();
+    let method = substring_method(&executor, true);
+    let result = executor
+        .with_arena(|arena| {
+            arena.mutate_root(|gc, engine| {
+                // SAFETY: F1.GcHandleRooted — the engine remains rooted during this mutation.
+                let gc = unsafe { test_gc_handle(gc, engine) };
+                let source = ObjectRef::new(gc, HeapStorage::Str(CLRString::from("abc")));
+                let mut ctx = engine.ves_context(gc);
+                ctx.push(StackValue::ObjectRef(source));
+                ctx.push(StackValue::Int32(0));
+                ctx.push(StackValue::Int32(3));
+                ctx.start_native(
+                    method,
+                    NativeDispatchMode::Call,
+                    &GenericLookup::default(),
+                    Some(native_test_select_sync),
+                    Some(native_test_fallback_with_surplus_results),
+                    native_test_body,
+                )
+            })
+        })
+        .unwrap();
+    assert!(matches!(result, StepResult::Error(_)), "{result:?}");
+    assert!(format!("{result:?}").contains("synchronous native result shape mismatch"));
 }
 
 #[test]
@@ -1539,7 +2226,7 @@ fn native_activation_identity_exhaustion_preserves_operands() {
                 ctx.push(StackValue::Int32(3));
                 let result = ctx.start_native(
                     method,
-                    NativeDispatchMode::InlineCall,
+                    NativeDispatchMode::Call,
                     &GenericLookup::default(),
                     None,
                     Some(native_test_fallback),
@@ -1573,7 +2260,7 @@ fn native_activation_abort_and_changed_caller_cleanup() {
                     ctx.push(StackValue::Int32(3));
                     ctx.start_native(
                         method,
-                        NativeDispatchMode::InlineCall,
+                        NativeDispatchMode::Call,
                         &GenericLookup::default(),
                         None,
                         Some(native_test_fallback),
@@ -1677,7 +2364,7 @@ fn native_activation_managed_throw_reaches_exception_search() {
                 ctx.push(StackValue::Int32(3));
                 ctx.start_native(
                     method,
-                    NativeDispatchMode::InlineCall,
+                    NativeDispatchMode::Call,
                     &GenericLookup::default(),
                     None,
                     Some(native_test_fallback),
@@ -1757,7 +2444,7 @@ fn native_activation_immediate_completion_and_bad_poll() {
                     };
                     ctx.start_native(
                         method,
-                        NativeDispatchMode::InlineCall,
+                        NativeDispatchMode::Call,
                         &GenericLookup::default(),
                         None,
                         Some(native_test_fallback),
@@ -1869,7 +2556,7 @@ fn start_native_with_weak_source(
                 ctx.push(StackValue::Int32(3));
                 ctx.start_native(
                     method,
-                    NativeDispatchMode::InlineCall,
+                    NativeDispatchMode::Call,
                     &GenericLookup::default(),
                     None,
                     Some(native_test_fallback),
@@ -1953,8 +2640,24 @@ fn real_typed_callbacks_resume_after_the_access_grant_quantum() {
     );
     let mut complete = false;
     for _ in 0..4 {
-        let result = resume(&mut executor);
+        let result = executor
+            .with_arena(|arena| {
+                arena.mutate_root(|gc, engine| {
+                    // SAFETY: F1.GcHandleRooted — the engine remains the live arena root.
+                    let gc = unsafe { test_gc_handle(gc, engine) };
+                    engine.run(gc)
+                })
+            })
+            .unwrap();
         assert!(!matches!(result, StepResult::Error(_)), "{result:?}");
+        if result == StepResult::Yield {
+            let used = executor
+                .with_arena(|arena| {
+                    arena.mutate(|_, engine| engine.stack.execution.call_state.driver_work_used)
+                })
+                .unwrap();
+            assert!(used <= 32, "engine work exceeded its quantum: {used}");
+        }
         if executor
             .with_arena(|arena| {
                 arena.mutate(|_, engine| engine.stack.execution.call_state.native.is_empty())
@@ -2019,7 +2722,7 @@ fn native_activation_poll_panic_unwinds_and_releases_roots() {
 
 #[test]
 fn native_activation_rejects_each_changed_caller_component() {
-    for component in ["depth", "ip", "base"] {
+    for component in ["depth", "ip", "base", "identity"] {
         let mut executor = executor();
         assert_eq!(
             start_native_with_weak_source(&mut executor, native_test_body),
@@ -2051,9 +2754,45 @@ fn native_activation_rejects_each_changed_caller_component() {
                                 .ip += 1
                         }
                         "base" => engine.ves_context(gc).push(StackValue::Int32(7)),
+                        "identity" => {
+                            let frames = &mut engine.stack.execution.frame_stack;
+                            let old_identity = frames.current_frame().identity;
+                            let old_depth = frames.len();
+                            let info = frames.current_frame().state.info_handle.clone();
+                            let replacement = frames.install_frame(
+                                BasePointer::default(),
+                                info,
+                                Default::default(),
+                                Default::default(),
+                                None,
+                            );
+                            let recycled = frames.pop().unwrap();
+                            frames.recycle_frame(recycled);
+                            assert_ne!(replacement, old_identity);
+                            assert_eq!(frames.len(), old_depth);
+                            frames.current_frame_mut().identity = replacement;
+                            engine.ves_context(gc).push(StackValue::Int32(19));
+                        }
                         _ => unreachable!(),
                     }
-                    engine.step(gc)
+                    let result = engine.step(gc);
+                    if component == "identity" {
+                        assert_eq!(
+                            engine
+                                .stack
+                                .execution
+                                .frame_stack
+                                .current_frame()
+                                .stack_height
+                                .as_usize(),
+                            1
+                        );
+                        assert!(matches!(
+                            engine.ves_context(gc).peek_stack_at(0),
+                            StackValue::Int32(19)
+                        ));
+                    }
+                    result
                 })
             })
             .unwrap();
@@ -2203,7 +2942,7 @@ fn native_typed_reference_local_survives_collection_between_calls() {
                 (
                     ctx.start_native(
                         method,
-                        NativeDispatchMode::InlineCall,
+                        NativeDispatchMode::Call,
                         &GenericLookup::default(),
                         None,
                         Some(native_test_fallback),
@@ -2324,7 +3063,7 @@ fn native_activation_managed_calls_through_frames() {
                 ctx.push(StackValue::Int32(3));
                 ctx.start_native(
                     method,
-                    NativeDispatchMode::InlineCall,
+                    NativeDispatchMode::Call,
                     &GenericLookup::default(),
                     None,
                     Some(native_test_fallback),
@@ -2336,7 +3075,7 @@ fn native_activation_managed_calls_through_frames() {
     assert!(matches!(first, StepResult::NativeSuspended(_)));
     executor.perform_full_gc().unwrap();
     let mut generations = Vec::new();
-    for turn in 0usize..12 {
+    for turn in 0usize..24 {
         executor
             .with_arena(|arena| {
                 arena.mutate(|_, engine| {
@@ -2345,7 +3084,13 @@ fn native_activation_managed_calls_through_frames() {
                         .execution
                         .frame_stack
                         .current_frame()
-                        .native_return
+                        .return_destination
+                        .and_then(|destination| match destination {
+                            dotnet_vm_data::FrameReturnDestination::Native(destination) => {
+                                Some(destination)
+                            }
+                            _ => None,
+                        })
                         && generations.last() != Some(&destination.generation)
                     {
                         generations.push(destination.generation);
@@ -2358,11 +3103,8 @@ fn native_activation_managed_calls_through_frames() {
                 arena.mutate_root(|gc, engine| {
                     // SAFETY: F1.GcHandleRooted — the engine remains the live arena root for this mutation.
                     let gc = unsafe { test_gc_handle(gc, engine) };
-                    if turn.is_multiple_of(2) {
-                        engine.run(gc)
-                    } else {
-                        engine.step(gc)
-                    }
+                    let _ = turn;
+                    engine.step(gc)
                 })
             })
             .unwrap();
@@ -2376,7 +3118,26 @@ fn native_activation_managed_calls_through_frames() {
             break;
         }
     }
-    assert_eq!(generations, [1, 2]);
+    let state = executor
+        .with_arena(|arena| {
+            arena.mutate(|_, engine| {
+                (
+                    engine.stack.execution.frame_stack.len(),
+                    (!engine.stack.execution.frame_stack.is_empty())
+                        .then(|| engine.stack.execution.frame_stack.current_frame().state.ip),
+                    engine
+                        .stack
+                        .execution
+                        .call_state
+                        .native
+                        .iter()
+                        .map(|work| (work.id.0, work.pending.is_some(), work.caller_depth))
+                        .collect::<Vec<_>>(),
+                )
+            })
+        })
+        .unwrap();
+    assert_eq!(generations, [1, 2], "remaining execution: {state:?}");
     executor
         .with_arena(|arena| {
             arena.mutate(|_, engine| {
@@ -2393,89 +3154,6 @@ fn native_activation_managed_calls_through_frames() {
             })
         })
         .unwrap();
-    CALL_TARGET.with(|slot| *slot.borrow_mut() = None);
-}
-
-thread_local! {
-    static INLINE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-fn native_inline_calls_body(
-    mut fx: dotnet_vm_ops::effects::VmEffects,
-) -> dotnet_vm_ops::effects::NativeFuture {
-    let method = CALL_TARGET.with(|slot| slot.borrow().as_ref().unwrap().clone());
-    Box::pin(async move {
-        let (source, start, length) = {
-            let mut vm = fx.vm().await?;
-            vm.discard_scalars(2)?;
-            let source = vm.pop_string()?;
-            let start = vm.with(|region| region.root(StackValue::Int32(0)))??;
-            let length = vm.with(|region| region.root(StackValue::Int32(3)))??;
-            (source, start, length)
-        };
-        for _ in 0..40 {
-            let dotnet_vm_ops::effects::NativeValue::Value(value) = fx
-                .call(dotnet_vm_ops::effects::NativeCall {
-                    method: method.clone(),
-                    generics: GenericLookup::default(),
-                    arguments: vec![source.clone(), start.clone(), length.clone()],
-                })
-                .await?
-            else {
-                panic!("substring returns a string")
-            };
-            INLINE_CALLS.with(|count| count.set(count.get() + 1));
-            drop(value);
-        }
-        let mut chars = Vec::new();
-        let mut vm = fx.vm().await?;
-        vm.string(&source).copy_chunk(0, 3, &mut chars)?;
-        vm.push_new_string(chars)?;
-        Ok(())
-    })
-}
-
-#[test]
-fn native_activation_inline_call_budget() {
-    use dotnet_vm_ops::effects::{NativeDispatchMode, NativeIntrinsicHost};
-    let mut executor = executor();
-    let method = substring_method(&executor, true);
-    CALL_TARGET.with(|slot| *slot.borrow_mut() = Some(method.clone()));
-    INLINE_CALLS.set(0);
-    let first = executor
-        .with_arena(|arena| {
-            arena.mutate_root(|gc, engine| {
-                // SAFETY: F1.GcHandleRooted — the engine remains the live arena root for this mutation.
-                let gc = unsafe { test_gc_handle(gc, engine) };
-                let source = ObjectRef::new(gc, HeapStorage::Str(CLRString::from("abc")));
-                let mut ctx = engine.ves_context(gc);
-                ctx.push(StackValue::ObjectRef(source));
-                ctx.push(StackValue::Int32(0));
-                ctx.push(StackValue::Int32(3));
-                ctx.start_native(
-                    method,
-                    NativeDispatchMode::InlineCall,
-                    &GenericLookup::default(),
-                    None,
-                    Some(native_test_fallback),
-                    native_inline_calls_body,
-                )
-            })
-        })
-        .unwrap();
-    assert_eq!(first, StepResult::Yield);
-    assert_eq!(INLINE_CALLS.get(), 31);
-    let second = executor
-        .with_arena(|arena| {
-            arena.mutate_root(|gc, engine| {
-                // SAFETY: F1.GcHandleRooted — the engine remains the live arena root for this mutation.
-                let gc = unsafe { test_gc_handle(gc, engine) };
-                engine.step(gc)
-            })
-        })
-        .unwrap();
-    assert_eq!(second, StepResult::Continue);
-    assert_eq!(INLINE_CALLS.get(), 40);
     CALL_TARGET.with(|slot| *slot.borrow_mut() = None);
 }
 
@@ -2506,7 +3184,7 @@ fn native_activation_nested_abort_retires_managed_children() {
                 ctx.push(StackValue::Int32(3));
                 ctx.start_native(
                     method.clone(),
-                    NativeDispatchMode::InlineCall,
+                    NativeDispatchMode::Call,
                     &GenericLookup::default(),
                     None,
                     Some(native_test_fallback),
@@ -2528,7 +3206,7 @@ fn native_activation_nested_abort_retires_managed_children() {
                 ctx.push(StackValue::Int32(3));
                 ctx.start_native(
                     method,
-                    NativeDispatchMode::InlineCall,
+                    NativeDispatchMode::Call,
                     &GenericLookup::default(),
                     None,
                     Some(native_test_fallback),
@@ -2591,6 +3269,110 @@ fn native_echo_body(
 }
 
 #[test]
+fn native_operation_destination_is_segment_bound_and_single_use() {
+    use dotnet_vm_ops::effects::{NativeDispatchMode, NativeIntrinsicHost};
+
+    let mut executor = executor();
+    let method = substring_method(&executor, true);
+    let first = executor
+        .with_arena(|arena| {
+            arena.mutate_root(|gc, engine| {
+                // SAFETY: F1.GcHandleRooted — the engine is rooted throughout this mutation.
+                let gc = unsafe { test_gc_handle(gc, engine) };
+                let source_method = engine
+                    .stack
+                    .execution
+                    .frame_stack
+                    .current_frame()
+                    .state
+                    .info_handle
+                    .source
+                    .clone();
+                let index = source_method
+                    .parent
+                    .definition()
+                    .methods
+                    .iter()
+                    .position(|candidate| candidate.name == "Echo")
+                    .unwrap();
+                let target = MethodDescription::new(
+                    source_method.parent.clone(),
+                    GenericLookup::default(),
+                    source_method.method_resolution.clone(),
+                    MethodMemberIndex::Method(index),
+                );
+                CALL_TARGET.with(|slot| *slot.borrow_mut() = Some(target));
+                let source = ObjectRef::new(gc, HeapStorage::Str(CLRString::from("abc")));
+                let mut ctx = engine.ves_context(gc);
+                ctx.push(StackValue::ObjectRef(source));
+                ctx.push(StackValue::Int32(0));
+                ctx.push(StackValue::Int32(3));
+                ctx.start_native(
+                    method,
+                    NativeDispatchMode::Call,
+                    &GenericLookup::default(),
+                    None,
+                    Some(native_test_fallback),
+                    native_echo_body,
+                )
+            })
+        })
+        .unwrap();
+    assert!(matches!(first, StepResult::NativeSuspended(_)));
+
+    executor
+        .with_arena(|arena| {
+            arena.mutate_root(|gc, engine| {
+                // SAFETY: F1.GcHandleRooted — the engine is rooted throughout this mutation.
+                let gc = unsafe { test_gc_handle(gc, engine) };
+                let Some(dotnet_vm_data::FrameReturnDestination::Native(destination)) = engine
+                    .stack
+                    .execution
+                    .frame_stack
+                    .current_frame()
+                    .return_destination
+                else {
+                    panic!("expected installed native operation destination");
+                };
+                let stale = dotnet_vm_data::NativeReturnDestination {
+                    segment: dotnet_vm_data::SegmentId(
+                        std::num::NonZeroU64::new(u64::MAX).unwrap(),
+                    ),
+                    ..destination
+                };
+                let reply = ObjectRef::new(gc, HeapStorage::Str(CLRString::from("reply")));
+                {
+                    let mut ctx = engine.ves_context(gc);
+                    assert!(
+                        ctx.deliver_native_return(stale, Some(StackValue::ObjectRef(reply)))
+                            .is_err()
+                    );
+                    assert_eq!(ctx.call_state.native.len(), 1);
+                    assert!(
+                        ctx.deliver_native_return(destination, Some(StackValue::ObjectRef(reply)))
+                            .is_err(),
+                        "a live child has not returned to the destination's caller"
+                    );
+                    ctx.push(StackValue::ObjectRef(reply));
+                    assert_eq!(
+                        ctx.handle_return(),
+                        StepResult::NativeSuspended(destination.id)
+                    );
+                    assert!(ctx.deliver_native_return(destination, None).is_err());
+                    assert_eq!(ctx.call_state.native.len(), 1);
+                    assert!(ctx.call_state.native.last().unwrap().pending.is_none());
+                }
+                let execution = &mut engine.stack.execution;
+                execution
+                    .call_state
+                    .cleanup_native(&mut execution.frame_stack, &mut execution.evaluation_stack);
+            })
+        })
+        .unwrap();
+    CALL_TARGET.with(|slot| *slot.borrow_mut() = None);
+}
+
+#[test]
 fn native_activation_nested_return_is_copied() {
     use dotnet_vm_ops::effects::{NativeDispatchMode, NativeIntrinsicHost, NativeValue};
     let mut executor = executor();
@@ -2630,7 +3412,7 @@ fn native_activation_nested_return_is_copied() {
                 ctx.push(StackValue::Int32(3));
                 ctx.start_native(
                     method.clone(),
-                    NativeDispatchMode::InlineCall,
+                    NativeDispatchMode::Call,
                     &GenericLookup::default(),
                     None,
                     Some(native_test_fallback),
@@ -2644,7 +3426,11 @@ fn native_activation_nested_return_is_copied() {
         .with_arena(|arena| {
             arena.mutate(|_, engine| {
                 let execution = &engine.stack.execution;
-                let destination = execution.frame_stack.current_frame().native_return.unwrap();
+                let Some(dotnet_vm_data::FrameReturnDestination::Native(destination)) =
+                    execution.frame_stack.current_frame().return_destination
+                else {
+                    panic!("expected native operation destination");
+                };
                 assert_eq!(destination.generation, 1);
                 let control = &execution.call_state.native[0].owner.control;
                 assert!(
@@ -2667,7 +3453,7 @@ fn native_activation_nested_return_is_copied() {
                 ctx.push(StackValue::Int32(3));
                 ctx.start_native(
                     method,
-                    NativeDispatchMode::InlineCall,
+                    NativeDispatchMode::Call,
                     &GenericLookup::default(),
                     None,
                     Some(native_test_fallback),
@@ -2761,7 +3547,7 @@ fn native_activation_rejects_call_with_unconsumed_operands() {
                 ctx.push(StackValue::Int32(3));
                 ctx.start_native(
                     method,
-                    NativeDispatchMode::InlineCall,
+                    NativeDispatchMode::Call,
                     &GenericLookup::default(),
                     None,
                     Some(native_test_fallback),
@@ -2814,6 +3600,279 @@ fn native_nested_intrinsic_body(
     })
 }
 
+thread_local! {
+    static NATIVE_CALLS_COMPLETED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static COMMITTED_CALL_REPLIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static COMMITTED_CALL_EFFECTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn native_many_managed_calls_body(
+    mut fx: dotnet_vm_ops::effects::VmEffects,
+) -> dotnet_vm_ops::effects::NativeFuture {
+    let method = CALL_TARGET.with(|slot| slot.borrow().as_ref().unwrap().clone());
+    Box::pin(async move {
+        let source = {
+            let mut vm = fx.vm().await?;
+            vm.discard_scalars(2)?;
+            vm.pop_string()?
+        };
+        for _ in 0..40 {
+            let dotnet_vm_ops::effects::NativeValue::Value(value) = fx
+                .call(dotnet_vm_ops::effects::NativeCall {
+                    method: method.clone(),
+                    generics: GenericLookup::default(),
+                    arguments: Vec::new(),
+                })
+                .await?
+            else {
+                panic!("expected scalar child result")
+            };
+            drop(value);
+            NATIVE_CALLS_COMPLETED.with(|calls| calls.set(calls.get() + 1));
+        }
+        let mut chars = Vec::new();
+        let mut vm = fx.vm().await?;
+        vm.string(&source).copy_chunk(0, 3, &mut chars)?;
+        vm.push_new_string(chars)?;
+        Ok(())
+    })
+}
+
+#[test]
+fn bounded_driver_yields_with_a_traced_native_continuation() {
+    use dotnet_vm_ops::effects::{NativeDispatchMode, NativeIntrinsicHost};
+    let mut executor = executor();
+    let method = substring_method(&executor, true);
+    NATIVE_CALLS_COMPLETED.set(0);
+    let first = executor
+        .with_arena(|arena| {
+            arena.mutate_root(|gc, engine| {
+                // SAFETY: F1.GcHandleRooted — the engine remains the live arena root for this mutation.
+                let gc = unsafe { test_gc_handle(gc, engine) };
+                let target = engine
+                    .stack
+                    .execution
+                    .frame_stack
+                    .current_frame()
+                    .state
+                    .info_handle
+                    .source
+                    .clone();
+                CALL_TARGET.with(|slot| *slot.borrow_mut() = Some(target));
+                let source = ObjectRef::new(gc, HeapStorage::Str(CLRString::from("abc")));
+                let mut ctx = engine.ves_context(gc);
+                ctx.push(StackValue::ObjectRef(source));
+                ctx.push(StackValue::Int32(0));
+                ctx.push(StackValue::Int32(3));
+                ctx.start_native(
+                    method,
+                    NativeDispatchMode::Call,
+                    &GenericLookup::default(),
+                    None,
+                    Some(native_test_fallback),
+                    native_many_managed_calls_body,
+                )
+            })
+        })
+        .unwrap();
+    assert!(matches!(first, StepResult::NativeSuspended(_)));
+
+    let first_quantum = executor
+        .with_arena(|arena| {
+            arena.mutate_root(|gc, engine| {
+                // SAFETY: F1.GcHandleRooted — the engine remains the live arena root.
+                let gc = unsafe { test_gc_handle(gc, engine) };
+                engine.run(gc)
+            })
+        })
+        .unwrap();
+    assert_eq!(first_quantum, StepResult::Yield);
+    let work_used = executor
+        .with_arena(|arena| {
+            arena.mutate(|_, engine| engine.stack.execution.call_state.driver_work_used)
+        })
+        .unwrap();
+    assert_eq!(work_used, 32, "a yielded quantum consumes its exact bound");
+    let completed_at_yield = NATIVE_CALLS_COMPLETED.get();
+    assert!(completed_at_yield > 0 && completed_at_yield < 40);
+    executor
+        .with_arena(|arena| {
+            arena.mutate(|_, engine| {
+                let native = &engine.stack.execution.call_state.native;
+                assert!(!native.is_empty());
+                assert!(native.iter().any(|work| work.owner.future.is_some()));
+            })
+        })
+        .unwrap();
+
+    let mut complete = false;
+    for _ in 0..16 {
+        let result = executor
+            .with_arena(|arena| {
+                arena.mutate_root(|gc, engine| {
+                    // SAFETY: F1.GcHandleRooted — the engine remains the live arena root.
+                    let gc = unsafe { test_gc_handle(gc, engine) };
+                    engine.run(gc)
+                })
+            })
+            .unwrap();
+        assert!(!matches!(result, StepResult::Error(_)), "{result:?}");
+        if executor
+            .with_arena(|arena| {
+                arena.mutate(|_, engine| engine.stack.execution.call_state.native.is_empty())
+            })
+            .unwrap()
+        {
+            complete = true;
+            break;
+        }
+    }
+    assert!(complete, "native continuation did not resume");
+    assert_eq!(NATIVE_CALLS_COMPLETED.get(), 40);
+    CALL_TARGET.with(|slot| *slot.borrow_mut() = None);
+}
+
+#[test]
+fn bounded_driver_handles_managed_depth_past_legacy_limit_and_gc_safepoint() {
+    const LEGACY_MANAGED_FRAME_LIMIT: i32 = 65_536;
+    const SAFEPOINT_DEPTH: usize = 32_768;
+
+    let mut executor = executor();
+    let mut resolution = Resolution::new(Module::new("DeepManagedChain.dll"));
+    resolution.assembly = Some(Assembly::new("DeepManagedChain"));
+    let mut ty = TypeDefinition::new(None, "DeepManagedChain");
+    ty.flags.before_field_init = true;
+    let type_index = resolution.push_type_definition(ty);
+
+    let int32 = ParameterType::Value(MethodType::Base(Box::new(BaseType::Int32)));
+    let mut signature = parameterless_i32_signature();
+    signature.parameters.push(Parameter(vec![], int32.clone()));
+    signature.return_type = ReturnType(vec![], Some(int32));
+    let recursive_index = resolution.push_method(
+        type_index,
+        Method::new(Accessibility::Public, signature, "Recurse", None),
+    );
+    resolution[recursive_index].body = Some(make_test_method!(
+        max_stack: 2,
+        instructions: vec![
+            Instruction::LoadArgument(0),
+            Instruction::LoadConstantInt32(0),
+            Instruction::BranchEqual(8),
+            Instruction::LoadArgument(0),
+            Instruction::LoadConstantInt32(1),
+            Instruction::Subtract,
+            Instruction::Call {
+                tail_call: false,
+                param0: MethodSource::User(UserMethod::Definition(recursive_index)),
+            },
+            Instruction::Return,
+            Instruction::LoadConstantInt32(0),
+            Instruction::Return,
+        ]
+    ));
+    let resolution = executor.shared.loader.register_owned_assembly(resolution);
+    let ty = TypeDescription::new(resolution.clone(), type_index);
+    let recursive = MethodDescription::new(
+        ty,
+        GenericLookup::default(),
+        resolution.clone(),
+        MethodMemberIndex::Method(0),
+    );
+    executor
+        .with_arena(|arena| {
+            arena.mutate_root(|gc, engine| {
+                // SAFETY: F1.GcHandleRooted — the engine is the live arena root.
+                let gc = unsafe { test_gc_handle(gc, engine) };
+                let mut ctx = engine.ves_context(gc);
+                ctx.push(StackValue::Int32(LEGACY_MANAGED_FRAME_LIMIT + 1));
+                assert_eq!(
+                    ctx.dispatch_method(recursive, GenericLookup::default()),
+                    StepResult::FramePushed
+                );
+            })
+        })
+        .unwrap();
+
+    let mut maximum_depth = 0usize;
+    loop {
+        let (result, depth, work) = executor
+            .with_arena(|arena| {
+                arena.mutate_root(|gc, engine| {
+                    // SAFETY: F1.GcHandleRooted — the engine remains the live arena root.
+                    let gc = unsafe { test_gc_handle(gc, engine) };
+                    let result = engine.run(gc);
+                    (
+                        result,
+                        engine.stack.execution.frame_stack.len(),
+                        engine.stack.execution.call_state.driver_work_used,
+                    )
+                })
+            })
+            .unwrap();
+        maximum_depth = maximum_depth.max(depth);
+        assert_eq!(
+            result,
+            StepResult::Yield,
+            "deep chain ended before safepoint"
+        );
+        assert_eq!(
+            work, 32,
+            "each yielded quantum must debit exactly 32 transitions"
+        );
+        if depth >= SAFEPOINT_DEPTH {
+            break;
+        }
+    }
+
+    let depth_at_safepoint = executor
+        .with_arena(|arena| arena.mutate(|_, engine| engine.stack.execution.frame_stack.len()))
+        .unwrap();
+    collect(&mut executor);
+    assert_eq!(
+        executor
+            .with_arena(|arena| {
+                arena.mutate(|_, engine| engine.stack.execution.frame_stack.len())
+            })
+            .unwrap(),
+        depth_at_safepoint,
+        "a collection safepoint must retain the suspended call chain"
+    );
+
+    loop {
+        let (result, depth, work) = executor
+            .with_arena(|arena| {
+                arena.mutate_root(|gc, engine| {
+                    // SAFETY: F1.GcHandleRooted — the engine remains the live arena root.
+                    let gc = unsafe { test_gc_handle(gc, engine) };
+                    let result = engine.run(gc);
+                    (
+                        result,
+                        engine.stack.execution.frame_stack.len(),
+                        engine.stack.execution.call_state.driver_work_used,
+                    )
+                })
+            })
+            .unwrap();
+        maximum_depth = maximum_depth.max(depth);
+        assert!(!matches!(result, StepResult::Error(_)), "{result:?}");
+        match result {
+            StepResult::Yield => assert_eq!(work, 32),
+            StepResult::Return => break,
+            other => panic!("unexpected deep-chain result: {other:?}"),
+        }
+    }
+    assert_eq!(
+        executor
+            .with_arena(|arena| arena.mutate(|_, engine| engine.stack.execution.frame_stack.len()))
+            .unwrap(),
+        0
+    );
+    assert!(
+        maximum_depth > LEGACY_MANAGED_FRAME_LIMIT as usize,
+        "observed managed chain depth {maximum_depth} did not exceed the legacy limit"
+    );
+}
+
 #[test]
 fn native_activation_calls_suspending_intrinsic() {
     use dotnet_vm_ops::effects::{NativeDispatchMode, NativeIntrinsicHost};
@@ -2826,44 +3885,60 @@ fn native_activation_calls_suspending_intrinsic() {
                 // SAFETY: F1.GcHandleRooted — the engine remains the live arena root for this mutation.
                 let gc = unsafe { test_gc_handle(gc, engine) };
                 let source = ObjectRef::new(gc, HeapStorage::Str(CLRString::new(payload())));
+                engine.stack.execution.call_state.native_driver_active = true;
                 let mut ctx = engine.ves_context(gc);
                 ctx.push(StackValue::ObjectRef(source));
                 ctx.push(StackValue::Int32(0));
                 ctx.push(StackValue::Int32(3));
-                ctx.start_native(
+                let first = ctx.start_native(
                     method,
-                    NativeDispatchMode::InlineCall,
+                    NativeDispatchMode::Call,
                     &GenericLookup::default(),
                     None,
                     Some(native_test_fallback),
                     native_nested_intrinsic_body,
-                )
+                );
+                drop(ctx);
+                engine.stack.execution.call_state.native_driver_active = false;
+                first
             })
         })
         .unwrap();
-    assert_eq!(first, StepResult::Yield);
+    assert!(matches!(first, StepResult::NativeSuspended(_)));
     executor
         .with_arena(|arena| {
             arena.mutate(|_, engine| {
-                assert_eq!(engine.stack.execution.call_state.native.len(), 2);
-                assert!(
-                    engine.stack.execution.call_state.native[0].id.0
-                        < engine.stack.execution.call_state.native[1].id.0
-                );
+                assert_eq!(engine.stack.execution.call_state.native.len(), 1);
             })
         })
         .unwrap();
     executor.perform_full_gc().unwrap();
-    for _ in 0..8 {
-        let result = executor
-            .with_arena(|arena| {
-                arena.mutate_root(|gc, engine| {
-                    // SAFETY: F1.GcHandleRooted — the engine remains the live arena root for this mutation.
-                    let gc = unsafe { test_gc_handle(gc, engine) };
-                    engine.step(gc)
-                })
+    let (first_quantum, child_used_its_first_poll_grant) = executor
+        .with_arena(|arena| {
+            arena.mutate_root(|gc, engine| {
+                // SAFETY: F1.GcHandleRooted — the engine remains the live arena root.
+                let gc = unsafe { test_gc_handle(gc, engine) };
+                let result = engine.run(gc);
+                let state = &engine.stack.execution.call_state;
+                let child_used_its_first_poll_grant = state.native.iter().any(|work| {
+                    work.parent_destination.is_some()
+                        && work.last_polled_turn == Some(state.driver_turn)
+                        && work.operands.is_empty()
+                });
+                (result, child_used_its_first_poll_grant)
             })
-            .unwrap();
+        })
+        .unwrap();
+    assert!(
+        !matches!(first_quantum, StepResult::Error(_)),
+        "{first_quantum:?}"
+    );
+    assert!(
+        child_used_its_first_poll_grant,
+        "the native child must consume its operands during its first poll in the parent's run turn"
+    );
+    for _ in 0..8 {
+        let result = resume(&mut executor);
         assert!(!matches!(result, StepResult::Error(_)), "{result:?}");
         if executor
             .with_arena(|arena| {
@@ -2881,7 +3956,7 @@ fn native_activation_calls_suspending_intrinsic() {
                 let [StackValue::ObjectRef(ObjectRef(Some(result)))] =
                     engine.stack.execution.evaluation_stack.stack.as_slice()
                 else {
-                    panic!("expected string")
+                    panic!("expected string result")
                 };
                 let inner = result.borrow();
                 let HeapStorage::Str(chars) = &inner.storage else {
@@ -2894,75 +3969,608 @@ fn native_activation_calls_suspending_intrinsic() {
     CALL_TARGET.with(|slot| *slot.borrow_mut() = None);
 }
 
-fn native_initialized_target_body(
+#[test]
+fn prepared_sync_intrinsic_returns_value_to_il_after_initializer() {
+    use crate::stack::ops::VmCallOps;
+
+    let mut executor = executor();
+    let mut core = Resolution::new(Module::new("mscorlib.dll"));
+    core.assembly = Some(Assembly::new("mscorlib"));
+    for name in ["Object", "ValueType", "Enum"] {
+        let mut ty = TypeDefinition::new(None, name);
+        ty.namespace = Some("System".into());
+        core.push_type_definition(ty);
+    }
+    let mut math = TypeDefinition::new(None, "Math");
+    math.namespace = Some("System".into());
+    let math = core.push_type_definition(math);
+    let mut cctor_signature = parameterless_i32_signature();
+    cctor_signature.return_type = ReturnType(vec![], None);
+    let mut cctor = Method::new(
+        Accessibility::Private,
+        cctor_signature,
+        ".cctor",
+        Some(make_test_method!(max_stack: 0, instructions: vec![Instruction::Return])),
+    );
+    cctor.runtime_special_name = true;
+    core.push_method(math, cctor);
+    let mut min_signature = parameterless_i32_signature();
+    let i32_type = ParameterType::Value(MethodType::Base(Box::new(BaseType::Int32)));
+    min_signature.parameters = vec![
+        Parameter(vec![], i32_type.clone()),
+        Parameter(vec![], i32_type),
+    ];
+    let min = core.push_method(
+        math,
+        Method::new(Accessibility::Public, min_signature, "Min", None),
+    );
+    let caller = core.push_type_definition(TypeDefinition::new(None, "Caller"));
+    core.push_method(
+        caller,
+        Method::new(
+            Accessibility::Public,
+            parameterless_i32_signature(),
+            "CallMin",
+            Some(make_test_method!(max_stack: 2, instructions: vec![
+                Instruction::LoadConstantInt32(7),
+                Instruction::LoadConstantInt32(13),
+                Instruction::Call { tail_call: false, param0: MethodSource::User(UserMethod::Definition(min)) },
+                Instruction::Return,
+            ])),
+        ),
+    );
+    let core = executor.shared.loader.register_owned_assembly(core);
+    let math = TypeDescription::new(core.clone(), math);
+    let caller = MethodDescription::new(
+        TypeDescription::new(core.clone(), caller),
+        GenericLookup::default(),
+        core,
+        MethodMemberIndex::Method(0),
+    );
+    let caller = executor
+        .shared
+        .caches
+        .get_method_info(caller, &GenericLookup::default(), executor.shared.clone())
+        .unwrap();
+    crate::stack::native_effects::PREPARED_CALL_STOP_AFTER_PREFLIGHT.set(true);
+    let parked = executor
+        .with_arena(|arena| {
+            arena.mutate_root(|gc, engine| {
+                // SAFETY: F1.GcHandleRooted — the engine is the live arena root for this mutation.
+                let gc = unsafe { test_gc_handle(gc, engine) };
+                engine
+                    .ves_context(gc)
+                    .call_frame(caller, GenericLookup::default())
+                    .unwrap();
+                for _ in 0..8 {
+                    let result = engine.step(gc);
+                    assert!(!matches!(result, StepResult::Error(_)), "{result:?}");
+                    if result == StepResult::Yield {
+                        let execution = &engine.stack.execution;
+                        assert!(execution.evaluation_stack.stack.is_empty());
+                        assert!(execution.call_state.native.iter().any(|work| matches!(
+                            &work.completion,
+                            crate::stack::context::NativeCompletion::PreparedCallReady { .. }
+                        )));
+                        return true;
+                    }
+                }
+                false
+            })
+        })
+        .unwrap();
+    assert!(
+        parked,
+        "prepared dispatch did not stop after initializer preflight"
+    );
+    collect(&mut executor);
+    executor
+        .with_arena(|arena| {
+            arena.mutate_root(|gc, engine| {
+                // SAFETY: F1.GcHandleRooted — the engine remains the live arena root for this mutation.
+                let gc = unsafe { test_gc_handle(gc, engine) };
+                for _ in 0..8 {
+                    let result = engine.step(gc);
+                    assert!(!matches!(result, StepResult::Error(_)), "{result:?}");
+                    let frames = &engine.stack.execution.frame_stack;
+                    if frames.len() == 2 && frames.current_frame().state.ip == 3 {
+                        assert_eq!(
+                            engine
+                                .stack
+                                .shared
+                                .statics
+                                .get_init_state(math, &GenericLookup::default()),
+                            crate::statics::InitState::Initialized
+                        );
+                        assert_eq!(frames.current_frame().stack_height.as_usize(), 1);
+                        assert!(matches!(
+                            engine.ves_context(gc).peek_stack_at(0),
+                            StackValue::Int32(7)
+                        ));
+                        return;
+                    }
+                }
+                panic!("the prepared intrinsic did not reach its caller's return instruction");
+            });
+        })
+        .unwrap();
+    crate::stack::native_effects::PREPARED_CALL_STOP_AFTER_PREFLIGHT.set(false);
+}
+
+fn native_committed_redirect_body(
     mut fx: dotnet_vm_ops::effects::VmEffects,
 ) -> dotnet_vm_ops::effects::NativeFuture {
     let method = CALL_TARGET.with(|slot| slot.borrow().as_ref().unwrap().clone());
-    let initializer = method.parent.static_initializer().unwrap();
-    let void_index = method
-        .parent
-        .definition()
-        .methods
-        .iter()
-        .position(|m| m.name == "VoidTarget")
-        .unwrap();
-    let void_method = MethodDescription::new(
-        method.parent.clone(),
-        GenericLookup::default(),
-        method.method_resolution.clone(),
-        MethodMemberIndex::Method(void_index),
-    );
     Box::pin(async move {
-        let (source, arg) = {
+        let source = {
             let mut vm = fx.vm().await?;
             vm.discard_scalars(2)?;
-            let source = vm.pop_string()?;
-            let arg = vm.with(|region| region.root(StackValue::Int32(42)))??;
-            (source, arg)
+            vm.pop_string()?
         };
         let dotnet_vm_ops::effects::NativeValue::Value(value) = fx
             .call(dotnet_vm_ops::effects::NativeCall {
                 method,
                 generics: GenericLookup::default(),
-                arguments: vec![arg],
+                arguments: vec![source.clone()],
             })
             .await?
         else {
-            panic!("expected integer")
+            panic!("expected object")
         };
-        assert!(matches!(
-            fx.call(dotnet_vm_ops::effects::NativeCall {
-                method: void_method,
-                generics: GenericLookup::default(),
-                arguments: Vec::new(),
-            })
-            .await?,
-            dotnet_vm_ops::effects::NativeValue::Void
-        ));
-        assert!(matches!(
-            fx.call(dotnet_vm_ops::effects::NativeCall {
-                method: initializer,
-                generics: GenericLookup::default(),
-                arguments: Vec::new(),
-            })
-            .await?,
-            dotnet_vm_ops::effects::NativeValue::Void
-        ));
+        COMMITTED_CALL_REPLIES.with(|replies| replies.set(replies.get() + 1));
         let mut vm = fx.vm().await?;
-        assert!(vm.with(|region| {
-            region
-                .fetch(&value)
-                .map(|v| matches!(v, StackValue::Int32(42)))
-        })??);
+        let (source_pointer, returned_pointer) = vm.with(|region| {
+            let StackValue::ObjectRef(source) = region.fetch(&source)? else {
+                panic!("expected rooted source object")
+            };
+            let StackValue::ObjectRef(returned) = region.fetch(&value)? else {
+                panic!("expected returned source object")
+            };
+            Ok::<_, VmError>((source.as_ptr(), returned.as_ptr()))
+        })??;
+        assert_eq!(
+            source_pointer, returned_pointer,
+            "redirected target received the committed operand"
+        );
         let mut chars = Vec::new();
-        vm.string(&source).copy_chunk(0, 3, &mut chars)?;
+        vm.string(&value).copy_chunk(0, 3, &mut chars)?;
         vm.push_new_string(chars)?;
         Ok(())
     })
 }
 
 #[test]
-fn native_activation_retries_target_after_initializer() {
+fn queued_redirect_keeps_changed_operand_rooted_through_initializer() {
+    use crate::stack::context::NativeCompletion;
+    use dotnet_vm_data::FrameReturnDestination;
+    use dotnetdll::resolved::types::TypeDefinition;
+
+    let mut executor = executor();
+    let loader = &executor.shared.loader;
+    let mut corlib = Resolution::new(Module::new("mscorlib.dll"));
+    corlib.assembly = Some(Assembly::new("mscorlib"));
+    for name in ["Object", "ValueType", "Enum"] {
+        let mut ty = TypeDefinition::new(None, name);
+        ty.namespace = Some("System".into());
+        corlib.push_type_definition(ty);
+    }
+    loader.register_owned_assembly(corlib);
+
+    let mut res = Resolution::new(Module::new("QueuedRedirectInit.dll"));
+    res.assembly = Some(Assembly::new("QueuedRedirectInit"));
+    let ty = res.push_type_definition(TypeDefinition::new(None, "QueuedRedirectInit"));
+    let calls_field = FieldSource::Definition(res.push_field(
+        ty,
+        Field::static_member(
+            Accessibility::Public,
+            "Calls",
+            MemberType::Base(Box::new(BaseType::Int32)),
+        ),
+    ));
+    let mut cctor_signature = parameterless_i32_signature();
+    cctor_signature.return_type = ReturnType(vec![], None);
+    let mut cctor = Method::new(
+        Accessibility::Private,
+        cctor_signature.clone(),
+        ".cctor",
+        Some(
+            make_test_method!(max_stack: 0, instructions: vec![Instruction::NoOperation, Instruction::Return]),
+        ),
+    );
+    cctor.runtime_special_name = true;
+    res.push_method(ty, cctor);
+    res.push_method(
+        ty,
+        Method::new(
+            Accessibility::Public,
+            cctor_signature,
+            "Nested",
+            Some(make_test_method!(max_stack: 0, instructions: vec![Instruction::Return])),
+        ),
+    );
+
+    let object_type = ParameterType::Value(MethodType::Base(Box::new(BaseType::Object)));
+    let mut target_signature = parameterless_i32_signature();
+    target_signature
+        .parameters
+        .push(Parameter(vec![], object_type.clone()));
+    target_signature.return_type = ReturnType(vec![], Some(object_type));
+    res.push_method(
+        ty,
+        Method::new(
+            Accessibility::Public,
+            target_signature,
+            "Target",
+            Some(make_test_method!(max_stack: 2, instructions: vec![
+                Instruction::LoadStaticField { param0: calls_field, volatile: false },
+                Instruction::LoadConstantInt32(1),
+                Instruction::Add,
+                Instruction::StoreStaticField { param0: calls_field, volatile: false },
+                Instruction::LoadArgument(0),
+                Instruction::Return,
+            ])),
+        ),
+    );
+    let res = loader.register_owned_assembly(res);
+    let subject = TypeDescription::new(res.clone(), ty);
+    let index = subject
+        .definition()
+        .methods
+        .iter()
+        .position(|method| method.name == "Target")
+        .unwrap();
+    let target = MethodDescription::new(
+        subject.clone(),
+        GenericLookup::default(),
+        res.clone(),
+        MethodMemberIndex::Method(index),
+    );
+    let nested_index = subject
+        .definition()
+        .methods
+        .iter()
+        .position(|method| method.name == "Nested")
+        .unwrap();
+    let nested = MethodDescription::new(
+        subject.clone(),
+        GenericLookup::default(),
+        res,
+        MethodMemberIndex::Method(nested_index),
+    );
+
+    let queued = executor
+        .with_arena(|arena| {
+            arena.mutate_root(|gc, engine| {
+                // SAFETY: F1.GcHandleRooted — the engine is rooted throughout this mutation.
+                let gc = unsafe { test_gc_handle(gc, engine) };
+                let caller = engine.stack.execution.frame_stack.current_frame_mut();
+                caller.state.info_handle.instructions =
+                    &[Instruction::LoadConstantInt32(9), Instruction::Return];
+                let address = dotnet_vm_data::FrameAddress {
+                    segment: caller.segment,
+                    frame: caller.identity,
+                };
+                let destination = FrameReturnDestination::Caller {
+                    address,
+                    instruction: caller.state.ip,
+                    stack_height: crate::StackSlotIndex::new(1),
+                    stack_base: crate::StackSlotIndex::new(1),
+                };
+                let original =
+                    ObjectRef::new(gc, HeapStorage::Str(CLRString::from("source operand")));
+                let redirected =
+                    ObjectRef::new(gc, HeapStorage::Str(CLRString::from("changed operand")));
+                engine
+                    .stack
+                    .shared
+                    .gc_handles
+                    .alloc(redirected, GCHandleType::Weak);
+                let mut ctx = engine.ves_context(gc);
+                ctx.push(StackValue::ObjectRef(original));
+                ctx.push(StackValue::ObjectRef(redirected));
+                ctx.call_state.dispatch_destination = Some(destination);
+                let result = ctx.queue_redirect(target.clone(), GenericLookup::default());
+                ctx.call_state.dispatch_destination = None;
+                result
+            })
+        })
+        .unwrap();
+    assert_eq!(queued, StepResult::InvocationQueued);
+
+    let preflight = executor
+        .with_arena(|arena| {
+            arena.mutate_root(|gc, engine| {
+                // SAFETY: F1.GcHandleRooted — the engine is rooted throughout this mutation.
+                let gc = unsafe { test_gc_handle(gc, engine) };
+                engine.step(gc)
+            })
+        })
+        .unwrap();
+    assert!(!matches!(preflight, StepResult::Error(_)), "{preflight:?}");
+    executor
+        .with_arena(|arena| {
+            arena.mutate(|_, engine| {
+                let execution = &engine.stack.execution;
+                let NativeCompletion::ResumePendingInvocation(pending) =
+                    &execution.call_state.native.first().unwrap().completion
+                else {
+                    panic!("initializer must own the waiting redirect");
+                };
+                assert!(execution.call_state.pending_invocation.is_none());
+                assert_eq!(execution.evaluation_stack.stack.len(), 1);
+                let [StackValue::ObjectRef(ObjectRef(Some(operand)))] =
+                    pending.arguments.as_slice()
+                else {
+                    panic!("the redirected operand is not retained in its traced packet");
+                };
+                let inner = operand.borrow();
+                let HeapStorage::Str(chars) = &inner.storage else {
+                    panic!("redirected argument is not a string");
+                };
+                assert_eq!(
+                    &chars[..],
+                    "changed operand".encode_utf16().collect::<Vec<_>>()
+                );
+                assert_eq!(execution.frame_stack.current_frame().state.ip, 0);
+            })
+        })
+        .unwrap();
+
+    collect(&mut executor);
+    executor
+        .with_arena(|arena| {
+            arena.mutate(|_, engine| {
+                assert!(
+                    // SAFETY: F1.GcHandleRooted — this mutation scopes the weak-handle observation.
+                    unsafe { engine.stack.shared.gc_handles.get(0) }
+                        .unwrap()
+                        .0
+                        .0
+                        .is_some(),
+                    "the transformed redirect operand remains rooted through full collection"
+                );
+                assert!(matches!(
+                    &engine.stack.execution.call_state.native[0].completion,
+                    NativeCompletion::ResumePendingInvocation(_)
+                ));
+            })
+        })
+        .unwrap();
+
+    // Model a second redirect at an instruction in the running initializer, while the
+    // original invocation still owns its transformed argument.
+    let nested_queued = executor
+        .with_arena(|arena| {
+            arena.mutate_root(|gc, engine| {
+                // SAFETY: F1.GcHandleRooted — the engine remains rooted for this mutation.
+                let gc = unsafe { test_gc_handle(gc, engine) };
+                let mut ctx = engine.ves_context(gc);
+                let initializer = ctx.frame_stack.current_frame();
+                assert_eq!(initializer.state.info_handle.source.method().name, ".cctor");
+                ctx.call_state.dispatch_destination = Some(FrameReturnDestination::Caller {
+                    address: dotnet_vm_data::FrameAddress {
+                        segment: initializer.segment,
+                        frame: initializer.identity,
+                    },
+                    instruction: initializer.state.ip,
+                    stack_height: initializer.stack_height,
+                    stack_base: ctx.evaluation_stack.top_of_stack(),
+                });
+                let result = ctx.queue_redirect(nested, GenericLookup::default());
+                ctx.call_state.dispatch_destination = None;
+                result
+            })
+        })
+        .unwrap();
+    assert_eq!(nested_queued, StepResult::InvocationQueued);
+
+    let mut advanced_once = false;
+    for _ in 0..64 {
+        let result = resume(&mut executor);
+        assert!(!matches!(result, StepResult::Error(_)), "{result:?}");
+        let (ip, done) = executor
+            .with_arena(|arena| {
+                arena.mutate(|_, engine| {
+                    let execution = &engine.stack.execution;
+                    (
+                        execution.frame_stack.current_frame().state.ip,
+                        execution.frame_stack.len() == 1
+                            && execution.call_state.pending_invocation.is_none()
+                            && execution.call_state.native.is_empty(),
+                    )
+                })
+            })
+            .unwrap();
+        if ip == 1 && done {
+            advanced_once = true;
+            break;
+        }
+    }
+    assert!(
+        advanced_once,
+        "the retained target did not finish at the caller"
+    );
+    executor
+        .with_arena(|arena| {
+            arena.mutate(|_, engine| {
+                let execution = &engine.stack.execution;
+                assert_eq!(execution.frame_stack.current_frame().state.ip, 1);
+                assert_eq!(execution.evaluation_stack.stack.len(), 2);
+                let [
+                    StackValue::ObjectRef(ObjectRef(Some(source))),
+                    StackValue::ObjectRef(ObjectRef(Some(result))),
+                ] = execution.evaluation_stack.stack.as_slice()
+                else {
+                    panic!("expected the original and redirected result values");
+                };
+                let expected =
+                    // SAFETY: F1.GcHandleRooted — the arena mutation scopes this weak-handle observation.
+                    unsafe { engine.stack.shared.gc_handles.get(0) }
+                        .unwrap()
+                        .0
+                        .0
+                        .expect("redirected object remains live on the result stack");
+                // SAFETY: F1.GcHandleRooted — the source is live in this mutation.
+                let source_ptr = unsafe { source.as_ptr() };
+                // SAFETY: F1.GcHandleRooted — the result is live on the evaluation stack.
+                let result_ptr = unsafe { result.as_ptr() };
+                // SAFETY: F1.GcHandleRooted — the expected value is fetched from the weak handle.
+                let expected_ptr = unsafe { expected.as_ptr() };
+                assert_ne!(source_ptr, result_ptr);
+                assert_eq!(result_ptr, expected_ptr);
+            })
+        })
+        .unwrap();
+    let storage = executor
+        .shared
+        .statics
+        .get(subject.clone(), &GenericLookup::default());
+    assert_eq!(
+        storage
+            .storage
+            .field::<i32>(subject.clone(), "Calls")
+            .expect("target invocation counter field")
+            .read(),
+        1,
+        "the redirected target executes once after initialization"
+    );
+    assert_eq!(
+        executor
+            .shared
+            .statics
+            .get_init_state(subject.clone(), &GenericLookup::default()),
+        crate::statics::InitState::Initialized,
+        "the queued redirect target initializes before dispatch"
+    );
+}
+
+#[test]
+fn queued_redirect_resumes_real_sync_target_after_safepoint_yield() {
+    use crate::stack::ops::ReflectionLookupOps;
+
+    let mut executor = executor();
+    let (method, generic_type) = committed_type_get_generic_arguments_fixture(&executor);
+    crate::stack::native_effects::SYNC_TARGET_SAFEPOINT_CHECKS.set(0);
+    crate::stack::native_effects::SYNC_TARGET_STOP_AT_SAFEPOINT.set(true);
+    let queued = executor
+        .with_arena(|arena| {
+            arena.mutate_root(|gc, engine| {
+                // SAFETY: F1.GcHandleRooted — the engine remains rooted throughout this mutation.
+                let gc = unsafe { test_gc_handle(gc, engine) };
+                let caller = engine.stack.execution.frame_stack.current_frame_mut();
+                caller.state.info_handle.instructions =
+                    &[Instruction::LoadConstantInt32(9), Instruction::Return];
+                let address = dotnet_vm_data::FrameAddress {
+                    segment: caller.segment,
+                    frame: caller.identity,
+                };
+                let destination = dotnet_vm_data::FrameReturnDestination::Caller {
+                    address,
+                    instruction: caller.state.ip,
+                    stack_height: crate::StackSlotIndex::new(1),
+                    stack_base: crate::StackSlotIndex::new(1),
+                };
+                let source = ObjectRef::new(gc, HeapStorage::Str(CLRString::from("source")));
+                let receiver = {
+                    let mut ctx = engine.ves_context(gc);
+                    ctx.get_runtime_type(generic_type.clone())
+                };
+                engine
+                    .stack
+                    .shared
+                    .gc_handles
+                    .alloc(receiver, GCHandleType::Weak);
+                let mut ctx = engine.ves_context(gc);
+                ctx.push(StackValue::ObjectRef(source));
+                ctx.push(StackValue::ObjectRef(receiver));
+                ctx.call_state.dispatch_destination = Some(destination);
+                let result = ctx.queue_redirect(method.clone(), GenericLookup::default());
+                ctx.call_state.dispatch_destination = None;
+                result
+            })
+        })
+        .unwrap();
+    assert_eq!(queued, StepResult::InvocationQueued);
+
+    let yielded = executor
+        .with_arena(|arena| {
+            arena.mutate_root(|gc, engine| {
+                // SAFETY: F1.GcHandleRooted — the engine remains rooted throughout this mutation.
+                let gc = unsafe { test_gc_handle(gc, engine) };
+                engine.run(gc)
+            })
+        })
+        .unwrap();
+    assert_eq!(yielded, StepResult::Yield);
+    assert_eq!(
+        crate::stack::native_effects::SYNC_TARGET_SAFEPOINT_CHECKS.get(),
+        1
+    );
+    executor
+        .with_arena(|arena| {
+            arena.mutate(|_, engine| {
+                let execution = &engine.stack.execution;
+                assert!(execution.call_state.pending_invocation.is_none());
+                let pending = execution
+                    .call_state
+                    .pending_sync_invocation
+                    .as_ref()
+                    .expect("the selected synchronous target owns the redirect across yield");
+                assert_eq!(pending.arguments.len(), 1);
+                assert_eq!(execution.evaluation_stack.stack.len(), 1);
+                assert_eq!(execution.frame_stack.current_frame().state.ip, 0);
+                assert!(execution.call_state.native.is_empty());
+            })
+        })
+        .unwrap();
+    collect(&mut executor);
+    executor
+        .with_arena(|arena| {
+            arena.mutate(|_, engine| {
+                assert!(
+                    // SAFETY: F1.GcHandleRooted — this mutation scopes the weak-handle observation.
+                    unsafe { engine.stack.shared.gc_handles.get(0) }
+                        .unwrap()
+                        .0
+                        .0
+                        .is_some(),
+                    "the target receiver remains rooted across the late yield"
+                );
+            })
+        })
+        .unwrap();
+
+    assert_eq!(resume(&mut executor), StepResult::Continue);
+    executor
+        .with_arena(|arena| {
+            arena.mutate(|_, engine| {
+                let execution = &engine.stack.execution;
+                assert_eq!(execution.frame_stack.current_frame().state.ip, 1);
+                assert!(execution.call_state.pending_invocation.is_none());
+                assert!(execution.call_state.native.is_empty());
+                assert_eq!(execution.evaluation_stack.stack.len(), 2);
+                let [_, StackValue::ObjectRef(ObjectRef(Some(result)))] =
+                    execution.evaluation_stack.stack.as_slice()
+                else {
+                    panic!("the resumed synchronous target must produce one array result");
+                };
+                assert_eq!(
+                    ObjectRef(Some(*result)).as_vector(|vector| vector.layout.length),
+                    1
+                );
+            })
+        })
+        .unwrap();
+    assert_eq!(
+        crate::stack::native_effects::SYNC_TARGET_SAFEPOINT_CHECKS.get(),
+        3,
+        "the target completed after one interrupted entry check"
+    );
+    crate::stack::native_effects::SYNC_TARGET_STOP_AT_SAFEPOINT.set(false);
+}
+
+#[test]
+fn committed_redirect_initializer_resumes_without_replay() {
     use dotnet_vm_ops::effects::{NativeDispatchMode, NativeIntrinsicHost};
     use dotnetdll::resolved::types::TypeDefinition;
     let mut executor = executor();
@@ -2978,6 +4586,14 @@ fn native_activation_retries_target_after_initializer() {
     let mut res = Resolution::new(Module::new("InitTarget.dll"));
     res.assembly = Some(Assembly::new("InitTarget"));
     let ty = res.push_type_definition(TypeDefinition::new(None, "InitTarget"));
+    let calls_field = FieldSource::Definition(res.push_field(
+        ty,
+        Field::static_member(
+            Accessibility::Public,
+            "Calls",
+            MemberType::Base(Box::new(BaseType::Int32)),
+        ),
+    ));
     let mut sig = parameterless_i32_signature();
     sig.return_type = ReturnType(vec![], None);
     let mut cctor = Method::new(
@@ -2988,25 +4604,29 @@ fn native_activation_retries_target_after_initializer() {
     );
     cctor.runtime_special_name = true;
     res.push_method(ty, cctor);
-    let mut void_sig = parameterless_i32_signature();
-    void_sig.return_type = ReturnType(vec![], None);
+    let mut sig = parameterless_i32_signature();
+    let object_type = ParameterType::Value(MethodType::Base(Box::new(BaseType::Object)));
+    sig.parameters.push(Parameter(vec![], object_type.clone()));
+    sig.return_type = ReturnType(vec![], Some(object_type));
     res.push_method(
         ty,
         Method::new(
             Accessibility::Public,
-            void_sig,
-            "VoidTarget",
-            Some(make_test_method!(max_stack: 0, instructions: vec![Instruction::Return])),
+            sig,
+            "Target",
+            Some(make_test_method!(max_stack: 2, instructions: vec![
+                Instruction::LoadStaticField { param0: calls_field, volatile: false },
+                Instruction::LoadConstantInt32(1),
+                Instruction::Add,
+                Instruction::StoreStaticField { param0: calls_field, volatile: false },
+                Instruction::LoadArgument(0),
+                Instruction::Return,
+            ])),
         ),
     );
-    let mut sig = parameterless_i32_signature();
-    sig.parameters.push(Parameter(
-        vec![],
-        ParameterType::Value(MethodType::Base(Box::new(BaseType::Int32))),
-    ));
-    res.push_method(ty, Method::new(Accessibility::Public, sig, "Target", Some(make_test_method!(max_stack: 1, instructions: vec![Instruction::LoadArgument(0), Instruction::Return]))));
     let res = loader.register_owned_assembly(res);
     let ty = TypeDescription::new(res.clone(), ty);
+    let subject = ty.clone();
     let index = ty
         .definition()
         .methods
@@ -3020,6 +4640,11 @@ fn native_activation_retries_target_after_initializer() {
         MethodMemberIndex::Method(index),
     );
     CALL_TARGET.with(|slot| *slot.borrow_mut() = Some(target));
+    COMMITTED_CALL_REPLIES.set(0);
+    crate::stack::native_effects::COMMITTED_CALL_TRANSFERS.set(0);
+    crate::stack::native_effects::COMMITTED_TARGET_TRANSFERS.set(0);
+    crate::stack::native_effects::COMMITTED_INITIALIZER_TRANSFERS.set(0);
+    crate::stack::native_effects::COMMITTED_REFLECTION_TRANSFERS.set(0);
     let method = substring_method(&executor, true);
     let first = executor
         .with_arena(|arena| {
@@ -3027,17 +4652,22 @@ fn native_activation_retries_target_after_initializer() {
                 // SAFETY: F1.GcHandleRooted — the engine remains the live arena root for this mutation.
                 let gc = unsafe { test_gc_handle(gc, engine) };
                 let source = ObjectRef::new(gc, HeapStorage::Str(CLRString::from("abc")));
+                engine
+                    .stack
+                    .shared
+                    .gc_handles
+                    .alloc(source, GCHandleType::Weak);
                 let mut ctx = engine.ves_context(gc);
                 ctx.push(StackValue::ObjectRef(source));
                 ctx.push(StackValue::Int32(0));
                 ctx.push(StackValue::Int32(3));
                 ctx.start_native(
                     method,
-                    NativeDispatchMode::InlineCall,
+                    NativeDispatchMode::Call,
                     &GenericLookup::default(),
                     None,
                     Some(native_test_fallback),
-                    native_initialized_target_body,
+                    native_committed_redirect_body,
                 )
             })
         })
@@ -3046,7 +4676,31 @@ fn native_activation_retries_target_after_initializer() {
         matches!(first, StepResult::Yield | StepResult::NativeSuspended(_)),
         "{first:?}"
     );
-    executor
+    for _ in 0..8 {
+        let (result, initialized) = executor
+            .with_arena(|arena| {
+                arena.mutate_root(|gc, engine| {
+                    // SAFETY: F1.GcHandleRooted — the engine remains the live arena root.
+                    let gc = unsafe { test_gc_handle(gc, engine) };
+                    let result = engine.step(gc);
+                    let initialized = engine
+                        .stack
+                        .execution
+                        .frame_stack
+                        .current_frame()
+                        .state
+                        .info_handle
+                        .is_cctor;
+                    (result, initialized)
+                })
+            })
+            .unwrap();
+        assert!(!matches!(result, StepResult::Error(_)), "{result:?}");
+        if initialized {
+            break;
+        }
+    }
+    let (interrupted_frame, interrupted_ip) = executor
         .with_arena(|arena| {
             arena.mutate(|_, engine| {
                 assert!(
@@ -3065,8 +4719,12 @@ fn native_activation_retries_target_after_initializer() {
                         .execution
                         .frame_stack
                         .current_frame()
-                        .native_return
+                        .return_destination
                         .is_some()
+                );
+                assert!(
+                    engine.stack.execution.evaluation_stack.stack.is_empty(),
+                    "the operation call packet must remain rooted off the interrupted stack"
                 );
                 assert!(matches!(
                     &engine
@@ -3077,8 +4735,54 @@ fn native_activation_retries_target_after_initializer() {
                         .last()
                         .unwrap()
                         .completion,
-                    crate::stack::context::NativeCompletion::ReturnToParent
+                    crate::stack::context::NativeCompletion::ResumePendingCall(_)
                 ));
+                assert!(
+                    engine
+                        .stack
+                        .execution
+                        .call_state
+                        .native
+                        .iter()
+                        .any(|work| work.pending.is_some())
+                );
+                assert_eq!(
+                    crate::stack::native_effects::COMMITTED_CALL_TRANSFERS.get(),
+                    1
+                );
+                assert_eq!(
+                    crate::stack::native_effects::COMMITTED_INITIALIZER_TRANSFERS.get(),
+                    1
+                );
+                assert_eq!(
+                    crate::stack::native_effects::COMMITTED_TARGET_TRANSFERS.get(),
+                    0
+                );
+                assert_eq!(COMMITTED_CALL_REPLIES.get(), 0);
+                let caller = engine
+                    .stack
+                    .execution
+                    .frame_stack
+                    .frames
+                    .first()
+                    .expect("interrupted caller frame");
+                (caller.identity, caller.state.ip)
+            })
+        })
+        .unwrap();
+    collect(&mut executor);
+    executor
+        .with_arena(|arena| {
+            arena.mutate(|_, engine| {
+                assert!(
+                    // SAFETY: F1.GcHandleRooted — the arena mutation scopes this weak-handle observation.
+                    unsafe { engine.stack.shared.gc_handles.get(0) }
+                        .unwrap()
+                        .0
+                        .0
+                        .is_some(),
+                    "the redirected operand remains rooted while initializer preflight is suspended"
+                );
             })
         })
         .unwrap();
@@ -3107,10 +4811,1016 @@ fn native_activation_retries_target_after_initializer() {
             arena.mutate(|_, engine| {
                 assert!(engine.stack.execution.call_state.native.is_empty());
                 assert_eq!(engine.stack.execution.frame_stack.len(), 1);
+                let caller = engine.stack.execution.frame_stack.current_frame();
+                assert_eq!(caller.identity, interrupted_frame);
+                assert_eq!(
+                    caller.state.ip,
+                    interrupted_ip + 1,
+                    "the resumed caller advances exactly once after completion"
+                );
                 assert_eq!(engine.stack.execution.evaluation_stack.stack.len(), 1);
+                let [StackValue::ObjectRef(ObjectRef(Some(result)))] =
+                    engine.stack.execution.evaluation_stack.stack.as_slice()
+                else {
+                    panic!("expected string result")
+                };
+                let inner = result.borrow();
+                let HeapStorage::Str(chars) = &inner.storage else {
+                    panic!("expected string output")
+                };
+                assert_eq!(&chars[..], &[97, 98, 99]);
             })
         })
         .unwrap();
+    let storage = executor
+        .shared
+        .statics
+        .get(subject.clone(), &GenericLookup::default());
+    assert_eq!(
+        storage
+            .storage
+            .field::<i32>(subject, "Calls")
+            .expect("target invocation counter field")
+            .read(),
+        1,
+        "the committed target executes exactly once across interruption"
+    );
+    assert_eq!(
+        crate::stack::native_effects::COMMITTED_CALL_TRANSFERS.get(),
+        2
+    );
+    assert_eq!(
+        crate::stack::native_effects::COMMITTED_INITIALIZER_TRANSFERS.get(),
+        1
+    );
+    assert_eq!(
+        crate::stack::native_effects::COMMITTED_TARGET_TRANSFERS.get(),
+        1
+    );
+    assert_eq!(
+        COMMITTED_CALL_REPLIES.get(),
+        1,
+        "the caller receives one reply"
+    );
+    CALL_TARGET.with(|slot| *slot.borrow_mut() = None);
+}
+
+fn committed_type_get_generic_arguments_fixture(
+    executor: &Executor,
+) -> (MethodDescription, dotnet_types::runtime::RuntimeType) {
+    use dotnet_types::runtime::RuntimeType;
+    use dotnetdll::resolved::generic::Generic;
+
+    let loader = &executor.shared.loader;
+    let mut core = Resolution::new(Module::new("System.Private.CoreLib.dll"));
+    core.assembly = Some(Assembly::new("System.Private.CoreLib"));
+    let mut object = TypeDefinition::new(None, "Object");
+    object.namespace = Some("System".into());
+    let object_index = core.push_type_definition(object);
+    let mut value_type = TypeDefinition::new(None, "ValueType");
+    value_type.namespace = Some("System".into());
+    value_type.extends = Some(object_index.into());
+    let value_type_index = core.push_type_definition(value_type);
+    let mut enum_type = TypeDefinition::new(None, "Enum");
+    enum_type.namespace = Some("System".into());
+    enum_type.extends = Some(value_type_index.into());
+    core.push_type_definition(enum_type);
+    let mut system_type = TypeDefinition::new(None, "Type");
+    system_type.namespace = Some("System".into());
+    system_type.extends = Some(object_index.into());
+    let type_index = core.push_type_definition(system_type);
+    let mut runtime_type = TypeDefinition::new(None, "RuntimeType");
+    runtime_type.namespace = Some("System".into());
+    runtime_type.extends = Some(type_index.into());
+    let runtime_type_index = core.push_type_definition(runtime_type);
+    core.push_field(
+        runtime_type_index,
+        Field::instance(
+            Accessibility::Private,
+            "index",
+            MemberType::Base(Box::new(BaseType::IntPtr)),
+        ),
+    );
+    let type_element = MethodType::Base(Box::new(BaseType::Type {
+        value_kind: None,
+        source: TypeSource::User(type_index.into()),
+    }));
+    let mut signature = parameterless_i32_signature();
+    signature.instance = true;
+    signature.return_type = ReturnType(
+        vec![],
+        Some(ParameterType::Value(MethodType::Base(Box::new(
+            BaseType::vector(type_element.clone()),
+        )))),
+    );
+    let get_arguments = core.push_method(
+        type_index,
+        Method::new(
+            Accessibility::Public,
+            signature,
+            "GetGenericArguments",
+            None,
+        ),
+    );
+    core.push_method(
+        type_index,
+        Method::new(
+            Accessibility::Public,
+            parameterless_i32_signature(),
+            "DirectCaller",
+            Some(make_test_method!(max_stack: 2, instructions: vec![
+                Instruction::Call {
+                    tail_call: false,
+                    param0: MethodSource::User(UserMethod::Definition(get_arguments)),
+                },
+                Instruction::Pop,
+                Instruction::LoadConstantInt32(0),
+                Instruction::Return,
+            ])),
+        ),
+    );
+    let mut make_signature = parameterless_i32_signature();
+    make_signature.instance = true;
+    make_signature.parameters.push(Parameter(
+        vec![],
+        ParameterType::Value(MethodType::Base(Box::new(BaseType::vector(
+            type_element.clone(),
+        )))),
+    ));
+    make_signature.return_type = ReturnType(vec![], Some(ParameterType::Value(type_element)));
+    let make_generic = core.push_method(
+        type_index,
+        Method::new(
+            Accessibility::Public,
+            make_signature,
+            "MakeGenericType",
+            None,
+        ),
+    );
+    core.push_method(
+        type_index,
+        Method::new(
+            Accessibility::Public,
+            parameterless_i32_signature(),
+            "DirectMakeGenericCaller",
+            Some(make_test_method!(max_stack: 2, instructions: vec![
+                Instruction::Call {
+                    tail_call: false,
+                    param0: MethodSource::User(UserMethod::Definition(make_generic)),
+                },
+                Instruction::Pop,
+                Instruction::LoadConstantInt32(0),
+                Instruction::Return,
+            ])),
+        ),
+    );
+    let mut system_runtime = core.clone();
+    system_runtime.assembly = Some(Assembly::new("System.Runtime"));
+    loader.register_owned_assembly(system_runtime);
+    let mut mscorlib = core.clone();
+    mscorlib.assembly = Some(Assembly::new("mscorlib"));
+    loader.register_owned_assembly(mscorlib);
+    let core = loader.register_owned_assembly(core);
+    let type_description = TypeDescription::new(core.clone(), type_index);
+    let method_index = type_description
+        .definition()
+        .methods
+        .iter()
+        .position(|method| method.name == "GetGenericArguments")
+        .unwrap();
+    let method = MethodDescription::new(
+        type_description,
+        GenericLookup::default(),
+        core,
+        MethodMemberIndex::Method(method_index),
+    );
+
+    let mut generic_assembly = Resolution::new(Module::new("CommittedReflectionTarget.dll"));
+    generic_assembly.assembly = Some(Assembly::new("CommittedReflectionTarget"));
+    let mut generic_owner = TypeDefinition::new(None, "GenericOwner");
+    generic_owner.generic_parameters.push(Generic::new("T"));
+    let generic_owner_index = generic_assembly.push_type_definition(generic_owner);
+    let argument_index =
+        generic_assembly.push_type_definition(TypeDefinition::new(None, "CommittedArgument"));
+    let generic_assembly = loader.register_owned_assembly(generic_assembly);
+    let owner = TypeDescription::new(generic_assembly.clone(), generic_owner_index);
+    let argument = TypeDescription::new(generic_assembly, argument_index);
+    (
+        method,
+        RuntimeType::Generic(owner, vec![RuntimeType::Type(argument)]),
+    )
+}
+
+fn native_committed_type_arguments_body(
+    mut fx: dotnet_vm_ops::effects::VmEffects,
+) -> dotnet_vm_ops::effects::NativeFuture {
+    let method = CALL_TARGET.with(|slot| slot.borrow().as_ref().unwrap().clone());
+    Box::pin(async move {
+        let receiver = {
+            let mut vm = fx.vm().await?;
+            vm.discard_scalars(2)?;
+            vm.pop_object()?
+        };
+        let dotnet_vm_ops::effects::NativeValue::Value(arguments) = fx
+            .call(dotnet_vm_ops::effects::NativeCall {
+                method,
+                generics: GenericLookup::default(),
+                arguments: vec![receiver],
+            })
+            .await?
+        else {
+            panic!("GetGenericArguments must return an array")
+        };
+        COMMITTED_CALL_REPLIES.with(|replies| replies.set(replies.get() + 1));
+
+        // Keep the synchronous child result in the native future while the executor collects.
+        fx.yield_now().await?;
+        let mut vm = fx.vm().await?;
+        let argument_count = vm.with(|region| {
+            let StackValue::ObjectRef(array) = region.fetch(&arguments)? else {
+                panic!("expected generic-argument array")
+            };
+            Ok::<_, VmError>(array.as_vector(|vector| vector.layout.length))
+        })??;
+        assert_eq!(argument_count, 1, "the constructed type has one argument");
+        COMMITTED_CALL_EFFECTS.with(|effects| effects.set(effects.get() + 1));
+        vm.push_new_string(vec![111, 107])?;
+        Ok(())
+    })
+}
+
+/// A direct IL call in the engine must retain its selected synchronous backend
+/// just as a prepared or native child call does.
+#[test]
+fn direct_sync_invocation_resumes_selected_backend() {
+    use crate::stack::native_effects::{
+        SYNC_INVOCATION_IP_ADVANCES, SYNC_INVOCATION_SELECTIONS, SYNC_TARGET_STOP_AT_SAFEPOINT,
+    };
+    use crate::stack::ops::{ReflectionLookupOps, VmCallOps};
+
+    let mut executor = executor();
+    let (target, generic_type) = committed_type_get_generic_arguments_fixture(&executor);
+    let caller_index = target
+        .parent
+        .definition()
+        .methods
+        .iter()
+        .position(|method| method.name == "DirectCaller")
+        .unwrap();
+    let caller = MethodDescription::new(
+        target.parent.clone(),
+        GenericLookup::default(),
+        target.method_resolution.clone(),
+        MethodMemberIndex::Method(caller_index),
+    );
+    let info = executor
+        .shared
+        .caches
+        .get_method_info(caller, &GenericLookup::default(), executor.shared.clone())
+        .unwrap();
+
+    SYNC_INVOCATION_SELECTIONS.set(0);
+    SYNC_INVOCATION_IP_ADVANCES.set(0);
+    SYNC_TARGET_STOP_AT_SAFEPOINT.set(true);
+    let first = executor
+        .with_arena(|arena| {
+            arena.mutate_root(|gc, engine| {
+                // SAFETY: F1.GcHandleRooted — the engine remains rooted throughout this mutation.
+                let gc = unsafe { test_gc_handle(gc, engine) };
+                let mut ctx = engine.ves_context(gc);
+                ctx.entrypoint_frame(info, GenericLookup::default(), vec![])
+                    .unwrap();
+                let receiver = ctx.get_runtime_type(generic_type.clone());
+                ctx.push(StackValue::ObjectRef(receiver));
+                engine.step(gc)
+            })
+        })
+        .unwrap();
+    assert_eq!(first, StepResult::Yield);
+    assert_eq!(SYNC_INVOCATION_SELECTIONS.get(), 1);
+    executor
+        .with_arena(|arena| {
+            arena.mutate(|_, engine| {
+                let execution = &engine.stack.execution;
+                assert!(execution.evaluation_stack.stack.is_empty());
+                assert!(execution.call_state.selected_sync_candidate.is_none());
+                let packet = execution
+                    .call_state
+                    .pending_sync_invocation
+                    .as_ref()
+                    .expect("direct IL caller parked the selected backend");
+                assert_eq!(packet.arguments.len(), 1);
+                assert_eq!(execution.frame_stack.current_frame().state.ip, 0);
+            })
+        })
+        .unwrap();
+
+    collect(&mut executor);
+    assert_eq!(resume(&mut executor), StepResult::Continue);
+    assert_eq!(SYNC_INVOCATION_SELECTIONS.get(), 1);
+    assert_eq!(SYNC_INVOCATION_IP_ADVANCES.get(), 1);
+    executor
+        .with_arena(|arena| {
+            arena.mutate(|_, engine| {
+                let execution = &engine.stack.execution;
+                assert!(execution.call_state.pending_sync_invocation.is_none());
+                assert_eq!(execution.frame_stack.current_frame().state.ip, 1);
+                let [StackValue::ObjectRef(array)] = execution.evaluation_stack.stack.as_slice()
+                else {
+                    panic!("expected exactly one result from the direct synchronous call");
+                };
+                assert_eq!(array.as_vector(|vector| vector.layout.length), 1);
+            })
+        })
+        .unwrap();
+}
+
+#[test]
+fn direct_make_generic_type_resumes_across_gc() {
+    use crate::stack::{
+        native_effects::{
+            SYNC_INVOCATION_IP_ADVANCES, SYNC_INVOCATION_SELECTIONS, SYNC_TARGET_SAFEPOINT_CHECKS,
+            SYNC_TARGET_STOP_AT_SAFEPOINT,
+        },
+        ops::{ReflectionLookupOps, VmCallOps, VmReflectionOps},
+    };
+    use dotnet_types::runtime::RuntimeType;
+    use dotnet_vm_ops::ops::MemoryOps;
+
+    let mut executor = executor();
+    let (method, constructed) = committed_type_get_generic_arguments_fixture(&executor);
+    let RuntimeType::Generic(owner, args) = constructed.clone() else {
+        unreachable!("fixture provides a constructed generic type");
+    };
+    let caller_index = method
+        .parent
+        .definition()
+        .methods
+        .iter()
+        .position(|method| method.name == "DirectMakeGenericCaller")
+        .unwrap();
+    let caller = MethodDescription::new(
+        method.parent.clone(),
+        GenericLookup::default(),
+        method.method_resolution.clone(),
+        MethodMemberIndex::Method(caller_index),
+    );
+    let info = executor
+        .shared
+        .caches
+        .get_method_info(caller, &GenericLookup::default(), executor.shared.clone())
+        .unwrap();
+
+    let first = executor
+        .with_arena(|arena| {
+            arena.mutate_root(|gc, engine| {
+                // SAFETY: F1.GcHandleRooted — the engine remains rooted throughout this mutation.
+                let gc = unsafe { test_gc_handle(gc, engine) };
+                let mut ctx = engine.ves_context(gc);
+                ctx.entrypoint_frame(info, GenericLookup::default(), vec![])
+                    .unwrap();
+                // Prime the canonical result so MT reaches the actual synchronous handler rather
+                // than parking on the canonical-object preflight.
+                ctx.get_runtime_type(constructed.clone());
+                let receiver = ctx.get_runtime_type(RuntimeType::Type(owner.clone()));
+                let arg_objects: Vec<_> = args
+                    .iter()
+                    .cloned()
+                    .map(|arg| ctx.get_runtime_type(arg))
+                    .collect();
+                let mut vector = ctx
+                    .new_vector(method.parent.clone().into(), arg_objects.len())
+                    .unwrap();
+                vector.write_object_ref_elements_mut(&arg_objects);
+                let parameters = ObjectRef::new(gc, HeapStorage::Vec(Box::new(vector)));
+                ctx.register_new_object(&parameters);
+                ctx.push(StackValue::ObjectRef(receiver));
+                ctx.push(StackValue::ObjectRef(parameters));
+                SYNC_INVOCATION_SELECTIONS.set(0);
+                SYNC_INVOCATION_IP_ADVANCES.set(0);
+                SYNC_TARGET_SAFEPOINT_CHECKS.set(0);
+                SYNC_TARGET_STOP_AT_SAFEPOINT.set(true);
+                engine.step(gc)
+            })
+        })
+        .unwrap();
+    assert_eq!(
+        first,
+        StepResult::Yield,
+        "the real handler stops at its readiness gate"
+    );
+    assert_eq!(SYNC_TARGET_SAFEPOINT_CHECKS.get(), 1);
+    assert_eq!(SYNC_INVOCATION_SELECTIONS.get(), 1);
+    executor
+        .with_arena(|arena| {
+            arena.mutate(|_, engine| {
+                let execution = &engine.stack.execution;
+                assert!(execution.evaluation_stack.stack.is_empty());
+                assert!(execution.call_state.selected_sync_candidate.is_none());
+                let packet = execution
+                    .call_state
+                    .pending_sync_invocation
+                    .as_ref()
+                    .expect("MakeGenericType parked both operands");
+                assert_eq!(packet.arguments.len(), 2);
+                assert_eq!(execution.frame_stack.current_frame().state.ip, 0);
+            })
+        })
+        .unwrap();
+
+    collect(&mut executor);
+    assert_eq!(resume(&mut executor), StepResult::Continue);
+    assert_eq!(SYNC_INVOCATION_SELECTIONS.get(), 1);
+    assert_eq!(SYNC_TARGET_SAFEPOINT_CHECKS.get(), 2);
+    assert_eq!(SYNC_INVOCATION_IP_ADVANCES.get(), 1);
+    executor
+        .with_arena(|arena| {
+            arena.mutate_root(|gc, engine| {
+                // SAFETY: F1.GcHandleRooted — the engine remains rooted throughout this mutation.
+                let gc = unsafe { test_gc_handle(gc, engine) };
+                let execution = &engine.stack.execution;
+                assert!(execution.call_state.pending_sync_invocation.is_none());
+                assert_eq!(execution.frame_stack.current_frame().state.ip, 1);
+                let [StackValue::ObjectRef(result)] = execution.evaluation_stack.stack.as_slice()
+                else {
+                    panic!("expected exactly one MakeGenericType result");
+                };
+                let result = *result;
+                assert_eq!(
+                    engine.ves_context(gc).resolve_runtime_type(result).unwrap(),
+                    constructed
+                );
+            })
+        })
+        .unwrap();
+}
+
+#[test]
+fn committed_sync_invocation_selects_and_completes_once() {
+    use crate::stack::ops::ReflectionLookupOps;
+    use dotnet_vm_ops::effects::{NativeDispatchMode, NativeIntrinsicHost};
+
+    let mut executor = executor();
+    let (method, generic_type) = committed_type_get_generic_arguments_fixture(&executor);
+    CALL_TARGET.with(|slot| *slot.borrow_mut() = Some(method));
+    COMMITTED_CALL_REPLIES.set(0);
+    COMMITTED_CALL_EFFECTS.set(0);
+    crate::stack::native_effects::COMMITTED_CALL_TRANSFERS.set(0);
+    crate::stack::native_effects::COMMITTED_REFLECTION_TRANSFERS.set(0);
+    crate::stack::native_effects::SYNC_TARGET_SAFEPOINT_CHECKS.set(0);
+    crate::stack::native_effects::SYNC_INVOCATION_SELECTIONS.set(0);
+    crate::stack::native_effects::SYNC_INVOCATION_IP_ADVANCES.set(0);
+    crate::stack::native_effects::SYNC_TARGET_STOP_AT_SAFEPOINT.set(true);
+    let operation = substring_method(&executor, true);
+    let first = executor
+        .with_arena(|arena| {
+            arena.mutate_root(|gc, engine| {
+                // SAFETY: F1.GcHandleRooted — the engine remains the live arena root throughout this mutation.
+                let gc = unsafe { test_gc_handle(gc, engine) };
+                let receiver = {
+                    let mut ctx = engine.ves_context(gc);
+                    ctx.get_runtime_type(generic_type.clone())
+                };
+                let mut ctx = engine.ves_context(gc);
+                ctx.push(StackValue::ObjectRef(receiver));
+                ctx.push(StackValue::Int32(0));
+                ctx.push(StackValue::Int32(0));
+                ctx.start_native(
+                    operation,
+                    NativeDispatchMode::Call,
+                    &GenericLookup::default(),
+                    None,
+                    Some(native_test_fallback),
+                    native_committed_type_arguments_body,
+                )
+            })
+        })
+        .unwrap();
+    assert_eq!(
+        first,
+        StepResult::Yield,
+        "the selected synchronous child stops at its safepoint"
+    );
+    assert_eq!(
+        crate::stack::native_effects::SYNC_TARGET_SAFEPOINT_CHECKS.get(),
+        1
+    );
+    assert_eq!(
+        crate::stack::native_effects::SYNC_INVOCATION_SELECTIONS.get(),
+        1
+    );
+    executor
+        .with_arena(|arena| {
+            arena.mutate(|_, engine| {
+                let execution = &engine.stack.execution;
+                assert!(execution.evaluation_stack.stack.is_empty());
+                let pending = execution
+                    .call_state
+                    .pending_sync_invocation
+                    .as_ref()
+                    .expect("the selected target packet survives its safepoint yield");
+                assert_eq!(pending.arguments.len(), 1);
+                assert_eq!(execution.call_state.native.len(), 1);
+                assert!(execution.call_state.native[0].pending.is_some());
+            })
+        })
+        .unwrap();
+    assert_eq!(
+        crate::stack::native_effects::COMMITTED_CALL_TRANSFERS.get(),
+        1
+    );
+    assert_eq!(
+        crate::stack::native_effects::COMMITTED_REFLECTION_TRANSFERS.get(),
+        1
+    );
+    assert_eq!(COMMITTED_CALL_REPLIES.get(), 0);
+    assert_eq!(COMMITTED_CALL_EFFECTS.get(), 0);
+
+    collect(&mut executor);
+    let mut complete = false;
+    for _ in 0..32 {
+        let result = resume(&mut executor);
+        assert!(!matches!(result, StepResult::Error(_)), "{result:?}");
+        if executor
+            .with_arena(|arena| {
+                arena.mutate(|_, engine| {
+                    engine.stack.execution.call_state.native.is_empty()
+                        && engine
+                            .stack
+                            .execution
+                            .call_state
+                            .pending_sync_invocation
+                            .is_none()
+                })
+            })
+            .unwrap()
+        {
+            complete = true;
+            break;
+        }
+    }
+    assert!(complete, "the selected synchronous child did not complete");
+    assert_eq!(COMMITTED_CALL_REPLIES.get(), 1);
+    assert_eq!(COMMITTED_CALL_EFFECTS.get(), 1);
+    assert_eq!(
+        crate::stack::native_effects::SYNC_TARGET_SAFEPOINT_CHECKS.get(),
+        3
+    );
+    assert_eq!(
+        crate::stack::native_effects::SYNC_INVOCATION_SELECTIONS.get(),
+        1
+    );
+    assert_eq!(
+        crate::stack::native_effects::COMMITTED_CALL_TRANSFERS.get(),
+        1
+    );
+    assert_eq!(
+        crate::stack::native_effects::COMMITTED_REFLECTION_TRANSFERS.get(),
+        1
+    );
+    assert_eq!(
+        crate::stack::native_effects::SYNC_INVOCATION_IP_ADVANCES.get(),
+        1
+    );
+    executor
+        .with_arena(|arena| {
+            arena.mutate(|_, engine| {
+                let execution = &engine.stack.execution;
+                assert_eq!(execution.frame_stack.current_frame().state.ip, 1);
+                let [StackValue::ObjectRef(ObjectRef(Some(result)))] =
+                    execution.evaluation_stack.stack.as_slice()
+                else {
+                    panic!("expected the native caller's one string result");
+                };
+                let inner = result.borrow();
+                let HeapStorage::Str(value) = &inner.storage else {
+                    panic!("expected the synchronous child reply to complete the string body");
+                };
+                assert_eq!(&value[..], &[111, 107]);
+            })
+        })
+        .unwrap();
+    crate::stack::native_effects::SYNC_TARGET_STOP_AT_SAFEPOINT.set(false);
+    CALL_TARGET.with(|slot| *slot.borrow_mut() = None);
+}
+
+#[test]
+fn committed_call_gc_stop_precedes_sync_child_completion() {
+    use crate::stack::ops::ReflectionLookupOps;
+    use dotnet_vm_ops::effects::{NativeDispatchMode, NativeIntrinsicHost};
+
+    let mut executor = executor();
+    let (method, generic_type) = committed_type_get_generic_arguments_fixture(&executor);
+    CALL_TARGET.with(|slot| *slot.borrow_mut() = Some(method));
+    COMMITTED_CALL_REPLIES.set(0);
+    COMMITTED_CALL_EFFECTS.set(0);
+    crate::stack::native_effects::COMMITTED_CALL_TRANSFERS.set(0);
+    crate::stack::native_effects::COMMITTED_TARGET_TRANSFERS.set(0);
+    crate::stack::native_effects::COMMITTED_INITIALIZER_TRANSFERS.set(0);
+    crate::stack::native_effects::COMMITTED_REFLECTION_TRANSFERS.set(0);
+    crate::stack::native_effects::SYNC_TARGET_SAFEPOINT_CHECKS.set(0);
+    crate::stack::native_effects::SYNC_TARGET_STOP_AT_SAFEPOINT.set(true);
+    let operation = substring_method(&executor, true);
+    let first = executor
+        .with_arena(|arena| {
+            arena.mutate_root(|gc, engine| {
+                // SAFETY: F1.GcHandleRooted — the engine remains the live arena root throughout this mutation.
+                let gc = unsafe { test_gc_handle(gc, engine) };
+                let receiver = {
+                    let mut ctx = engine.ves_context(gc);
+                    ctx.get_runtime_type(generic_type.clone())
+                };
+                engine
+                    .stack
+                    .shared
+                    .gc_handles
+                    .alloc(receiver, GCHandleType::Weak);
+                let mut ctx = engine.ves_context(gc);
+                ctx.push(StackValue::ObjectRef(receiver));
+                ctx.push(StackValue::Int32(0));
+                ctx.push(StackValue::Int32(0));
+                ctx.start_native(
+                    operation,
+                    NativeDispatchMode::Call,
+                    &GenericLookup::default(),
+                    None,
+                    Some(native_test_fallback),
+                    native_committed_type_arguments_body,
+                )
+            })
+        })
+        .unwrap();
+    assert_eq!(
+        first,
+        StepResult::Yield,
+        "the real synchronous target yields after committed handoff"
+    );
+    assert_eq!(
+        crate::stack::native_effects::SYNC_TARGET_SAFEPOINT_CHECKS.get(),
+        1,
+        "GetGenericArguments observed the injected safepoint stop"
+    );
+    executor
+        .with_arena(|arena| {
+            arena.mutate(|_, engine| {
+                let execution = &engine.stack.execution;
+                assert_eq!(execution.evaluation_stack.stack.len(), 0);
+                assert_eq!(execution.call_state.native.len(), 1);
+                assert!(
+                    execution.call_state.native[0].pending.is_some(),
+                    "the committed child remains pending across the stop"
+                );
+            })
+        })
+        .unwrap();
+    assert_eq!(
+        crate::stack::native_effects::COMMITTED_CALL_TRANSFERS.get(),
+        1
+    );
+    assert_eq!(
+        crate::stack::native_effects::COMMITTED_REFLECTION_TRANSFERS.get(),
+        1
+    );
+    assert_eq!(
+        COMMITTED_CALL_REPLIES.get(),
+        0,
+        "the child has not completed"
+    );
+    assert_eq!(
+        COMMITTED_CALL_EFFECTS.get(),
+        0,
+        "the handler has not resumed"
+    );
+
+    collect(&mut executor);
+    executor
+        .with_arena(|arena| {
+            arena.mutate(|_, engine| {
+                let execution = &engine.stack.execution;
+                assert_eq!(execution.evaluation_stack.stack.len(), 0);
+                assert_eq!(execution.call_state.native.len(), 1);
+                assert!(
+                    execution.call_state.native[0].pending.is_some(),
+                    "the committed child remains pending after full collection"
+                );
+                assert!(
+                    // SAFETY: F1.GcHandleRooted — this mutation scopes the weak-handle observation.
+                    unsafe { engine.stack.shared.gc_handles.get(0) }
+                        .unwrap()
+                        .0
+                        .0
+                        .is_some(),
+                    "the committed receiver survives collection before child entry"
+                );
+            })
+        })
+        .unwrap();
+    assert_eq!(COMMITTED_CALL_REPLIES.get(), 0);
+    assert_eq!(COMMITTED_CALL_EFFECTS.get(), 0);
+    assert_eq!(
+        crate::stack::native_effects::SYNC_TARGET_SAFEPOINT_CHECKS.get(),
+        1,
+        "collection does not redispatch the interrupted target"
+    );
+
+    let mut parked_after_reply = false;
+    for _ in 0..16 {
+        if COMMITTED_CALL_REPLIES.get() == 1 {
+            parked_after_reply = true;
+            break;
+        }
+        let result = resume(&mut executor);
+        assert!(!matches!(result, StepResult::Error(_)), "{result:?}");
+    }
+    assert!(parked_after_reply, "the synchronous child did not reply");
+    assert_eq!(COMMITTED_CALL_REPLIES.get(), 1);
+    assert_eq!(COMMITTED_CALL_EFFECTS.get(), 0);
+    assert_eq!(
+        crate::stack::native_effects::SYNC_TARGET_SAFEPOINT_CHECKS.get(),
+        3,
+        "the target continuation resumed the entry check and one argument safepoint"
+    );
+    assert_eq!(
+        crate::stack::native_effects::COMMITTED_CALL_TRANSFERS.get(),
+        1
+    );
+    assert_eq!(
+        crate::stack::native_effects::COMMITTED_REFLECTION_TRANSFERS.get(),
+        1
+    );
+    executor
+        .with_arena(|arena| {
+            arena.mutate(|_, engine| {
+                assert_eq!(
+                    engine.stack.execution.frame_stack.current_frame().state.ip,
+                    0,
+                    "the caller does not advance while the reply is still parked"
+                );
+            })
+        })
+        .unwrap();
+
+    for _ in 0..16 {
+        let result = resume(&mut executor);
+        assert!(!matches!(result, StepResult::Error(_)), "{result:?}");
+        if executor
+            .with_arena(|arena| {
+                arena.mutate(|_, engine| engine.stack.execution.call_state.native.is_empty())
+            })
+            .unwrap()
+        {
+            break;
+        }
+    }
+    executor
+        .with_arena(|arena| {
+            arena.mutate(|_, engine| {
+                assert!(engine.stack.execution.call_state.native.is_empty());
+                assert_eq!(
+                    engine.stack.execution.frame_stack.current_frame().state.ip,
+                    1
+                );
+            })
+        })
+        .unwrap();
+    assert_eq!(COMMITTED_CALL_REPLIES.get(), 1);
+    assert_eq!(COMMITTED_CALL_EFFECTS.get(), 1);
+    assert_eq!(
+        crate::stack::native_effects::COMMITTED_CALL_TRANSFERS.get(),
+        1
+    );
+    assert_eq!(
+        crate::stack::native_effects::COMMITTED_REFLECTION_TRANSFERS.get(),
+        1
+    );
+    crate::stack::native_effects::SYNC_TARGET_STOP_AT_SAFEPOINT.set(false);
+    CALL_TARGET.with(|slot| *slot.borrow_mut() = None);
+}
+
+#[test]
+fn committed_sync_target_abort_does_not_retry_or_reply() {
+    use crate::stack::ops::ReflectionLookupOps;
+    use dotnet_vm_ops::effects::{NativeDispatchMode, NativeIntrinsicHost};
+
+    let mut executor = executor();
+    let (method, generic_type) = committed_type_get_generic_arguments_fixture(&executor);
+    CALL_TARGET.with(|slot| *slot.borrow_mut() = Some(method));
+    COMMITTED_CALL_REPLIES.set(0);
+    COMMITTED_CALL_EFFECTS.set(0);
+    crate::stack::native_effects::COMMITTED_CALL_TRANSFERS.set(0);
+    crate::stack::native_effects::COMMITTED_REFLECTION_TRANSFERS.set(0);
+    crate::stack::native_effects::SYNC_TARGET_SAFEPOINT_CHECKS.set(0);
+    crate::stack::native_effects::SYNC_TARGET_STOP_AT_SAFEPOINT.set(true);
+    let operation = substring_method(&executor, true);
+    let first = executor
+        .with_arena(|arena| {
+            arena.mutate_root(|gc, engine| {
+                // SAFETY: F1.GcHandleRooted — the engine is rooted throughout this mutation.
+                let gc = unsafe { test_gc_handle(gc, engine) };
+                let receiver = {
+                    let mut ctx = engine.ves_context(gc);
+                    ctx.get_runtime_type(generic_type.clone())
+                };
+                let mut ctx = engine.ves_context(gc);
+                ctx.push(StackValue::ObjectRef(receiver));
+                ctx.push(StackValue::Int32(0));
+                ctx.push(StackValue::Int32(0));
+                ctx.start_native(
+                    operation,
+                    NativeDispatchMode::Call,
+                    &GenericLookup::default(),
+                    None,
+                    Some(native_test_fallback),
+                    native_committed_type_arguments_body,
+                )
+            })
+        })
+        .unwrap();
+    assert_eq!(first, StepResult::Yield);
+    assert_eq!(
+        crate::stack::native_effects::SYNC_TARGET_SAFEPOINT_CHECKS.get(),
+        1,
+        "the committed target reached its injected safepoint"
+    );
+    assert_eq!(
+        crate::stack::native_effects::COMMITTED_CALL_TRANSFERS.get(),
+        1
+    );
+    assert_eq!(
+        crate::stack::native_effects::COMMITTED_REFLECTION_TRANSFERS.get(),
+        1
+    );
+
+    executor.shared.abort_signal().request_abort();
+    let (result, work, ip) = executor
+        .with_arena(|arena| {
+            arena.mutate_root(|gc, engine| {
+                // SAFETY: F1.GcHandleRooted — the engine is rooted throughout this mutation.
+                let gc = unsafe { test_gc_handle(gc, engine) };
+                let result = engine.run(gc);
+                (
+                    result,
+                    engine.stack.execution.call_state.driver_work_used,
+                    engine.stack.execution.frame_stack.current_frame().state.ip,
+                )
+            })
+        })
+        .unwrap();
+    assert_eq!(result, StepResult::Yield);
+    assert_eq!(work, 0, "abort precedes retrying the target continuation");
+    assert_eq!(ip, 0, "abort leaves the original call site live");
+    assert_eq!(
+        crate::stack::native_effects::SYNC_TARGET_SAFEPOINT_CHECKS.get(),
+        1,
+        "the target is not dispatched again after abort"
+    );
+    assert_eq!(COMMITTED_CALL_REPLIES.get(), 0);
+    assert_eq!(COMMITTED_CALL_EFFECTS.get(), 0);
+    assert_eq!(
+        crate::stack::native_effects::COMMITTED_CALL_TRANSFERS.get(),
+        1
+    );
+    assert_eq!(
+        crate::stack::native_effects::COMMITTED_REFLECTION_TRANSFERS.get(),
+        1
+    );
+    crate::stack::native_effects::SYNC_TARGET_STOP_AT_SAFEPOINT.set(false);
+    CALL_TARGET.with(|slot| *slot.borrow_mut() = None);
+}
+
+#[test]
+fn committed_sync_child_reply_rooting_survives_gc() {
+    use crate::stack::ops::ReflectionLookupOps;
+    use dotnet_vm_ops::effects::{NativeDispatchMode, NativeIntrinsicHost};
+
+    let mut executor = executor();
+    let (method, generic_type) = committed_type_get_generic_arguments_fixture(&executor);
+    CALL_TARGET.with(|slot| *slot.borrow_mut() = Some(method));
+    COMMITTED_CALL_REPLIES.set(0);
+    COMMITTED_CALL_EFFECTS.set(0);
+    crate::stack::native_effects::COMMITTED_CALL_TRANSFERS.set(0);
+    crate::stack::native_effects::COMMITTED_TARGET_TRANSFERS.set(0);
+    crate::stack::native_effects::COMMITTED_INITIALIZER_TRANSFERS.set(0);
+    crate::stack::native_effects::COMMITTED_REFLECTION_TRANSFERS.set(0);
+    let operation = substring_method(&executor, true);
+    let first = executor
+        .with_arena(|arena| {
+            arena.mutate_root(|gc, engine| {
+                // SAFETY: F1.GcHandleRooted — the engine remains the live arena root throughout this mutation.
+                let gc = unsafe { test_gc_handle(gc, engine) };
+                let receiver = {
+                    let mut ctx = engine.ves_context(gc);
+                    ctx.get_runtime_type(generic_type.clone())
+                };
+                engine
+                    .stack
+                    .shared
+                    .gc_handles
+                    .alloc(receiver, GCHandleType::Weak);
+                let mut ctx = engine.ves_context(gc);
+                ctx.push(StackValue::ObjectRef(receiver));
+                ctx.push(StackValue::Int32(0));
+                ctx.push(StackValue::Int32(0));
+                ctx.start_native(
+                    operation,
+                    NativeDispatchMode::Call,
+                    &GenericLookup::default(),
+                    None,
+                    Some(native_test_fallback),
+                    native_committed_type_arguments_body,
+                )
+            })
+        })
+        .unwrap();
+    assert!(
+        matches!(first, StepResult::Yield | StepResult::NativeSuspended(_)),
+        "{first:?}"
+    );
+
+    let mut parked_after_reply = false;
+    for _ in 0..12 {
+        if COMMITTED_CALL_REPLIES.get() == 1 {
+            parked_after_reply = true;
+            break;
+        }
+        let result = resume(&mut executor);
+        assert!(!matches!(result, StepResult::Error(_)), "{result:?}");
+    }
+    assert!(parked_after_reply, "the synchronous child did not reply");
+    assert_eq!(
+        crate::stack::native_effects::COMMITTED_CALL_TRANSFERS.get(),
+        1
+    );
+    assert_eq!(
+        crate::stack::native_effects::COMMITTED_REFLECTION_TRANSFERS.get(),
+        1
+    );
+    assert_eq!(COMMITTED_CALL_REPLIES.get(), 1);
+    assert_eq!(
+        COMMITTED_CALL_EFFECTS.get(),
+        0,
+        "the result stays in the future until resume"
+    );
+    collect(&mut executor);
+    executor
+        .with_arena(|arena| {
+            arena.mutate(|_, engine| {
+                assert!(
+                    // SAFETY: F1.GcHandleRooted — this mutation scopes the weak-handle observation.
+                    unsafe { engine.stack.shared.gc_handles.get(0) }
+                        .unwrap()
+                        .0
+                        .0
+                        .is_some(),
+                    "the transferred Type receiver survives the collection"
+                );
+            })
+        })
+        .unwrap();
+
+    for _ in 0..12 {
+        let result = resume(&mut executor);
+        assert!(!matches!(result, StepResult::Error(_)), "{result:?}");
+        if executor
+            .with_arena(|arena| {
+                arena.mutate(|_, engine| engine.stack.execution.call_state.native.is_empty())
+            })
+            .unwrap()
+        {
+            break;
+        }
+    }
+    executor
+        .with_arena(|arena| {
+            arena.mutate(|_, engine| {
+                assert!(engine.stack.execution.call_state.native.is_empty());
+                assert_eq!(
+                    engine.stack.execution.frame_stack.current_frame().state.ip,
+                    1
+                );
+                let [StackValue::ObjectRef(ObjectRef(Some(result)))] =
+                    engine.stack.execution.evaluation_stack.stack.as_slice()
+                else {
+                    panic!("expected completed native result")
+                };
+                let inner = result.borrow();
+                let HeapStorage::Str(chars) = &inner.storage else {
+                    panic!("expected string result")
+                };
+                assert_eq!(&chars[..], &[111, 107]);
+            })
+        })
+        .unwrap();
+    assert_eq!(
+        crate::stack::native_effects::COMMITTED_CALL_TRANSFERS.get(),
+        1
+    );
+    assert_eq!(
+        crate::stack::native_effects::COMMITTED_REFLECTION_TRANSFERS.get(),
+        1
+    );
+    assert_eq!(COMMITTED_CALL_REPLIES.get(), 1);
+    assert_eq!(COMMITTED_CALL_EFFECTS.get(), 1);
     CALL_TARGET.with(|slot| *slot.borrow_mut() = None);
 }
 
@@ -3147,7 +5857,7 @@ fn native_initializer_claim_executes_and_publishes_success() {
             arena.mutate(|_, engine| {
                 let frame = engine.stack.execution.frame_stack.current_frame();
                 assert!(frame.state.info_handle.is_cctor);
-                assert!(frame.native_return.is_some());
+                assert!(frame.return_destination.is_some());
                 assert!(matches!(
                     engine
                         .stack
@@ -3211,9 +5921,24 @@ fn native_initializer_preserves_registered_cctor_intercept() {
     let subject = TypeDescription::new(assembly, ty);
     CALL_TARGET.with(|slot| *slot.borrow_mut() = subject.static_initializer());
 
-    let result = start_initializer_test(&mut executor);
+    let first = start_initializer_test(&mut executor);
+    assert!(matches!(
+        first,
+        StepResult::NativeSuspended(_) | StepResult::Yield
+    ));
+    for _ in 0..16 {
+        if executor
+            .with_arena(|arena| {
+                arena.mutate(|_, engine| engine.stack.execution.call_state.native.is_empty())
+            })
+            .unwrap()
+        {
+            break;
+        }
+        let result = resume(&mut executor);
+        assert!(!matches!(result, StepResult::Error(_)), "{result:?}");
+    }
     CALL_TARGET.with(|slot| *slot.borrow_mut() = None);
-    assert_eq!(result, StepResult::Jump(1));
     assert_eq!(
         executor
             .shared
@@ -3224,18 +5949,17 @@ fn native_initializer_preserves_registered_cctor_intercept() {
 }
 
 #[test]
-fn native_activation_defers_nested_entry_at_limit() {
+fn native_nested_activation_progresses_without_recursive_polls() {
     use dotnet_vm_ops::effects::{NativeDispatchMode, NativeIntrinsicHost};
     let mut executor = executor();
     let method = substring_method(&executor, true);
     CALL_TARGET.with(|slot| *slot.borrow_mut() = Some(method.clone()));
+    crate::stack::native_effects::NATIVE_DRIVER_MAX_DEPTH.set(0);
     let first = executor
         .with_arena(|arena| {
             arena.mutate_root(|gc, engine| {
                 // SAFETY: F1.GcHandleRooted — the engine remains the live arena root for this mutation.
                 let gc = unsafe { test_gc_handle(gc, engine) };
-                engine.stack.execution.call_state.native_entry_depth =
-                    Some(std::rc::Rc::new(std::cell::Cell::new(32)));
                 let source = ObjectRef::new(gc, HeapStorage::Str(CLRString::new(payload())));
                 let mut ctx = engine.ves_context(gc);
                 ctx.push(StackValue::ObjectRef(source));
@@ -3243,7 +5967,7 @@ fn native_activation_defers_nested_entry_at_limit() {
                 ctx.push(StackValue::Int32(3));
                 ctx.start_native(
                     method,
-                    NativeDispatchMode::InlineCall,
+                    NativeDispatchMode::Call,
                     &GenericLookup::default(),
                     None,
                     Some(native_test_fallback),
@@ -3252,24 +5976,61 @@ fn native_activation_defers_nested_entry_at_limit() {
             })
         })
         .unwrap();
-    assert_eq!(first, StepResult::Yield);
+    assert!(matches!(
+        first,
+        StepResult::Yield | StepResult::NativeSuspended(_)
+    ));
     executor
         .with_arena(|arena| {
             arena.mutate(|_, engine| {
                 let work = &engine.stack.execution.call_state;
                 assert_eq!(work.native.len(), 2);
                 assert_eq!(work.native.last().unwrap().operands.len(), 3);
-                work.native_entry_depth.as_ref().unwrap().set(0);
             })
         })
         .unwrap();
-    executor.shared.abort_signal().request_abort();
-    assert!(matches!(executor.run(), ExecutorResult::Error(_)));
+
+    for _ in 0..8 {
+        let result = executor
+            .with_arena(|arena| {
+                arena.mutate_root(|gc, engine| {
+                    // SAFETY: F1.GcHandleRooted — the engine remains the live arena root for this mutation.
+                    let gc = unsafe { test_gc_handle(gc, engine) };
+                    engine.step(gc)
+                })
+            })
+            .unwrap();
+        assert!(!matches!(result, StepResult::Error(_)), "{result:?}");
+        if executor
+            .with_arena(|arena| {
+                arena.mutate(|_, engine| engine.stack.execution.call_state.native.is_empty())
+            })
+            .unwrap()
+        {
+            break;
+        }
+    }
     executor
         .with_arena(|arena| {
-            arena.mutate(|_, engine| assert!(engine.stack.execution.call_state.native.is_empty()))
+            arena.mutate(|_, engine| {
+                assert!(engine.stack.execution.call_state.native.is_empty());
+                let [StackValue::ObjectRef(ObjectRef(Some(result)))] =
+                    engine.stack.execution.evaluation_stack.stack.as_slice()
+                else {
+                    panic!("expected string result")
+                };
+                let inner = result.borrow();
+                let HeapStorage::Str(chars) = &inner.storage else {
+                    panic!("expected string")
+                };
+                assert_eq!(&chars[..], &[0, 1, 2]);
+            })
         })
         .unwrap();
+    assert_eq!(
+        crate::stack::native_effects::NATIVE_DRIVER_MAX_DEPTH.get(),
+        1
+    );
     CALL_TARGET.with(|slot| *slot.borrow_mut() = None);
 }
 
@@ -3317,7 +6078,7 @@ fn native_activation_rejects_reply_from_wrong_root_set() {
                 ctx.push(StackValue::Int32(3));
                 let first = ctx.start_native(
                     method,
-                    NativeDispatchMode::InlineCall,
+                    NativeDispatchMode::Call,
                     &GenericLookup::default(),
                     None,
                     Some(native_test_fallback),
@@ -3332,7 +6093,11 @@ fn native_activation_rejects_reply_from_wrong_root_set() {
                     .unwrap();
                 let execution = &mut engine.stack.execution;
                 let child = execution.frame_stack.pop().unwrap();
-                let destination = child.native_return.unwrap();
+                let Some(dotnet_vm_data::FrameReturnDestination::Native(destination)) =
+                    child.return_destination
+                else {
+                    panic!("expected native operation destination");
+                };
                 execution.evaluation_stack.truncate(child.base.arguments);
                 execution.frame_stack.recycle_frame(child);
                 let work = execution.call_state.native.last_mut().unwrap();
@@ -3456,7 +6221,7 @@ fn native_activation_foreign_child_return_survives_collection() {
                 ctx.push(StackValue::Int32(3));
                 ctx.start_native(
                     method,
-                    NativeDispatchMode::InlineCall,
+                    NativeDispatchMode::Call,
                     &GenericLookup::default(),
                     None,
                     Some(native_test_fallback),
@@ -3805,7 +6570,7 @@ fn boundary_start_with(
                 ctx.push(StackValue::Int32(3));
                 ctx.start_native(
                     method,
-                    NativeDispatchMode::InlineCall,
+                    NativeDispatchMode::Call,
                     &GenericLookup::default(),
                     None,
                     Some(native_test_fallback),
@@ -4054,7 +6819,7 @@ fn start_initializer_test(executor: &mut Executor) -> StepResult {
                 ctx.push(StackValue::Int32(3));
                 ctx.start_native(
                     method,
-                    NativeDispatchMode::InlineCall,
+                    NativeDispatchMode::Call,
                     &GenericLookup::default(),
                     None,
                     Some(native_test_fallback),
@@ -5383,7 +8148,10 @@ fn native_capture_child_handler_returns_normally() {
                 assert_eq!(ctx.frame_stack.len(), 2);
                 ctx.pop();
                 ctx.push(StackValue::Int32(0));
-                assert_eq!(ctx.handle_return(), StepResult::Yield);
+                assert!(matches!(
+                    ctx.handle_return(),
+                    StepResult::NativeSuspended(_)
+                ));
             })
         })
         .unwrap();
@@ -5445,7 +8213,10 @@ fn native_capture_child_catch_preserves_interrupted_handler() {
                 let mut ctx = engine.ves_context(gc);
                 ctx.pop();
                 ctx.push(StackValue::Int32(0));
-                assert_eq!(ctx.handle_return(), StepResult::Yield);
+                assert!(matches!(
+                    ctx.handle_return(),
+                    StepResult::NativeSuspended(_)
+                ));
                 assert_eq!(
                     *ctx.exception_mode,
                     ExceptionState::ExecutingHandler(ambient())
@@ -5511,7 +8282,7 @@ fn native_capture_intrinsic_throw_precedes_outer_filter() {
                 ctx.push(StackValue::Int32(3));
                 ctx.start_native(
                     method,
-                    NativeDispatchMode::InlineCall,
+                    NativeDispatchMode::Call,
                     &GenericLookup::default(),
                     None,
                     Some(native_test_fallback),
@@ -5520,21 +8291,32 @@ fn native_capture_intrinsic_throw_precedes_outer_filter() {
             })
         })
         .unwrap();
-    assert_eq!(result, StepResult::Yield);
+    assert!(matches!(result, StepResult::NativeSuspended(_)));
     assert_eq!(BoundaryObservation::snapshot().resumes, 0);
     executor.perform_full_gc().unwrap();
-    assert_eq!(resume(&mut executor), StepResult::Exception);
-    assert_eq!(BoundaryObservation::snapshot().resumes, 1);
-    executor
-        .with_arena(|arena| {
-            arena.mutate(|_, engine| {
-                assert!(matches!(
-                    engine.stack.execution.exception_mode,
-                    ExceptionState::Filtering(_)
-                ));
+    let mut filtering = false;
+    for _ in 0..8 {
+        let result = resume(&mut executor);
+        assert!(!matches!(result, StepResult::Error(_)), "{result:?}");
+        filtering = executor
+            .with_arena(|arena| {
+                arena.mutate(|_, engine| {
+                    matches!(
+                        engine.stack.execution.exception_mode,
+                        ExceptionState::Filtering(_)
+                    )
+                })
             })
-        })
-        .unwrap();
+            .unwrap();
+        if filtering {
+            break;
+        }
+    }
+    assert!(
+        filtering,
+        "captured exception did not resume outer filter search"
+    );
+    assert_eq!(BoundaryObservation::snapshot().resumes, 1);
 }
 
 fn capturing_handled_body(
@@ -5563,6 +8345,84 @@ fn capturing_handled_body(
         vm.push_new_string(chars)?;
         Ok(())
     })
+}
+
+#[test]
+fn native_capture_destination_does_not_match_a_stale_same_depth_frame() {
+    use crate::stack::ops::VesInternals;
+    let (mut executor, _) = boundary_executor(false);
+    boundary_start_with(&mut executor, capturing_success_body);
+
+    let boundary = executor
+        .with_arena(|arena| {
+            arena.mutate(|_, engine| {
+                engine
+                    .stack
+                    .execution
+                    .call_state
+                    .native
+                    .iter()
+                    .rev()
+                    .find(|work| work.pending.is_some())
+                    .map(|work| (work.caller_frame, work.caller_depth))
+            })
+        })
+        .unwrap();
+    let (caller, caller_depth) = boundary.expect("capturing child call must install its boundary");
+
+    executor
+        .with_arena(|arena| {
+            arena.mutate_root(|gc, engine| {
+                // SAFETY: F1.GcHandleRooted — the engine remains rooted for this mutation.
+                let gc = unsafe { test_gc_handle(gc, engine) };
+                let execution = &mut engine.stack.execution;
+                let caller_index = execution
+                    .frame_stack
+                    .frames
+                    .iter()
+                    .position(|frame| {
+                        frame.segment == caller.segment && frame.identity == caller.frame
+                    })
+                    .expect("native caller frame must remain active");
+                let depth = execution.frame_stack.len();
+                let info = execution
+                    .frame_stack
+                    .current_frame()
+                    .state
+                    .info_handle
+                    .clone();
+                let replacement = execution.frame_stack.install_frame(
+                    BasePointer::default(),
+                    info,
+                    Default::default(),
+                    Default::default(),
+                    None,
+                );
+                let recycled = execution.frame_stack.pop().unwrap();
+                execution.frame_stack.recycle_frame(recycled);
+                assert_ne!(replacement, caller.frame);
+                assert_eq!(execution.frame_stack.len(), depth);
+
+                let ctx = engine.ves_context(gc);
+                assert!(ctx.native_capture_at(caller).is_some());
+                assert_eq!(caller_index + 1, caller_depth);
+                assert_eq!(
+                    ctx.native_capture_at(dotnet_vm_data::FrameAddress {
+                        segment: caller.segment,
+                        frame: replacement,
+                    }),
+                    None,
+                    "a different frame identity at the same depth is not a capture boundary"
+                );
+                drop(ctx);
+                let execution = &mut engine.stack.execution;
+                execution
+                    .call_state
+                    .cleanup_native(&mut execution.frame_stack, &mut execution.evaluation_stack);
+            })
+        })
+        .unwrap();
+    CALL_TARGET.with(|slot| *slot.borrow_mut() = None);
 }
 
 #[test]
@@ -5597,7 +8457,7 @@ fn native_capture_inside_filter_restores_outer_exception() {
                 ctx.push(StackValue::Int32(3));
                 ctx.start_native(
                     method,
-                    NativeDispatchMode::InlineCall,
+                    NativeDispatchMode::Call,
                     &GenericLookup::default(),
                     None,
                     Some(native_test_fallback),
@@ -5764,7 +8624,10 @@ fn native_boundary_inner_handler_keeps_parent_alive() {
                 assert_eq!(ctx.call_state.native.len(), 1);
                 ctx.pop();
                 ctx.push(StackValue::Int32(0));
-                assert_eq!(ctx.handle_return(), StepResult::Yield);
+                assert!(matches!(
+                    ctx.handle_return(),
+                    StepResult::NativeSuspended(_)
+                ));
             })
         })
         .unwrap();
@@ -5829,7 +8692,7 @@ fn native_boundary_stack_trace_and_cleanup_for_nested_calls() {
                 ctx.push(StackValue::Int32(3));
                 ctx.start_native(
                     method,
-                    NativeDispatchMode::InlineCall,
+                    NativeDispatchMode::Call,
                     &GenericLookup::default(),
                     None,
                     Some(native_test_fallback),
@@ -5987,7 +8850,7 @@ fn native_boundary_synchronous_throw_reaches_caller_handler() {
                 ctx.push(StackValue::Int32(3));
                 ctx.start_native(
                     method,
-                    NativeDispatchMode::InlineCall,
+                    NativeDispatchMode::Call,
                     &GenericLookup::default(),
                     None,
                     Some(native_test_fallback),
@@ -5996,7 +8859,7 @@ fn native_boundary_synchronous_throw_reaches_caller_handler() {
             })
         })
         .unwrap();
-    assert_eq!(result, StepResult::Exception);
+    assert!(matches!(result, StepResult::NativeSuspended(_)));
     for _ in 0..4 {
         let result = resume(&mut executor);
         assert_eq!(result, StepResult::Exception);
@@ -6047,7 +8910,7 @@ fn native_call_in_filter_does_not_reply_to_suspended_call() {
                 ctx.push(StackValue::Int32(3));
                 ctx.start_native(
                     method,
-                    NativeDispatchMode::InlineCall,
+                    NativeDispatchMode::Call,
                     &GenericLookup::default(),
                     None,
                     Some(native_test_fallback),
@@ -6170,7 +9033,7 @@ fn native_replacement_check(tail: bool) {
                 ctx.push(StackValue::Int32(3));
                 ctx.start_native(
                     method,
-                    NativeDispatchMode::InlineCall,
+                    NativeDispatchMode::Call,
                     &GenericLookup::default(),
                     None,
                     Some(native_test_fallback),
@@ -6180,13 +9043,88 @@ fn native_replacement_check(tail: bool) {
         })
         .unwrap();
     assert!(matches!(first, StepResult::NativeSuspended(_)), "{first:?}");
+    let operation_destination = executor
+        .with_arena(|arena| {
+            arena.mutate(|_, engine| {
+                let Some(dotnet_vm_data::FrameReturnDestination::Native(destination)) = engine
+                    .stack
+                    .execution
+                    .frame_stack
+                    .current_frame()
+                    .return_destination
+                else {
+                    panic!("expected the live operation destination")
+                };
+                destination
+            })
+        })
+        .unwrap();
+    let mut observed_replacement_destination = false;
+    let mut expected_replacement_destination = None;
     for _ in 0..24 {
         let result = executor
             .with_arena(|arena| {
                 arena.mutate_root(|gc, engine| {
                     // SAFETY: F1.GcHandleRooted — the engine remains rooted for this mutation.
                     let gc = unsafe { test_gc_handle(gc, engine) };
-                    engine.step(gc)
+                    let current = engine.stack.execution.frame_stack.current_frame();
+                    if current.state.info_handle.source.method().name == "Transfer"
+                        && let Some(dotnet_vm_data::FrameReturnDestination::Native(destination)) =
+                            current.return_destination
+                    {
+                        expected_replacement_destination = Some(destination);
+                    }
+                    let result = engine.step(gc);
+                    if matches!(result, StepResult::FramePushed)
+                        && engine
+                            .stack
+                            .execution
+                            .frame_stack
+                            .current_frame()
+                            .state
+                            .info_handle
+                            .source
+                            .method()
+                            .name
+                            == "Target"
+                    {
+                        let frames = &engine.stack.execution.frame_stack.frames;
+                        let target = frames.last().unwrap();
+                        if tail {
+                            let caller = &frames[frames.len() - 2];
+                            assert!(matches!(
+                                target.return_destination,
+                                Some(dotnet_vm_data::FrameReturnDestination::Caller {
+                                    address,
+                                    ..
+                                }) if address.segment == caller.segment
+                                    && address.frame == caller.identity
+                            ));
+                            let Some(dotnet_vm_data::FrameReturnDestination::Native(destination)) =
+                                caller.return_destination
+                            else {
+                                panic!("declined tail caller lost its live operation destination")
+                            };
+                            let expected = expected_replacement_destination
+                                .expect("replacement must inherit the live operation destination");
+                            assert_eq!(destination, expected);
+                            assert_eq!(destination.segment, operation_destination.segment);
+                            assert_eq!(destination.id, operation_destination.id);
+                        } else {
+                            let Some(dotnet_vm_data::FrameReturnDestination::Native(destination)) =
+                                target.return_destination
+                            else {
+                                panic!("jmp replacement lost its live operation destination")
+                            };
+                            let expected = expected_replacement_destination
+                                .expect("replacement must inherit the live operation destination");
+                            assert_eq!(destination, expected);
+                            assert_eq!(destination.segment, operation_destination.segment);
+                            assert_eq!(destination.id, operation_destination.id);
+                        }
+                        observed_replacement_destination = true;
+                    }
+                    result
                 })
             })
             .unwrap();
@@ -6200,6 +9138,10 @@ fn native_replacement_check(tail: bool) {
             break;
         }
     }
+    assert!(
+        observed_replacement_destination,
+        "the replacement target must exercise its operation return destination"
+    );
     executor
         .with_arena(|arena| {
             arena.mutate(|_, engine| {
@@ -6216,7 +9158,7 @@ fn native_replacement_check(tail: bool) {
 }
 
 #[test]
-fn native_child_tail_call_returns_to_native() {
+fn native_child_tail_decline_returns_to_live_operation() {
     native_replacement_check(true);
 }
 #[test]
@@ -6646,7 +9588,7 @@ fn native_call_in_handler_preserves_ambient_unwind() {
                 ctx.push(StackValue::Int32(3));
                 ctx.start_native(
                     method,
-                    NativeDispatchMode::InlineCall,
+                    NativeDispatchMode::Call,
                     &GenericLookup::default(),
                     None,
                     Some(native_test_fallback),
@@ -6725,7 +9667,7 @@ fn native_activations_follow_nested_filter_segments() {
                 ctx.push(StackValue::Int32(3));
                 ctx.start_native(
                     method,
-                    NativeDispatchMode::InlineCall,
+                    NativeDispatchMode::Call,
                     &GenericLookup::default(),
                     None,
                     Some(native_test_fallback),
@@ -6767,7 +9709,7 @@ fn native_activations_follow_nested_filter_segments() {
                 ctx.push(StackValue::Int32(3));
                 ctx.start_native(
                     inner_method,
-                    NativeDispatchMode::InlineCall,
+                    NativeDispatchMode::Call,
                     &GenericLookup::default(),
                     None,
                     Some(native_test_fallback),
@@ -6877,7 +9819,7 @@ fn finalizer_native_ids_remain_monotonic_across_segments() {
                 assert_eq!(
                     ctx.start_native(
                         method,
-                        NativeDispatchMode::InlineCall,
+                        NativeDispatchMode::Call,
                         &GenericLookup::default(),
                         None,
                         Some(native_test_fallback),
@@ -7020,7 +9962,7 @@ fn abort_drops_suspended_children_before_active_parent() {
                 ctx.push(StackValue::Int32(3));
                 ctx.start_native(
                     method,
-                    NativeDispatchMode::InlineCall,
+                    NativeDispatchMode::Call,
                     &GenericLookup::default(),
                     None,
                     Some(native_test_fallback),
@@ -7131,7 +10073,7 @@ fn managed_join_returns_before_native_worker_exits() {
                 ctx.push(StackValue::ObjectRef(thread));
                 ctx.start_native(
                     method,
-                    NativeDispatchMode::InlineCall,
+                    NativeDispatchMode::Call,
                     &Default::default(),
                     None,
                     None,
@@ -7189,7 +10131,7 @@ fn managed_join_resolves_completion_published_after_start() {
                 ctx.push(StackValue::ObjectRef(thread));
                 let result = ctx.start_native(
                     method,
-                    NativeDispatchMode::InlineCall,
+                    NativeDispatchMode::Call,
                     &Default::default(),
                     None,
                     None,
@@ -7705,8 +10647,18 @@ fn trigger_initializer_host_error_releases_waiter() {
             .get_init_state(subject.unwrap(), &GenericLookup::default()),
         crate::statics::InitState::Failed
     );
+    let resumed = executor
+        .with_arena(|arena| {
+            arena.mutate_root(|gc, engine| {
+                // SAFETY: F1.GcHandleRooted — the engine remains rooted throughout this mutation.
+                let gc = unsafe { test_gc_handle(gc, engine) };
+                engine.ves_context(gc).advance_native_effect()
+            })
+        })
+        .unwrap();
     assert!(
-        matches!(resume(&mut executor), StepResult::MethodThrew(ref exception) if exception.type_name == "System.TypeInitializationException")
+        matches!(resumed, StepResult::MethodThrew(ref exception) if exception.type_name == "System.TypeInitializationException"),
+        "{resumed:?}"
     );
     CALL_TARGET.with(|slot| *slot.borrow_mut() = None);
 }
@@ -8265,6 +11217,297 @@ fn substring_body_rejects_non_string_receivers() {
             })
             .unwrap();
     }
+}
+
+#[test]
+fn deep_delegate_redirects_and_mixed_managed_calls_share_the_driver_quantum() {
+    use dotnet_vm_ops::MemoryOps;
+    use std::{path::Path, process::Command};
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../dotnet-cli");
+    let output = std::env::temp_dir().join(format!(
+        "dotnet-deep-redirect-{}-{}",
+        std::process::id(),
+        if cfg!(feature = "multithreading") {
+            "mt"
+        } else {
+            "st"
+        }
+    ));
+    std::fs::create_dir_all(&output).unwrap();
+    let source = output.join("DeepRedirect.cs");
+    std::fs::write(
+        &source,
+        r#"using System;
+public static class Program {
+    private delegate int Callback(int remaining);
+    private static readonly Callback Next = Recurse;
+    private static readonly Callback Throwing = Fail;
+    private static int Recurse(int remaining) {
+        if (remaining == 0) return 42;
+        return ThroughManagedCall(remaining - 1);
+    }
+    private static int ThroughManagedCall(int remaining) => Next(remaining);
+    private static int Fail(int _) => throw new InvalidOperationException();
+    public static int Main() {
+        int result = Next(600);
+        string[] left = { "red", "green" };
+        string[] right = { "red", "green" };
+        if (!left.AsSpan().SequenceEqual(right.AsSpan())) return 3;
+        try { throw new ApplicationException(); }
+        catch (ApplicationException) when (Throwing(0) != 0) { return 1; }
+        catch (ApplicationException) { return result == 42 ? 42 : 2; }
+    }
+}
+public abstract class RedirectBase {
+    public abstract int Recurse(int remaining);
+}
+public sealed class RedirectImplementation : RedirectBase {
+    public override int Recurse(int remaining) {
+        if (remaining == 0) return 17;
+        return ((RedirectBase)this).Recurse(remaining - 1);
+    }
+}"#,
+    )
+    .unwrap();
+    let build = Command::new("dotnet")
+        .arg("build")
+        .arg(root.join("tests/SingleFile.csproj"))
+        .arg(format!("-p:TestFile={}", source.display()))
+        .arg(format!(
+            "-p:BaseIntermediateOutputPath={}/",
+            output.join("obj").display()
+        ))
+        .args(["-v:q", "--nologo", "-o"])
+        .arg(&output)
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "fixture build failed: {}",
+        String::from_utf8_lossy(&build.stdout)
+    );
+    let loader = AssemblyLoader::new(
+        dotnet_assemblies::find_dotnet_app_path()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned(),
+    )
+    .unwrap();
+    let resolution = loader
+        .load_resolution_from_file(output.join("SingleFile.dll"))
+        .unwrap();
+    let EntryPoint::Method(entry) = resolution.entry_point.expect("entrypoint") else {
+        panic!("method entrypoint expected")
+    };
+    let owner = TypeDescription::new(resolution.clone(), entry.parent_type());
+    let index = owner
+        .definition()
+        .methods
+        .iter()
+        .position(|method| std::ptr::eq(method, &resolution.definition()[entry]))
+        .unwrap();
+    let entry = MethodDescription::new(
+        owner,
+        GenericLookup::default(),
+        resolution.clone(),
+        MethodMemberIndex::Method(index),
+    );
+    #[allow(
+        clippy::arc_with_non_send_sync,
+        reason = "the executor owns its loader"
+    )]
+    let shared = Arc::new(SharedGlobalState::new(Arc::new(loader)));
+    let mut executor = Executor::new(shared.clone());
+    executor.entrypoint(entry).unwrap();
+
+    crate::dispatch::MAX_EXECUTION_DRIVER_DEPTH.with(|depth| depth.set(0));
+    crate::dispatch::DELEGATE_REDIRECTS.with(|count| count.set(0));
+    crate::dispatch::SPAN_REDIRECTS.with(|count| count.set(0));
+    crate::dispatch::ABSTRACT_REDIRECTS.with(|count| count.set(0));
+    let mut maximum_frames = 0;
+    let mut yielded_turns = 0;
+    loop {
+        let (result, work, frames) = executor
+            .with_arena(|arena| {
+                arena.mutate_root(|gc, engine| {
+                    // SAFETY: F1.GcHandleRooted — the engine remains rooted for this mutation.
+                    let gc = unsafe { test_gc_handle(gc, engine) };
+                    let result = engine.run(gc);
+                    (
+                        result,
+                        engine.stack.execution.call_state.driver_work_used,
+                        engine.stack.execution.frame_stack.len(),
+                    )
+                })
+            })
+            .unwrap();
+        maximum_frames = maximum_frames.max(frames);
+        match result {
+            StepResult::Yield => {
+                assert!(work <= 32, "a turn cannot exceed the shared work quantum");
+                if work == 32 {
+                    yielded_turns += 1;
+                }
+            }
+            StepResult::Return => break,
+            other => panic!("unexpected deep redirect result: {other:?}"),
+        }
+    }
+    assert!(yielded_turns > 10, "the mixed chain must span driver turns");
+    assert!(
+        maximum_frames > 1_000,
+        "deep managed frames were not observed"
+    );
+    assert_eq!(
+        crate::dispatch::MAX_EXECUTION_DRIVER_DEPTH.with(std::cell::Cell::get),
+        1,
+        "redirect depth is guest-stack depth, not recursive Rust driver depth"
+    );
+    executor
+        .with_arena(|arena| {
+            arena.mutate(|_, engine| {
+                assert_eq!(
+                    engine.stack.execution.evaluation_stack.stack.first(),
+                    Some(&StackValue::Int32(42)),
+                    "the filter exception is false and the original exception reaches its handler"
+                );
+            })
+        })
+        .unwrap();
+    assert!(crate::dispatch::DELEGATE_REDIRECTS.with(std::cell::Cell::get) > 600);
+    assert!(crate::dispatch::SPAN_REDIRECTS.with(std::cell::Cell::get) > 0);
+
+    let find_type = |name: &str| {
+        resolution
+            .definition()
+            .enumerate_type_definitions()
+            .find(|(_, definition)| definition.type_name() == name)
+            .map(|(index, _)| index)
+            .unwrap_or_else(|| panic!("missing test type {name}"))
+    };
+    let base = TypeDescription::new(resolution.clone(), find_type("RedirectBase"));
+    let concrete = TypeDescription::new(resolution.clone(), find_type("RedirectImplementation"));
+    let abstract_method_index = base
+        .definition()
+        .methods
+        .iter()
+        .position(|method| method.name == "Recurse")
+        .unwrap();
+    let concrete_method_index = concrete
+        .definition()
+        .methods
+        .iter()
+        .position(|method| method.name == "Recurse")
+        .unwrap();
+    let abstract_method = MethodDescription::new(
+        base,
+        GenericLookup::default(),
+        resolution.clone(),
+        MethodMemberIndex::Method(abstract_method_index),
+    );
+    assert!(abstract_method.method().abstract_member);
+    let concrete_method = MethodDescription::new(
+        concrete.clone(),
+        GenericLookup::default(),
+        resolution.clone(),
+        MethodMemberIndex::Method(concrete_method_index),
+    );
+    let mut info = shared
+        .caches
+        .get_method_info(concrete_method, &GenericLookup::default(), shared.clone())
+        .unwrap();
+    let mut patched = info.instructions.to_vec();
+    let mut redirected_calls = 0;
+    for instruction in &mut patched {
+        if let Instruction::CallVirtual { param0, .. } = instruction {
+            *instruction = Instruction::Call {
+                tail_call: false,
+                param0: param0.clone(),
+            };
+            redirected_calls += 1;
+        }
+    }
+    assert_eq!(
+        redirected_calls, 1,
+        "the fixture has one abstract-slot call"
+    );
+    info.instructions = Box::leak(patched.into_boxed_slice());
+    const ABSTRACT_DEPTH: i32 = 400;
+    let setup = executor
+        .with_arena(|arena| {
+            arena.mutate_root(|gc, engine| {
+                // SAFETY: F1.GcHandleRooted — the engine remains rooted for this mutation.
+                let gc = unsafe { test_gc_handle(gc, engine) };
+                let ctx = engine.ves_context(gc);
+                let instance = ctx.new_object(concrete).unwrap();
+                let instance = ctx.alloc_obj_ref(gc, instance);
+                drop(ctx);
+                engine.ves_context(gc).entrypoint_frame(
+                    info,
+                    GenericLookup::default(),
+                    vec![
+                        StackValue::ObjectRef(instance),
+                        StackValue::Int32(ABSTRACT_DEPTH),
+                    ],
+                )
+            })
+        })
+        .unwrap();
+    setup.unwrap();
+
+    let mut abstract_turns = 0;
+    let mut abstract_maximum_depth = 0;
+    loop {
+        let (result, work, depth) = executor
+            .with_arena(|arena| {
+                arena.mutate_root(|gc, engine| {
+                    // SAFETY: F1.GcHandleRooted — the engine remains rooted for this mutation.
+                    let gc = unsafe { test_gc_handle(gc, engine) };
+                    let result = engine.run(gc);
+                    (
+                        result,
+                        engine.stack.execution.call_state.driver_work_used,
+                        engine.stack.execution.frame_stack.len(),
+                    )
+                })
+            })
+            .unwrap();
+        abstract_maximum_depth = abstract_maximum_depth.max(depth);
+        match result {
+            StepResult::Yield => {
+                assert_eq!(
+                    work, 32,
+                    "abstract redirects share the same transition quantum"
+                );
+                abstract_turns += 1;
+            }
+            StepResult::Return => break,
+            other => panic!("unexpected abstract redirect result: {other:?}"),
+        }
+    }
+    assert!(abstract_turns > 10);
+    assert!(abstract_maximum_depth >= ABSTRACT_DEPTH as usize);
+    assert!(crate::dispatch::ABSTRACT_REDIRECTS.with(std::cell::Cell::get) > 0);
+    executor
+        .with_arena(|arena| {
+            arena.mutate(|_, engine| {
+                assert_eq!(
+                    engine.stack.execution.evaluation_stack.stack.last(),
+                    Some(&StackValue::Int32(17))
+                );
+            })
+        })
+        .unwrap();
+    assert_eq!(
+        crate::dispatch::MAX_EXECUTION_DRIVER_DEPTH.with(std::cell::Cell::get),
+        1
+    );
+
+    drop(executor);
+    shared.shutdown_workers();
+    std::fs::remove_dir_all(output).unwrap();
 }
 
 #[test]
@@ -8866,7 +12109,7 @@ fn resumed_native_reflection_rejects_surplus_lookup_after_child() {
                 );
                 engine.ves_context(gc).start_native(
                     method,
-                    NativeDispatchMode::InlineCall,
+                    NativeDispatchMode::Call,
                     &leaked,
                     None,
                     Some(native_test_fallback),

@@ -953,6 +953,10 @@ impl<'a, 'gc> RawMemoryOps<'gc> for VesContext<'a, 'gc> {
             // Cannot reach safe point while holding borrows!
             return false;
         }
+        #[cfg(test)]
+        if crate::stack::native_effects::test_sync_target_safe_point() {
+            return true;
+        }
         let thread_manager = &self.shared.thread_manager;
         thread_manager.is_gc_stop_requested()
     }

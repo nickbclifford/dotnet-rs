@@ -74,7 +74,7 @@ pub enum UnwindTarget {
     Instruction(usize),
     /// Unwind child frames before returning the exception to a native caller.
     Native {
-        depth: usize,
+        caller: crate::FrameAddress,
         destination: crate::NativeReturnDestination,
     },
     /// An unhandled exception must unwind through live native boundaries.

@@ -242,10 +242,8 @@ fn expand_intrinsic(
 /// Sleep, finalizer wait, and Monitor.Enter/TryEnter/Wait have no fallback. A measured bulk
 /// intrinsic may select a synchronous fast path for valid small inputs and use its async body for
 /// larger inputs: Substring does this for at most one chunk; invalid ranges reach the body.
-/// Inline IL calls include
-/// constrained and tail calls, single-cast delegate targets and abstract redirects; non-inline
-/// retained non-inline continuations use the optional fallback, or return `NotImplemented`
-/// without selecting or consuming operands when it is absent. Synchronous registrations keep
+/// The common invocation driver handles ordinary calls, constrained and tail calls, single-cast
+/// delegate targets, abstract redirects and retained continuations. Synchronous registrations keep
 /// their existing convention.
 #[proc_macro_attribute]
 pub fn dotnet_intrinsic(attr: TokenStream, item: TokenStream) -> TokenStream {

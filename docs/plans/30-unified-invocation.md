@@ -1,6 +1,9 @@
 # Unify invocation, return destinations and the call trampoline
 
-**Status:** Not started
+**Status:** Complete — [matched performance and safety evidence](evidence/30-step20-final-performance.md) includes residual wall-time and code-placement limits; the final [MakeGenericType safepoint fix](evidence/30-make-generic-type-followup.md) passed focused revalidation.
+**Evidence:** [MakeGenericType follow-up](evidence/30-make-generic-type-followup.md); [Final measured-tree matrix and attribution](evidence/30-step20-final-performance.md); [Final review](evidence/30-final-review.md); [Direct-path attribution and final matched matrix](evidence/30-direct-path-attribution.md); [Final runtime revalidation](evidence/30-final-revalidation.md);
+[verification and implementation evidence](evidence/30-invocation-completion.md);
+[step 11 redirects](evidence/30-enqueued-redirect-completion.md).
 **Outcome:** Every supported IL, intrinsic and VM-operation call uses one argument-transfer and
 completion protocol, with its destination installed before dispatch; nested calls run without
 recursive Rust dispatch/polling, while ordinary managed calls remain allocation-free with respect

@@ -24,13 +24,17 @@ pub mod frame_alloc;
 pub mod frame_homes;
 pub mod stack;
 
+#[cfg(test)]
+#[path = "stack_identity_tests.rs"]
+mod stack_identity_tests;
+
 pub use exceptions::{
     ExceptionState, FilterState, HandlerAddress, ManagedException, ProtectedSection,
     SavedHandlerUnwind, SearchState, UnwindState, UnwindTarget,
 };
 pub use stack::{
-    BasePointer, EvaluationStack, FrameStack, NativeId, NativeReturnDestination, PinnedLocals,
-    StackFrame,
+    BasePointer, EvaluationStack, FrameAddress, FrameId, FrameInstallation, FrameReturnDestination,
+    FrameStack, NativeId, NativeReturnDestination, PinnedLocals, SegmentId, StackFrame,
 };
 
 /// A `Collect`-able unified encoding of cross-GC-safe-point VM resumption state.
@@ -131,6 +135,8 @@ pub enum StepResult {
     FramePushed,
     /// A native activation is parked while its managed child runs.
     NativeSuspended(NativeId),
+    /// A resolved managed invocation was queued for the bounded execution driver.
+    InvocationQueued,
     /// The current frame returned. The dispatch loop pops the frame.
     Return,
     /// The current frame did not handle this exception. The dispatch loop propagates it.

@@ -147,14 +147,17 @@ include!(concat!(env!("OUT_DIR"), "/intrinsics_phf.rs"));
 
 pub mod text_ops;
 
+pub(crate) use metadata::classify_intrinsic_with_signature;
 pub use metadata::{IntrinsicKind, IntrinsicMetadata, classify_intrinsic};
 
 use super::{StepResult, context::ResolutionContext};
 
 pub const INTRINSIC_ATTR: &str = "System.Runtime.CompilerServices.IntrinsicAttribute";
 
+#[cfg(feature = "bench-instrumentation")]
 fn method_arity(method: &MethodDescription) -> usize {
-    method.signature().parameters.len() + usize::from(method.signature().instance)
+    let signature = method.signature();
+    signature.parameters.len() + usize::from(signature.instance)
 }
 
 #[cold]
@@ -249,8 +252,18 @@ impl IntrinsicRegistry {
         method: &MethodDescription,
         loader: &AssemblyLoader,
     ) -> Option<IntrinsicMetadata> {
+        self.get_metadata_with_signature(method, loader, method.signature())
+    }
+
+    fn get_metadata_with_signature(
+        &self,
+        method: &MethodDescription,
+        loader: &AssemblyLoader,
+        signature: &dotnetdll::prelude::ManagedMethod<dotnetdll::prelude::MethodType>,
+    ) -> Option<IntrinsicMetadata> {
+        debug_assert!(std::ptr::eq(signature, method.signature()));
         let mut buf = [0u8; 512];
-        let key = self.build_method_key(method, loader, &mut buf)?;
+        let key = self.build_method_key(method, loader, signature, &mut buf)?;
         let range = INTRINSIC_LOOKUP.get(key)?;
         for entry in &INTRINSIC_ENTRIES[range.start..range.start + range.len] {
             // The managed seed uses native entropy outside the native-denying fuzzing sandbox.
@@ -270,6 +283,7 @@ impl IntrinsicRegistry {
                 return Some(IntrinsicMetadata {
                     kind,
                     handler: h,
+                    uses_native_entry: entry.uses_native_entry,
                     reason: "Registered via PHF",
                     signature_filter: entry.filter,
                 });
@@ -282,12 +296,13 @@ impl IntrinsicRegistry {
         &self,
         method: &MethodDescription,
         loader: &AssemblyLoader,
+        signature: &dotnetdll::prelude::ManagedMethod<dotnetdll::prelude::MethodType>,
         buf: &'a mut [u8],
     ) -> Option<&'a str> {
         use std::fmt::Write;
         let mut w = StackWrite { buf, pos: 0 };
-        let is_static = !method.signature().instance;
-        let arity = method_arity(method);
+        let is_static = !signature.instance;
+        let arity = signature.parameters.len() + usize::from(signature.instance);
         let raw_type_name = method.parent.type_name();
         let canonical_name = loader.canonical_type_name(&raw_type_name);
         let normalized_name = canonical_name.replace('/', "+");
@@ -355,7 +370,7 @@ pub fn is_intrinsic(
     loader: &AssemblyLoader,
     registry: &IntrinsicRegistry,
 ) -> bool {
-    classify_intrinsic(method, loader, Some(registry)).is_some()
+    classify_intrinsic(&method, loader, Some(registry)).is_some()
 }
 
 pub fn is_intrinsic_field(
@@ -420,7 +435,7 @@ pub fn intrinsic_constructor_call<'gc, T: VesOps<'gc>>(
     }
 
     let metadata = classify_intrinsic(
-        method.clone(),
+        &method,
         ctx.loader(),
         Some(&ctx.shared().caches.intrinsic_registry),
     );
@@ -469,6 +484,28 @@ pub fn intrinsic_field<'gc, T: VesOps<'gc>>(
 #[cfg(test)]
 mod async_registry_tests {
     use super::ASYNC_INTRINSIC_SIGNATURES;
+
+    #[test]
+    fn native_entry_metadata_matches_generated_async_registrations() {
+        use super::{INTRINSIC_ENTRIES, StaticIntrinsicHandler};
+
+        for entry in INTRINSIC_ENTRIES {
+            let expected = match entry.handler {
+                StaticIntrinsicHandler::Method(id) => {
+                    let name = format!("{id:?}");
+                    ASYNC_INTRINSIC_SIGNATURES
+                        .iter()
+                        .any(|signature| signature.0 == name)
+                }
+                StaticIntrinsicHandler::Field(_) => false,
+            };
+            assert_eq!(
+                entry.uses_native_entry, expected,
+                "{}::{}",
+                entry.type_name, entry.member_name
+            );
+        }
+    }
 
     #[test]
     fn blocking_intrinsics_have_no_sync_fallback() {

@@ -4,14 +4,17 @@
 //! which orchestrates the fetch-decode-execute cycle. It also provides
 //! the [`InstructionRegistry`] for looking up instruction handlers.
 use crate::{
-    ExceptionState, StepResult,
-    stack::{CallStack, ops::*},
+    StepResult,
+    stack::{
+        CallStack,
+        context::{CallState, DriverAction},
+        ops::*,
+    },
     threading::ThreadManagerOps,
 };
 use dotnet_utils::gc::GCHandle;
 use dotnetdll::prelude::*;
 use gc_arena::{Collect, collect::Trace};
-use std::sync::OnceLock;
 
 #[cfg(all(test, feature = "fuzzing"))]
 thread_local! {
@@ -36,8 +39,41 @@ impl InstructionRegistry {
     }
 }
 
-const DISPATCH_BATCH_SIZE: usize = 128;
-const DEFAULT_SAFE_POINT_POLL_INTERVAL: usize = 32;
+pub(crate) const DRIVER_WORK_QUANTUM: usize = 32;
+
+/// Most ordinary instructions the driver runs between abort and GC-stop polls.
+const INSTRUCTION_BURST: usize = 8;
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static MAX_EXECUTION_DRIVER_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static DELEGATE_REDIRECTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static SPAN_REDIRECTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static ABSTRACT_REDIRECTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static EXECUTION_DRIVER_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+struct ExecutionDriverDepthGuard;
+
+#[cfg(test)]
+impl ExecutionDriverDepthGuard {
+    fn enter() -> Self {
+        EXECUTION_DRIVER_DEPTH.with(|depth| {
+            let current = depth.get() + 1;
+            depth.set(current);
+            MAX_EXECUTION_DRIVER_DEPTH.with(|maximum| maximum.set(maximum.get().max(current)));
+        });
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for ExecutionDriverDepthGuard {
+    fn drop(&mut self) {
+        EXECUTION_DRIVER_DEPTH.with(|depth| depth.set(depth.get() - 1));
+    }
+}
 
 #[cold]
 #[inline(never)]
@@ -45,30 +81,6 @@ fn invalid_ip_step_result(ip: usize) -> StepResult {
     StepResult::Error(crate::error::VmError::Execution(
         crate::error::ExecutionError::InvalidIP(ip),
     ))
-}
-
-fn dispatch_safe_point_poll_interval() -> usize {
-    static POLL_INTERVAL: OnceLock<usize> = OnceLock::new();
-    *POLL_INTERVAL.get_or_init(|| match std::env::var("DOTNET_SAFE_POINT_POLL_INTERVAL") {
-        Ok(raw) => match raw.trim().parse::<usize>() {
-            Ok(interval) if matches!(interval, 32 | 64 | 128) => interval,
-            Ok(interval) => {
-                tracing::warn!(
-                    "invalid DOTNET_SAFE_POINT_POLL_INTERVAL={interval}; expected one of 32, 64, 128; using {}",
-                    DEFAULT_SAFE_POINT_POLL_INTERVAL
-                );
-                DEFAULT_SAFE_POINT_POLL_INTERVAL
-            }
-            Err(err) => {
-                tracing::warn!(
-                    "failed to parse DOTNET_SAFE_POINT_POLL_INTERVAL={raw:?}: {err}; using {}",
-                    DEFAULT_SAFE_POINT_POLL_INTERVAL
-                );
-                DEFAULT_SAFE_POINT_POLL_INTERVAL
-            }
-        },
-        Err(_) => DEFAULT_SAFE_POINT_POLL_INTERVAL,
-    })
 }
 
 impl<'gc> CallStack<'gc> {
@@ -228,48 +240,16 @@ impl<'gc> ExecutionEngine<'gc> {
         );
     }
 
-    fn native_runnable(&self) -> bool {
-        self.stack
-            .execution
-            .call_state
-            .native
-            .last()
-            .is_some_and(|work| {
-                work.pending.is_none()
-                    || (matches!(
-                        self.stack.execution.exception_mode,
-                        ExceptionState::None
-                            | ExceptionState::Filtering(_)
-                            | ExceptionState::ExecutingHandler(_)
-                    ) && work.caller_depth >= self.stack.execution.frame_stack.len())
-            })
-    }
-
-    fn resume_native_effect(&mut self, gc: GCHandle<'gc>) -> StepResult {
-        match self.ves_context(gc).advance_native_effect() {
-            StepResult::Jump(target) => {
-                self.stack.branch(target);
-                StepResult::Continue
-            }
-            other => other,
-        }
-    }
-
+    /// Execute a bounded interpreter step, including queued redirects and native progress.
     pub fn step(&mut self, gc: GCHandle<'gc>) -> StepResult {
-        let result = self.step_inner(gc);
+        let result = drive_segment::<true, _>(self, gc);
+        if matches!(result, StepResult::Error(_)) {
+            self.stack.execution.call_state.cleanup_native(
+                &mut self.stack.execution.frame_stack,
+                &mut self.stack.execution.evaluation_stack,
+            );
+        }
         self.finish_finalizer_segment(result)
-    }
-
-    fn step_inner(&mut self, gc: GCHandle<'gc>) -> StepResult {
-        if self.native_runnable() {
-            return self.resume_native_effect(gc);
-        }
-        match self.stack.execution.exception_mode {
-            ExceptionState::None
-            | ExceptionState::ExecutingHandler(_)
-            | ExceptionState::Filtering(_) => self.step_normal(gc),
-            _ => self.ves_context(gc).handle_exception(),
-        }
     }
 
     /// Executes a single instruction in the current frame.
@@ -354,16 +334,19 @@ impl<'gc> ExecutionEngine<'gc> {
 
         tracing::debug!("step_normal: res={:?}", res);
 
+        // Each common outcome builds a fresh result instead of moving `res` through a by-value
+        // helper: that copy reloads the wide `StepResult` straight after narrower stores, and
+        // the store-forwarding stall costs more cycles than the instructions it removes.
         match res {
             StepResult::Continue => {
-                self.stack.increment_ip();
+                ctx.increment_ip();
                 StepResult::Continue
             }
             StepResult::Jump(target) => {
-                self.stack.branch(target);
+                ctx.branch(target);
                 StepResult::Continue
             }
-            StepResult::Yield => StepResult::Yield,
+            StepResult::Yield => ctx.park_yielded_sync_invocation(),
             StepResult::Exception => StepResult::Exception,
             StepResult::Return => {
                 let res = ctx.handle_return();
@@ -376,7 +359,7 @@ impl<'gc> ExecutionEngine<'gc> {
 
     /// Run the engine until it needs to yield, returns from the entry point, or throws an unhandled exception.
     pub fn run(&mut self, gc: GCHandle<'gc>) -> StepResult {
-        let result = self.run_inner(gc);
+        let result = drive_segment::<false, _>(self, gc);
         let result = if matches!(
             result,
             StepResult::Error(dotnet_types::error::VmError::TypeResolution(
@@ -393,87 +376,184 @@ impl<'gc> ExecutionEngine<'gc> {
         self.finish_finalizer_segment(result)
     }
 
-    fn run_inner(&mut self, gc: GCHandle<'gc>) -> StepResult {
-        if self.native_runnable() {
-            return self.resume_native_effect(gc);
-        }
+    #[inline(always)]
+    fn next_driver_action(&self) -> DriverAction {
+        let execution = &self.stack.execution;
+        DriverAction::select(
+            &execution.call_state,
+            &execution.frame_stack,
+            &execution.exception_mode,
+        )
+    }
+
+    /// Run the already-debited instruction and then up to `INSTRUCTION_BURST - 1` more while each
+    /// completes normally and the next transition is still an ordinary instruction.
+    ///
+    /// Each extra instruction is debited from the quantum, so a burst never exceeds the remaining
+    /// budget, and the caller polls abort and GC-stop once per burst.
+    #[inline(always)]
+    fn run_instruction_burst(&mut self, gc: GCHandle<'gc>) -> StepResult {
+        let allowance = self
+            .stack
+            .execution
+            .call_state
+            .burst_allowance(INSTRUCTION_BURST - 1);
+        let mut extra = 0;
         loop {
-            if self.stack.shared.is_abort_requested() {
-                // Final snapshot before aborting to ensures correct dump in test harness
-                *self.stack.shared.last_instructions.lock() = self.ring_buffer.clone();
-                return StepResult::Yield;
+            // Only a result that ends the burst is kept, so the common `Continue` is never
+            // copied out of the callee's return slot.
+            let result = self.step_normal(gc);
+            if !matches!(result, StepResult::Continue)
+                || extra == allowance
+                || self.next_driver_action() != DriverAction::Instruction
+            {
+                self.stack
+                    .execution
+                    .call_state
+                    .debit_driver_transitions(extra);
+                return result;
             }
-
-            if self.stack.check_gc_safe_point() {
-                // Snapshot before yielding
-                *self.stack.shared.last_instructions.lock() = self.ring_buffer.clone();
-                return StepResult::Yield;
-            }
-            let res = match self.stack.execution.exception_mode {
-                ExceptionState::None
-                | ExceptionState::ExecutingHandler(_)
-                | ExceptionState::Filtering(_) => {
-                    // Optimized path for normal execution: run multiple instructions
-                    // without checking exception mode every time, relying on instructions
-                    // to return StepResult::Exception if they throw.
-                    let mut last_res = StepResult::Continue;
-                    let poll_interval = dispatch_safe_point_poll_interval();
-                    let mut executed_in_batch = 0usize;
-                    let mut since_poll = 0usize;
-                    // Batch multiple instructions to reduce dispatch overhead.
-                    // Safe because any state-changing instruction must return a non-Continue result
-                    // (e.g., Jump/Return/Exception), which breaks out of this loop.
-                    while executed_in_batch < DISPATCH_BATCH_SIZE {
-                        last_res = self.step_normal(gc);
-                        executed_in_batch += 1;
-
-                        if last_res != StepResult::Continue {
-                            break;
-                        }
-
-                        since_poll += 1;
-                        // Check abort/safe-point every N instructions within a batch.
-                        if since_poll >= poll_interval {
-                            if self.stack.shared.is_abort_requested() {
-                                last_res = StepResult::Yield;
-                                break;
-                            }
-                            if self.stack.check_gc_safe_point() {
-                                last_res = StepResult::Yield;
-                                break;
-                            }
-                            since_poll = 0;
-                        }
-                    }
-
-                    // Snapshot the ring buffer only on non-normal exits or periodically
-                    // for timeout diagnostics. Normal Continue paths skip the snapshot
-                    // to avoid mutex + clone overhead on every batch.
-                    if last_res != StepResult::Continue {
-                        *self.stack.shared.last_instructions.lock() = self.ring_buffer.clone();
-                    }
-
-                    last_res
-                }
-                _ => {
-                    let res = self.ves_context(gc).handle_exception();
-                    match res {
-                        StepResult::Jump(target) => {
-                            self.stack.branch(target);
-                            StepResult::Continue
-                        }
-                        StepResult::Return => self.ves_context(gc).handle_return(),
-                        _ => res,
-                    }
-                }
-            };
-
-            if res == StepResult::Exception {
-                continue;
-            }
-
-            return res;
+            extra += 1;
         }
+    }
+}
+
+/// The engine adds diagnostics and can batch ordinary instructions. The bare VES host
+/// executes one instruction per action. Both use the same stop, budget and outcome loop.
+pub(crate) trait DriverHost<'gc> {
+    fn call_state(&mut self) -> &mut CallState<'gc>;
+    fn driver_stop_requested(&self) -> bool;
+    fn record_driver_stop(&mut self) {}
+    fn driver_next_action(&self) -> DriverAction;
+    fn driver_action<const STOP_AFTER_INSTRUCTION: bool>(
+        &mut self,
+        gc: GCHandle<'gc>,
+        action: DriverAction,
+    ) -> StepResult;
+    fn driver_branch(&mut self, target: usize);
+}
+
+#[inline(always)]
+pub(crate) fn drive_segment<'gc, const STOP_AFTER_INSTRUCTION: bool, T: DriverHost<'gc>>(
+    host: &mut T,
+    gc: GCHandle<'gc>,
+) -> StepResult {
+    if !host.call_state().begin_driver_quantum(DRIVER_WORK_QUANTUM) {
+        return StepResult::internal_error("engine turn identity exhausted");
+    }
+    #[cfg(test)]
+    let _driver_depth = ExecutionDriverDepthGuard::enter();
+    let result = loop {
+        // Read abort and GC stop before any managed or native action. A host may run a
+        // bounded instruction burst, but cannot batch a transition of another kind.
+        if host.driver_stop_requested() || !host.call_state().debit_driver_transition() {
+            break StepResult::Yield;
+        }
+        let action = host.driver_next_action();
+        let result = host.driver_action::<STOP_AFTER_INSTRUCTION>(gc, action);
+        if !STOP_AFTER_INSTRUCTION && matches!(result, StepResult::Continue) {
+            continue;
+        }
+        if STOP_AFTER_INSTRUCTION
+            && action == DriverAction::Instruction
+            && result != StepResult::InvocationQueued
+        {
+            break result;
+        }
+        match result {
+            StepResult::Continue
+            | StepResult::Exception
+            | StepResult::InvocationQueued
+            | StepResult::FramePushed
+            | StepResult::NativeSuspended(_) => {
+                if STOP_AFTER_INSTRUCTION && host.driver_next_action() == DriverAction::Instruction
+                {
+                    break result;
+                }
+            }
+            StepResult::Jump(target) => host.driver_branch(target),
+            other => break other,
+        }
+    };
+    if matches!(
+        result,
+        StepResult::Yield | StepResult::Return | StepResult::Error(_)
+    ) {
+        host.record_driver_stop();
+    }
+    host.call_state().release_driver_quantum();
+    result
+}
+
+impl<'gc> DriverHost<'gc> for ExecutionEngine<'gc> {
+    #[inline(always)]
+    fn call_state(&mut self) -> &mut CallState<'gc> {
+        &mut self.stack.execution.call_state
+    }
+
+    #[inline(always)]
+    fn driver_stop_requested(&self) -> bool {
+        self.stack.shared.is_abort_requested() || self.stack.check_gc_safe_point()
+    }
+
+    fn record_driver_stop(&mut self) {
+        *self.stack.shared.last_instructions.lock() = self.ring_buffer.clone();
+    }
+
+    #[inline(always)]
+    fn driver_next_action(&self) -> DriverAction {
+        self.next_driver_action()
+    }
+
+    #[inline(always)]
+    fn driver_action<const STOP_AFTER_INSTRUCTION: bool>(
+        &mut self,
+        gc: GCHandle<'gc>,
+        action: DriverAction,
+    ) -> StepResult {
+        if action == DriverAction::Instruction {
+            if STOP_AFTER_INSTRUCTION {
+                self.step_normal(gc)
+            } else {
+                self.run_instruction_burst(gc)
+            }
+        } else {
+            self.ves_context(gc).execute_driver_action(action)
+        }
+    }
+
+    fn driver_branch(&mut self, target: usize) {
+        self.stack.branch(target);
+    }
+}
+
+impl<'gc> DriverHost<'gc> for crate::stack::VesContext<'_, 'gc> {
+    #[inline(always)]
+    fn call_state(&mut self) -> &mut CallState<'gc> {
+        self.call_state
+    }
+
+    #[inline(always)]
+    fn driver_stop_requested(&self) -> bool {
+        self.shared.is_abort_requested() || self.shared.thread_manager.is_gc_stop_requested()
+    }
+
+    #[inline(always)]
+    fn driver_next_action(&self) -> DriverAction {
+        self.next_driver_action()
+    }
+
+    #[inline(always)]
+    fn driver_action<const STOP_AFTER_INSTRUCTION: bool>(
+        &mut self,
+        _gc: GCHandle<'gc>,
+        action: DriverAction,
+    ) -> StepResult {
+        self.execute_driver_action(action)
+    }
+
+    fn driver_branch(&mut self, target: usize) {
+        self.branch(target);
     }
 }
 

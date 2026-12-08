@@ -73,10 +73,11 @@ dotnet-macros      → dotnet-macros-core
 1. **Initialization**: `dotnet-cli` initializes the runtime, creating a `SharedGlobalState` which holds caches, the assembly loader, and the intrinsic registry.
 2. **Assembly Loading**: The `AssemblyLoader` (in `dotnet-assemblies`) parses DLL files into a structured metadata format (using the `dotnetdll` crate).
 3. **Execution Entry**: The `Executor` starts execution at the entry point of the main assembly.
-4. **Main Loop**: `ExecutionEngine::step` first resumes the innermost native activation if it is
-   runnable (`native_runnable` → `resume_native_effect`); otherwise it routes to the exception
-   state machine or executes the next instruction. The executor runs instructions in batches of
-   `DISPATCH_BATCH_SIZE` and polls for GC safe points between batches.
+4. **Main Loop**: `ExecutionEngine::run` is a bounded driver. Each iteration polls abort and GC
+   stop, debits one unit of a 32-transition quantum and selects the next action from the passive
+   execution state (queued invocation, deferred return, native activation, exception handling or
+   an ordinary instruction). Runs of ordinary instructions execute in bursts of at most 8 that the
+   driver debits individually.
 5. **Instruction Set and Dispatch**: CIL instructions are categorized (arithmetic, flow, objects, etc.) and handled in `crates/dotnet-vm/src/instructions/`. `dispatch/registry.rs` only `include!`s the dispatch table that `build_support/codegen.rs::generate_instruction_table` writes to `$OUT_DIR` (see [Build-Time Code Generation](BUILD_TIME_CODE_GENERATION.md)); `dispatch/ring_buffer.rs` holds the instruction trace buffer.
 6. **Method Calls and Intrinsics**:
     - Static calls resolve the target method and push a new `StackFrame`.

@@ -67,13 +67,19 @@ pub(crate) struct NativeActivation<'gc> {
     pub ambient_exception: Option<ExceptionState<'gc>>,
     pub roots: gc_arena::DynamicRootSet<'gc>,
     pub operands: Vec<StackValue<'gc>>,
+    /// Rooted call operands retained while a redirected target initializes or retries.
+    pub prepared_operands: Vec<StackValue<'gc>>,
     pub outputs: Vec<StackValue<'gc>>,
-    pub completion: NativeCompletion,
+    pub completion: NativeCompletion<'gc>,
     pub id: dotnet_vm_data::NativeId,
+    /// Driver turn of the most recent actual future poll.
+    #[collect(require_static)]
+    pub last_polled_turn: Option<u64>,
     pub method: crate::CollectableMethodDescription,
     #[collect(require_static)]
     pub generics: dotnet_types::generics::GenericLookup,
     pub parent_destination: Option<dotnet_vm_data::NativeReturnDestination>,
+    pub caller_frame: dotnet_vm_data::FrameAddress,
     pub caller_depth: usize,
     pub caller_ip: usize,
     pub stack_height: crate::StackSlotIndex,
@@ -84,24 +90,81 @@ pub(crate) struct NativeActivation<'gc> {
     pub constructor: bool,
 }
 
-#[derive(Collect)]
+#[derive(Clone, Collect)]
 #[collect(require_static)]
-pub(crate) enum NativeCompletion {
+pub(crate) struct SelectedSyncBackend {
+    pub intrinsic: crate::intrinsics::MethodIntrinsicId,
+    pub method: crate::CollectableMethodDescription,
+    #[collect(require_static)]
+    pub generics: GenericLookup,
+    #[collect(require_static)]
+    pub destination: Option<dotnet_vm_data::FrameReturnDestination>,
+    pub argument_count: usize,
+    pub has_return: bool,
+    pub caller: dotnet_vm_data::FrameAddress,
+    pub caller_depth: usize,
+    pub instruction: usize,
+    pub stack_base: crate::StackSlotIndex,
+}
+
+#[derive(Collect)]
+#[collect(no_drop, gc_lifetime = 'gc)]
+pub(crate) struct PendingSyncInvocation<'gc> {
+    pub backend: SelectedSyncBackend,
+    pub arguments: Vec<StackValue<'gc>>,
+}
+
+#[derive(Clone, Copy, Collect)]
+#[collect(require_static)]
+pub(crate) struct PreparedCallContract {
+    pub caller: dotnet_vm_data::FrameAddress,
+    pub instruction: usize,
+    /// Caller stack height with the complete operand window still present.
+    pub stack_height: crate::StackSlotIndex,
+    pub argument_count: usize,
+    pub has_return: bool,
+    pub destination: dotnet_vm_data::FrameReturnDestination,
+}
+
+#[derive(Collect)]
+#[collect(no_drop, gc_lifetime = 'gc)]
+pub(crate) struct PendingInvocation<'gc> {
+    pub method: crate::CollectableMethodDescription,
+    #[collect(require_static)]
+    pub generics: dotnet_types::generics::GenericLookup,
+    pub arguments: Vec<StackValue<'gc>>,
+    #[collect(require_static)]
+    pub destination: dotnet_vm_data::FrameReturnDestination,
+    pub caller: dotnet_vm_data::FrameAddress,
+    pub caller_depth: usize,
+    pub instruction: usize,
+    /// Evaluation-stack top after the transformed arguments were moved into this packet.
+    pub stack_height: crate::StackSlotIndex,
+}
+
+#[derive(Collect)]
+#[collect(no_drop, gc_lifetime = 'gc)]
+pub(crate) enum NativeCompletion<'gc> {
     /// Deliver the native result through its ordinary frame or caller destination.
     Normal,
     /// Retry the interrupted instruction with its entry operands and IP unchanged.
     Retry,
-    /// Redispatch a resolved method after top-level initialization completes.
-    Dispatch {
+    /// Initialize a redirected target before dispatching its committed operands.
+    PreparedCall {
         #[collect(require_static)]
-        method: MethodDescription,
-        #[collect(require_static)]
-        generics: GenericLookup,
-        #[collect(require_static)]
-        mode: super::call_ops_impl::ResolvedMethodDispatchMode,
+        target: dotnet_vm_ops::prepared_call::CallTarget,
+        contract: PreparedCallContract,
     },
-    /// Let an already staged native parent resume its redirected call.
-    ReturnToParent,
+    /// Dispatch a redirected target after its initializer preflight has completed.
+    PreparedCallReady {
+        #[collect(require_static)]
+        target: dotnet_vm_ops::prepared_call::CallTarget,
+        contract: PreparedCallContract,
+    },
+    /// Resume the waiting operation packet after its target preflight completes.
+    ResumePendingCall(#[collect(require_static)] dotnet_vm_data::NativeReturnDestination),
+    /// Make a queued redirect runnable after its target initializer completes.
+    ResumePendingInvocation(PendingInvocation<'gc>),
 }
 
 #[derive(Collect, Default)]
@@ -110,12 +173,90 @@ pub struct CallState<'gc> {
     pub arguments: Vec<StackValue<'gc>>,
     pub(crate) native: Vec<NativeActivation<'gc>>,
     pub(crate) suspended_native: Vec<(usize, Vec<NativeActivation<'gc>>)>,
+    pub(crate) pending_invocation: Option<PendingInvocation<'gc>>,
+    /// The synchronous backend selected by an interrupted dispatch, before its operands move.
+    pub(crate) selected_sync_candidate: Option<SelectedSyncBackend>,
+    /// The selected synchronous invocation and its sole traced operand ownership across a yield.
+    pub(crate) pending_sync_invocation: Option<PendingSyncInvocation<'gc>>,
     pub(crate) last_native_id: u64,
+    /// Destination inherited by a dispatch redirect until its target frame is installed.
     #[collect(require_static)]
-    pub(crate) native_entry_depth: Option<std::rc::Rc<std::cell::Cell<usize>>>,
+    pub(crate) dispatch_destination: Option<dotnet_vm_data::FrameReturnDestination>,
+    /// Destination inherited by a tail-call or `jmp` replacement frame.
+    #[collect(require_static)]
+    pub(crate) replacement_destination: Option<dotnet_vm_data::FrameReturnDestination>,
+    /// Destination offered to the first frame installed while dispatching one native call.
+    #[collect(require_static)]
+    pub(crate) installing_native_destination: Option<dotnet_vm_data::NativeReturnDestination>,
+    /// Destination offered to a native activation installed while dispatching one native call.
+    #[collect(require_static)]
+    pub(crate) installing_native_child_destination: Option<dotnet_vm_data::NativeReturnDestination>,
+    /// Active bounded engine quantum, shared by dispatch, return and native resumption work.
+    #[collect(require_static)]
+    pub(crate) driver_budget: Option<usize>,
+    /// Work consumed by the most recently started engine quantum.
+    #[collect(require_static)]
+    pub(crate) driver_work_used: usize,
+    /// Monotonic identity of the current engine turn, used to scope native access grants.
+    #[collect(require_static)]
+    pub(crate) driver_turn: u64,
+    /// Native poll/dispatch is already owned by the active driver; nested entries only enqueue.
+    #[collect(require_static)]
+    pub(crate) native_driver_active: bool,
+    /// The caller frame ended as a return destination; the driver will pop it iteratively.
+    #[collect(require_static)]
+    pub(crate) return_pending: bool,
 }
 
 impl<'gc> CallState<'gc> {
+    pub(crate) fn debit_driver_transition(&mut self) -> bool {
+        let Some(budget) = &mut self.driver_budget else {
+            return true;
+        };
+        if *budget == 0 {
+            return false;
+        }
+        *budget -= 1;
+        self.driver_work_used += 1;
+        true
+    }
+
+    /// Further transitions a burst may run: the remaining quantum budget, capped at `limit`.
+    #[inline]
+    pub(crate) fn burst_allowance(&self, limit: usize) -> usize {
+        self.driver_budget.map_or(limit, |budget| budget.min(limit))
+    }
+
+    /// Debit transitions already executed by a burst; the allowance bounded them by the budget.
+    #[inline]
+    pub(crate) fn debit_driver_transitions(&mut self, count: usize) {
+        if let Some(budget) = &mut self.driver_budget {
+            *budget = budget.saturating_sub(count);
+            self.driver_work_used += count;
+        }
+    }
+
+    pub(crate) fn begin_driver_turn(&mut self) -> bool {
+        let Some(turn) = self.driver_turn.checked_add(1) else {
+            return false;
+        };
+        self.driver_turn = turn;
+        true
+    }
+
+    pub(crate) fn begin_driver_quantum(&mut self, budget: usize) -> bool {
+        if !self.begin_driver_turn() {
+            return false;
+        }
+        self.driver_budget = Some(budget);
+        self.driver_work_used = 0;
+        true
+    }
+
+    pub(crate) fn release_driver_quantum(&mut self) {
+        self.driver_budget = None;
+    }
+
     pub(crate) fn release_initializer_waits(&mut self) -> Result<(), dotnet_types::error::VmError> {
         for work in self.native.iter_mut().chain(
             self.suspended_native
@@ -143,16 +284,35 @@ impl<'gc> CallState<'gc> {
         frames: &mut FrameStack<'gc>,
         stack: &mut EvaluationStack<'gc>,
     ) {
+        self.installing_native_destination = None;
+        self.installing_native_child_destination = None;
+        self.dispatch_destination = None;
+        self.pending_invocation = None;
+        self.selected_sync_candidate = None;
+        self.pending_sync_invocation = None;
+        self.driver_budget = None;
+        self.native_driver_active = false;
+        self.return_pending = false;
         let suspended = std::mem::take(&mut self.suspended_native);
         let had_suspended = !suspended.is_empty();
         let mut retired = Vec::new();
         while let Some(work) = self.native.pop() {
-            while frames.len() > work.caller_depth {
-                let frame = frames.pop().expect("native child frame");
-                stack.truncate(frame.base.arguments);
-                frames.recycle_frame(frame);
-            }
-            if frames.len() == work.caller_depth && !frames.is_empty() {
+            // Depth is an index into the active segment, not proof of ownership. In
+            // particular a stale activation must not truncate a replacement caller.
+            let owns_window = work
+                .caller_depth
+                .checked_sub(1)
+                .and_then(|index| frames.frames.get(index))
+                .is_some_and(|frame| {
+                    frame.segment == work.caller_frame.segment
+                        && frame.identity == work.caller_frame.frame
+                });
+            if owns_window {
+                while frames.len() > work.caller_depth {
+                    let frame = frames.pop().expect("native child frame");
+                    stack.truncate(frame.base.arguments);
+                    frames.recycle_frame(frame);
+                }
                 stack.truncate(work.stack_height);
                 let frame = frames.current_frame_mut();
                 frame.stack_height = work
@@ -175,6 +335,16 @@ impl<'gc> CallState<'gc> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DriverAction {
+    SelectedSync,
+    PendingInvocation,
+    Return,
+    Native,
+    Instruction,
+    Exception,
+}
+
 pub struct VesContext<'a, 'gc> {
     pub(crate) gc: GCHandle<'gc>,
     // INVARIANT: F6.ThreadStaticRoot — a resolved block stays allocated for this mutation's
@@ -193,6 +363,165 @@ pub struct VesContext<'a, 'gc> {
     pub(crate) continuation: &'a mut dotnet_vm_data::VmContinuation<'gc>,
     pub(crate) call_state: &'a mut CallState<'gc>,
     pub(crate) heap_managed_ptr_decode_cache: &'a mut super::HeapManagedPtrDecodeCache<'gc>,
+}
+
+impl DriverAction {
+    /// Select the next transition from the passive execution state.
+    ///
+    /// This reads only the call state, frame stack and exception mode, so the driver can choose
+    /// an action without building a full interpreter context. An ordinary instruction needs
+    /// no pending packet, deferred return or native activation, which is checked first.
+    #[inline]
+    pub(crate) fn select(
+        call_state: &CallState<'_>,
+        frame_stack: &FrameStack<'_>,
+        exception_mode: &ExceptionState<'_>,
+    ) -> Self {
+        if call_state.pending_sync_invocation.is_none()
+            && call_state.pending_invocation.is_none()
+            && !call_state.return_pending
+            && call_state.native.is_empty()
+        {
+            return Self::from_exception_mode(exception_mode);
+        }
+        Self::select_with_work(call_state, frame_stack, exception_mode)
+    }
+
+    #[inline]
+    fn from_exception_mode(exception_mode: &ExceptionState<'_>) -> Self {
+        match exception_mode {
+            ExceptionState::None
+            | ExceptionState::ExecutingHandler(_)
+            | ExceptionState::Filtering(_) => Self::Instruction,
+            _ => Self::Exception,
+        }
+    }
+
+    #[inline(never)]
+    fn select_with_work(
+        call_state: &CallState<'_>,
+        frame_stack: &FrameStack<'_>,
+        exception_mode: &ExceptionState<'_>,
+    ) -> Self {
+        if call_state.pending_sync_invocation.is_some() {
+            return Self::SelectedSync;
+        }
+        if call_state.pending_invocation.is_some() {
+            return Self::PendingInvocation;
+        }
+        if call_state.return_pending {
+            return Self::Return;
+        }
+        let native_runnable = call_state.native.last().is_some_and(|work| {
+            let caller_is_current = frame_stack.frames.last().is_some_and(|frame| {
+                frame.segment == work.caller_frame.segment
+                    && frame.identity == work.caller_frame.frame
+            });
+            work.pending.is_none()
+                || (matches!(
+                    exception_mode,
+                    ExceptionState::None
+                        | ExceptionState::Filtering(_)
+                        | ExceptionState::ExecutingHandler(_)
+                ) && (caller_is_current || work.caller_depth >= frame_stack.len()))
+        });
+        if native_runnable {
+            return Self::Native;
+        }
+        Self::from_exception_mode(exception_mode)
+    }
+}
+
+impl VesContext<'_, '_> {
+    #[inline]
+    pub(crate) fn next_driver_action(&self) -> DriverAction {
+        DriverAction::select(self.call_state, self.frame_stack, self.exception_mode)
+    }
+
+    pub(crate) fn execute_driver_action(&mut self, action: DriverAction) -> StepResult {
+        match action {
+            DriverAction::SelectedSync => match self.resume_pending_sync_invocation() {
+                StepResult::Jump(target) => {
+                    self.branch(target);
+                    #[cfg(test)]
+                    crate::stack::native_effects::SYNC_INVOCATION_IP_ADVANCES
+                        .with(|advances| advances.set(advances.get() + 1));
+                    StepResult::Continue
+                }
+                other => other,
+            },
+            DriverAction::PendingInvocation => match self.dispatch_pending_invocation() {
+                StepResult::Jump(target) => {
+                    self.branch(target);
+                    StepResult::Continue
+                }
+                other => other,
+            },
+            DriverAction::Return => {
+                self.call_state.return_pending = false;
+                self.handle_return()
+            }
+            DriverAction::Native => match self.advance_native_effect() {
+                StepResult::Jump(target) => {
+                    self.branch(target);
+                    #[cfg(test)]
+                    crate::stack::native_effects::SYNC_INVOCATION_IP_ADVANCES
+                        .with(|advances| advances.set(advances.get() + 1));
+                    StepResult::Continue
+                }
+                other => other,
+            },
+            DriverAction::Instruction => self.dispatch_current_instruction(),
+            DriverAction::Exception => match self.handle_exception() {
+                StepResult::Jump(target) => {
+                    self.branch(target);
+                    StepResult::Continue
+                }
+                StepResult::Return => self.handle_return(),
+                other => other,
+            },
+        }
+    }
+
+    fn dispatch_current_instruction(&mut self) -> StepResult {
+        if self.frame_stack.is_empty() {
+            return StepResult::Return;
+        }
+        let ip = self.state().ip;
+        let Some(instruction) = self.state().info_handle.instructions.get(ip) else {
+            return StepResult::Error(ExecutionError::InvalidIP(ip).into());
+        };
+        *self.original_ip = ip;
+        *self.original_stack_height = self.evaluation_stack.top_of_stack();
+        let result = crate::dispatch::InstructionRegistry::dispatch(self, instruction);
+        if matches!(result, StepResult::Yield) {
+            return self.park_yielded_sync_invocation();
+        }
+        self.complete_driver_instruction(result)
+    }
+
+    #[inline(always)]
+    pub(crate) fn complete_driver_instruction(&mut self, result: StepResult) -> StepResult {
+        match result {
+            StepResult::Continue => {
+                self.increment_ip();
+                StepResult::Continue
+            }
+            StepResult::Jump(target) => {
+                self.branch(target);
+                StepResult::Continue
+            }
+            other => self.complete_driver_transfer(other),
+        }
+    }
+
+    #[inline(never)]
+    fn complete_driver_transfer(&mut self, result: StepResult) -> StepResult {
+        match result {
+            StepResult::Return => self.handle_return(),
+            other => other,
+        }
+    }
 }
 
 struct VesManagedPtrResolver<'a, 'gc> {
@@ -451,21 +780,10 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
 
     pub(crate) fn handle_return(&mut self) -> StepResult {
         if self.frame_stack.is_empty() {
-            tracing::debug!("handle_return: stack empty, returning Return");
             return StepResult::Return;
         }
 
-        let native_return = self.frame_stack.current_frame().native_return;
-        let was_auto_invoked = {
-            let frame = self.frame_stack.current_frame();
-            frame.state.info_handle.is_cctor || frame.is_finalizer
-        };
-
-        tracing::debug!(
-            "handle_return: popping frame, was_auto_invoked={}",
-            was_auto_invoked
-        );
-
+        let return_destination = self.frame_stack.current_frame().return_destination;
         let result = self.return_frame();
         if let Some(filter) = self.frame_stack.active_filters.last().copied()
             && self.frame_stack.len() == filter.handler.frame_index + 1
@@ -476,37 +794,34 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
         if !matches!(result, StepResult::Continue) {
             return result;
         }
-        if native_return.is_some() {
-            return StepResult::Yield;
-        }
-        if was_auto_invoked
-            && self.call_state.native.last().is_some_and(|work| {
-                work.pending.is_some() && work.caller_depth == self.frame_stack.len()
-            })
-        {
-            return StepResult::Yield;
+
+        match return_destination {
+            Some(dotnet_vm_data::FrameReturnDestination::Native(destination)) => {
+                return StepResult::NativeSuspended(destination.id);
+            }
+            Some(dotnet_vm_data::FrameReturnDestination::SegmentRoot(segment)) => {
+                if segment != self.frame_stack.segment_id() || !self.frame_stack.is_empty() {
+                    return StepResult::internal_error(
+                        "segment root returned with live parent frames",
+                    );
+                }
+                return StepResult::Return;
+            }
+            Some(dotnet_vm_data::FrameReturnDestination::Caller { .. }) | None => {}
         }
 
         if self.frame_stack.is_empty() {
-            tracing::debug!("handle_return: stack empty after pop, returning Return");
             return StepResult::Return;
         }
 
-        if !was_auto_invoked {
-            tracing::debug!("handle_return: incrementing IP of caller");
-            self.frame_stack.increment_ip();
-            let out_of_bounds = {
-                let frame = self.frame_stack.current_frame();
-                frame.state.ip >= frame.state.info_handle.instructions.len()
-            };
-            if out_of_bounds {
-                tracing::debug!("handle_return: out of bounds, recursive return");
-                return self.handle_return();
-            }
-        } else {
-            tracing::debug!("handle_return: NOT incrementing IP (was auto-invoked)");
+        self.frame_stack.increment_ip();
+        let out_of_bounds = {
+            let frame = self.frame_stack.current_frame();
+            frame.state.ip >= frame.state.info_handle.instructions.len()
+        };
+        if out_of_bounds {
+            self.call_state.return_pending = true;
         }
-
         StepResult::Continue
     }
 
@@ -540,6 +855,21 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
         // VM invariant: `return_frame` is only reached while executing a method body, so the
         // dispatch loop must have an active frame. An empty stack here indicates a bug in frame
         // lifecycle management, not a recoverable runtime condition.
+        let active = self.frame_stack.current_frame();
+        let result_count = usize::from(active.state.info_handle.signature.return_type.1.is_some());
+        let expected_top = active
+            .base
+            .stack
+            .as_usize()
+            .checked_add(active.stack_height.as_usize());
+        if active.return_destination.is_none() {
+            return StepResult::internal_error("managed frame has no installed return destination");
+        }
+        if active.stack_height.as_usize() != result_count
+            || expected_top != Some(self.evaluation_stack.top_of_stack().as_usize())
+        {
+            return StepResult::internal_error("managed return result shape mismatch");
+        }
         let mut frame = self
             .frame_stack
             .pop()
@@ -566,15 +896,53 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
 
         self.clear_evaluation_stack_from(frame.base.arguments);
 
-        let destination = frame.native_return.take();
-        let redirected =
-            destination.and_then(|destination| self.redirected_native_return(destination));
-        if let Some(destination) = destination.filter(|_| redirected.is_none()) {
+        let destination = frame.return_destination.take();
+        let native_destination = match destination {
+            Some(dotnet_vm_data::FrameReturnDestination::Native(destination)) => Some(destination),
+            _ => None,
+        };
+        if let Some(destination) = native_destination {
             self.frame_stack.recycle_frame(frame);
             return match self.deliver_native_return(destination, return_value) {
                 Ok(()) => StepResult::Continue,
                 Err(error) => StepResult::Error(error),
             };
+        }
+
+        if let Some(destination) = destination {
+            // INVARIANT: F6.InvocationDestinationIdentity — completion is accepted only for the
+            // installed frame/segment/native identity and its validated call-site stack window.
+            let valid = match destination {
+                dotnet_vm_data::FrameReturnDestination::Caller {
+                    address,
+                    instruction,
+                    stack_height,
+                    stack_base,
+                } => {
+                    frame.base.arguments == stack_base
+                        && address.segment == self.frame_stack.segment_id()
+                        && self
+                            .frame_stack
+                            .current_frame_opt_mut()
+                            .is_some_and(|caller| {
+                                caller.segment == address.segment
+                                    && caller.identity == address.frame
+                                    && caller.state.ip == instruction
+                                    && caller.stack_height == stack_height
+                                    && caller.base.stack + caller.stack_height == stack_base
+                            })
+                }
+                dotnet_vm_data::FrameReturnDestination::SegmentRoot(segment) => {
+                    frame.segment == segment
+                        && self.frame_stack.segment_id() == segment
+                        && self.frame_stack.is_empty()
+                }
+                dotnet_vm_data::FrameReturnDestination::Native(_) => true,
+            };
+            if !valid {
+                self.frame_stack.recycle_frame(frame);
+                return StepResult::internal_error("stale managed frame return destination");
+            }
         }
 
         if let Some(return_value) = return_value {
@@ -591,16 +959,6 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
         }
 
         self.frame_stack.recycle_frame(frame);
-        if let (Some(destination), Some((has_return, base))) = (destination, redirected) {
-            if self.top_of_stack() != base + usize::from(has_return) {
-                return StepResult::internal_error("native call result shape mismatch");
-            }
-            let value = has_return.then(|| self.pop());
-            return match self.deliver_native_return(destination, value) {
-                Ok(()) => StepResult::Continue,
-                Err(error) => StepResult::Error(error),
-            };
-        }
         StepResult::Continue
     }
 
@@ -610,12 +968,12 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
         dotnet_exceptions::ExceptionHandlingSystem.handle_exception(self, gc)
     }
 
-    pub(crate) fn unwind_native_at(&mut self, depth: usize) {
+    pub(crate) fn unwind_native_at(&mut self, caller: dotnet_vm_data::FrameAddress) {
         while self
             .call_state
             .native
             .last()
-            .is_some_and(|work| work.caller_depth == depth)
+            .is_some_and(|work| work.caller_frame == caller)
         {
             if let ExceptionState::Unwinding(state) | ExceptionState::ExecutingHandler(state) =
                 *self.exception_mode
@@ -637,16 +995,30 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
     }
 
     pub(crate) fn unwind_frame(&mut self) {
-        // An inline native body can throw without pushing a child frame. If the search
-        // crosses its owner, retire that activation before recycling the owner frame;
-        // otherwise a later frame at the same depth can be mistaken for its caller.
-        self.unwind_native_at(self.frame_stack.len());
+        // An inline native body can throw without pushing a child frame. Retire only work
+        // installed on this exact frame before recycling it; a later frame at this depth is
+        // never its continuation.
+        let current = self.frame_stack.current_frame();
+        self.unwind_native_at(dotnet_vm_data::FrameAddress {
+            segment: current.segment,
+            frame: current.identity,
+        });
         let mut frame = self
             .frame_stack
             .pop()
             .expect("unwind_frame called with empty stack");
 
-        self.unwind_native_at(self.frame_stack.len());
+        let caller = self
+            .frame_stack
+            .frames
+            .last()
+            .map(|caller| dotnet_vm_data::FrameAddress {
+                segment: caller.segment,
+                frame: caller.identity,
+            });
+        if let Some(caller) = caller {
+            self.unwind_native_at(caller);
+        }
         self.release_synchronized_lock(&mut frame);
 
         if frame.is_finalizer {

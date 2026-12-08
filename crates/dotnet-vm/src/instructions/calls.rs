@@ -300,7 +300,7 @@ fn dispatch_constrained_static<'gc, T: VmCallOps<'gc> + VmResolutionOps<'gc> + V
             None,
         )
     } else {
-        ctx.dispatch_method_inline(target, dispatch_lookup)
+        ctx.dispatch_method(target, dispatch_lookup)
     }
 }
 
@@ -586,7 +586,7 @@ fn dispatch_constrained_virtual<'gc, T: VesOps<'gc>>(
             None,
         )
     } else {
-        ctx.dispatch_method_inline(method, dispatch_lookup)
+        ctx.dispatch_method(method, dispatch_lookup)
     }
 }
 

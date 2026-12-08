@@ -595,11 +595,20 @@ pub trait VesInternals<'gc> {
     fn current_intrinsic(&self) -> Option<MethodDescription>;
     fn set_current_intrinsic(&mut self, method: Option<MethodDescription>);
 
-    /// Live native calls, ordered from oldest to newest, with caller depth and call-site IP.
-    fn native_boundaries(&self)
-    -> Vec<(usize, dotnet_vm_data::NativeId, MethodDescription, usize)>;
-    /// Find the innermost capturing call at an active caller depth.
-    fn native_capture_at(&self, depth: usize) -> Option<dotnet_vm_data::NativeReturnDestination>;
+    /// Live native calls, ordered from oldest to newest, with exact caller identity and call-site IP.
+    fn native_boundaries(
+        &self,
+    ) -> Vec<(
+        dotnet_vm_data::FrameAddress,
+        dotnet_vm_data::NativeId,
+        MethodDescription,
+        usize,
+    )>;
+    /// Find the innermost capturing call installed at this exact active caller frame.
+    fn native_capture_at(
+        &self,
+        caller: dotnet_vm_data::FrameAddress,
+    ) -> Option<dotnet_vm_data::NativeReturnDestination>;
     /// Deliver an escaping child exception after its frames have unwound.
     fn capture_native_exception(
         &mut self,
@@ -607,7 +616,7 @@ pub trait VesInternals<'gc> {
         exception: ObjectRef<'gc>,
     ) -> Result<(), VmError>;
     /// Retire native calls whose call site is in the specified active frame.
-    fn unwind_native_at(&mut self, frame_depth: usize);
+    fn unwind_native_at(&mut self, caller: dotnet_vm_data::FrameAddress);
     fn unwind_frame(&mut self);
     /// Suspend calls whose caller is in or above the frame running a filter.
     fn suspend_native_above(&mut self, frame_index: usize);

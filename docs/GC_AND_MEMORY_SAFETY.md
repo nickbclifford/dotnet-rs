@@ -477,7 +477,10 @@ The aligned static-reference atomic path has a known provenance limitation under
 2. **Retain native progress and call managed code**
    - Uses the `CallState` activation stack, separate from handler-unwind state.
    - Retains traced operands and root sets across executor turns; a managed child carries its
-     native return destination on its frame. The root-transfer contract is in the
+     native return destination on its frame. Synchronous delegate, span slow-path and
+     abstract-virtual redirects use a traced pending invocation with the destination captured
+     before target dispatch; the bounded engine validates its exact caller window before handoff.
+     The root-transfer and destination-identity contracts are in the
      [invariant registry](INVARIANT_REGISTRY.md).
    - A condition wait is retained by its activation and replies are checked against the effect
      kind and generation. Monitor release epochs only make waiters eligible to probe again;

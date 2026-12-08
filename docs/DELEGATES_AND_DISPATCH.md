@@ -35,8 +35,9 @@ Method dispatch in `dotnet-rs` has several interleaved paths that interact in no
    - `Return`: Invoke `ctx.handle_return()`, pop the frame, and handle cross-frame exception/return state.
    - `FramePushed`, `NativeSuspended`, `MethodThrew` and `Error` pass through unchanged.
 
-The executor's run loop calls `step` in batches of `DISPATCH_BATCH_SIZE` (128) instructions and
-polls for safe points between batches.
+The bounded driver (`ExecutionEngine::run`) runs up to 32 transitions per quantum and polls for
+safe points before each non-instruction transition and each burst of at most 8 ordinary
+instructions.
 
 ### `StepResult` Enum
 
@@ -68,17 +69,15 @@ Delegate invocation and intrinsics such as `Delegate.Target` and `Delegate.Metho
 
 ### Special Dispatch Path: `try_delegate_dispatch`
 
-Delegate dispatch runs inside `VesContext::dispatch_resolved_method_with_mode`, after method
-resolution, and only for body-less methods. That function runs in one of two
-`ResolvedMethodDispatchMode`s:
-- `InlineCall` (IL `call`/`callvirt`): it first tries `try_start_multicast` (below), then
-  `try_delegate_dispatch_inline`, which invokes the target with `delegate_dispatch_method_inline`.
-- `VmContext` (other VM-internal dispatch): it calls `try_delegate_dispatch`.
+Delegate dispatch runs inside `VesContext::dispatch_resolved_method`, after method
+resolution, and only for body-less methods. Every call source uses the same route: it first tries
+`try_start_multicast` (below), then `try_delegate_dispatch`, which queues the bound target through
+`delegate_dispatch_method`. If that target needs type initialization, the initializer activation
+owns the waiting invocation so its `.cctor` can queue redirects of its own.
 
-Both classify the method with `cached_delegate_dispatch_kind`, which memoizes
-`classify_delegate_dispatch` in the global `delegate_dispatch_cache`
-(`DelegateDispatchKind::{Invoke, Constructor, BeginOrEndInvoke, OtherDelegateMethod, NotDelegate}`,
-`crates/dotnet-intrinsics-delegates/src/helpers.rs`):
+Dispatch classification is memoized by `cached_delegate_dispatch_kind` in the global
+`delegate_dispatch_cache` (`DelegateDispatchKind::{Invoke, Constructor, BeginOrEndInvoke,
+OtherDelegateMethod, NotDelegate}`, `crates/dotnet-intrinsics-delegates/src/helpers.rs`):
 - `Invoke` dispatches a single-target delegate through `invoke_delegate`.
 - `Constructor` returns `None`; the support-library stub handles it.
 - `BeginOrEndInvoke` throws `System.NotSupportedException`.
@@ -105,8 +104,10 @@ or an argument shape is unsupported. Otherwise it starts `multicast_entry` as a 
 The body roots the arguments and calls each target through the transparent call effect,
 resolving targets on demand. The last return, including an unchanged byref, is published. A
 throwing target stops the list (see [Delegates ↔ Exception Handling](#delegates--exception-handling)).
-A pending target remains staged across type initialization. Single-target delegates remain
-synchronous. Plan [26](plans/26-thread-lifecycle-and-multicast-fallback.md) records the supported
+A pending target keeps its rooted argument packet through type initialization and transfers it
+only when the target is ready. Single-target delegates enqueue their bound target and can also
+invoke a suspending target. Plan
+[26](plans/26-thread-lifecycle-and-multicast-fallback.md) records the supported
 argument shapes.
 
 ### Key Delegate Intrinsics
@@ -137,7 +138,7 @@ throw `NotSupportedException`.
 4. **Type Extraction**: The runtime type of `this` is taken from its heap descriptor, or from the managed pointer's `inner_type` for value types.
 5. **Unified Dispatch**: it calls `ctx.unified_dispatch(UnifiedDispatchTarget::Resolved(base_method, lookup), Some(this_type), None)` (or `unified_dispatch_tail` under `tail.`).
 6. **Resolution**: `unified_dispatch_common` calls `resolve_virtual_method`, which walks the inheritance chain and interface implementation tables for the most-derived implementation; the result is cached in the VMT cache (the key includes the generic lookup).
-7. **Execution**: the resolved method goes to `dispatch_method_inline` (or `dispatch_method_tail`) and on to `dispatch_resolved_method_with_mode`.
+7. **Execution**: the resolved method goes to `dispatch_method` (or `dispatch_method_tail`) and on to `dispatch_resolved_method`.
 
 *Note on Constrained Calls*: `callvirt` prefixed with `constrained.` uses `callvirt_constrained` to avoid boxing value types if they directly implement the method. It checks for a direct override before falling back to boxing and virtual dispatch.
 
@@ -148,16 +149,16 @@ throw `NotSupportedException`.
 ## Intrinsic Dispatch
 
 ### Call Interception Path
-Every resolved call, from IL or from VM-internal and `ExecutionEngine` API entry points, goes
-through `dispatch_resolved_method_with_mode` (`stack/call_ops_impl.rs`), in this order:
-1. `classify_intrinsic`; an intrinsic goes to `dispatch_method_intrinsic` with
-   `NativeDispatchMode::InlineCall` (IL calls) or `NativeDispatchMode::Other`.
+After initializer preflight, resolved method dispatch goes through `dispatch_resolved_method`
+(`stack/call_ops_impl.rs`), in this order (owned managed initializers can skip interception):
+1. `classify_intrinsic`; an intrinsic goes to `dispatch_method_intrinsic`, which either calls a
+   synchronous handler or selects and installs a native activation.
 2. P/Invoke methods go to `dotnet_pinvoke::external_call`.
-3. Body-less methods: multicast (inline mode only), delegate dispatch,
+3. Body-less methods: multicast, delegate dispatch,
    `try_dispatch_no_body_abstract_virtual` (a `call` to an abstract slot is resolved like a
    `callvirt`), else a "no body" error.
-4. Otherwise `call_frame` pushes a managed frame (`FramePushed`), subject to the managed frame
-   limit (`DOTNET_RS_MANAGED_FRAME_LIMIT`, default 65,536; `0`/`off` disables it).
+4. Otherwise `call_frame` pushes a managed frame (`FramePushed`). Managed calls, native activations
+   and returns are advanced iteratively by the bounded segment driver.
 
 ### Special Cases
 - `Object.ToString` and `Object.GetType` are registered as intrinsics in `intrinsics/object_ops.rs` (via `#[dotnet_intrinsic]`)
@@ -196,8 +197,8 @@ calls. `UnifiedDispatchTarget` is `Source(&MethodSource)` or `Resolved(MethodDes
 3. If `this_type` is provided, merges the receiver's generic arguments into the lookup, performs
    virtual dispatch via `resolve_virtual_method` (an interface method the receiver does not
    implement throws `InvalidCastException`), and rebinds the lookup to the resolved method.
-4. Forwards to `dispatch_method_inline` (or `dispatch_method_tail` for `unified_dispatch_tail`),
-   which reach `dispatch_resolved_method_with_mode`.
+4. Forwards to `dispatch_method` (or `dispatch_method_tail` for `unified_dispatch_tail`),
+   which reach `dispatch_resolved_method`.
 
 ### Delegate Creation (`newobj`)
 

@@ -154,14 +154,12 @@ valid-small path, [Substring fast-path measurement](plans/13-async-intrinsic-api
    for each async registration; it implements `NativeSelectorProvider` and supplies those
    paths to the wrapper. The generated method dispatcher accepts `NativeDispatchMode` and
    sends async arms through the wrapper, while synchronous arms retain their existing
-   `(ctx, method, generics)` handler call. The wrapper passes the mode, provider selector and
-   fallback, and a boxed body to `NativeIntrinsicHost::start_native`. For inline calls
-   (`NativeDispatchMode::InlineCall`: IL calls, including constrained and tail calls,
-   single-cast delegate targets and abstract redirects), the selector can choose an async
-   invocation, a synchronous handler or rejection, all before operands are consumed. Other
-   dispatch (non-inline guest continuations and public `ExecutionEngine` dispatch APIs) goes
-   directly to the optional fallback, or returns `NotImplemented` when absent, without selecting
-   or consuming operands.
+   `(ctx, method, generics)` handler call. The wrapper passes the call/constructor kind, provider
+   selector and fallback, and a boxed body to `NativeIntrinsicHost::start_native`. Its selector
+   can choose an async invocation, a registered synchronous fallback or rejection before
+   operands are consumed. Managed calls, constrained and
+   tail calls, delegate targets, abstract redirects and public `ExecutionEngine` dispatch APIs do
+   not have a separate mode-only fallback or rejection path.
 4. Also handles `#[dotnet_intrinsic_field("...")]` for field intrinsics
 5. `generate_intrinsic_phf` creates:
     - `intrinsics_dispatch.rs`: Contains `MethodIntrinsicId` and `FieldIntrinsicId` enums and their respective `dispatch_*` functions.

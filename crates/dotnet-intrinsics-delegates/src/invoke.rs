@@ -14,7 +14,6 @@ pub(super) fn invoke_delegate<'gc, T: DelegateIntrinsicHost<'gc> + DelegateInvok
     ctx: &mut T,
     invoke_method: MethodDescription,
     _lookup: &GenericLookup,
-    inline: bool,
 ) -> StepResult {
     let num_invoke_args = invoke_method.signature().parameters.len();
 
@@ -40,8 +39,7 @@ pub(super) fn invoke_delegate<'gc, T: DelegateIntrinsicHost<'gc> + DelegateInvok
     let (target_method, target_lookup) = ctx.delegate_lookup_method_by_index(method_index);
     let mut args = std::mem::take(ctx.call_args_buffer_mut());
 
-    // Match PreparedCall::for_delegate_target without transferring ownership of the reusable
-    // buffer: a bound target (closed delegate) is followed by the invoke arguments; an open
+    // A closed delegate inserts its bound target before the invoke arguments; an open
     // delegate's first invoke argument is the callee's `this` or first parameter.
     if dotnet_vm_ops::prepared_call::delegate_target_is_bound(&target_method, args.len()) {
         ctx.push(dotnet_value::StackValue::ObjectRef(target));
@@ -51,10 +49,5 @@ pub(super) fn invoke_delegate<'gc, T: DelegateIntrinsicHost<'gc> + DelegateInvok
     }
     *ctx.call_args_buffer_mut() = args;
 
-    // Dispatch to the target method
-    if inline {
-        ctx.delegate_dispatch_method_inline(target_method, target_lookup)
-    } else {
-        ctx.delegate_dispatch_method(target_method, target_lookup)
-    }
+    ctx.delegate_dispatch_method(target_method, target_lookup)
 }

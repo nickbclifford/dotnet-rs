@@ -14,7 +14,23 @@ use dotnet_value::{
 };
 use gc_arena::{Collect, collect::Trace};
 use smallvec::SmallVec;
-use std::ptr::NonNull;
+use std::{
+    ptr::NonNull,
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+static NEXT_SEGMENT_ID: AtomicU64 = AtomicU64::new(0);
+
+// INVARIANT: F6.InvocationDestinationIdentity — checked atomic issuance never wraps or reuses a
+// nonzero segment identity, including after a segment and all of its frames are dropped.
+fn issue_identity(counter: &AtomicU64, kind: &str) -> std::num::NonZeroU64 {
+    let previous = counter
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            current.checked_add(1)
+        })
+        .unwrap_or_else(|_| panic!("{kind} identity space exhausted"));
+    std::num::NonZeroU64::new(previous + 1).expect("identity sequence starts above zero")
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Collect, Default)]
 #[collect(require_static)]
@@ -31,6 +47,30 @@ pub const STACKFRAME_POOL_LIMIT: usize = 64;
 pub type ExceptionStack<'gc> = SmallVec<[ObjectRef<'gc>; STACKFRAME_EXCEPTION_INLINE_CAPACITY]>;
 pub type PinnedLocals = SmallVec<[bool; STACKFRAME_PINNED_LOCALS_INLINE_CAPACITY]>;
 
+/// Stable identity of a managed frame within its execution segment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Collect)]
+#[collect(require_static)]
+pub struct FrameId(pub std::num::NonZeroU64);
+
+/// Stable identity of one independently executing stack segment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Collect)]
+#[collect(require_static)]
+pub struct SegmentId(pub std::num::NonZeroU64);
+
+impl SegmentId {
+    fn issue() -> Self {
+        Self(issue_identity(&NEXT_SEGMENT_ID, "stack segment"))
+    }
+}
+
+/// Address of one live frame within its owning execution segment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Collect)]
+#[collect(require_static)]
+pub struct FrameAddress {
+    pub segment: SegmentId,
+    pub frame: FrameId,
+}
+
 /// Stable identity of a native activation within one thread.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Collect)]
 #[collect(require_static)]
@@ -40,8 +80,35 @@ pub struct NativeId(pub std::num::NonZeroU64);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Collect)]
 #[collect(require_static)]
 pub struct NativeReturnDestination {
+    pub segment: SegmentId,
     pub id: NativeId,
     pub generation: u64,
+}
+
+/// The destination installed with a managed activation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Collect)]
+#[collect(require_static)]
+pub enum FrameReturnDestination {
+    /// Resume the precise caller frame and its call-site stack window.
+    Caller {
+        address: FrameAddress,
+        instruction: usize,
+        stack_height: StackSlotIndex,
+        stack_base: StackSlotIndex,
+    },
+    /// Complete the root activation of an isolated segment.
+    SegmentRoot(SegmentId),
+    /// Deliver the completed result to a native operation activation.
+    Native(NativeReturnDestination),
+}
+
+/// Identity and completion obligation installed with one managed frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Collect)]
+#[collect(require_static)]
+pub struct FrameInstallation {
+    pub identity: FrameId,
+    pub segment: SegmentId,
+    pub return_destination: Option<FrameReturnDestination>,
 }
 
 /// A synchronization-only obligation owned by an initializer activation.
@@ -55,6 +122,9 @@ pub unsafe trait InitializerClaim: std::fmt::Debug {
 }
 
 pub struct StackFrame<'gc> {
+    pub identity: FrameId,
+    pub segment: SegmentId,
+    pub return_destination: Option<FrameReturnDestination>,
     pub stack_height: StackSlotIndex,
     pub base: BasePointer,
     pub state: MethodState,
@@ -64,7 +134,6 @@ pub struct StackFrame<'gc> {
     pub exception_stack: ExceptionStack<'gc>,
     pub pinned_locals: PinnedLocals,
     pub is_finalizer: bool,
-    pub native_return: Option<NativeReturnDestination>,
     /// Homes of the locals and arguments this frame's method addresses with `ldloca` and
     /// `ldarga`.
     pub homes: FrameHomes,
@@ -81,8 +150,12 @@ impl<'gc> StackFrame<'gc> {
         method: MethodInfo<'static>,
         generic_inst: GenericLookup,
         pinned_locals: PinnedLocals,
+        installation: FrameInstallation,
     ) -> Self {
         Self {
+            identity: installation.identity,
+            segment: installation.segment,
+            return_destination: installation.return_destination,
             stack_height: StackSlotIndex::new(0),
             base: base_pointer,
             source_resolution: method.source.resolution(),
@@ -91,7 +164,6 @@ impl<'gc> StackFrame<'gc> {
             exception_stack: SmallVec::new(),
             pinned_locals,
             is_finalizer: false,
-            native_return: None,
             homes: FrameHomes::default(),
             constructor_result: None,
             sync_lock: None,
@@ -104,7 +176,11 @@ impl<'gc> StackFrame<'gc> {
         method: MethodInfo<'static>,
         generic_inst: GenericLookup,
         pinned_locals: PinnedLocals,
+        installation: FrameInstallation,
     ) {
+        self.identity = installation.identity;
+        self.segment = installation.segment;
+        self.return_destination = installation.return_destination;
         self.stack_height = StackSlotIndex::new(0);
         self.base = base_pointer;
         self.source_resolution = method.source.resolution();
@@ -113,7 +189,6 @@ impl<'gc> StackFrame<'gc> {
         self.exception_stack.clear();
         self.pinned_locals = pinned_locals;
         self.is_finalizer = false;
-        self.native_return = None;
         self.constructor_result = None;
         self.sync_lock = None;
         self.homes.release();
@@ -127,7 +202,7 @@ impl<'gc> StackFrame<'gc> {
         self.exception_stack.clear();
         self.pinned_locals.clear();
         self.is_finalizer = false;
-        self.native_return = None;
+        self.return_destination = None;
         self.constructor_result = None;
         self.sync_lock = None;
     }
@@ -135,8 +210,9 @@ impl<'gc> StackFrame<'gc> {
 
 // SAFETY: F5.TracesEveryGcRef — `StackFrame` traces all GC-managed fields it can contain:
 // `exception_stack` entries, the synchronized-method `sync_lock`, and references serialized in
-// local `homes`. The native return destination contains only an ID and generation. Constructor
-// completion carries only static metadata; its receiver bytes are traced through the caller's homes.
+// local `homes`. Frame identities and return destinations contain only static IDs and stack
+// coordinates. Constructor completion carries only static metadata; its receiver bytes are traced
+// through the caller's homes.
 unsafe impl<'gc> Collect<'gc> for StackFrame<'gc> {
     fn trace<Tr: Trace<'gc>>(&self, cc: &mut Tr) {
         for exception in &self.exception_stack {
@@ -608,7 +684,7 @@ mod tests {
     }
 }
 
-#[derive(Default, Collect)]
+#[derive(Collect)]
 #[collect(no_drop)]
 pub struct FrameStack<'gc> {
     pub frames: Vec<StackFrame<'gc>>,
@@ -617,8 +693,27 @@ pub struct FrameStack<'gc> {
     pub active_filters: Vec<crate::FilterState<'gc>>,
     suspended_segments: Vec<(usize, usize)>,
     pub pooled_frames: Vec<StackFrame<'gc>>,
+    /// Identity of this execution segment, unchanged while frames are suspended and restored.
+    segment: SegmentId,
+    /// Last frame number issued in this segment; zero before the first.
+    last_frame_id: u64,
     /// The last home-block serial issued on this thread; zero before the first.
     last_home_serial: u64,
+}
+
+impl Default for FrameStack<'_> {
+    fn default() -> Self {
+        Self {
+            frames: Vec::new(),
+            suspended_frames: Vec::new(),
+            active_filters: Vec::new(),
+            suspended_segments: Vec::new(),
+            pooled_frames: Vec::new(),
+            segment: SegmentId::issue(),
+            last_frame_id: 0,
+            last_home_serial: 0,
+        }
+    }
 }
 
 impl<'gc> FrameStack<'gc> {
@@ -637,21 +732,64 @@ impl<'gc> FrameStack<'gc> {
         generic_inst: GenericLookup,
         pinned_locals: PinnedLocals,
     ) {
+        self.install_frame(base_pointer, method, generic_inst, pinned_locals, None);
+    }
+
+    // INVARIANT: F6.InvocationDestinationIdentity — this segment-local high-water mark is never
+    // reset when frames are suspended, recycled, or restored.
+    fn issue_frame_identity(&mut self) -> FrameId {
+        let next = self
+            .last_frame_id
+            .checked_add(1)
+            .expect("managed frame identity space exhausted");
+        self.last_frame_id = next;
+        FrameId(std::num::NonZeroU64::new(next).expect("frame identity starts above zero"))
+    }
+
+    /// Installs a frame with fresh identity and the return destination chosen by the call site.
+    pub fn install_frame(
+        &mut self,
+        base_pointer: BasePointer,
+        method: MethodInfo<'static>,
+        generic_inst: GenericLookup,
+        pinned_locals: PinnedLocals,
+        return_destination: Option<FrameReturnDestination>,
+    ) -> FrameId {
+        let identity = self.issue_frame_identity();
+        let installation = FrameInstallation {
+            identity,
+            segment: self.segment,
+            return_destination,
+        };
         if let Some(mut frame) = self.pooled_frames.pop() {
-            frame.reset_for_call(base_pointer, method, generic_inst, pinned_locals);
-            self.frames.push(frame);
-            #[cfg(feature = "bench-instrumentation")]
-            dotnet_metrics::record_active_frame_pool_hit();
-        } else {
-            self.frames.push(StackFrame::new(
+            frame.reset_for_call(
                 base_pointer,
                 method,
                 generic_inst,
                 pinned_locals,
-            ));
+                installation,
+            );
+            self.frames.push(frame);
+            #[cfg(feature = "bench-instrumentation")]
+            dotnet_metrics::record_active_frame_pool_hit();
+            identity
+        } else {
+            let frame = StackFrame::new(
+                base_pointer,
+                method,
+                generic_inst,
+                pinned_locals,
+                installation,
+            );
+            self.frames.push(frame);
             #[cfg(feature = "bench-instrumentation")]
             dotnet_metrics::record_active_frame_pool_miss();
+            identity
         }
+    }
+
+    pub fn segment_id(&self) -> SegmentId {
+        self.segment
     }
 
     pub fn pop(&mut self) -> Option<StackFrame<'gc>> {

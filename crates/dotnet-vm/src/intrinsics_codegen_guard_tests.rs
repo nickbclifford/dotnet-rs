@@ -154,7 +154,7 @@ mod tests {
                     &mut ctx,
                     method.clone(),
                     &GenericLookup::default(),
-                    NativeDispatchMode::Other,
+                    NativeDispatchMode::Call,
                 ),
                 StepResult::Continue
             );

@@ -836,7 +836,8 @@ fn execute_cil_program_with_loader_result(
         instructions: vec![
             Instruction::LoadArgument(0),
             Instruction::Pop,
-            Instruction::LoadArgument(0),
+            // A void constructor must return with an empty evaluation stack.
+            Instruction::NoOperation,
             Instruction::Return,
         ],
         data_sections: vec![],

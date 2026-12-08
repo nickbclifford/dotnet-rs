@@ -13,7 +13,7 @@
 
 use dotnet_types::{
     TypeDescription, WellKnown,
-    error::{TypeResolutionError, VmError},
+    error::{ExecutionError, TypeResolutionError, VmError},
     members::MethodDescription,
 };
 use dotnet_utils::{StackSlotIndex, gc::GCHandle};
@@ -261,21 +261,25 @@ impl ExceptionHandlingSystem {
             }
 
             let boundaries = ctx.native_boundaries();
-            for (_, id, method, ip) in boundaries
-                .iter()
-                .rev()
-                .filter(|(depth, _, _, _)| *depth == ctx.frame_stack().len())
-            {
-                trace.push_str(&format!(
-                    "   at {}.{}({}) [Native {}] in IP {}\n",
-                    method.parent.type_name(),
-                    method.method().name,
-                    format_params(method),
-                    id.0,
-                    ip
-                ));
-            }
-            for (index, frame) in ctx.frame_stack().frames.iter().enumerate().rev() {
+            for frame in ctx.frame_stack().frames.iter().rev() {
+                let address = dotnet_vm_data::FrameAddress {
+                    segment: frame.segment,
+                    frame: frame.identity,
+                };
+                for (_, id, method, ip) in boundaries
+                    .iter()
+                    .rev()
+                    .filter(|(caller, _, _, _)| *caller == address)
+                {
+                    trace.push_str(&format!(
+                        "   at {}.{}({}) [Native {}] in IP {}\n",
+                        method.parent.type_name(),
+                        method.method().name,
+                        format_params(method),
+                        id.0,
+                        ip
+                    ));
+                }
                 let method = &frame.state.info_handle.source;
                 let type_name = method.parent.type_name();
                 let method_name = method.method().name.to_string();
@@ -287,20 +291,6 @@ impl ExceptionHandlingSystem {
                     trace.push_str(&format!(
                         "   at {}.{}({}) in IP {}\n",
                         type_name, method_name, params, ip
-                    ));
-                }
-                for (_, id, method, ip) in boundaries
-                    .iter()
-                    .rev()
-                    .filter(|(depth, _, _, _)| *depth == index)
-                {
-                    trace.push_str(&format!(
-                        "   at {}.{}({}) [Native {}] in IP {}\n",
-                        method.parent.type_name(),
-                        method.method().name,
-                        format_params(method),
-                        id.0,
-                        ip
                     ));
                 }
             }
@@ -359,11 +349,18 @@ impl ExceptionHandlingSystem {
 
         // Search from the cursor's frame down to the stop frame
         for frame_index in (stop_frame..=cursor.frame_index).rev() {
-            if let Some(destination) = ctx.native_capture_at(frame_index + 1) {
+            let caller = {
+                let frame = &ctx.frame_stack().frames[frame_index];
+                dotnet_vm_data::FrameAddress {
+                    segment: frame.segment,
+                    frame: frame.identity,
+                }
+            };
+            if let Some(destination) = ctx.native_capture_at(caller) {
                 *ctx.exception_mode_mut() = ExceptionState::Unwinding(UnwindState {
                     exception: Some(exception),
                     target: UnwindTarget::Native {
-                        depth: frame_index + 1,
+                        caller,
                         destination,
                     },
                     cursor: HandlerAddress {
@@ -625,7 +622,17 @@ impl ExceptionHandlingSystem {
         let target_frame = match target {
             UnwindTarget::Handler(h) => h.frame_index,
             UnwindTarget::Unhandled => 0,
-            UnwindTarget::Native { depth, .. } => depth,
+            UnwindTarget::Native { caller, .. } => {
+                let Some(index) = ctx.frame_stack().frames.iter().position(|frame| {
+                    frame.segment == caller.segment && frame.identity == caller.frame
+                }) else {
+                    return StepResult::Error(
+                        ExecutionError::InternalError("stale native exception destination".into())
+                            .into(),
+                    );
+                };
+                index + 1
+            }
             UnwindTarget::Instruction(_) => {
                 if let Some(nested) = nested_filter {
                     nested.handler.frame_index
@@ -745,8 +752,12 @@ impl ExceptionHandlingSystem {
             }
         }
 
-        if let UnwindTarget::Native { depth, destination } = target {
-            ctx.unwind_native_at(depth);
+        if let UnwindTarget::Native {
+            caller,
+            destination,
+        } = target
+        {
+            ctx.unwind_native_at(caller);
             return match ctx.capture_native_exception(
                 destination,
                 exception.expect("native capture without exception"),
@@ -756,9 +767,13 @@ impl ExceptionHandlingSystem {
             };
         }
 
-        // A synchronous native child can throw without installing a managed frame.
-        if exception.is_some() {
-            ctx.unwind_native_at(target_frame + 1);
+        if exception.is_some()
+            && let Some(frame) = ctx.frame_stack().frames.get(target_frame)
+        {
+            ctx.unwind_native_at(dotnet_vm_data::FrameAddress {
+                segment: frame.segment,
+                frame: frame.identity,
+            });
         }
 
         // We have successfully unwound to the target!
