@@ -403,6 +403,162 @@ fn finalizer_wait_executor(test_self_wait: bool, cctor: bool) {
         .unwrap();
 }
 
+#[test]
+fn parked_finalizer_interrupts_caller_after_its_wake_is_delivered() {
+    use dotnet_vm_ops::effects::{NativeDispatchMode, NativeIntrinsicHost};
+    use std::time::{Duration, Instant};
+
+    fn caller_sleep_body(
+        mut fx: dotnet_vm_ops::effects::VmEffects,
+    ) -> dotnet_vm_ops::effects::NativeFuture {
+        Box::pin(async move {
+            fx.sleep_until(Some(Instant::now() + Duration::from_millis(100)))
+                .await
+        })
+    }
+
+    fn finalizer_sleep_body(
+        mut fx: dotnet_vm_ops::effects::VmEffects,
+    ) -> dotnet_vm_ops::effects::NativeFuture {
+        Box::pin(async move {
+            fx.sleep_until(Some(Instant::now() + Duration::from_millis(250)))
+                .await
+        })
+    }
+
+    let mut executor = executor();
+    let mut core = Resolution::new(Module::new("mscorlib.dll"));
+    core.assembly = Some(Assembly::new("mscorlib"));
+    let mut object = TypeDefinition::new(None, "Object");
+    object.namespace = Some("System".into());
+    let object_index = core.push_type_definition(object);
+    for name in ["Enum", "ValueType"] {
+        let mut stub = TypeDefinition::new(None, name);
+        stub.namespace = Some("System".into());
+        core.push_type_definition(stub);
+    }
+    let mut signature = parameterless_i32_signature();
+    signature.instance = true;
+    signature.return_type = ReturnType(vec![], None);
+    let mut finalizer = Method::new(
+        Accessibility::Public,
+        signature,
+        "Finalize",
+        Some(make_test_method!(max_stack: 1, instructions: vec![
+            Instruction::LoadConstantInt32(0), Instruction::Pop, Instruction::Return
+        ])),
+    );
+    finalizer.virtual_member = true;
+    core.push_method(object_index, finalizer);
+    executor.shared.loader.register_owned_assembly(core);
+    let method = condition_wait_method(&executor, false);
+    let started = executor
+        .with_arena(|arena| {
+            arena.mutate_root(|gc, engine| {
+                // SAFETY: F1.GcHandleRooted — the engine remains rooted for this mutation.
+                let gc = unsafe { test_gc_handle(gc, engine) };
+                let mut ctx = engine.ves_context(gc);
+                ctx.push(StackValue::Int32(0));
+                ctx.start_native(
+                    method.clone(),
+                    NativeDispatchMode::Call,
+                    &Default::default(),
+                    None,
+                    Some(native_test_fallback),
+                    caller_sleep_body,
+                )
+            })
+        })
+        .unwrap();
+    assert_eq!(started, StepResult::Yield);
+
+    let mut ticket = executor
+        .with_arena(|arena| {
+            arena.mutate_root(|gc, engine| {
+                // SAFETY: F1.GcHandleRooted — the engine remains rooted for this mutation.
+                let gc = unsafe { test_gc_handle(gc, engine) };
+                match engine.run_outcome(gc) {
+                    crate::dispatch::DriverOutcome::Parked(ticket) => ticket,
+                    other => panic!("expected a parked caller, got {other:?}"),
+                }
+            })
+        })
+        .unwrap();
+
+    // The caller's deadline expires before finalizer admission gets a scheduling turn.
+    ticket.wait(Duration::from_millis(200));
+    super::enqueue_test_finalizer(&mut executor);
+
+    let mut finalizer_ticket = executor
+        .with_arena(|arena| {
+            arena.mutate_root(|gc, engine| {
+                // SAFETY: F1.GcHandleRooted — finalizer admission and execution remain in the arena.
+                let gc = unsafe { test_gc_handle(gc, engine) };
+                assert!(engine.park_ticket_is_current(gc, &ticket));
+                assert_eq!(
+                    engine.admit_pending_finalizer(gc, false).unwrap(),
+                    crate::dispatch::FinalizerAdmission::Installed
+                );
+                assert!(engine.run_after_park(gc, ticket).is_none());
+                let started = {
+                    let mut ctx = engine.ves_context(gc);
+                    ctx.push(StackValue::Int32(0));
+                    ctx.start_native(
+                        method.clone(),
+                        NativeDispatchMode::Call,
+                        &Default::default(),
+                        None,
+                        Some(native_test_fallback),
+                        finalizer_sleep_body,
+                    )
+                };
+                assert_eq!(started, StepResult::Yield);
+                let ticket = match engine.run_outcome(gc) {
+                    crate::dispatch::DriverOutcome::Parked(ticket) => ticket,
+                    other => panic!("expected the finalizer to park, got {other:?}"),
+                };
+                assert!(engine.stack.parked_finalizer_caller.is_some());
+                ticket
+            })
+        })
+        .unwrap();
+
+    // The finalizer is still parked when its caller's already-delivered wake is observed.
+    finalizer_ticket.wait(Duration::from_millis(500));
+    executor
+        .with_arena(|arena| {
+            arena.mutate_root(|gc, engine| {
+                // SAFETY: F1.GcHandleRooted — wake reentry restores the caller in this arena.
+                let gc = unsafe { test_gc_handle(gc, engine) };
+                assert!(engine.park_ticket_is_current(gc, &finalizer_ticket));
+                let mut outcome = engine
+                    .run_after_park(gc, finalizer_ticket)
+                    .expect("the finalizer's wait remains current until its deadline");
+                for _ in 0..4 {
+                    if matches!(outcome, crate::dispatch::DriverOutcome::Completed(_)) {
+                        break;
+                    }
+                    assert!(
+                        matches!(
+                            outcome,
+                            crate::dispatch::DriverOutcome::Runnable
+                                | crate::dispatch::DriverOutcome::SafepointRequested
+                        ),
+                        "unexpected wake completion outcome: {outcome:?}"
+                    );
+                    outcome = engine.run_outcome(gc);
+                }
+                assert!(matches!(
+                    outcome,
+                    crate::dispatch::DriverOutcome::Completed(_)
+                ));
+                assert!(engine.stack.parked_finalizer_caller.is_none());
+                assert!(engine.stack.execution.call_state.native.is_empty());
+            })
+        })
+        .unwrap();
+}
+
 #[cfg(feature = "multithreading")]
 fn start_condition_monitor(
     executor: &mut Executor,
@@ -546,6 +702,45 @@ fn condition_wait_executor_parks_outside_mutation_and_wakes_on_release() {
     assert!(!block.exit(thread));
 }
 
+#[cfg(feature = "multithreading")]
+#[test]
+fn monitor_park_abort_at_pre_sleep_boundary_cancels_waiter() {
+    use crate::sync::SyncBlockOps;
+    let owner = ArenaId::new(9999);
+    let mut executor = executor();
+    let thread = executor.thread_id;
+    let (result, block) = start_condition_monitor(
+        &mut executor,
+        |block| assert!(block.try_enter(owner)),
+        condition_monitor_body,
+    );
+    assert_eq!(result, StepResult::Yield);
+    let abort = executor.shared.abort_signal();
+    WAIT_TEST_HOOK.with(|hook| *hook.borrow_mut() = Some(Box::new(move || abort.request_abort())));
+    assert!(matches!(executor.run(), ExecutorResult::Error(_)));
+    WAIT_TEST_HOOK.with(|hook| assert!(hook.borrow().is_none()));
+    executor
+        .with_arena(|arena| {
+            arena.mutate(|_, engine| {
+                assert!(engine.stack.execution.call_state.native.is_empty());
+                assert!(
+                    engine
+                        .stack
+                        .execution
+                        .call_state
+                        .suspended_native
+                        .is_empty()
+                );
+            })
+        })
+        .unwrap();
+    assert!(
+        !block.exit(thread),
+        "aborting the waiter must not grant ownership"
+    );
+    assert!(block.exit(owner), "the original owner retains the monitor");
+}
+
 #[test]
 fn condition_wait_cancel_does_not_manufacture_finalizer_readiness() {
     use dotnet_vm_ops::effects::{NativeDispatchMode, NativeIntrinsicHost};
@@ -573,9 +768,23 @@ fn condition_wait_cancel_does_not_manufacture_finalizer_readiness() {
         .unwrap();
     assert_eq!(resume(&mut executor), StepResult::Yield);
     let abort = executor.shared.abort_signal();
-    WAIT_TEST_HOOK.with(|hook| *hook.borrow_mut() = Some(Box::new(move || abort.request_abort())));
+    let slept = std::rc::Rc::new(std::cell::Cell::new(false));
+    let hook_slept = slept.clone();
+    WAIT_TEST_HOOK.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || {
+            hook_slept.set(true);
+            abort.request_abort();
+        }))
+    });
     assert!(matches!(executor.run(), ExecutorResult::Error(_)));
-    WAIT_TEST_HOOK.with(|hook| assert!(hook.borrow().is_none()));
+    #[cfg(feature = "multithreading")]
+    assert!(!slept.get(), "ready finalizer registration must not sleep");
+    #[cfg(not(feature = "multithreading"))]
+    assert!(
+        slept.get(),
+        "blocked finalizer registration must reach its sleep boundary"
+    );
+    WAIT_TEST_HOOK.with(|hook| drop(hook.borrow_mut().take()));
     executor
         .with_arena(|arena| {
             arena.mutate(|_, engine| {
@@ -2539,6 +2748,179 @@ fn start_sleep(
             })
         })
         .unwrap()
+}
+
+fn next_parked_ticket(executor: &mut Executor) -> crate::stack::native_effects::ParkTicket {
+    executor
+        .with_arena(|arena| {
+            arena.mutate_root(|gc, engine| {
+                // SAFETY: F1.GcHandleRooted — the engine is the live arena root.
+                let gc = unsafe { test_gc_handle(gc, engine) };
+                match engine.run_outcome(gc) {
+                    crate::dispatch::DriverOutcome::Parked(ticket) => ticket,
+                    other => panic!("expected a parked outcome, got {other:?}"),
+                }
+            })
+        })
+        .unwrap()
+}
+
+fn reenter_parked_ticket(
+    executor: &mut Executor,
+    ticket: crate::stack::native_effects::ParkTicket,
+) -> Option<crate::dispatch::DriverOutcome> {
+    executor
+        .with_arena(|arena| {
+            arena.mutate_root(|gc, engine| {
+                // SAFETY: F1.GcHandleRooted — the engine is the live arena root.
+                let gc = unsafe { test_gc_handle(gc, engine) };
+                engine.run_after_park(gc, ticket)
+            })
+        })
+        .unwrap()
+}
+
+#[test]
+fn parked_tickets_reject_suspended_retired_and_reused_depth_registrations() {
+    let mut executor = executor();
+    assert_eq!(
+        start_sleep(&mut executor, sleep_test_body),
+        StepResult::Yield
+    );
+    let stale = next_parked_ticket(&mut executor);
+    let depth = executor
+        .with_arena(|arena| arena.mutate(|_, engine| engine.stack.execution.frame_stack.len()))
+        .unwrap();
+
+    executor
+        .with_arena(|arena| {
+            arena.mutate_root(|_, engine| {
+                let call_state = &mut engine.stack.execution.call_state;
+                let suspended = std::mem::take(&mut call_state.native);
+                call_state.suspended_native.push((depth, suspended));
+            })
+        })
+        .unwrap();
+    let suspended_is_stale = executor
+        .with_arena(|arena| {
+            arena.mutate_root(|gc, engine| {
+                // SAFETY: F1.GcHandleRooted — the engine is the live arena root.
+                let gc = unsafe { test_gc_handle(gc, engine) };
+                !engine.park_ticket_is_current(gc, &stale)
+            })
+        })
+        .unwrap();
+    assert!(suspended_is_stale);
+    executor
+        .with_arena(|arena| {
+            arena.mutate_root(|_, engine| {
+                let call_state = &mut engine.stack.execution.call_state;
+                let (_, active) = call_state.suspended_native.pop().unwrap();
+                call_state.native = active;
+                engine.cleanup_native_execution();
+            })
+        })
+        .unwrap();
+
+    assert_eq!(
+        start_sleep(&mut executor, sleep_test_body),
+        StepResult::Yield
+    );
+    let fresh = next_parked_ticket(&mut executor);
+    let fresh_depth = executor
+        .with_arena(|arena| arena.mutate(|_, engine| engine.stack.execution.frame_stack.len()))
+        .unwrap();
+    assert_eq!(
+        fresh_depth, depth,
+        "the replacement reused the same stack depth"
+    );
+    assert_ne!(
+        stale, fresh,
+        "activation and registration identity must differ"
+    );
+    assert!(reenter_parked_ticket(&mut executor, stale).is_none());
+    assert!(matches!(
+        reenter_parked_ticket(&mut executor, fresh),
+        Some(crate::dispatch::DriverOutcome::Parked(_))
+    ));
+    executor
+        .with_arena(|arena| arena.mutate_root(|_, engine| engine.cleanup_native_execution()))
+        .unwrap();
+}
+
+#[test]
+fn park_abort_at_pre_sleep_boundary_preserves_deadline_and_drains_registration() {
+    use crate::stack::native_effects::PendingWait;
+    let mut executor = executor();
+    assert_eq!(
+        start_sleep(&mut executor, sleep_test_body),
+        StepResult::Yield
+    );
+    let deadline = executor
+        .with_arena(|arena| {
+            arena.mutate(|_, engine| {
+                let Some(PendingWait::Sleep(_, deadline)) = engine
+                    .stack
+                    .execution
+                    .call_state
+                    .native
+                    .last()
+                    .and_then(|work| work.wait.as_ref())
+                else {
+                    panic!("sleep registration missing")
+                };
+                *deadline
+            })
+        })
+        .unwrap();
+    let ticket = next_parked_ticket(&mut executor);
+    let next = reenter_parked_ticket(&mut executor, ticket).expect("registration remains blocked");
+    assert!(matches!(next, crate::dispatch::DriverOutcome::Parked(_)));
+    let unchanged = executor
+        .with_arena(|arena| {
+            arena.mutate(|_, engine| {
+                matches!(
+                    engine
+                        .stack
+                        .execution
+                        .call_state
+                        .native
+                        .last()
+                        .and_then(|work| work.wait.as_ref()),
+                    Some(PendingWait::Sleep(_, current)) if *current == deadline
+                )
+            })
+        })
+        .unwrap();
+    assert!(unchanged, "rechecking a park must not reset its deadline");
+
+    let abort = executor.shared.abort_signal();
+    let called = std::rc::Rc::new(std::cell::Cell::new(false));
+    let hook_called = called.clone();
+    WAIT_TEST_HOOK.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || {
+            hook_called.set(true);
+            abort.request_abort();
+        }))
+    });
+    assert!(matches!(executor.run(), ExecutorResult::Error(_)));
+    assert!(called.get(), "abort hook must run before the sleep action");
+    WAIT_TEST_HOOK.with(|hook| assert!(hook.borrow().is_none()));
+    executor
+        .with_arena(|arena| {
+            arena.mutate(|_, engine| {
+                assert!(engine.stack.execution.call_state.native.is_empty());
+                assert!(
+                    engine
+                        .stack
+                        .execution
+                        .call_state
+                        .suspended_native
+                        .is_empty()
+                );
+            })
+        })
+        .unwrap();
 }
 
 #[test]

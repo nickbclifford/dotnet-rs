@@ -277,18 +277,13 @@ mod tests {
                 let gc_handle = unsafe { test_gc_handle(gc, engine) };
                 max_depth = max_depth.max(engine.stack.execution.frame_stack.len());
                 let res = engine.step(gc_handle);
-                if matches!(res, StepResult::FramePushed)
-                    && engine
-                        .stack
-                        .execution
-                        .frame_stack
-                        .current_frame()
-                        .state
-                        .info_handle
-                        .source
-                        .method()
-                        .name
-                        == "Target"
+                if engine
+                    .stack
+                    .execution
+                    .frame_stack
+                    .frames
+                    .last()
+                    .is_some_and(|frame| frame.state.info_handle.source.method().name == "Target")
                 {
                     let frame = engine.stack.execution.frame_stack.current_frame();
                     let segment = engine.stack.execution.frame_stack.segment_id();

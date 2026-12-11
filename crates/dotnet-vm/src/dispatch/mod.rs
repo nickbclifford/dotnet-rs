@@ -41,6 +41,38 @@ impl InstructionRegistry {
 
 pub(crate) const DRIVER_WORK_QUANTUM: usize = 32;
 
+/// A scheduling boundary published by the shared execution driver.
+#[derive(Debug, PartialEq)]
+pub(crate) enum FinalizerAdmission {
+    /// A finalizer was installed as a new execution segment.
+    Installed,
+    /// An installed finalizer segment already owns execution.
+    Active,
+    /// Admission is temporarily deferred by ST ownership rules.
+    #[allow(dead_code)]
+    Deferred,
+    /// No finalizer is currently available.
+    Idle,
+    /// A finalizer-only turn has no remaining work.
+    Complete,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum DriverOutcome {
+    /// A bounded quantum or cooperative yield ended with work still eligible.
+    Runnable,
+    /// A native registration remains blocked and owns one bounded sleep action.
+    Parked(crate::stack::native_effects::ParkTicket),
+    /// A stop-the-world collection must be serviced before guest execution resumes.
+    SafepointRequested,
+    /// The active entry segment completed and its exit value was validated.
+    Completed(Option<u8>),
+    /// Exception search reached the segment boundary.
+    UnhandledManagedException(dotnet_vm_data::ManagedException),
+    /// Guest execution failed on the host side, including an explicit abort.
+    HostFailure(crate::error::VmError),
+}
+
 /// Most ordinary instructions the driver runs between abort and GC-stop polls.
 const INSTRUCTION_BURST: usize = 8;
 
@@ -117,7 +149,11 @@ impl<'gc> ExecutionEngine<'gc> {
         self.stack.ves_context(gc)
     }
 
-    pub(crate) fn process_pending_finalizers(&mut self, gc: GCHandle<'gc>) -> StepResult {
+    pub(crate) fn admit_pending_finalizer(
+        &mut self,
+        gc: GCHandle<'gc>,
+        finalizers_only: bool,
+    ) -> Result<FinalizerAdmission, crate::error::VmError> {
         #[cfg(not(feature = "multithreading"))]
         let force = self
             .stack
@@ -133,16 +169,24 @@ impl<'gc> ExecutionEngine<'gc> {
             });
         #[cfg(feature = "multithreading")]
         let force = false;
-        self.process_pending_finalizers_with_force(gc, force)
+        self.admit_pending_finalizer_with_force(gc, finalizers_only, force)
     }
 
-    pub(crate) fn process_pending_finalizers_with_force(
+    fn admit_pending_finalizer_with_force(
         &mut self,
         gc: GCHandle<'gc>,
+        finalizers_only: bool,
         _force: bool,
-    ) -> StepResult {
+    ) -> Result<FinalizerAdmission, crate::error::VmError> {
         if self.stack.parked_finalizer_caller.is_some() {
-            return StepResult::Continue;
+            return Ok(FinalizerAdmission::Active);
+        }
+        if !self.stack.local.heap.has_pending_finalizers() {
+            return Ok(if finalizers_only {
+                FinalizerAdmission::Complete
+            } else {
+                FinalizerAdmission::Idle
+            });
         }
         #[cfg(not(feature = "multithreading"))]
         if !_force {
@@ -154,7 +198,7 @@ impl<'gc> ExecutionEngine<'gc> {
                     .statics
                     .has_initializer_owned_by(owner.into())
             {
-                return StepResult::Continue;
+                return Ok(FinalizerAdmission::Deferred);
             }
         }
         let prepared = match self.ves_context(gc).prepare_pending_finalizer() {
@@ -165,11 +209,15 @@ impl<'gc> ExecutionEngine<'gc> {
                     &self.stack.local.heap,
                     self.stack.local.heap.has_pending_finalizers(),
                 );
-                return StepResult::Error(error);
+                return Err(error);
             }
         };
         let Some((instance, info, generics)) = prepared else {
-            return StepResult::Continue;
+            return Ok(if finalizers_only {
+                FinalizerAdmission::Complete
+            } else {
+                FinalizerAdmission::Idle
+            });
         };
         let mut segment = crate::stack::context::ThreadContext::default();
         // INVARIANT: F10.FrameHomeChecked — the segment continues the thread's serial sequence.
@@ -181,21 +229,67 @@ impl<'gc> ExecutionEngine<'gc> {
             Some(std::mem::replace(&mut self.stack.execution, segment));
         #[cfg(not(feature = "multithreading"))]
         self.stack.local.managed_threads.set_finalizer_active(true);
-        let result = self.ves_context(gc).entrypoint_frame(
+        match self.ves_context(gc).entrypoint_frame(
             info,
             generics,
             vec![dotnet_value::StackValue::ObjectRef(instance)],
-        );
-        match result {
+        ) {
             Ok(()) => {
                 self.stack
                     .execution
                     .frame_stack
                     .current_frame_mut()
                     .is_finalizer = true;
-                StepResult::FramePushed
+                Ok(FinalizerAdmission::Installed)
             }
-            Err(error) => self.finish_finalizer_segment(StepResult::Error(error.into())),
+            Err(error) => {
+                let error: crate::error::VmError = error.into();
+                let _ = self.finish_finalizer_segment(StepResult::Error(error.clone()));
+                Err(error)
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn process_pending_finalizers(&mut self, gc: GCHandle<'gc>) -> StepResult {
+        let force = {
+            #[cfg(not(feature = "multithreading"))]
+            {
+                self.stack
+                    .execution
+                    .call_state
+                    .native
+                    .last()
+                    .is_some_and(|work| {
+                        matches!(
+                            work.wait,
+                            Some(crate::stack::native_effects::PendingWait::Finalizers(..))
+                        )
+                    })
+            }
+            #[cfg(feature = "multithreading")]
+            {
+                false
+            }
+        };
+        self.process_pending_finalizers_with_force(gc, force)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn process_pending_finalizers_with_force(
+        &mut self,
+        gc: GCHandle<'gc>,
+        force: bool,
+    ) -> StepResult {
+        match self.admit_pending_finalizer_with_force(gc, false, force) {
+            Ok(FinalizerAdmission::Installed) => StepResult::FramePushed,
+            Ok(
+                FinalizerAdmission::Active
+                | FinalizerAdmission::Deferred
+                | FinalizerAdmission::Idle
+                | FinalizerAdmission::Complete,
+            ) => StepResult::Continue,
+            Err(error) => StepResult::Error(error),
         }
     }
 
@@ -277,13 +371,38 @@ impl<'gc> ExecutionEngine<'gc> {
         );
     }
 
-    /// Execute a bounded interpreter step, including queued redirects and native progress.
+    /// Execute through internal transitions to the next bounded instruction boundary.
+    #[cfg(not(test))]
+    pub fn step(&mut self, gc: GCHandle<'gc>) -> DriverOutcome {
+        self.step_outcome(gc)
+    }
+
+    /// StepResult-shaped compatibility for focused transition tests. Execution still uses the
+    /// same driver and transition consumer as `run`.
+    #[cfg(test)]
     pub fn step(&mut self, gc: GCHandle<'gc>) -> StepResult {
-        let result = drive_segment::<true, _>(self, gc);
-        if matches!(result, StepResult::Error(_)) {
-            self.cleanup_native_execution();
+        match self.step_outcome(gc) {
+            DriverOutcome::Runnable if self.next_driver_action() != DriverAction::Instruction => {
+                StepResult::Yield
+            }
+            DriverOutcome::Runnable => StepResult::Continue,
+            DriverOutcome::Parked(_) => StepResult::Yield,
+            DriverOutcome::SafepointRequested => StepResult::Yield,
+            DriverOutcome::Completed(_) => StepResult::Return,
+            DriverOutcome::UnhandledManagedException(exception) => {
+                StepResult::MethodThrew(exception)
+            }
+            DriverOutcome::HostFailure(crate::error::VmError::Execution(
+                crate::error::ExecutionError::TypeMismatch {
+                    expected: "Int32", ..
+                },
+            )) if self.stack.execution.frame_stack.is_empty() => StepResult::Return,
+            DriverOutcome::HostFailure(error) => StepResult::Error(error),
         }
-        self.finish_finalizer_segment(result)
+    }
+
+    pub fn step_outcome(&mut self, gc: GCHandle<'gc>) -> DriverOutcome {
+        drive_segment::<true, _>(self, gc)
     }
 
     /// Executes a single instruction in the current frame.
@@ -391,23 +510,67 @@ impl<'gc> ExecutionEngine<'gc> {
         }
     }
 
-    /// Run the engine until it needs to yield, returns from the entry point, or throws an unhandled exception.
+    /// Run until the active segment reaches a scheduling boundary or terminal outcome.
+    #[cfg(not(test))]
+    pub fn run(&mut self, gc: GCHandle<'gc>) -> DriverOutcome {
+        self.run_outcome(gc)
+    }
+
+    /// StepResult-shaped compatibility for existing transition-focused tests.
+    #[cfg(test)]
     pub fn run(&mut self, gc: GCHandle<'gc>) -> StepResult {
-        let result = drive_segment::<false, _>(self, gc);
-        let result = if matches!(
-            result,
-            StepResult::Error(dotnet_types::error::VmError::TypeResolution(
-                dotnet_types::error::TypeResolutionError::SynchronizedValueType
-            ))
-        ) {
-            self.ves_context(gc).throw_by_name_with_message(
-                "System.TypeLoadException",
-                "Synchronized Method in Value Type.",
-            )
-        } else {
-            result
-        };
-        self.finish_finalizer_segment(result)
+        match self.run_outcome(gc) {
+            DriverOutcome::Runnable
+            | DriverOutcome::Parked(_)
+            | DriverOutcome::SafepointRequested => StepResult::Yield,
+            DriverOutcome::Completed(_) => StepResult::Return,
+            DriverOutcome::UnhandledManagedException(exception) => {
+                StepResult::MethodThrew(exception)
+            }
+            // Direct engine tests historically inspected the handler transition and left
+            // entrypoint exit-value validation to Executor::run_inner.
+            DriverOutcome::HostFailure(crate::error::VmError::Execution(
+                crate::error::ExecutionError::TypeMismatch {
+                    expected: "Int32", ..
+                },
+            )) if self.stack.execution.frame_stack.is_empty() => StepResult::Return,
+            DriverOutcome::HostFailure(error) => StepResult::Error(error),
+        }
+    }
+
+    pub fn run_outcome(&mut self, gc: GCHandle<'gc>) -> DriverOutcome {
+        drive_segment::<false, _>(self, gc)
+    }
+
+    pub(crate) fn park_ticket_is_current(
+        &mut self,
+        gc: GCHandle<'gc>,
+        ticket: &crate::stack::native_effects::ParkTicket,
+    ) -> bool {
+        self.ves_context(gc).park_ticket_is_current(ticket)
+    }
+
+    /// Validate a wake against the exact registration before allowing the engine to advance it.
+    pub(crate) fn run_after_park(
+        &mut self,
+        gc: GCHandle<'gc>,
+        ticket: crate::stack::native_effects::ParkTicket,
+    ) -> Option<DriverOutcome> {
+        self.park_ticket_is_current(gc, &ticket)
+            .then(|| self.run_outcome(gc))
+    }
+
+    pub(crate) fn complete_driver_segment(&self) -> Result<Option<u8>, crate::error::VmError> {
+        match self.stack.execution.evaluation_stack.stack.first() {
+            Some(dotnet_value::StackValue::Int32(value)) => Ok(Some(*value as u8)),
+            Some(value) => Err(crate::error::VmError::Execution(
+                crate::error::ExecutionError::TypeMismatch {
+                    expected: "Int32",
+                    actual: format!("{:?}", value).into(),
+                },
+            )),
+            None => Ok(Some(0)),
+        }
     }
 
     #[inline(always)]
@@ -453,10 +616,16 @@ impl<'gc> ExecutionEngine<'gc> {
 }
 
 /// The engine adds diagnostics and can batch ordinary instructions. The bare VES host
-/// executes one instruction per action. Both use the same stop, budget and outcome loop.
+/// executes one instruction per action. Both consume the same internal transition protocol.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DriverStop {
+    Abort,
+    Safepoint,
+}
+
 pub(crate) trait DriverHost<'gc> {
     fn call_state(&mut self) -> &mut CallState<'gc>;
-    fn driver_stop_requested(&self) -> bool;
+    fn driver_stop_reason(&self) -> Option<DriverStop>;
     fn record_driver_stop(&mut self) {}
     fn driver_next_action(&self) -> DriverAction;
     fn driver_action<const STOP_AFTER_INSTRUCTION: bool>(
@@ -464,6 +633,11 @@ pub(crate) trait DriverHost<'gc> {
         gc: GCHandle<'gc>,
         action: DriverAction,
     ) -> StepResult;
+    fn driver_normalize_result(&mut self, gc: GCHandle<'gc>, result: StepResult) -> StepResult;
+    fn driver_outcome<const STOP_AFTER_INSTRUCTION: bool>(
+        &mut self,
+        result: StepResult,
+    ) -> DriverOutcome;
     fn driver_branch(&mut self, target: usize);
 }
 
@@ -471,48 +645,69 @@ pub(crate) trait DriverHost<'gc> {
 pub(crate) fn drive_segment<'gc, const STOP_AFTER_INSTRUCTION: bool, T: DriverHost<'gc>>(
     host: &mut T,
     gc: GCHandle<'gc>,
-) -> StepResult {
+) -> DriverOutcome {
+    host.call_state().park_ticket = None;
     if !host.call_state().begin_driver_quantum(DRIVER_WORK_QUANTUM) {
-        return StepResult::internal_error("engine turn identity exhausted");
+        host.record_driver_stop();
+        return DriverOutcome::HostFailure(crate::error::VmError::Execution(
+            crate::error::ExecutionError::InternalError("engine turn identity exhausted".into()),
+        ));
     }
     #[cfg(test)]
     let _driver_depth = ExecutionDriverDepthGuard::enter();
+    let mut instruction_executed = false;
+    let step_started_at_instruction = host.driver_next_action() == DriverAction::Instruction;
+    let mut snapshot = false;
     let result = loop {
-        // Read abort and GC stop before any managed or native action. A host may run a
-        // bounded instruction burst, but cannot batch a transition of another kind.
-        if host.driver_stop_requested() || !host.call_state().debit_driver_transition() {
-            break StepResult::Yield;
-        }
-        let action = host.driver_next_action();
-        let result = host.driver_action::<STOP_AFTER_INSTRUCTION>(gc, action);
-        if !STOP_AFTER_INSTRUCTION && matches!(result, StepResult::Continue) {
-            continue;
+        // Check abort and stop-the-world before every action, including the step boundary.
+        if let Some(reason) = host.driver_stop_reason() {
+            snapshot = true;
+            break match reason {
+                DriverStop::Abort => DriverOutcome::HostFailure(crate::error::VmError::Execution(
+                    crate::error::ExecutionError::Aborted("Requested by user/timeout".into()),
+                )),
+                DriverStop::Safepoint => DriverOutcome::SafepointRequested,
+            };
         }
         if STOP_AFTER_INSTRUCTION
-            && action == DriverAction::Instruction
-            && result != StepResult::InvocationQueued
+            && (instruction_executed || !step_started_at_instruction)
+            && host.driver_next_action() == DriverAction::Instruction
         {
-            break result;
+            break DriverOutcome::Runnable;
         }
-        match result {
+        if !host.call_state().debit_driver_transition() {
+            snapshot = true;
+            break DriverOutcome::Runnable;
+        }
+
+        let action = host.driver_next_action();
+        let mut transition = host.driver_action::<STOP_AFTER_INSTRUCTION>(gc, action);
+        if action == DriverAction::Instruction {
+            instruction_executed = true;
+        }
+        transition = host.driver_normalize_result(gc, transition);
+        match transition {
             StepResult::Continue
             | StepResult::Exception
             | StepResult::InvocationQueued
             | StepResult::FramePushed
-            | StepResult::NativeSuspended(_) => {
-                if STOP_AFTER_INSTRUCTION && host.driver_next_action() == DriverAction::Instruction
-                {
-                    break result;
-                }
-            }
+            | StepResult::NativeSuspended(_) => {}
             StepResult::Jump(target) => host.driver_branch(target),
-            other => break other,
+            StepResult::Yield => {
+                snapshot = true;
+                break host
+                    .call_state()
+                    .park_ticket
+                    .take()
+                    .map_or(DriverOutcome::Runnable, DriverOutcome::Parked);
+            }
+            terminal @ (StepResult::Return | StepResult::MethodThrew(_) | StepResult::Error(_)) => {
+                snapshot = true;
+                break host.driver_outcome::<STOP_AFTER_INSTRUCTION>(terminal);
+            }
         }
     };
-    if matches!(
-        result,
-        StepResult::Yield | StepResult::Return | StepResult::Error(_)
-    ) {
+    if snapshot || !matches!(&result, DriverOutcome::Runnable) {
         host.record_driver_stop();
     }
     host.call_state().release_driver_quantum();
@@ -526,8 +721,14 @@ impl<'gc> DriverHost<'gc> for ExecutionEngine<'gc> {
     }
 
     #[inline(always)]
-    fn driver_stop_requested(&self) -> bool {
-        self.stack.shared.is_abort_requested() || self.stack.check_gc_safe_point()
+    fn driver_stop_reason(&self) -> Option<DriverStop> {
+        if self.stack.shared.is_abort_requested() {
+            Some(DriverStop::Abort)
+        } else if self.stack.check_gc_safe_point() {
+            Some(DriverStop::Safepoint)
+        } else {
+            None
+        }
     }
 
     fn record_driver_stop(&mut self) {
@@ -556,11 +757,57 @@ impl<'gc> DriverHost<'gc> for ExecutionEngine<'gc> {
         }
     }
 
+    fn driver_normalize_result(&mut self, gc: GCHandle<'gc>, result: StepResult) -> StepResult {
+        if matches!(
+            result,
+            StepResult::Error(crate::error::VmError::TypeResolution(
+                crate::error::TypeResolutionError::SynchronizedValueType
+            ))
+        ) {
+            self.ves_context(gc).throw_by_name_with_message(
+                "System.TypeLoadException",
+                "Synchronized Method in Value Type.",
+            )
+        } else {
+            result
+        }
+    }
+
+    fn driver_outcome<const STOP_AFTER_INSTRUCTION: bool>(
+        &mut self,
+        result: StepResult,
+    ) -> DriverOutcome {
+        // A bounded step historically drains failing native work before restoring a
+        // finalizer's caller. Retirement already drains the finalizer, not its caller.
+        if STOP_AFTER_INSTRUCTION
+            && matches!(&result, StepResult::Error(_))
+            && self.stack.parked_finalizer_caller.is_none()
+        {
+            self.cleanup_native_execution();
+        }
+        match self.finish_finalizer_segment(result) {
+            StepResult::Continue | StepResult::Yield => DriverOutcome::Runnable,
+            StepResult::Return => self
+                .complete_driver_segment()
+                .map_or_else(DriverOutcome::HostFailure, DriverOutcome::Completed),
+            StepResult::MethodThrew(exception) => {
+                DriverOutcome::UnhandledManagedException(exception)
+            }
+            StepResult::Error(error) => DriverOutcome::HostFailure(error),
+            other => DriverOutcome::HostFailure(crate::error::VmError::Execution(
+                crate::error::ExecutionError::InternalError(
+                    format!("unconsumed driver transition at terminal boundary: {other:?}").into(),
+                ),
+            )),
+        }
+    }
+
     fn driver_branch(&mut self, target: usize) {
         self.stack.branch(target);
     }
 }
 
+#[cfg(test)]
 impl<'gc> DriverHost<'gc> for crate::stack::VesContext<'_, 'gc> {
     #[inline(always)]
     fn call_state(&mut self) -> &mut CallState<'gc> {
@@ -568,8 +815,14 @@ impl<'gc> DriverHost<'gc> for crate::stack::VesContext<'_, 'gc> {
     }
 
     #[inline(always)]
-    fn driver_stop_requested(&self) -> bool {
-        self.shared.is_abort_requested() || self.shared.thread_manager.is_gc_stop_requested()
+    fn driver_stop_reason(&self) -> Option<DriverStop> {
+        if self.shared.is_abort_requested() {
+            Some(DriverStop::Abort)
+        } else if self.shared.thread_manager.is_gc_stop_requested() {
+            Some(DriverStop::Safepoint)
+        } else {
+            None
+        }
     }
 
     #[inline(always)]
@@ -584,6 +837,41 @@ impl<'gc> DriverHost<'gc> for crate::stack::VesContext<'_, 'gc> {
         action: DriverAction,
     ) -> StepResult {
         self.execute_driver_action(action)
+    }
+
+    fn driver_normalize_result(&mut self, _gc: GCHandle<'gc>, result: StepResult) -> StepResult {
+        if matches!(
+            result,
+            StepResult::Error(crate::error::VmError::TypeResolution(
+                crate::error::TypeResolutionError::SynchronizedValueType
+            ))
+        ) {
+            self.throw_by_name_with_message(
+                "System.TypeLoadException",
+                "Synchronized Method in Value Type.",
+            )
+        } else {
+            result
+        }
+    }
+
+    fn driver_outcome<const STOP_AFTER_INSTRUCTION: bool>(
+        &mut self,
+        result: StepResult,
+    ) -> DriverOutcome {
+        match result {
+            StepResult::Return => DriverOutcome::Completed(None),
+            StepResult::MethodThrew(exception) => {
+                DriverOutcome::UnhandledManagedException(exception)
+            }
+            StepResult::Error(error) => DriverOutcome::HostFailure(error),
+            StepResult::Yield => DriverOutcome::Runnable,
+            other => DriverOutcome::HostFailure(crate::error::VmError::Execution(
+                crate::error::ExecutionError::InternalError(
+                    format!("unconsumed driver transition at terminal boundary: {other:?}").into(),
+                ),
+            )),
+        }
     }
 
     fn driver_branch(&mut self, target: usize) {

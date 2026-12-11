@@ -171,6 +171,9 @@ pub struct CallState<'gc> {
     /// Native poll/dispatch is already owned by the active driver; nested entries only enqueue.
     #[collect(require_static)]
     pub(crate) native_driver_active: bool,
+    /// A blocked native transition published one owned, identity-checked sleep action.
+    #[collect(require_static)]
+    pub(crate) park_ticket: Option<super::native_effects::ParkTicket>,
     /// The caller frame ended as a return destination; the driver will pop it iteratively.
     #[collect(require_static)]
     pub(crate) return_pending: bool,
@@ -262,6 +265,7 @@ impl<'gc> CallState<'gc> {
         self.pending_sync_invocation = None;
         self.driver_budget = None;
         self.native_driver_active = false;
+        self.park_ticket = None;
         self.return_pending = false;
         let suspended = std::mem::take(&mut self.suspended_native);
         let had_suspended = !suspended.is_empty();
@@ -442,6 +446,7 @@ impl DriverAction {
 }
 
 impl VesContext<'_, '_> {
+    #[cfg(test)]
     #[inline]
     pub(crate) fn next_driver_action(&self) -> DriverAction {
         DriverAction::select(self.call_state, self.frame_stack, self.exception_mode)

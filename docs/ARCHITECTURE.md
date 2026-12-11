@@ -73,11 +73,13 @@ dotnet-macros      → dotnet-macros-core
 1. **Initialization**: `dotnet-cli` initializes the runtime, creating a `SharedGlobalState` which holds caches, the assembly loader, and the intrinsic registry.
 2. **Assembly Loading**: The `AssemblyLoader` (in `dotnet-assemblies`) parses DLL files into a structured metadata format (using the `dotnetdll` crate).
 3. **Execution Entry**: The `Executor` starts execution at the entry point of the main assembly.
-4. **Main Loop**: `ExecutionEngine::run` is a bounded driver. Each iteration polls abort and GC
-   stop, debits one unit of a 32-transition quantum and selects the next action from the passive
-   execution state (queued invocation, deferred return, native activation, exception handling or
-   an ordinary instruction). Runs of ordinary instructions execute in bursts of at most 8 that the
-   driver debits individually.
+4. **Execution and scheduling boundary**: `ExecutionEngine` uses one bounded transition driver for
+   `step`, `run`, and the bare `VesOps::run` host. It selects eligible invocation, return, native,
+   exception, or instruction work and consumes internal `StepResult` transitions until a bounded
+   instruction or scheduling boundary. It polls abort and GC stop before each non-instruction action
+   and every burst of at most 8 ordinary instructions, debiting each from a 32-transition quantum.
+   The public driver outcomes distinguish runnable work, a requested safepoint, an identity-checked
+   park ticket, segment completion, an unhandled managed exception, and a host failure.
 5. **Instruction Set and Dispatch**: CIL instructions are categorized (arithmetic, flow, objects, etc.) and handled in `crates/dotnet-vm/src/instructions/`. `dispatch/registry.rs` only `include!`s the dispatch table that `build_support/codegen.rs::generate_instruction_table` writes to `$OUT_DIR` (see [Build-Time Code Generation](BUILD_TIME_CODE_GENERATION.md)); `dispatch/ring_buffer.rs` holds the instruction trace buffer.
 6. **Method Calls and Intrinsics**:
     - Static calls resolve the target method and push a new `StackFrame`.
@@ -92,21 +94,35 @@ dotnet-macros      → dotnet-macros-core
 Intrinsics that must call managed code, wait, or run a type initializer are written as `'static`
 Rust futures over `VmEffects` (`crates/dotnet-vm-ops/src/effects.rs`). A future requests a managed
 child with `try_call(NativeCall)` or `ensure_initialized`; the VM side
-(`crates/dotnet-vm/src/stack/native_effects.rs`) parks the activation on the executor's
-`call_state.native` stack, returns `StepResult::NativeSuspended(NativeId)`, runs the child as an ordinary
-frame and resumes the future through `resume_native_effect`. Futures hold no `Gc` handles across a
-suspension; see [Cross-GC-Safe-Point Continuations](GC_AND_MEMORY_SAFETY.md#cross-gc-safe-point-continuations)
-and plans [08](plans/08-async-effects.md) and [13](plans/13-async-intrinsic-api.md).
+(`crates/dotnet-vm/src/stack/native_effects.rs`) keeps the activation and its progress in the traced
+execution segment, runs a requested child as an ordinary frame, and resumes the future through
+`resume_native_effect`. Futures hold no `Gc` handles across a suspension; see
+[Cross-GC-Safe-Point Continuations](GC_AND_MEMORY_SAFETY.md#cross-gc-safe-point-continuations) and
+plans [08](plans/08-async-effects.md) and [13](plans/13-async-intrinsic-api.md).
 
-Plan 31 moved the suspending VM workflows onto this protocol, so each owns its progress to
-exactly-once completion: managed `newobj` retains operands and the receiver home until the
-constructor succeeds and then publishes one result; canonical lookups return rooted objects to
-literal, token, reflection and synchronized-entry callers; synchronized entry publishes frame
-ownership on acquisition; and reflection/Activator calls retain their resolved invocation through
-initializer waits. `NativeCompletion`, `NativeEntry::Canonical` and the
-canonical wait-and-retry adapters no longer exist. The only retries left are
-`StepResult::Yield` safepoints taken before an intrinsic reads, allocates or mutates anything, so
-the operand window is unchanged.
+Plan 31 moved suspending VM workflows onto this protocol, so each owns its progress to exactly-once
+completion: managed `newobj` retains operands and the receiver home until the constructor succeeds
+and publishes one result; canonical lookups return rooted objects to literal, token, reflection and
+synchronized-entry callers; synchronized entry publishes frame ownership on acquisition; and
+reflection/Activator calls retain their resolved invocation through initializer waits. The shared
+engine driver consumes handler transitions such as `Continue`, branch, frame installation, child
+suspension and exception search internally. At a segment boundary it reports a `DriverOutcome`:
+`Runnable`, `SafepointRequested`, `Parked(ParkTicket)`, `Completed`,
+`UnhandledManagedException`, or `HostFailure`. Return-value validation and consumption happen while
+the engine's arena mutation and roots are live; a managed exception is kept distinct from a host
+error. Single-step and batched execution use the same transition consumer, and ordinary instructions
+remain batched.
+
+A `ParkTicket` is an owned, unbranded sleep/recheck descriptor tied to the current segment,
+activation and wait generation. The authoritative wait registration, grant, deadline, roots and
+cleanup stay in the execution context; a ticket neither owns nor grants them. The executor performs
+abort, collection/stop, canonical service and finalizer admission before sleep, drops the arena
+mutation while using the existing bounded 1–10 ms wait, then returns through scheduler service and
+validates ticket identity before advancing the exact registration inside a fresh mutation. A stale
+ticket cannot resume a suspended or replacement context, and a wake only requests a normal readiness
+recheck. Finalizer admission/restoration and installed, pool, and retired-worker guest execution use
+the same engine boundary while retaining their separate ownership and lifecycle policies. No
+notification-driven wait redesign is implied; that remains Plan 33's scope.
 
 ### Dynamic code
 

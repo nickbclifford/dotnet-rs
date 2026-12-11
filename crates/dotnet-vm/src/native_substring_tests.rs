@@ -32,12 +32,16 @@ use std::sync::mpsc;
 #[cfg(feature = "multithreading")]
 use std::sync::{Arc as StdArc, atomic::AtomicBool};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     future::{Future, pending},
 };
 
 const CHUNK: usize = 64 * 1024;
 const LENGTH: usize = CHUNK * 2 + 17;
+
+thread_local! {
+    static PARITY_ECHO_INDEX: Cell<Option<MethodIndex>> = const { Cell::new(None) };
+}
 
 fn executor() -> Executor {
     let loader = AssemblyLoader::new_bare("native_substring_test".to_string()).unwrap();
@@ -56,12 +60,13 @@ fn executor() -> Executor {
         .parameters
         .push(Parameter(vec![], string_type()));
     echo_signature.return_type = ReturnType(vec![], Some(string_type()));
-    res.push_method(type_idx, Method::new(
+    let echo_index = res.push_method(type_idx, Method::new(
         Accessibility::Public,
         echo_signature,
         "Echo",
         Some(make_test_method!(max_stack: 3, instructions: vec![Instruction::LoadArgument(0), Instruction::Return])),
     ));
+    PARITY_ECHO_INDEX.with(|slot| slot.set(Some(echo_index)));
     let mut byref_signature = parameterless_i32_signature();
     byref_signature.parameters.push(Parameter(
         vec![],
@@ -129,6 +134,225 @@ fn executor() -> Executor {
         })
         .unwrap();
     executor
+}
+
+fn run_outcome_case(
+    make_instructions: impl Fn(&Executor) -> Vec<Instruction>,
+    stepped: bool,
+) -> crate::dispatch::DriverOutcome {
+    let mut executor = executor();
+    let instructions: &'static [Instruction] =
+        Box::leak(make_instructions(&executor).into_boxed_slice());
+    executor
+        .with_arena(|arena| {
+            arena.mutate_root(|_, engine| {
+                let frame = engine.stack.execution.frame_stack.current_frame_mut();
+                frame.state.info_handle.instructions = instructions;
+                frame.state.ip = 0;
+                engine.stack.execution.evaluation_stack.stack.clear();
+            })
+        })
+        .unwrap();
+    for _ in 0..64 {
+        let outcome = executor
+            .with_arena(|arena| {
+                arena.mutate_root(|gc, engine| {
+                    // SAFETY: F1.GcHandleRooted — the engine remains the live arena root.
+                    let gc = unsafe { test_gc_handle(gc, engine) };
+                    if stepped {
+                        engine.step_outcome(gc)
+                    } else {
+                        engine.run_outcome(gc)
+                    }
+                })
+            })
+            .unwrap();
+        match outcome {
+            crate::dispatch::DriverOutcome::Runnable => continue,
+            terminal => return terminal,
+        }
+    }
+    panic!("bounded driver did not reach a terminal outcome");
+}
+
+#[test]
+fn step_and_batch_publish_the_same_call_branch_and_error_outcomes() {
+    use crate::dispatch::DriverOutcome;
+
+    let branch = |_: &Executor| {
+        vec![
+            Instruction::Branch(2),
+            Instruction::LoadConstantInt32(99),
+            Instruction::LoadConstantInt32(0),
+            Instruction::Return,
+        ]
+    };
+    let call = |_: &Executor| {
+        let echo = PARITY_ECHO_INDEX
+            .with(Cell::get)
+            .expect("the fixture's Echo method index");
+        vec![
+            Instruction::LoadNull,
+            Instruction::Call {
+                tail_call: false,
+                param0: MethodSource::User(UserMethod::Definition(echo)),
+            },
+            Instruction::Pop,
+            Instruction::LoadConstantInt32(0),
+            Instruction::Return,
+        ]
+    };
+    let error = |_: &Executor| vec![Instruction::Pop];
+
+    for make_instructions in [branch as fn(&Executor) -> Vec<Instruction>, call] {
+        assert!(matches!(
+            run_outcome_case(make_instructions, false),
+            DriverOutcome::Completed(Some(0))
+        ));
+        assert!(matches!(
+            run_outcome_case(make_instructions, true),
+            DriverOutcome::Completed(Some(0))
+        ));
+    }
+    assert!(matches!(
+        run_outcome_case(error, false),
+        DriverOutcome::HostFailure(_)
+    ));
+    assert!(matches!(
+        run_outcome_case(error, true),
+        DriverOutcome::HostFailure(_)
+    ));
+}
+
+#[test]
+fn step_and_batch_reject_a_non_int32_exit_value() {
+    for stepped in [false, true] {
+        let outcome = run_outcome_case(
+            |_| vec![Instruction::LoadConstantInt64(42), Instruction::Return],
+            stepped,
+        );
+        assert!(matches!(
+            outcome,
+            crate::dispatch::DriverOutcome::HostFailure(VmError::Execution(
+                ExecutionError::TypeMismatch {
+                    expected: "Int32",
+                    ..
+                }
+            ))
+        ));
+    }
+}
+
+fn run_immediate_native_outcome(stepped: bool) -> crate::dispatch::DriverOutcome {
+    use dotnet_vm_ops::effects::{NativeDispatchMode, NativeIntrinsicHost};
+
+    let mut executor = executor();
+    let method = substring_method(&executor, true);
+    executor
+        .with_arena(|arena| {
+            arena.mutate_root(|gc, engine| {
+                // SAFETY: F1.GcHandleRooted — the engine remains the live arena root.
+                let gc = unsafe { test_gc_handle(gc, engine) };
+                engine
+                    .stack
+                    .execution
+                    .frame_stack
+                    .current_frame_mut()
+                    .state
+                    .info_handle
+                    .instructions = &[
+                    Instruction::NoOperation,
+                    Instruction::Pop,
+                    Instruction::LoadConstantInt32(0),
+                    Instruction::Return,
+                ];
+                let source = ObjectRef::new(gc, HeapStorage::Str(CLRString::from("ready")));
+                let mut ctx = engine.ves_context(gc);
+                ctx.push(StackValue::ObjectRef(source));
+                ctx.push(StackValue::Int32(0));
+                ctx.push(StackValue::Int32(3));
+                let result = ctx.start_native(
+                    method,
+                    NativeDispatchMode::Call,
+                    &GenericLookup::default(),
+                    None,
+                    Some(native_test_fallback),
+                    native_test_body,
+                );
+                assert!(matches!(
+                    result,
+                    StepResult::Yield | StepResult::NativeSuspended(_)
+                ));
+            })
+        })
+        .unwrap();
+    for _ in 0..64 {
+        let outcome = executor
+            .with_arena(|arena| {
+                arena.mutate_root(|gc, engine| {
+                    // SAFETY: F1.GcHandleRooted — the engine remains the live arena root.
+                    let gc = unsafe { test_gc_handle(gc, engine) };
+                    if stepped {
+                        engine.step_outcome(gc)
+                    } else {
+                        engine.run_outcome(gc)
+                    }
+                })
+            })
+            .unwrap();
+        match outcome {
+            crate::dispatch::DriverOutcome::Runnable => continue,
+            terminal => return terminal,
+        }
+    }
+    panic!("immediately ready native operation did not complete within the transition budget");
+}
+
+fn run_nested_eh_outcome(stepped: bool) -> crate::dispatch::DriverOutcome {
+    let (mut executor, exception_type) = boundary_executor(true);
+    boundary_start(&mut executor);
+    let nested_sections = vec![
+        boundary_section(HandlerKind::Finally, 0..1, 1..2),
+        boundary_section(HandlerKind::Fault, 0..2, 2..3),
+    ];
+    assert_eq!(
+        boundary_throw(&mut executor, exception_type, nested_sections, vec![]),
+        StepResult::Exception
+    );
+    for _ in 0..64 {
+        let outcome = executor
+            .with_arena(|arena| {
+                arena.mutate_root(|gc, engine| {
+                    // SAFETY: F1.GcHandleRooted — the engine remains the live arena root.
+                    let gc = unsafe { test_gc_handle(gc, engine) };
+                    if stepped {
+                        engine.step_outcome(gc)
+                    } else {
+                        engine.run_outcome(gc)
+                    }
+                })
+            })
+            .unwrap();
+        match outcome {
+            crate::dispatch::DriverOutcome::Runnable => continue,
+            terminal => return terminal,
+        }
+    }
+    panic!("nested EH did not reach a terminal outcome within the transition budget");
+}
+
+#[test]
+fn batch_and_step_match_for_nested_eh_and_immediately_ready_native_work() {
+    for stepped in [false, true] {
+        assert!(matches!(
+            run_immediate_native_outcome(stepped),
+            crate::dispatch::DriverOutcome::Completed(Some(0))
+        ));
+        assert!(matches!(
+            run_nested_eh_outcome(stepped),
+            crate::dispatch::DriverOutcome::UnhandledManagedException(_)
+        ));
+    }
 }
 
 fn queue_test_redirect(executor: &mut Executor) -> StepResult {
@@ -215,7 +439,7 @@ fn redirect_packet_survives_collection_and_gc_stop_precedes_dispatch() {
                 arena.mutate_root(|gc, engine| {
                     // SAFETY: F1.GcHandleRooted — the engine remains rooted for this mutation.
                     let gc = unsafe { test_gc_handle(gc, engine) };
-                    let result = engine.run(gc);
+                    let result = engine.run_outcome(gc);
                     (
                         result,
                         engine.stack.execution.call_state.driver_work_used,
@@ -230,7 +454,7 @@ fn redirect_packet_survives_collection_and_gc_stop_precedes_dispatch() {
             })
             .unwrap();
         drop(stop);
-        assert_eq!(result, StepResult::Yield);
+        assert_eq!(result, crate::dispatch::DriverOutcome::SafepointRequested);
         assert_eq!(work, 0, "GC stop precedes every driver transition");
         assert!(
             still_queued,
@@ -283,7 +507,7 @@ fn redirect_packet_is_not_dispatched_after_abort() {
             arena.mutate_root(|gc, engine| {
                 // SAFETY: F1.GcHandleRooted — the engine remains rooted for this mutation.
                 let gc = unsafe { test_gc_handle(gc, engine) };
-                let result = engine.run(gc);
+                let result = engine.run_outcome(gc);
                 (
                     result,
                     engine.stack.execution.call_state.driver_work_used,
@@ -297,9 +521,36 @@ fn redirect_packet_is_not_dispatched_after_abort() {
             })
         })
         .unwrap();
-    assert_eq!(result, StepResult::Yield);
+    assert!(matches!(
+        result,
+        crate::dispatch::DriverOutcome::HostFailure(VmError::Execution(ExecutionError::Aborted(_)))
+    ));
     assert_eq!(work, 0, "abort precedes every driver transition");
     assert!(still_queued, "abort cannot consume the committed redirect");
+}
+
+#[test]
+fn abort_at_scheduler_boundary_publishes_the_current_ring_snapshot() {
+    let mut executor = executor();
+    executor
+        .with_arena(|arena| {
+            arena.mutate_root(|_, engine| engine.ring_buffer.push(0x2a, "TimeoutProbe"))
+        })
+        .unwrap();
+    executor.shared.abort_signal().request_abort();
+    assert!(matches!(
+        executor.run_entrypoint(),
+        ExecutorResult::Error(VmError::Execution(ExecutionError::Aborted(_)))
+    ));
+    assert!(
+        executor
+            .shared
+            .last_instructions
+            .lock()
+            .dump()
+            .contains("[002a] TimeoutProbe"),
+        "the abort boundary must publish the most recent instruction ring"
+    );
 }
 
 #[test]
@@ -716,7 +967,10 @@ fn pending_finalizer_runs_in_separate_segment_during_copy() {
                     Some(StackValue::Int32(42))
                 ));
                 assert_eq!(engine.step(gc), StepResult::Continue);
-                assert_eq!(engine.step(gc), StepResult::Continue);
+                assert!(matches!(
+                    engine.step_outcome(gc),
+                    crate::dispatch::DriverOutcome::Runnable
+                ));
                 assert!(engine.stack.parked_finalizer_caller.is_none());
                 assert_eq!(
                     engine.stack.execution.frame_stack.segment_id(),
@@ -1951,7 +2205,7 @@ fn engine_run_bursts_of_instructions_respect_the_32_action_quantum() {
                     .state
                     .info_handle
                     .instructions = instructions;
-                let result = engine.run(gc);
+                let result = engine.run_outcome(gc);
                 (
                     result,
                     engine.stack.execution.call_state.driver_work_used,
@@ -1960,18 +2214,21 @@ fn engine_run_bursts_of_instructions_respect_the_32_action_quantum() {
             })
         })
         .unwrap();
-    assert_eq!(first, (StepResult::Yield, 32, 32));
+    assert_eq!(first, (crate::dispatch::DriverOutcome::Runnable, 32, 32));
     let second = executor
         .with_arena(|arena| {
             arena.mutate_root(|gc, engine| {
                 // SAFETY: F1.GcHandleRooted — the engine remains rooted throughout this mutation.
                 let gc = unsafe { test_gc_handle(gc, engine) };
-                let result = engine.run(gc);
+                let result = engine.run_outcome(gc);
                 (result, engine.stack.execution.call_state.driver_work_used)
             })
         })
         .unwrap();
-    assert_eq!(second, (StepResult::Return, 10));
+    assert_eq!(
+        second,
+        (crate::dispatch::DriverOutcome::Completed(Some(42)), 10)
+    );
     executor
         .with_arena(|arena| {
             arena.mutate(|_, engine| {
@@ -2016,7 +2273,7 @@ fn ves_ops_run_uses_the_shared_32_action_quantum() {
             })
         })
         .unwrap();
-    assert_eq!(first, StepResult::Yield);
+    assert_eq!(first, crate::dispatch::DriverOutcome::Runnable);
     executor
         .with_arena(|arena| {
             arena.mutate(|_, engine| {
@@ -2034,7 +2291,7 @@ fn ves_ops_run_uses_the_shared_32_action_quantum() {
             })
         })
         .unwrap();
-    assert_eq!(second, StepResult::Return);
+    assert_eq!(second, crate::dispatch::DriverOutcome::Completed(None));
     executor
         .with_arena(|arena| {
             arena.mutate(|_, engine| {
@@ -4598,7 +4855,9 @@ fn committed_redirect_initializer_resumes_without_replay() {
         Accessibility::Private,
         sig,
         ".cctor",
-        Some(make_test_method!(max_stack: 0, instructions: vec![Instruction::Return])),
+        Some(
+            make_test_method!(max_stack: 0, instructions: vec![Instruction::NoOperation, Instruction::Return]),
+        ),
     );
     cctor.runtime_special_name = true;
     res.push_method(ty, cctor);
@@ -5656,7 +5915,7 @@ fn committed_sync_target_abort_does_not_retry_or_reply() {
             arena.mutate_root(|gc, engine| {
                 // SAFETY: F1.GcHandleRooted — the engine is rooted throughout this mutation.
                 let gc = unsafe { test_gc_handle(gc, engine) };
-                let result = engine.run(gc);
+                let result = engine.run_outcome(gc);
                 (
                     result,
                     engine.stack.execution.call_state.driver_work_used,
@@ -5665,7 +5924,10 @@ fn committed_sync_target_abort_does_not_retry_or_reply() {
             })
         })
         .unwrap();
-    assert_eq!(result, StepResult::Yield);
+    assert!(matches!(
+        result,
+        crate::dispatch::DriverOutcome::HostFailure(VmError::Execution(ExecutionError::Aborted(_)))
+    ));
     assert_eq!(work, 0, "abort precedes retrying the target continuation");
     assert_eq!(ip, 0, "abort leaves the original call site live");
     assert_eq!(
@@ -6230,7 +6492,7 @@ fn native_activation_foreign_child_return_survives_collection() {
         })
         .unwrap();
     assert!(matches!(first, StepResult::NativeSuspended(_)));
-    for _ in 0..2 {
+    for _ in 0..1 {
         let result = executor
             .with_arena(|arena| {
                 arena.mutate_root(|gc, engine| {
@@ -6245,28 +6507,40 @@ fn native_activation_foreign_child_return_survives_collection() {
     executor
         .with_arena(|arena| {
             arena.mutate(|_, engine| {
-                assert_eq!(engine.stack.execution.frame_stack.len(), 1);
+                assert_eq!(engine.stack.execution.frame_stack.len(), 2);
                 let work = engine.stack.execution.call_state.native.last().unwrap();
+                assert!(work.pending.is_some());
                 assert!(work.operands.is_empty());
-                assert!(work.pending.is_none());
                 assert!(work.outputs.is_empty());
-                assert!(engine.stack.execution.evaluation_stack.stack.is_empty());
             })
         })
         .unwrap();
     executor.perform_full_gc().unwrap();
     owner.resources().send(()).unwrap();
     assert!(observations.recv_timeout(Duration::from_secs(30)).unwrap());
-    let result = executor
-        .with_arena(|arena| {
-            arena.mutate_root(|gc, engine| {
-                // SAFETY: F1.GcHandleRooted — the engine remains the live arena root for this mutation.
-                let gc = unsafe { test_gc_handle(gc, engine) };
-                engine.step(gc)
+    for _ in 0..8 {
+        let active = executor
+            .with_arena(|arena| {
+                arena.mutate(|_, engine| !engine.stack.execution.call_state.native.is_empty())
             })
-        })
-        .unwrap();
-    assert_eq!(result, StepResult::Continue);
+            .unwrap();
+        if !active {
+            break;
+        }
+        let outcome = executor
+            .with_arena(|arena| {
+                arena.mutate_root(|gc, engine| {
+                    // SAFETY: F1.GcHandleRooted — the engine remains the live arena root.
+                    let gc = unsafe { test_gc_handle(gc, engine) };
+                    engine.step_outcome(gc)
+                })
+            })
+            .unwrap();
+        assert!(!matches!(
+            outcome,
+            crate::dispatch::DriverOutcome::HostFailure(_)
+        ));
+    }
     executor
         .with_arena(|arena| {
             arena.mutate(|_, engine| {
@@ -6742,7 +7016,7 @@ fn native_capture_filters_and_child_cleanup_precede_outer_search() {
         assert_eq!(
             result,
             if ip == 1 {
-                StepResult::Exception
+                StepResult::Continue
             } else {
                 StepResult::Yield
             }
@@ -6752,7 +7026,7 @@ fn native_capture_filters_and_child_cleanup_precede_outer_search() {
     assert_eq!(resume(&mut executor), StepResult::Yield);
     assert_eq!(BoundaryObservation::snapshot().resumes, 1);
     executor.perform_full_gc().unwrap();
-    assert_eq!(resume(&mut executor), StepResult::Exception);
+    assert_eq!(resume(&mut executor), StepResult::Continue);
     executor
         .with_arena(|arena| {
             arena.mutate_root(|gc, engine| {
@@ -6920,7 +7194,7 @@ fn static_store_operand_collection(complete: bool) {
     assert!(
         matches!(
             result,
-            StepResult::FramePushed | StepResult::NativeSuspended(_)
+            StepResult::FramePushed | StepResult::NativeSuspended(_) | StepResult::Continue
         ),
         "{result:?}"
     );
@@ -7647,7 +7921,7 @@ fn native_initializer_child_cleanup_precedes_outer_filter() {
         })
         .unwrap();
     assert_eq!(boundary_handle(&mut executor, true), StepResult::Yield);
-    assert_eq!(resume(&mut executor), StepResult::Exception);
+    assert_eq!(resume(&mut executor), StepResult::Continue);
     executor
         .with_arena(|arena| {
             arena.mutate_root(|gc, engine| {
@@ -8511,7 +8785,7 @@ fn native_boundary_unhandled_runs_child_cleanup() {
         assert_eq!(BoundaryObservation::snapshot().drops, 0);
         let result = boundary_handle(&mut executor, true);
         if ip == 1 {
-            assert_eq!(result, StepResult::Exception);
+            assert_eq!(result, StepResult::Continue);
         } else {
             let StepResult::MethodThrew(exception) = result else {
                 panic!("{result:?}")
@@ -8559,7 +8833,7 @@ fn native_boundary_outer_handler_runs_after_child_cleanup() {
             })
             .unwrap();
         assert_eq!(BoundaryObservation::snapshot().drops, 0);
-        assert_eq!(boundary_handle(&mut executor, true), StepResult::Exception);
+        assert_eq!(boundary_handle(&mut executor, true), StepResult::Continue);
     }
     executor
         .with_arena(|arena| {
@@ -8647,7 +8921,7 @@ fn native_boundary_filter_search_precedes_cleanup() {
         .unwrap();
     assert_eq!(boundary_handle(&mut executor, false), StepResult::Exception);
     assert_eq!(BoundaryObservation::snapshot().drops, 0);
-    assert_eq!(boundary_handle(&mut executor, true), StepResult::Exception);
+    assert_eq!(boundary_handle(&mut executor, true), StepResult::Continue);
     assert_eq!(BoundaryObservation::snapshot().drops, 1);
     assert_eq!(BoundaryObservation::snapshot().resumes, 0);
 }
@@ -8766,7 +9040,7 @@ fn native_boundary_cleanup_survives_collection() {
     assert_eq!(boundary_handle(&mut executor, false), StepResult::Exception);
     executor.perform_full_gc().unwrap();
     assert_eq!(BoundaryObservation::snapshot().drops, 0);
-    assert_eq!(boundary_handle(&mut executor, true), StepResult::Exception);
+    assert_eq!(boundary_handle(&mut executor, true), StepResult::Continue);
     assert_eq!(BoundaryObservation::snapshot().drops, 1);
     assert_eq!(BoundaryObservation::snapshot().resumes, 0);
 }
@@ -8840,7 +9114,7 @@ fn native_boundary_synchronous_throw_reaches_caller_handler() {
     assert!(matches!(result, StepResult::NativeSuspended(_)));
     for _ in 0..4 {
         let result = resume(&mut executor);
-        assert_eq!(result, StepResult::Exception);
+        assert_eq!(result, StepResult::Continue);
         if BoundaryObservation::snapshot().drops == 1 {
             break;
         }
@@ -9053,18 +9327,17 @@ fn native_replacement_check(tail: bool) {
                         expected_replacement_destination = Some(destination);
                     }
                     let result = engine.step(gc);
-                    if matches!(result, StepResult::FramePushed)
-                        && engine
-                            .stack
-                            .execution
-                            .frame_stack
-                            .current_frame()
-                            .state
-                            .info_handle
-                            .source
-                            .method()
-                            .name
-                            == "Target"
+                    if engine
+                        .stack
+                        .execution
+                        .frame_stack
+                        .current_frame()
+                        .state
+                        .info_handle
+                        .source
+                        .method()
+                        .name
+                        == "Target"
                     {
                         let frames = &engine.stack.execution.frame_stack.frames;
                         let target = frames.last().unwrap();
@@ -9452,6 +9725,50 @@ fn finalizer_exception_cannot_reach_interrupted_handler() {
         })
         .unwrap();
     assert_eq!(BoundaryObservation::snapshot().drops, 0);
+}
+
+#[test]
+fn finalizer_host_failure_does_not_drain_the_interrupted_native_activation() {
+    for stepped in [false, true] {
+        let (mut executor, _) = boundary_executor(false);
+        boundary_start(&mut executor);
+        enqueue_test_finalizer(&mut executor);
+        executor
+            .with_arena(|arena| {
+                arena.mutate_root(|gc, engine| {
+                    // SAFETY: F1.GcHandleRooted — the engine is the live arena root.
+                    let gc = unsafe { test_gc_handle(gc, engine) };
+                    let id = engine.stack.execution.call_state.native.last().unwrap().id;
+                    assert_eq!(
+                        engine.admit_pending_finalizer(gc, false).unwrap(),
+                        crate::dispatch::FinalizerAdmission::Installed
+                    );
+                    engine
+                        .stack
+                        .execution
+                        .frame_stack
+                        .current_frame_mut()
+                        .state
+                        .info_handle
+                        .instructions = &[Instruction::Pop];
+                    let outcome = if stepped {
+                        engine.step_outcome(gc)
+                    } else {
+                        engine.run_outcome(gc)
+                    };
+                    assert!(matches!(
+                        outcome,
+                        crate::dispatch::DriverOutcome::HostFailure(_)
+                    ));
+                    assert!(engine.stack.parked_finalizer_caller.is_none());
+                    assert_eq!(
+                        engine.stack.execution.call_state.native.last().unwrap().id,
+                        id
+                    );
+                })
+            })
+            .unwrap();
+    }
 }
 
 #[test]

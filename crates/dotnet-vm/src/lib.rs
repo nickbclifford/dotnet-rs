@@ -54,6 +54,7 @@ mod tail_calls_tests;
 mod test_utils;
 pub mod threading;
 
+pub use dispatch::DriverOutcome;
 pub use dotnet_metrics::RuntimeMetricsSnapshot;
 pub use dotnet_types::{generics::GenericLookup, members::MethodDescription};
 pub use dotnet_utils::{ArenaId, ArgumentIndex, ByteOffset, LocalIndex, StackSlotIndex};

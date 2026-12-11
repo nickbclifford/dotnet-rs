@@ -740,6 +740,12 @@ diff_test_exit_code!(
     42
 );
 
+diff_test_exit_code!(
+    nested_filter_42_matches_dotnet,
+    "tests/fixtures/exceptions/nested_filter_42.cs",
+    42
+);
+
 diff_test!(
     nested_filter_catches_matches_dotnet,
     "tests/fixtures/exceptions/nested_filter_catches_42.cs"
@@ -930,6 +936,12 @@ diff_test!(
 diff_test!(
     finalizer_collect_matches_dotnet,
     "tests/fixtures/gc/finalizer_collect_42.cs"
+);
+
+diff_test_exit_code!(
+    finalizer_after_entrypoint_matches_dotnet,
+    "tests/fixtures/gc/finalizer_after_entrypoint_0.cs",
+    0
 );
 diff_test!(
     finalizer_self_wait_matches_dotnet,

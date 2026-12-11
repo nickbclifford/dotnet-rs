@@ -1,6 +1,6 @@
 # Separate engine execution from scheduling
 
-**Status:** Not started
+**Status:** Complete. See [the scheduling exit report](evidence/32-scheduling-exit.md) for exact-tree validation and accepted performance evidence.
 **Outcome:** One execution engine consumes instruction, invocation and exception transitions,
 and reports only genuine scheduling boundaries or segment terminals; an executor can park and
 resume the correct segment without inspecting an activation stack or holding an arena mutation.

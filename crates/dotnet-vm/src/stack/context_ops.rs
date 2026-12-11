@@ -1187,22 +1187,9 @@ impl<'a, 'gc> PInvokeContext<'gc> for VesContext<'a, 'gc> {
 impl<'a, 'gc> VmPInvokeContext<'gc> for VesContext<'a, 'gc> {}
 
 impl<'a, 'gc> VesOps<'gc> for VesContext<'a, 'gc> {
-    #[inline]
-    fn run(&mut self) -> StepResult {
-        let result = crate::dispatch::drive_segment::<false, _>(self, self.gc);
-        if matches!(
-            result,
-            StepResult::Error(dotnet_types::error::VmError::TypeResolution(
-                dotnet_types::error::TypeResolutionError::SynchronizedValueType
-            ))
-        ) {
-            self.throw_by_name_with_message(
-                "System.TypeLoadException",
-                "Synchronized Method in Value Type.",
-            )
-        } else {
-            result
-        }
+    #[cfg(test)]
+    fn run(&mut self) -> crate::dispatch::DriverOutcome {
+        crate::dispatch::drive_segment::<false, _>(self, self.gc)
     }
 
     #[inline]

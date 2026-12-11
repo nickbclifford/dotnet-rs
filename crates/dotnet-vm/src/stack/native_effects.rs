@@ -210,34 +210,42 @@ pub(crate) enum PendingWait {
 }
 
 impl PendingWait {
-    pub(crate) fn sleep_action(
-        &self,
-        finalizers_active: impl FnOnce() -> bool,
-    ) -> Option<NativeWaitSleep> {
+    fn identity(&self) -> ParkWaitIdentity {
+        match self {
+            Self::Monitor(wait) => ParkWaitIdentity::Monitor(wait.generation),
+            Self::MonitorWait(wait) => ParkWaitIdentity::MonitorWait(wait.generation),
+            Self::Event(wait) => ParkWaitIdentity::Event(wait.generation),
+            Self::Finalizers(generation, _) => ParkWaitIdentity::Finalizers(*generation),
+            Self::Sleep(generation, _) => ParkWaitIdentity::Sleep(*generation),
+            Self::Initializer(generation, _) => ParkWaitIdentity::Initializer(*generation),
+        }
+    }
+
+    fn park_action(&self, finalizers_active: impl FnOnce() -> bool) -> Option<ParkAction> {
         match self {
             Self::Monitor(wait) => wait
                 .epoch
-                .map(|epoch| NativeWaitSleep::Monitor(wait.block.clone(), epoch, wait.deadline)),
-            Self::MonitorWait(wait) => Some(NativeWaitSleep::Monitor(
+                .map(|epoch| ParkAction::Monitor(wait.block.clone(), epoch, wait.deadline)),
+            Self::MonitorWait(wait) => Some(ParkAction::Monitor(
                 wait.wait.block.clone(),
                 wait.epoch,
                 wait.wait.sleep_deadline(),
             )),
-            Self::Event(wait) => Some(NativeWaitSleep::Event(
+            Self::Event(wait) => Some(ParkAction::Event(
                 wait.wait.event.clone(),
                 wait.epoch,
                 wait.wait.deadline,
             )),
-            Self::Finalizers(..) => finalizers_active().then_some(NativeWaitSleep::Finalizers),
-            Self::Sleep(_, deadline) => Some(NativeWaitSleep::Sleep(*deadline)),
+            Self::Finalizers(..) => finalizers_active().then_some(ParkAction::Finalizers),
+            Self::Sleep(_, deadline) => Some(ParkAction::Sleep(*deadline)),
             Self::Initializer(_, wait) => {
-                (!wait.ready()).then(|| NativeWaitSleep::Initializer(wait.sleeper()))
+                (!wait.ready()).then(|| ParkAction::Initializer(wait.sleeper()))
             }
         }
     }
 }
 
-pub(crate) enum NativeWaitSleep {
+enum ParkAction {
     Monitor(
         crate::sync::Arc<crate::sync::SyncBlock>,
         u64,
@@ -253,8 +261,8 @@ pub(crate) enum NativeWaitSleep {
     Initializer(Box<dyn dotnet_vm_ops::effects::NativeInitSleeper>),
 }
 
-impl NativeWaitSleep {
-    pub(crate) fn wait(self, interval: std::time::Duration) {
+impl ParkAction {
+    fn wait(self, interval: std::time::Duration) {
         match self {
             Self::Monitor(block, epoch, deadline) => {
                 let duration = clipped_wait_duration(interval, deadline);
@@ -279,6 +287,96 @@ impl NativeWaitSleep {
         }
     }
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ParkWaitIdentity {
+    Monitor(u64),
+    MonitorWait(u64),
+    Event(u64),
+    Finalizers(u64),
+    Sleep(u64),
+    Initializer(u64),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ParkIdentity {
+    caller: dotnet_vm_data::FrameAddress,
+    caller_depth: usize,
+    caller_ip: usize,
+    stack_height: crate::StackSlotIndex,
+    activation: dotnet_vm_data::NativeId,
+    wait: ParkWaitIdentity,
+}
+
+pub struct ParkTicket {
+    identity: ParkIdentity,
+    action: Option<ParkAction>,
+}
+
+impl ParkTicket {
+    fn new(work: &NativeActivation<'_>, wait: &PendingWait, action: ParkAction) -> Self {
+        Self {
+            identity: ParkIdentity {
+                caller: work.caller_frame,
+                caller_depth: work.caller_depth,
+                caller_ip: work.caller_ip,
+                stack_height: work.stack_height,
+                activation: work.id,
+                wait: wait.identity(),
+            },
+            action: Some(action),
+        }
+    }
+
+    pub(crate) fn wait(&mut self, interval: std::time::Duration) {
+        if let Some(action) = self.action.take() {
+            action.wait(interval);
+        }
+    }
+
+    pub(crate) fn finalizer_sleep_is_active(&self, active: bool) -> bool {
+        !matches!(&self.action, Some(ParkAction::Finalizers)) || active
+    }
+
+    pub(crate) fn matches_activation(&self, work: &NativeActivation<'_>) -> bool {
+        self.identity.caller == work.caller_frame
+            && self.identity.caller_depth == work.caller_depth
+            && self.identity.caller_ip == work.caller_ip
+            && self.identity.stack_height == work.stack_height
+            && self.identity.activation == work.id
+            && work
+                .wait
+                .as_ref()
+                .is_some_and(|wait| wait.identity() == self.identity.wait)
+    }
+}
+
+impl std::fmt::Debug for ParkTicket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ParkTicket")
+            .field("identity", &self.identity)
+            .field(
+                "action",
+                &match &self.action {
+                    Some(ParkAction::Monitor(..)) => "monitor",
+                    Some(ParkAction::Event(..)) => "event",
+                    Some(ParkAction::Finalizers) => "finalizers",
+                    Some(ParkAction::Sleep(..)) => "sleep",
+                    Some(ParkAction::Initializer(..)) => "initializer",
+                    None => "consumed",
+                },
+            )
+            .finish()
+    }
+}
+
+impl PartialEq for ParkTicket {
+    fn eq(&self, other: &Self) -> bool {
+        self.identity == other.identity
+    }
+}
+
+impl Eq for ParkTicket {}
 
 fn clipped_wait_duration(
     interval: std::time::Duration,
@@ -2162,6 +2260,37 @@ impl<'gc> NativeIntrinsicHost<'gc> for VesContext<'_, 'gc> {
 }
 
 impl<'gc> VesContext<'_, 'gc> {
+    pub(crate) fn park_ticket_is_current(&self, ticket: &ParkTicket) -> bool {
+        let Some(work) = self.call_state.native.last() else {
+            return false;
+        };
+        self.frame_stack.len() == work.caller_depth
+            && !self.frame_stack.is_empty()
+            && self.frame_stack.segment_id() == work.caller_frame.segment
+            && self.frame_stack.current_frame().identity == work.caller_frame.frame
+            && self.state().ip == work.caller_ip
+            && self.top_of_stack() == work.stack_height
+            && ticket.matches_activation(work)
+            && ticket.finalizer_sleep_is_active(
+                self.local.heap.has_pending_finalizers()
+                    || self.local.heap.processing_finalizer.get()
+                    || self.shared.has_pending_finalizers(),
+            )
+    }
+
+    fn publish_native_park(&mut self) {
+        let finalizers_active = self.local.heap.has_pending_finalizers()
+            || self.local.heap.processing_finalizer.get()
+            || self.shared.has_pending_finalizers();
+        let ticket = self.call_state.native.last().and_then(|work| {
+            let wait = work.wait.as_ref()?;
+            let action = wait.park_action(|| finalizers_active)?;
+            Some(ParkTicket::new(work, wait, action))
+        });
+        debug_assert!(self.call_state.park_ticket.is_none());
+        self.call_state.park_ticket = ticket;
+    }
+
     fn native_collection_pressure(&self) -> bool {
         self.shared.thread_manager.is_gc_stop_requested()
             || self.local.heap.needs_full_collect.get()
@@ -3441,6 +3570,9 @@ impl<'gc> VesContext<'_, 'gc> {
             }
             work.wait = Some(PendingWait::Monitor(wait));
             self.call_state.native.push(work);
+            if !self.native_collection_pressure() {
+                self.publish_native_park();
+            }
             StepResult::Yield
         }
     }
@@ -3474,6 +3606,9 @@ impl<'gc> VesContext<'_, 'gc> {
         }
         work.wait = Some(PendingWait::MonitorWait(pending));
         self.call_state.native.push(work);
+        if !stopped && !self.native_collection_pressure() {
+            self.publish_native_park();
+        }
         StepResult::Yield
     }
 
@@ -3510,6 +3645,9 @@ impl<'gc> VesContext<'_, 'gc> {
         }
         work.wait = Some(PendingWait::Event(pending));
         self.call_state.native.push(work);
+        if !stopped && !self.native_collection_pressure() {
+            self.publish_native_park();
+        }
         StepResult::Yield
     }
 
@@ -3540,6 +3678,9 @@ impl<'gc> VesContext<'_, 'gc> {
             // Recheck after registration without moving a branded queue outside the mutation.
             if !ready() {
                 self.call_state.native.push(work);
+                if !self.native_collection_pressure() {
+                    self.publish_native_park();
+                }
                 return StepResult::Yield;
             }
             drop(work.wait.take());
@@ -3567,6 +3708,9 @@ impl<'gc> VesContext<'_, 'gc> {
         } else {
             work.wait = Some(PendingWait::Sleep(generation, deadline));
             self.call_state.native.push(work);
+            if !stopped && !self.native_collection_pressure() {
+                self.publish_native_park();
+            }
             StepResult::Yield
         }
     }
@@ -3581,6 +3725,9 @@ impl<'gc> VesContext<'_, 'gc> {
         if !stopped && !wait.ready() {
             work.wait = Some(PendingWait::Initializer(generation, wait));
             self.call_state.native.push(work);
+            if !self.native_collection_pressure() {
+                self.publish_native_park();
+            }
             return StepResult::Yield;
         }
         // Removing the edge before resuming forces the next probe to repeat the cycle check.

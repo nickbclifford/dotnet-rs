@@ -1,9 +1,10 @@
+#[cfg(feature = "multithreading")]
+use crate::StepResult;
 use crate::{
-    StepResult,
-    dispatch::ExecutionEngine,
+    dispatch::{DriverOutcome, ExecutionEngine, FinalizerAdmission},
     error::{ExecutionError, VmError},
     gc::coordinator::*,
-    stack::{CallStack, GCArena, ops::VmCallOps},
+    stack::{CallStack, GCArena, native_effects::ParkTicket, ops::VmCallOps},
     state::{ArenaLocalState, SharedGlobalState},
     threading::ThreadManagerOps,
 };
@@ -64,6 +65,12 @@ impl Drop for ManagedThreadStaticsGuard {
     fn drop(&mut self) {
         self.shared.statics.close_thread(self.owner);
     }
+}
+
+enum SchedulerTurn {
+    Drive(DriverOutcome),
+    Sleep(ParkTicket),
+    FinalizersComplete,
 }
 
 /// Thread-affine execution owner. Neither Executor nor its extracted arena
@@ -584,18 +591,10 @@ impl Executor {
                     .thread_manager
                     .safe_point(executor.thread_id, &executor.shared.gc_coordinator);
             }
-            let pending_finalizers = match executor.with_arena_ref(|arena| {
-                arena.mutate(|_, c| c.stack.local.heap.has_pending_finalizers())
-            }) {
-                Ok(pending) => pending,
-                Err(error) => {
-                    executor.shared.report_worker_error(error.clone());
-                    result = ExecutorResult::Error(error);
-                    break;
-                }
-            };
-            if pending_finalizers {
-                result = executor.run_inner(true);
+            // Finalizer admission belongs to the engine turn, even when this worker is idle.
+            // A no-work finalizer turn returns immediately without inspecting its context here.
+            result = executor.run_inner(true);
+            if !matches!(result, ExecutorResult::Exited(_)) {
                 continue;
             }
             if !executor.shared.pool.claim_or_wait() {
@@ -840,22 +839,6 @@ impl Executor {
         Ok(())
     }
 
-    /// Read the entry point exit code even when finalizers remain queued.
-    fn complete_entrypoint_return(&self) -> Result<Option<u8>, VmError> {
-        self.with_arena_ref(|arena| {
-            arena.mutate(
-                |_, c| match c.stack.execution.evaluation_stack.stack.first() {
-                    Some(StackValue::Int32(i)) => Ok(Some(*i as u8)),
-                    Some(v) => Err(VmError::Execution(ExecutionError::TypeMismatch {
-                        expected: "Int32",
-                        actual: format!("{:?}", v).into(),
-                    })),
-                    None => Ok(Some(0)),
-                },
-            )
-        })?
-    }
-
     /// Keep the entry arena participating in GC while foreground workers finish.
     /// `run` calls this before returning. Call it separately if entrypoint setup fails.
     pub fn wait_for_foreground_workers(&mut self) {
@@ -964,10 +947,10 @@ impl Executor {
     /// mutation. This is host allocation, not guest dispatch: it never enters a constructor and
     /// acquires no guest monitor or initializer claim.
     #[cfg(feature = "multithreading")]
-    fn service_canonical(&mut self) -> Result<(), VmError> {
+    fn service_canonical(&mut self) -> Result<bool, VmError> {
         const BATCH: usize = 64;
         if !self.canonical_owner || !self.shared.canonical.has_work() {
-            return Ok(());
+            return Ok(false);
         }
         #[cfg(feature = "memory-validation")]
         let thread_id = self.thread_id;
@@ -982,7 +965,8 @@ impl Executor {
                 );
                 c.ves_context(gc).service_canonical_batch(BATCH);
             })
-        })
+        })?;
+        Ok(true)
     }
 
     #[cfg(feature = "multithreading")]
@@ -991,7 +975,7 @@ impl Executor {
         worker: crate::threading::workers::RunningWorker,
     ) {
         let mut executor = Self::new(shared.clone());
-        let mut service = executor.open_canonical_service();
+        let mut service = executor.open_canonical_service().map(|()| false);
         let result = loop {
             if let Err(error) = service {
                 shared.report_worker_error(error.clone());
@@ -1033,10 +1017,12 @@ impl Executor {
                                 #[cfg(feature = "memory-validation")]
                                 thread_id,
                             );
-                            match c.process_pending_finalizers(gc) {
-                                StepResult::FramePushed => Ok(true),
-                                StepResult::Error(error) => Err(error),
-                                _ => Ok(false),
+                            match c.admit_pending_finalizer(gc, false)? {
+                                FinalizerAdmission::Installed => Ok(true),
+                                FinalizerAdmission::Active
+                                | FinalizerAdmission::Deferred
+                                | FinalizerAdmission::Idle
+                                | FinalizerAdmission::Complete => Ok(false),
                             }
                         } else {
                             Ok(false)
@@ -1105,6 +1091,7 @@ impl Executor {
         let metrics = self.shared.metrics.clone();
         #[cfg(feature = "bench-instrumentation")]
         let _metrics_scope = dotnet_metrics::ActiveRuntimeMetricsGuard::enter(&metrics);
+        let mut parked: Option<(ParkTicket, bool)> = None;
         let result = loop {
             #[cfg(feature = "multithreading")]
             {
@@ -1114,6 +1101,11 @@ impl Executor {
                 }
             }
             if self.shared.is_abort_requested() {
+                let _ = self.with_arena_ref(|arena| {
+                    arena.mutate(|_, engine| {
+                        *engine.stack.shared.last_instructions.lock() = engine.ring_buffer.clone();
+                    })
+                });
                 break ExecutorResult::Error(VmError::Execution(ExecutionError::Aborted(
                     "Requested by user/timeout".into(),
                 )));
@@ -1147,8 +1139,11 @@ impl Executor {
                 Err(e) => break ExecutorResult::Error(e),
             };
 
-            if collection_requested && let Err(e) = self.perform_full_gc() {
-                break ExecutorResult::Error(e);
+            if collection_requested {
+                parked = None;
+                if let Err(e) = self.perform_full_gc() {
+                    break ExecutorResult::Error(e);
+                }
             }
             if collection_requested {
                 #[cfg(feature = "multithreading")]
@@ -1177,6 +1172,7 @@ impl Executor {
             // - Long-running operations
             #[cfg(feature = "multithreading")]
             if self.shared.thread_manager.is_gc_stop_requested() {
+                parked = None;
                 if let Err(error) = self.release_initializer_waits() {
                     break ExecutorResult::Error(error);
                 }
@@ -1189,137 +1185,108 @@ impl Executor {
             // finalizer runs or the activation is parked in a wait, so Join/monitor cycles
             // through the allocation service cannot form.
             #[cfg(feature = "multithreading")]
-            if let Err(error) = self.service_canonical() {
-                break ExecutorResult::Error(error);
-            }
-
-            #[cfg(feature = "memory-validation")]
-            let thread_id = self.thread_id;
-            let wait = match self
-                .with_arena(|arena| {
-                    let (has_pending, mut wait) = arena.mutate(|_, c| {
-                        let has_pending = c.stack.local.heap.has_pending_finalizers();
-                        let wait = c
-                            .stack
-                            .execution
-                            .call_state
-                            .native
-                            .last()
-                            .and_then(|work| work.wait.as_ref())
-                            .and_then(|wait| {
-                                wait.sleep_action(|| {
-                                    has_pending
-                                        || c.stack.local.heap.processing_finalizer.get()
-                                        || c.stack.shared.has_pending_finalizers()
-                                })
-                            });
-                        (has_pending, wait)
-                    });
-                    if has_pending {
-                        let result = arena.mutate_root(|gc, c| {
-                            let gc_handle = GCHandle::new(
-                                gc,
-                                #[cfg(feature = "multithreading")]
-                                // SAFETY: F1.GcHandleRooted — Finalizer processing runs inside this arena's mutate_root
-                                // closure, so the inner GC handle belongs to the same arena.
-                                unsafe {
-                                    c.stack.arena_inner_gc()
-                                },
-                                #[cfg(feature = "memory-validation")]
-                                thread_id,
-                            );
-                            c.process_pending_finalizers(gc_handle)
-                        });
-                        match result {
-                            StepResult::Error(error) => return Err(error),
-                            StepResult::FramePushed => wait = None,
-                            _ => {}
-                        }
-                        if matches!(
-                            wait,
-                            Some(crate::stack::native_effects::NativeWaitSleep::Finalizers)
-                        ) && arena.mutate(|_, c| {
-                            !c.stack.local.heap.has_pending_finalizers()
-                                && !c.stack.local.heap.processing_finalizer.get()
-                                && !c.stack.shared.has_pending_finalizers()
-                        }) {
-                            wait = None;
-                        }
-                    }
-                    Ok(wait)
-                })
-                .and_then(|result| result)
-            {
-                Ok(wait) => wait,
+            match self.service_canonical() {
+                Ok(true) => parked = None,
+                Ok(false) => {}
                 Err(error) => break ExecutorResult::Error(error),
-            };
-
-            if finalizers_only {
-                let done = match self.with_arena_ref(|arena| {
-                    arena.mutate(|_, c| {
-                        c.stack.parked_finalizer_caller.is_none()
-                            && !c.stack.local.heap.has_pending_finalizers()
-                    })
-                }) {
-                    Ok(done) => done,
-                    Err(error) => break ExecutorResult::Error(error),
-                };
-                if done {
-                    break ExecutorResult::Exited(0);
-                }
-            }
-
-            // Finalizer work is scheduled first; the owned sleep action holds no arena lease or
-            // branded value, so the wait cannot keep a mutation or lease live.
-            if let Some(wait) = wait {
-                #[cfg(test)]
-                WAIT_TEST_HOOK.with(|hook| {
-                    if let Some(callback) = hook.borrow_mut().take() {
-                        callback();
-                    }
-                });
-                let interval = crate::sync::get_safe_point_yield_duration().clamp(
-                    std::time::Duration::from_millis(1),
-                    std::time::Duration::from_millis(10),
-                );
-                wait.wait(interval);
             }
 
             #[cfg(feature = "memory-validation")]
             let thread_id = self.thread_id;
-            let step_result = match self.with_arena(|arena| {
-                arena.mutate_root(|gc, c| {
-                    let gc_handle = GCHandle::new(
+            // Admit finalizers and advance the selected context in the same rooted turn.
+            // The only action allowed to leave this mutation without advancing is a sleep.
+            let turn = match self.with_arena(|arena| {
+                arena.mutate_root(|gc, engine| {
+                    let gc = GCHandle::new(
                         gc,
                         #[cfg(feature = "multithreading")]
-                        // SAFETY: F1.GcHandleRooted — Instruction stepping runs inside this arena's mutate_root
-                        // closure, so the inner GC handle belongs to the same arena.
+                        // SAFETY: F1.GcHandleRooted — admission, park validation and guest
+                        // execution use the inner handle of this arena inside its mutate_root.
                         unsafe {
-                            c.stack.arena_inner_gc()
+                            engine.stack.arena_inner_gc()
                         },
                         #[cfg(feature = "memory-validation")]
                         thread_id,
                     );
-                    c.run(gc_handle)
+                    match engine.admit_pending_finalizer(gc, finalizers_only)? {
+                        FinalizerAdmission::Complete => {
+                            return Ok(SchedulerTurn::FinalizersComplete);
+                        }
+                        FinalizerAdmission::Installed => {
+                            // The interrupted registration remains rooted in the saved caller.
+                            // Its readiness will be checked by the driver after restoration.
+                            parked = None;
+                        }
+                        FinalizerAdmission::Active
+                        | FinalizerAdmission::Deferred
+                        | FinalizerAdmission::Idle => {}
+                    }
+                    match parked.take() {
+                        Some((ticket, true)) => {
+                            if let Some(outcome) = engine.run_after_park(gc, ticket) {
+                                return Ok(SchedulerTurn::Drive(outcome));
+                            }
+                        }
+                        Some((ticket, false)) if engine.park_ticket_is_current(gc, &ticket) => {
+                            return Ok(SchedulerTurn::Sleep(ticket));
+                        }
+                        _ => {}
+                    }
+                    // With no ticket (or a stale one), select work afresh, independent of the wake.
+                    Ok(SchedulerTurn::Drive(engine.run_outcome(gc)))
                 })
             }) {
-                Ok(v) => v,
-                Err(e) => break ExecutorResult::Error(e),
+                Ok(Ok(turn)) => turn,
+                Ok(Err(error)) | Err(error) => break ExecutorResult::Error(error),
             };
 
-            match step_result {
-                StepResult::Return => match self.complete_entrypoint_return() {
-                    Ok(Some(exit_code)) => break ExecutorResult::Exited(exit_code),
-                    Ok(None) => continue,
-                    Err(e) => break ExecutorResult::Error(e),
-                },
-                StepResult::MethodThrew(exc) => {
-                    break ExecutorResult::Threw(exc);
+            let outcome = match turn {
+                SchedulerTurn::FinalizersComplete => break ExecutorResult::Exited(0),
+                SchedulerTurn::Drive(outcome) => outcome,
+                SchedulerTurn::Sleep(mut ticket) => {
+                    #[cfg(test)]
+                    if let Some(callback) = WAIT_TEST_HOOK.with(|hook| hook.borrow_mut().take()) {
+                        callback();
+                        parked = Some((ticket, false));
+                        continue;
+                    }
+                    if self.shared.is_abort_requested() {
+                        continue;
+                    }
+                    let interval = crate::sync::get_safe_point_yield_duration().clamp(
+                        std::time::Duration::from_millis(1),
+                        std::time::Duration::from_millis(10),
+                    );
+                    ticket.wait(interval);
+                    parked = Some((ticket, true));
+                    continue;
                 }
-                StepResult::Error(e) => {
-                    break ExecutorResult::Error(e);
+            };
+
+            match outcome {
+                DriverOutcome::Completed(Some(exit_code)) if !finalizers_only => {
+                    break ExecutorResult::Exited(exit_code);
                 }
-                _ => {}
+                // Successful finalizer returns restore the caller and report Runnable.
+                // Only admission can complete a finalizers-only turn.
+                DriverOutcome::Completed(_) => {
+                    break ExecutorResult::Error(
+                        ExecutionError::InternalError(
+                            "unexpected segment completion in scheduler turn".into(),
+                        )
+                        .into(),
+                    );
+                }
+                DriverOutcome::Runnable | DriverOutcome::SafepointRequested => {}
+                DriverOutcome::Parked(ticket) => {
+                    parked = Some((ticket, false));
+                }
+                DriverOutcome::UnhandledManagedException(exception) => {
+                    break ExecutorResult::Threw(exception);
+                }
+                DriverOutcome::HostFailure(error) => {
+                    break ExecutorResult::Error(error);
+                }
             }
         };
 
@@ -1576,6 +1543,11 @@ mod tests {
     use dotnet_assemblies::AssemblyLoader;
     use dotnet_value::object::ObjectRef;
 
+    fn completed_exit_value(executor: &Executor) -> Result<Option<u8>, VmError> {
+        executor
+            .with_arena_ref(|arena| arena.mutate(|_, engine| engine.complete_driver_segment()))?
+    }
+
     /// Pending finalizers do not defer the entry point return.
     #[test]
     fn entrypoint_return_exits_while_finalizers_pending() {
@@ -1590,7 +1562,7 @@ mod tests {
         let mut executor = Executor::new(shared);
 
         assert_eq!(
-            executor.complete_entrypoint_return().unwrap(),
+            completed_exit_value(&executor).unwrap(),
             Some(0),
             "no pending finalizers: the entry point return must report exit"
         );
@@ -1608,7 +1580,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(
-            executor.complete_entrypoint_return().unwrap(),
+            completed_exit_value(&executor).unwrap(),
             Some(0),
             "pending finalizers must not delay exit"
         );
@@ -1618,7 +1590,7 @@ mod tests {
                 arena.mutate(|_, c| c.stack.local.heap.pending_finalization.borrow_mut().clear())
             })
             .unwrap();
-        assert_eq!(executor.complete_entrypoint_return().unwrap(), Some(0));
+        assert_eq!(completed_exit_value(&executor).unwrap(), Some(0));
     }
 }
 

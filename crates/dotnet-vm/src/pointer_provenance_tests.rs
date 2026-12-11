@@ -219,6 +219,15 @@ enum Observe {
 fn run_entrypoint_observed(
     shared: Arc<SharedGlobalState>,
     entrypoint: MethodDescription,
+    observer: impl for<'gc> FnMut(&mut crate::dispatch::ExecutionEngine<'gc>, &StepResult) -> Observe,
+) {
+    run_entrypoint_observed_with_setup(shared, entrypoint, |_| {}, observer);
+}
+
+fn run_entrypoint_observed_with_setup(
+    shared: Arc<SharedGlobalState>,
+    entrypoint: MethodDescription,
+    on_setup: impl for<'gc> Fn(&crate::dispatch::ExecutionEngine<'gc>),
     mut observer: impl for<'gc> FnMut(
         &mut crate::dispatch::ExecutionEngine<'gc>,
         &StepResult,
@@ -237,6 +246,7 @@ fn run_entrypoint_observed(
             .ves_context(gc_handle)
             .entrypoint_frame(info, Default::default(), vec![])
             .expect("Failed to set up entrypoint frame");
+        on_setup(engine);
     });
 
     for _ in 0..100_000 {
@@ -1480,32 +1490,14 @@ fn out_of_bounds_object_writes_throw_access_violation() {
             instructions.extend([Instruction::LoadConstantInt32(0), Instruction::Return]);
             (2, vec![local(base)], instructions)
         });
-        let exception_type = shared.loader.corlib_type("System.Exception").unwrap();
         let mut observed = false;
-        run_entrypoint_observed(shared, entrypoint, |engine, step| {
-            if *step == StepResult::Exception
-                && let dotnet_vm_data::ExceptionState::Throwing(exception, _) =
-                    engine.stack.execution.exception_mode
-            {
+        run_entrypoint_observed(shared, entrypoint, |_engine, step| {
+            if let StepResult::MethodThrew(exception) = step {
+                assert_eq!(exception.type_name, "System.AccessViolationException");
                 assert_eq!(
-                    exception.as_object(|obj| obj.description.type_name()),
-                    "System.AccessViolationException"
+                    exception.message.as_deref(),
+                    Some("Attempted to read or write protected memory.")
                 );
-                let message = exception.as_object(|obj| {
-                    obj.instance_storage
-                        .field::<ObjectRef>(exception_type.clone(), "_message")
-                        .unwrap()
-                        .read()
-                });
-                let handle = message.0.unwrap();
-                let inner = handle.borrow();
-                match &inner.storage {
-                    HeapStorage::Str(chars) => assert_eq!(
-                        String::from_utf16_lossy(chars),
-                        "Attempted to read or write protected memory."
-                    ),
-                    _ => panic!("message is not a string"),
-                }
                 observed = true;
                 return Observe::Stop;
             }
@@ -3215,7 +3207,7 @@ fn p32_localloc_blocks_released_on_tail_call_replacement() {
     let mut callee_allocated = false;
     let mut callee_returned = false;
     let mut max_blocks = baseline;
-    run_entrypoint_observed(shared, entrypoint, |engine, step_result| {
+    run_entrypoint_observed(shared, entrypoint, |engine, _step_result| {
         let frame_stack = &engine.stack.execution.frame_stack;
         let depth = frame_stack.len();
         let homes = frame_stack
@@ -3257,7 +3249,7 @@ fn p32_localloc_blocks_released_on_tail_call_replacement() {
                     assert_eq!(blocks, baseline);
                 }
             } else if !tail_replaced {
-                if allocations == 0 && matches!(step_result, StepResult::FramePushed) {
+                if allocations == 0 {
                     assert_eq!(blocks, baseline, "caller block survived tail replacement");
                     assert!(
                         frame_stack
@@ -3285,7 +3277,7 @@ fn p32_localloc_blocks_released_on_tail_call_replacement() {
             );
             assert!(callee_allocated, "callee returned before its localloc");
             assert_eq!(blocks, baseline);
-            assert!(matches!(step_result, StepResult::Return));
+            assert_eq!(depth, 0, "callee completion must retire the entry frame");
             callee_returned = true;
         }
 
@@ -3612,7 +3604,6 @@ fn frame_blocks_exception_lifecycle(filter_result: Option<i32>) {
         }
 
         if depth == 1
-            && matches!(step_result, StepResult::Exception)
             && frame_stack.frames[0].state.ip == if filter_result.is_some() { 11 } else { 8 }
         {
             if let Some((serial, _, _)) = suspended_home {
@@ -4135,33 +4126,43 @@ fn p41_constructor_receiver_survives_nested_growth() {
                 )
             },
         );
-        let mut initial_capacity = None;
+        let initial_capacity = std::cell::Cell::new(None);
         let mut grew_during_nested_call = false;
         let mut collected = false;
         let mut result = None;
-        run_entrypoint_observed(shared, entrypoint, |engine, step| {
-            let capacity = engine.stack.execution.evaluation_stack.stack.capacity();
-            let frames = &engine.stack.execution.frame_stack;
-            if frames.len() == 1 {
-                initial_capacity.get_or_insert(capacity);
-            } else if frames.len() >= 3
-                && initial_capacity.is_some_and(|initial| capacity > initial)
-            {
-                grew_during_nested_call = true;
-            }
-            if matches!(step, StepResult::Return) {
-                let StackValue::Int32(value) = engine.stack.execution.evaluation_stack.pop() else {
-                    panic!("constructor result was not Int32");
-                };
-                result = Some(value);
-            }
-            let frames = &engine.stack.execution.frame_stack;
-            if !collected && frames.len() == 2 && frames.frames[1].state.ip == 9 {
-                collected = true;
-                return Observe::Collect;
-            }
-            Observe::Continue
-        });
+        run_entrypoint_observed_with_setup(
+            shared,
+            entrypoint,
+            |engine| {
+                initial_capacity.set(Some(
+                    engine.stack.execution.evaluation_stack.stack.capacity(),
+                ));
+            },
+            |engine, step| {
+                let capacity = engine.stack.execution.evaluation_stack.stack.capacity();
+                let frames = &engine.stack.execution.frame_stack;
+                if frames.len() >= 3
+                    && initial_capacity
+                        .get()
+                        .is_some_and(|initial| capacity > initial)
+                {
+                    grew_during_nested_call = true;
+                }
+                if matches!(step, StepResult::Return) {
+                    let StackValue::Int32(value) = engine.stack.execution.evaluation_stack.pop()
+                    else {
+                        panic!("constructor result was not Int32");
+                    };
+                    result = Some(value);
+                }
+                let frames = &engine.stack.execution.frame_stack;
+                if !collected && frames.len() == 2 && frames.frames[1].state.ip == 9 {
+                    collected = true;
+                    return Observe::Collect;
+                }
+                Observe::Continue
+            },
+        );
         assert!(
             grew_during_nested_call,
             "nested call must increase evaluation-stack capacity"

@@ -333,7 +333,8 @@ pub trait VesOps<'gc>:
     + dotnet_intrinsics_threading::ThreadingIntrinsicHost<'gc>
     + dotnet_intrinsics_unsafe::UnsafeIntrinsicHost<'gc>
 {
-    fn run(&mut self) -> StepResult;
+    #[cfg(test)]
+    fn run(&mut self) -> crate::dispatch::DriverOutcome;
     fn handle_return(&mut self) -> StepResult;
     fn handle_exception(&mut self) -> StepResult;
 }
