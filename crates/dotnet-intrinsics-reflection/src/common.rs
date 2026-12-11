@@ -470,17 +470,6 @@ pub fn get_runtime_field_index<'gc>(
     ctx.reflection_runtime_field_index_get_or_insert(field, lookup) as u16
 }
 
-/// Retry the current intrinsic before it consumes operands when a shared canonical reflection
-/// object must be materialized by the long-lived service. Cache hits, ST and inactive-service
-/// paths remain synchronous.
-#[cfg(feature = "multithreading")]
-pub fn await_canonical_object<'gc>(
-    ctx: &mut impl ReflectionIntrinsicHost<'gc>,
-    key: dotnet_vm_ops::effects::CanonicalKey,
-) -> Option<dotnet_vm_data::StepResult> {
-    ctx.reflection_await_canonical(key)
-}
-
 pub fn get_runtime_method_obj<'gc>(
     ctx: &mut impl ReflectionIntrinsicHost<'gc>,
     method: MethodDescription,

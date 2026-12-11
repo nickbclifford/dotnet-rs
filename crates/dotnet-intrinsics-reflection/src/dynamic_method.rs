@@ -1100,15 +1100,13 @@ pub async fn compile_recorded_native(mut fx: VmEffects) -> NativeResult {
     };
     #[cfg(feature = "multithreading")]
     {
-        fx.await_canonical(dotnet_vm_ops::effects::CanonicalKey::Method(
-            method.clone(),
-            lookup.clone(),
-        ))
-        .await?;
+        let result = fx
+            .await_canonical(dotnet_vm_ops::effects::CanonicalKey::Method(method, lookup))
+            .await?;
         return fx
             .vm()
             .await?
-            .with(|region| region.reflection_method_complete(&method, &lookup))?;
+            .push_value(dotnet_vm_ops::effects::NativeValue::Value(result));
     }
     #[cfg(not(feature = "multithreading"))]
     {

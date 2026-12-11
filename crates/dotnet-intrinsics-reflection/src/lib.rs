@@ -218,12 +218,27 @@ pub trait ReflectionRegistryHost<'gc> {
         object: ObjectRef<'gc>,
     ) -> ObjectRef<'gc>;
 
-    /// Suspend the current instruction before operand commitment when a canonical object is
-    /// missing and the long-lived service owns its materialization.
     #[cfg(feature = "multithreading")]
-    fn reflection_await_canonical(
+    fn reflection_push_canonical_array_on_miss(
+        &mut self,
+        keys: Vec<dotnet_vm_ops::effects::CanonicalKey>,
+        count: usize,
+        element: dotnet_types::WellKnown,
+    ) -> Option<dotnet_vm_data::StepResult>;
+
+    /// Replace the operand window with the canonical object on a service miss.
+    #[cfg(feature = "multithreading")]
+    fn reflection_push_canonical_on_miss(
         &mut self,
         key: dotnet_vm_ops::effects::CanonicalKey,
+        count: usize,
+    ) -> Option<dotnet_vm_data::StepResult>;
+
+    #[cfg(feature = "multithreading")]
+    fn reflection_box_pointer_on_miss(
+        &mut self,
+        target: RuntimeType,
+        bytes: &[u8],
     ) -> Option<dotnet_vm_data::StepResult>;
 }
 

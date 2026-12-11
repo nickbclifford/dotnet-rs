@@ -121,6 +121,23 @@ pub unsafe trait InitializerClaim: std::fmt::Debug {
     fn fail(&mut self);
 }
 
+#[derive(Collect)]
+#[collect(no_drop, gc_lifetime = 'gc)]
+pub enum FrameConstruction<'gc> {
+    Reference(ObjectRef<'gc>),
+    Value(#[collect(require_static)] Box<crate::frame_homes::ConstructorResult>),
+}
+
+#[derive(Collect, Default)]
+#[collect(no_drop, gc_lifetime = 'gc)]
+pub enum SynchronizedEntryState<'gc> {
+    #[default]
+    NotEntered,
+    Pending(ObjectRef<'gc>),
+    Entered(ObjectRef<'gc>),
+    Failed,
+}
+
 pub struct StackFrame<'gc> {
     pub identity: FrameId,
     pub segment: SegmentId,
@@ -137,11 +154,10 @@ pub struct StackFrame<'gc> {
     /// Homes of the locals and arguments this frame's method addresses with `ldloca` and
     /// `ldarga`.
     pub homes: FrameHomes,
-    pub constructor_result: Option<Box<crate::frame_homes::ConstructorResult>>,
-    /// Monitor object of a synchronized method (ECMA-335 §II.23.1.11): set when the frame starts
-    /// acquiring it. The frame holds it only once execution is past index 0; it is released when
-    /// the frame returns or unwinds.
-    pub sync_lock: Option<ObjectRef<'gc>>,
+    pub constructor_result: Option<FrameConstruction<'gc>>,
+    /// Ownership progress for synchronized method entry. A pending frame owns no monitor level;
+    /// successful acquisition publishes `Entered` before the monitor service can suspend again.
+    pub sync_entry: SynchronizedEntryState<'gc>,
 }
 
 impl<'gc> StackFrame<'gc> {
@@ -166,7 +182,7 @@ impl<'gc> StackFrame<'gc> {
             is_finalizer: false,
             homes: FrameHomes::default(),
             constructor_result: None,
-            sync_lock: None,
+            sync_entry: SynchronizedEntryState::NotEntered,
         }
     }
 
@@ -190,7 +206,7 @@ impl<'gc> StackFrame<'gc> {
         self.pinned_locals = pinned_locals;
         self.is_finalizer = false;
         self.constructor_result = None;
-        self.sync_lock = None;
+        self.sync_entry = SynchronizedEntryState::NotEntered;
         self.homes.release();
     }
 
@@ -204,21 +220,21 @@ impl<'gc> StackFrame<'gc> {
         self.is_finalizer = false;
         self.return_destination = None;
         self.constructor_result = None;
-        self.sync_lock = None;
+        self.sync_entry = SynchronizedEntryState::NotEntered;
     }
 }
 
 // SAFETY: F5.TracesEveryGcRef — `StackFrame` traces all GC-managed fields it can contain:
-// `exception_stack` entries, the synchronized-method `sync_lock`, and references serialized in
+// `exception_stack` entries, the synchronized-method entry state, and references serialized in
 // local `homes`. Frame identities and return destinations contain only static IDs and stack
-// coordinates. Constructor completion carries only static metadata; its receiver bytes are traced
-// through the caller's homes.
+// coordinates. Construction traces the reference directly or the value through its caller home.
 unsafe impl<'gc> Collect<'gc> for StackFrame<'gc> {
     fn trace<Tr: Trace<'gc>>(&self, cc: &mut Tr) {
         for exception in &self.exception_stack {
             exception.trace(cc);
         }
-        self.sync_lock.trace(cc);
+        self.sync_entry.trace(cc);
+        self.constructor_result.trace(cc);
         self.homes.trace(cc);
     }
 }
@@ -790,6 +806,14 @@ impl<'gc> FrameStack<'gc> {
 
     pub fn segment_id(&self) -> SegmentId {
         self.segment
+    }
+
+    /// Find a live frame by its segment-local identity, including frames suspended by filters.
+    pub fn frame_by_address_mut(&mut self, address: FrameAddress) -> Option<&mut StackFrame<'gc>> {
+        self.frames
+            .iter_mut()
+            .chain(self.suspended_frames.iter_mut())
+            .find(|frame| frame.segment == address.segment && frame.identity == address.frame)
     }
 
     pub fn pop(&mut self) -> Option<StackFrame<'gc>> {

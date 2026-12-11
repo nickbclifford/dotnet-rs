@@ -290,9 +290,10 @@ impl<'a, 'gc> ReflectionOps<'gc> for VesContext<'a, 'gc> {
         method: &MethodDescription,
         lookup: &GenericLookup,
     ) -> Option<StepResult> {
-        self.await_reflection_object(crate::stack::ops::ReflectionObjectKey::Method(
-            method, lookup,
-        ))
+        self.push_reflection_object_on_miss(
+            crate::stack::ops::ReflectionObjectKey::Method(method, lookup),
+            1,
+        )
     }
 }
 
@@ -968,21 +969,7 @@ impl<'a, 'gc> dotnet_intrinsics_unsafe::UnsafeIntrinsicHost<'gc> for VesContext<
     }
 }
 
-impl<'a, 'gc> StaticsOps<'gc> for VesContext<'a, 'gc> {
-    #[inline]
-    fn initialize_static_storage(
-        &mut self,
-        description: TypeDescription,
-        generics: GenericLookup,
-    ) -> StepResult {
-        // `newobj` re-executes with its operands intact once the initializer completes.
-        self.initialize_type_then(
-            description,
-            &generics,
-            super::context::NativeCompletion::Retry,
-        )
-    }
-}
+impl<'a, 'gc> StaticsOps<'gc> for VesContext<'a, 'gc> {}
 
 impl<'a, 'gc> VesInternals<'gc> for VesContext<'a, 'gc> {
     #[inline]

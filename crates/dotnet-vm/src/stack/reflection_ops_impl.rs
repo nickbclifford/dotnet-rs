@@ -743,65 +743,60 @@ impl<'a, 'gc> dotnet_intrinsics_reflection::ReflectionRegistryHost<'gc> for VesC
     }
 
     #[cfg(feature = "multithreading")]
-    fn reflection_await_canonical(
+    fn reflection_push_canonical_array_on_miss(
+        &mut self,
+        keys: Vec<dotnet_vm_ops::effects::CanonicalKey>,
+        count: usize,
+        element: dotnet_types::WellKnown,
+    ) -> Option<StepResult> {
+        if keys.iter().any(|key| self.reflection_key_misses(key)) {
+            Some(self.push_canonical_array(keys, count, element))
+        } else {
+            None
+        }
+    }
+
+    #[cfg(feature = "multithreading")]
+    fn reflection_push_canonical_on_miss(
         &mut self,
         key: dotnet_vm_ops::effects::CanonicalKey,
+        count: usize,
     ) -> Option<StepResult> {
-        use crate::stack::ops::ReflectionObjectKey;
-        use dotnet_vm_ops::effects::CanonicalKey;
-        match key {
-            CanonicalKey::Type(ty) => self.await_reflection_object(ReflectionObjectKey::Type(&ty)),
-            CanonicalKey::Method(method, lookup) => {
-                self.await_reflection_object(ReflectionObjectKey::Method(&method, &lookup))
-            }
-            CanonicalKey::Field(field, lookup) => {
-                self.await_reflection_object(ReflectionObjectKey::Field(&field, &lookup))
-            }
-            CanonicalKey::Property(accessor, lookup) => {
-                self.await_reflection_object(ReflectionObjectKey::Property(&accessor, &lookup))
-            }
-            _ => None,
+        if !self.reflection_key_misses(&key) {
+            return None;
         }
+        Some(self.push_canonical_key(key, count))
+    }
+
+    #[cfg(feature = "multithreading")]
+    fn reflection_box_pointer_on_miss(
+        &mut self,
+        target: RuntimeType,
+        bytes: &[u8],
+    ) -> Option<StepResult> {
+        let key = self.canonical_miss_key(crate::stack::ops::ReflectionObjectKey::Type(&target))?;
+        Some(self.push_canonical_pointer(key, bytes.to_vec()))
     }
 }
 
 impl<'a, 'gc> ReflectionLookupOps<'gc> for VesContext<'a, 'gc> {
     #[cfg(feature = "multithreading")]
-    fn await_reflection_object(
+    fn push_reflection_object_on_miss(
+        &mut self,
+        key: crate::stack::ops::ReflectionObjectKey<'_>,
+        count: usize,
+    ) -> Option<StepResult> {
+        self.canonical_miss_key(key)
+            .map(|key| self.push_canonical_key(key, count))
+    }
+
+    #[cfg(feature = "multithreading")]
+    fn await_token_object(
         &mut self,
         key: crate::stack::ops::ReflectionObjectKey<'_>,
     ) -> Option<StepResult> {
-        use crate::stack::ops::ReflectionObjectKey;
-        use dotnet_vm_ops::effects::CanonicalKey;
-        let registry = &self.shared.reflection_registry;
-        let present = match &key {
-            ReflectionObjectKey::Type(ty) => registry.runtime_type_objects.contains_key(*ty),
-            ReflectionObjectKey::Method(method, lookup) => registry
-                .runtime_method_objects
-                .contains_key(&((*method).clone(), (*lookup).clone())),
-            ReflectionObjectKey::Field(field, lookup) => registry
-                .runtime_field_objects
-                .contains_key(&((*field).clone(), (*lookup).clone())),
-            ReflectionObjectKey::Property(accessor, lookup) => registry
-                .runtime_property_objects
-                .contains_key(&((*accessor).clone(), (*lookup).clone())),
-        };
-        if present || !self.shared.canonical.must_queue(self.thread_id.get()) {
-            return None;
-        }
-        let owned = match key {
-            ReflectionObjectKey::Type(ty) => CanonicalKey::Type(ty.clone()),
-            ReflectionObjectKey::Method(method, lookup) => {
-                CanonicalKey::Method(method.clone(), lookup.clone())
-            }
-            ReflectionObjectKey::Field(field, lookup) => {
-                CanonicalKey::Field(field.clone(), lookup.clone())
-            }
-            ReflectionObjectKey::Property(accessor, lookup) => {
-                CanonicalKey::Property(accessor.clone(), lookup.clone())
-            }
-        };
-        Some(self.await_canonical_then_retry(owned))
+        self.canonical_miss_key(key)
+            .map(|key| self.push_token_key(key))
     }
 
     #[inline]
@@ -968,5 +963,60 @@ impl<'gc> dotnet_intrinsics_reflection::ReflectionStaticFieldHost<'gc> for VesCo
                 .into())
             }
         }
+    }
+}
+
+#[cfg(feature = "multithreading")]
+impl VesContext<'_, '_> {
+    fn reflection_key_misses(&self, key: &dotnet_vm_ops::effects::CanonicalKey) -> bool {
+        use crate::stack::ops::ReflectionObjectKey;
+        use dotnet_vm_ops::effects::CanonicalKey;
+        let borrowed = match key {
+            CanonicalKey::Type(ty) => ReflectionObjectKey::Type(ty),
+            CanonicalKey::Method(method, lookup) => ReflectionObjectKey::Method(method, lookup),
+            CanonicalKey::Field(field, lookup) => ReflectionObjectKey::Field(field, lookup),
+            CanonicalKey::Property(accessor, lookup) => {
+                ReflectionObjectKey::Property(accessor, lookup)
+            }
+            _ => return false,
+        };
+        self.canonical_miss_key(borrowed).is_some()
+    }
+
+    fn canonical_miss_key(
+        &self,
+        key: crate::stack::ops::ReflectionObjectKey<'_>,
+    ) -> Option<dotnet_vm_ops::effects::CanonicalKey> {
+        use crate::stack::ops::ReflectionObjectKey;
+        use dotnet_vm_ops::effects::CanonicalKey;
+        let registry = &self.shared.reflection_registry;
+        let present = match &key {
+            ReflectionObjectKey::Type(ty) => registry.runtime_type_objects.contains_key(*ty),
+            ReflectionObjectKey::Method(method, lookup) => registry
+                .runtime_method_objects
+                .contains_key(&((*method).clone(), (*lookup).clone())),
+            ReflectionObjectKey::Field(field, lookup) => registry
+                .runtime_field_objects
+                .contains_key(&((*field).clone(), (*lookup).clone())),
+            ReflectionObjectKey::Property(accessor, lookup) => registry
+                .runtime_property_objects
+                .contains_key(&((*accessor).clone(), (*lookup).clone())),
+        };
+        if present || !self.shared.canonical.must_queue(self.thread_id.get()) {
+            return None;
+        }
+        let owned = match key {
+            ReflectionObjectKey::Type(ty) => CanonicalKey::Type(ty.clone()),
+            ReflectionObjectKey::Method(method, lookup) => {
+                CanonicalKey::Method(method.clone(), lookup.clone())
+            }
+            ReflectionObjectKey::Field(field, lookup) => {
+                CanonicalKey::Field(field.clone(), lookup.clone())
+            }
+            ReflectionObjectKey::Property(accessor, lookup) => {
+                CanonicalKey::Property(accessor.clone(), lookup.clone())
+            }
+        };
+        Some(owned)
     }
 }

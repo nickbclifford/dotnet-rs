@@ -35,6 +35,7 @@ pub use exceptions::{
 pub use stack::{
     BasePointer, EvaluationStack, FrameAddress, FrameId, FrameInstallation, FrameReturnDestination,
     FrameStack, NativeId, NativeReturnDestination, PinnedLocals, SegmentId, StackFrame,
+    SynchronizedEntryState,
 };
 
 /// A `Collect`-able unified encoding of cross-GC-safe-point VM resumption state.

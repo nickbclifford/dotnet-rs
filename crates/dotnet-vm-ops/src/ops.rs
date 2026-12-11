@@ -557,8 +557,9 @@ pub trait ReflectionOps<'gc>: MemoryOps<'gc> {
         object: ObjectRef<'gc>,
     ) -> Result<TypeDescription, TypeResolutionError>;
 
-    /// Retry an intrinsic before it commits operands when a shared method wrapper must be
-    /// materialized by the canonical service.
+    /// Replace the call with an operation that awaits the canonical method wrapper and pushes
+    /// it as the result, when the shared wrapper is not yet published. `None` means the wrapper
+    /// is ready (or the lookup is synchronous) and the caller continues without suspending.
     #[cfg(feature = "multithreading")]
     fn await_runtime_method_object(
         &mut self,
@@ -633,13 +634,7 @@ pub trait VesInternals<'gc> {
     ) -> Option<dotnet_vm_data::UnwindState<'gc>>;
 }
 
-pub trait StaticsOps<'gc> {
-    fn initialize_static_storage(
-        &mut self,
-        description: TypeDescription,
-        generics: dotnet_types::generics::GenericLookup,
-    ) -> StepResult;
-}
+pub trait StaticsOps<'gc> {}
 
 crate::trait_alias! {
     // push_string has no default body on TypedStackOps, so a blanket impl

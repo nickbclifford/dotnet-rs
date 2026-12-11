@@ -13,7 +13,7 @@ Newest first. Each plan's own `Status:` line is the only record of its status.
 | 34 | [Optimize VM operation execution](34-vm-operation-performance.md) | Conditional on measurement after 33; not a prerequisite for accepting 29–33 |
 | 33 | [Unify async wait registration and notification](33-async-wait-notification.md) | Common parking and wakeup integration for existing wait conditions |
 | 32 | [Separate engine execution from scheduling](32-engine-scheduling-boundary.md) | Explicit engine outcomes, segment eligibility and owned park tickets |
-| 31 | [Move suspending VM workflows into async operations](31-async-vm-workflows.md) | Construction, synchronized entry, canonical resolution and reflection |
+| 31 | [Move suspending VM workflows into async operations](31-async-vm-workflows.md) | Complete; construction, synchronized entry, canonical resolution and reflection; [exit evidence](evidence/31-exit.md) |
 | 30 | [Unify invocation, return destinations and the call trampoline](30-unified-invocation.md) | Common call ownership and completion protocol; [final matrix and performance evidence](evidence/30-step20-final-performance.md) |
 | 29 | [VM operation capability and lifecycle](29-vm-operation-foundation.md) | Whole-operation static field proof and scoped internal VM access |
 | 28b | [Act on the re-trace findings](28b-trace-remediation.md) | Complete. Eight findings dispositioned, combined validation verified, and [baselines archived](evidence/28b-remediation.md#closure-artifact-index). |

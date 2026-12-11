@@ -18,51 +18,6 @@ use dotnet_vm_ops::effects::{
 };
 use dotnet_vm_ops::ops::TypedStackOps;
 
-/// Resolve newly returned type wrappers while the original receiver/arguments are still rooted
-/// on the evaluation stack. The handler executes only after the service's table is authoritative.
-#[cfg(feature = "multithreading")]
-pub(crate) fn preflight_runtime_type_construction<'gc, T: ReflectionIntrinsicHost<'gc>>(
-    ctx: &mut T,
-    method: &MethodDescription,
-) -> Option<StepResult> {
-    use dotnet_vm_ops::effects::CanonicalKey;
-
-    let name = method.method().name.as_ref();
-    let count = method.signature().parameters.len();
-    if !matches!(name, "MakeGenericType" | "MakeByRefType" | "MakeArrayType") {
-        return None;
-    }
-    let StackValue::ObjectRef(receiver) = ctx.peek_stack_at(count) else {
-        return None;
-    };
-    let target = crate::common::resolve_runtime_type(ctx, receiver).ok()?;
-    let output = match name {
-        "MakeByRefType" => RuntimeType::ByRef(Box::new(target)),
-        "MakeArrayType" => RuntimeType::Vector(Box::new(target)),
-        "MakeGenericType" => {
-            let td = match target {
-                RuntimeType::Type(td) | RuntimeType::Generic(td, _) => td,
-                _ => return None,
-            };
-            let StackValue::ObjectRef(args) = ctx.peek_stack_at(0) else {
-                return None;
-            };
-            args.0?;
-            let gc = ctx.gc_with_token(&ctx.no_active_borrows_token());
-            let args = args
-                .try_as_vector(|vector| vector.object_ref_elements(&gc).collect::<Vec<_>>())
-                .ok()?;
-            let runtime_types = args
-                .into_iter()
-                .map(|arg| crate::common::resolve_runtime_type(ctx, arg).ok())
-                .collect::<Option<Vec<_>>>()?;
-            RuntimeType::Generic(td, runtime_types)
-        }
-        _ => unreachable!(),
-    };
-    crate::common::await_canonical_object(ctx, CanonicalKey::Type(output))
-}
-
 #[dotnet_intrinsic(
     "static void System.Runtime.CompilerServices.RuntimeHelpers::RunClassConstructor(System.RuntimeTypeHandle)"
 )]
@@ -323,7 +278,8 @@ pub fn handle_make_generic_type<'gc, T: ReflectionIntrinsicHost<'gc>>(
     ctx: &mut T,
     _generics: &GenericLookup,
 ) -> StepResult {
-    // A synchronous stop must leave the committed operand window intact for retry.
+    // This check precedes operand reads, allocation and mutation, so Yield leaves the committed
+    // operand window unchanged for a synchronous retry.
     if ctx.check_gc_safe_point() {
         return StepResult::Yield;
     }
@@ -375,6 +331,13 @@ pub fn handle_make_generic_type<'gc, T: ReflectionIntrinsicHost<'gc>>(
 
         let new_rt = RuntimeType::Generic(td, new_generics);
 
+        #[cfg(feature = "multithreading")]
+        if let Some(step) = ctx.reflection_push_canonical_on_miss(
+            dotnet_vm_ops::effects::CanonicalKey::Type(new_rt.clone()),
+            0,
+        ) {
+            return step;
+        }
         let rt_obj = crate::common::get_runtime_type(ctx, new_rt);
         ctx.push_obj(rt_obj);
         StepResult::Continue
@@ -401,6 +364,13 @@ pub fn handle_make_by_ref_type<'gc, T: ReflectionIntrinsicHost<'gc>>(
 
     let target_rt = dotnet_vm_ops::vm_try!(crate::common::resolve_runtime_type(ctx, target));
     let by_ref_rt = RuntimeType::ByRef(Box::new(target_rt));
+    #[cfg(feature = "multithreading")]
+    if let Some(step) = ctx.reflection_push_canonical_on_miss(
+        dotnet_vm_ops::effects::CanonicalKey::Type(by_ref_rt.clone()),
+        0,
+    ) {
+        return step;
+    }
     let rt_obj = crate::common::get_runtime_type(ctx, by_ref_rt);
     ctx.push_obj(rt_obj);
     StepResult::Continue
@@ -421,6 +391,13 @@ pub fn handle_make_array_type<'gc, T: ReflectionIntrinsicHost<'gc>>(
 
     let target_rt = dotnet_vm_ops::vm_try!(crate::common::resolve_runtime_type(ctx, target));
     let array_rt = RuntimeType::Vector(Box::new(target_rt));
+    #[cfg(feature = "multithreading")]
+    if let Some(step) = ctx.reflection_push_canonical_on_miss(
+        dotnet_vm_ops::effects::CanonicalKey::Type(array_rt.clone()),
+        0,
+    ) {
+        return step;
+    }
     let rt_obj = crate::common::get_runtime_type(ctx, array_rt);
     ctx.push_obj(rt_obj);
     StepResult::Continue

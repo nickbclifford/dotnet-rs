@@ -256,9 +256,10 @@ ECMA-335 requires that each generic type definition generates a **finite instant
 While waiting for another thread's `.cctor` to complete, the waiting thread must remain responsive to GC safe point requests. The effect wait re-probes after a GC stop for this.
 
 ### Initializer failures
-A call or field access that triggers initialization runs it through `initialize_type_then`, which
-resumes the trigger with `InitializerResume::Retry` (re-execute the instruction) or
-`InitializerResume::Dispatch` (re-dispatch a method whose operands were already rewritten). A
+A call, `newobj` or field access that triggers initialization runs it through
+`initialize_type_then` / `ensure_initialized`. A committed workflow retains its pending invocation
+(operands already transformed) and the initializer activation enqueues it once after success; an
+uncommitted instruction is not re-executed. A
 failing `.cctor` raises `TypeInitializationException` through `wrap_initializer_failure` and
 `VesContext::throw_type_initialization_exception` (`stack/native_effects.rs`,
 `stack/exception_ops_impl.rs`); the storage keeps that exception (`failed_exception`), and later

@@ -180,6 +180,22 @@ The intrinsic PHF table (generated at build time) and the runtime `IntrinsicRegi
 
 ### Method Call ↔ Static Initialization
 Any method call may trigger static field initialization (`.cctor`) for the declaring type. This is checked during method resolution and can cause recursive initialization or cross-thread waiting (see [Type Resolution and Caching](TYPE_RESOLUTION_AND_CACHING.md)).
+`method_initialization_target` is the ready check shared by dispatch and queued invocations. It
+looks the state up under the same declaring-type key that `initialize_type_then` initializes (the
+call-site generics trimmed to the type's arity; method generics never enter the key), so a
+method-generic call observes an initialized type instead of requesting initialization again. A
+call that must initialize retains its operands as a pending invocation and is enqueued exactly once
+by the initializer activation; it is never re-dispatched from its instruction.
+
+### Construction (`newobj`)
+Managed `newobj` validates the constructor, retains its operands and any value-type receiver in a
+traced home, and ensures initialization before allocating or invoking. The constructed reference or
+value is published only after the constructor returns successfully; a throw or abort retires the
+receiver home without a result. Initialized types and ready intrinsic constructors stay on the
+synchronous path. String and other object-producing intrinsic constructors use their declared
+constructor kind and never allocate a receiver that would be discarded. Reflection and `Activator`
+reuse the same retained-invocation path but keep reflection's own binding, copy-back and result
+conversion.
 
 ## Method Resolution and Pointers
 

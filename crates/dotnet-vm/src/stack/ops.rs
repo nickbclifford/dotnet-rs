@@ -140,9 +140,15 @@ pub enum ReflectionObjectKey<'a> {
 }
 
 pub trait ReflectionLookupOps<'gc> {
-    /// Return a retry activation on a shared-table miss that needs owner materialization.
     #[cfg(feature = "multithreading")]
-    fn await_reflection_object(&mut self, key: ReflectionObjectKey<'_>) -> Option<StepResult>;
+    fn await_token_object(&mut self, key: ReflectionObjectKey<'_>) -> Option<StepResult>;
+
+    #[cfg(feature = "multithreading")]
+    fn push_reflection_object_on_miss(
+        &mut self,
+        key: ReflectionObjectKey<'_>,
+        count: usize,
+    ) -> Option<StepResult>;
 
     fn get_runtime_method_index(
         &mut self,
@@ -211,36 +217,18 @@ pub trait VmStaticsOps<'gc>: StaticsOps<'gc> {
 pub trait VmCallOps<'gc>: CallArgumentBufferOps<'gc> {
     fn return_frame(&mut self) -> StepResult;
 
-    /// Runs the monitor acquisition of a synchronized method from its reserved `break` slot.
-    /// Any other `break` is a no-op.
-    fn enter_synchronized_method(&mut self) -> StepResult;
-
-    fn prepare_constructor_receiver(
+    fn construct_intrinsic_value(
         &mut self,
-        instance: ObjectInstance<'gc>,
-    ) -> Result<
-        (
-            dotnet_vm_data::frame_homes::ConstructorResult,
-            StackValue<'gc>,
-        ),
-        TypeResolutionError,
-    >;
+        method: MethodDescription,
+        lookup: &GenericLookup,
+    ) -> StepResult;
 
-    fn complete_constructor_receiver(
+    fn construct_managed(
         &mut self,
-        result: dotnet_vm_data::frame_homes::ConstructorResult,
-    ) -> Result<(), TypeResolutionError>;
-
-    fn defer_native_constructor_receiver(
-        &mut self,
-        method: &MethodDescription,
-        result: dotnet_vm_data::frame_homes::ConstructorResult,
-    ) -> bool;
-
-    fn defer_constructor_receiver(
-        &mut self,
-        result: dotnet_vm_data::frame_homes::ConstructorResult,
-    );
+        object_type: TypeDescription,
+        method: MethodDescription,
+        lookup: GenericLookup,
+    ) -> StepResult;
 
     fn constructor_frame(
         &mut self,

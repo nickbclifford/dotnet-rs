@@ -36,9 +36,9 @@ pub fn intrinsic_type_get_type<'gc, T: ReflectionIntrinsicHost<'gc>>(
         && name_obj.0.is_some()
         && let Ok(name) = string_from_heap_obj(name_obj)
         && let Ok(ty) = ctx.loader().corlib_type(&name)
-        && let Some(step) = crate::common::await_canonical_object(
-            ctx,
+        && let Some(step) = ctx.reflection_push_canonical_on_miss(
             dotnet_vm_ops::effects::CanonicalKey::Type(RuntimeType::Type(ty)),
+            1,
         )
     {
         return step;
@@ -194,9 +194,6 @@ pub fn runtime_type_intrinsic_call<'gc, T: ReflectionIntrinsicHost<'gc>>(
             return step;
         }
         if let Some(step) = type_queries::preflight_runtime_type_query(ctx, &method) {
-            return step;
-        }
-        if let Some(step) = type_construction::preflight_runtime_type_construction(ctx, &method) {
             return step;
         }
     }

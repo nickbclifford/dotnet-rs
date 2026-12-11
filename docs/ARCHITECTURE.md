@@ -98,6 +98,16 @@ frame and resumes the future through `resume_native_effect`. Futures hold no `Gc
 suspension; see [Cross-GC-Safe-Point Continuations](GC_AND_MEMORY_SAFETY.md#cross-gc-safe-point-continuations)
 and plans [08](plans/08-async-effects.md) and [13](plans/13-async-intrinsic-api.md).
 
+Plan 31 moved the suspending VM workflows onto this protocol, so each owns its progress to
+exactly-once completion: managed `newobj` retains operands and the receiver home until the
+constructor succeeds and then publishes one result; canonical lookups return rooted objects to
+literal, token, reflection and synchronized-entry callers; synchronized entry publishes frame
+ownership on acquisition; and reflection/Activator calls retain their resolved invocation through
+initializer waits. `NativeCompletion`, `NativeEntry::Canonical` and the
+canonical wait-and-retry adapters no longer exist. The only retries left are
+`StepResult::Yield` safepoints taken before an intrinsic reads, allocates or mutates anything, so
+the operand window is unchanged.
+
 ### Dynamic code
 
 `System.Reflection.Emit.DynamicMethod` is supported (plans [24](plans/24-reflection-emit-investigation.md)

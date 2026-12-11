@@ -14,7 +14,11 @@
 //! once the frame has released its block.
 
 use crate::frame_alloc::{FrameAllocationError, FrameAllocations, FrameBudget};
-use std::{ptr::NonNull, sync::Arc};
+use std::{
+    ptr::NonNull,
+    rc::{Rc, Weak},
+    sync::Arc,
+};
 
 use dotnet_types::{TypeDescription, generics::GenericLookup};
 use dotnet_utils::raw_block::{RawBlock, RawBlockError};
@@ -131,6 +135,7 @@ struct HomeBlock {
     block: RawBlock,
     layout: Arc<FrameHomeLayout>,
     serial: FrameHomeSerial,
+    lease: Option<Weak<()>>,
 }
 
 /// The primary and runtime temporary home blocks of one frame, released with the frame.
@@ -153,6 +158,7 @@ impl FrameHomes {
                 block,
                 layout,
                 serial,
+                lease: None,
             }),
             temporaries: Vec::new(),
         })
@@ -227,12 +233,45 @@ impl FrameHomes {
             block,
             layout,
             serial,
+            lease: None,
         });
         Ok(base)
     }
 
+    /// A constructor retains this lease through callee cleanup. Dropping it immediately
+    /// retires the serial for both pointer resolution and GC tracing.
+    pub fn allocate_constructor(
+        &mut self,
+        layout: Arc<FrameHomeLayout>,
+        serial: FrameHomeSerial,
+        allocations: &mut FrameAllocations,
+    ) -> Result<(NonNull<u8>, Rc<()>), FrameAllocationError> {
+        self.temporaries.retain(|home| {
+            if home
+                .lease
+                .as_ref()
+                .is_some_and(|lease| lease.strong_count() == 0)
+            {
+                allocations.release_external_charge(home.block.accounted_bytes());
+                false
+            } else {
+                true
+            }
+        });
+        let address = self.allocate_temporary(layout, serial, allocations)?;
+        let lease = Rc::new(());
+        self.temporaries.last_mut().unwrap().lease = Some(Rc::downgrade(&lease));
+        Ok((address, lease))
+    }
+
     fn blocks(&self) -> impl Iterator<Item = &HomeBlock> {
-        self.homes.iter().chain(self.temporaries.iter())
+        self.homes
+            .iter()
+            .chain(self.temporaries.iter().filter(|home| {
+                home.lease
+                    .as_ref()
+                    .is_none_or(|lease| lease.strong_count() != 0)
+            }))
     }
 
     /// The base and length of a primary or temporary block owned by this live frame.
@@ -351,7 +390,7 @@ mod tests {
 /// This contains metadata only; receiver GC references are traced by the owning home block.
 #[derive(Debug)]
 pub struct ConstructorResult {
-    pub result_slot: dotnet_utils::StackSlotIndex,
+    pub lease: Rc<()>,
     pub serial: FrameHomeSerial,
     pub description: TypeDescription,
     pub generics: GenericLookup,

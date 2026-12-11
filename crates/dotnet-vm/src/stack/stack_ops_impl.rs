@@ -105,66 +105,106 @@ impl<'gc> VesContext<'_, 'gc> {
             .or_insert(object.as_ptr().expect("interned string is non-null"))
     }
 
-    /// Probe the canonical table for a queued wait. Returns `Ready` once the key is published.
-    #[cfg(feature = "multithreading")]
+    /// Resolve a published or local key, or register with the owner service.
     pub(crate) fn canonical_probe(
-        &self,
+        &mut self,
         key: &dotnet_vm_ops::effects::CanonicalKey,
-    ) -> Result<dotnet_vm_ops::effects::NativeCanonicalProbe, dotnet_types::error::VmError> {
-        use dotnet_vm_ops::effects::{CanonicalKey, NativeCanonicalProbe};
-        let published = match key {
-            CanonicalKey::String(chars) => {
-                self.shared.interned_strings.contains_key(chars.as_slice())
+    ) -> Result<dotnet_vm_ops::effects::NativeCanonicalProbe<'gc>, dotnet_types::error::VmError>
+    {
+        #[cfg(feature = "multithreading")]
+        {
+            use dotnet_vm_ops::effects::{CanonicalKey, NativeCanonicalProbe};
+            let published = match key {
+                CanonicalKey::String(chars) => {
+                    self.shared.interned_strings.contains_key(chars.as_slice())
+                }
+                CanonicalKey::Type(ty) => self
+                    .shared
+                    .reflection_registry
+                    .runtime_type_objects
+                    .contains_key(ty),
+                CanonicalKey::Method(method, lookup) => self
+                    .shared
+                    .reflection_registry
+                    .runtime_method_objects
+                    .contains_key(&(method.clone(), lookup.clone())),
+                CanonicalKey::Field(field, lookup) => self
+                    .shared
+                    .reflection_registry
+                    .runtime_field_objects
+                    .contains_key(&(field.clone(), lookup.clone())),
+                CanonicalKey::Property(accessor, lookup) => self
+                    .shared
+                    .reflection_registry
+                    .runtime_property_objects
+                    .contains_key(&(accessor.clone(), lookup.clone())),
+                CanonicalKey::Assembly(resolution) => self
+                    .shared
+                    .reflection_registry
+                    .runtime_assembly_objects
+                    .contains_key(resolution),
+            };
+            if !published
+                && self
+                    .shared
+                    .canonical
+                    .request_needed(self.thread_id.get())
+                    .map_err(|error| {
+                        dotnet_types::error::ExecutionError::InternalError(
+                            error.describe().into_boxed_str(),
+                        )
+                    })?
+            {
+                return self
+                    .shared
+                    .canonical
+                    .request(key)
+                    .map(|wait| NativeCanonicalProbe::Waiting(Box::new(wait)))
+                    .map_err(|error| {
+                        dotnet_types::error::ExecutionError::InternalError(
+                            error.describe().into_boxed_str(),
+                        )
+                        .into()
+                    });
             }
-            CanonicalKey::Type(ty) => self
-                .shared
-                .reflection_registry
-                .runtime_type_objects
-                .contains_key(ty),
-            CanonicalKey::Method(method, lookup) => self
-                .shared
-                .reflection_registry
-                .runtime_method_objects
-                .contains_key(&(method.clone(), lookup.clone())),
-            CanonicalKey::Field(field, lookup) => self
-                .shared
-                .reflection_registry
-                .runtime_field_objects
-                .contains_key(&(field.clone(), lookup.clone())),
-            CanonicalKey::Property(accessor, lookup) => self
-                .shared
-                .reflection_registry
-                .runtime_property_objects
-                .contains_key(&(accessor.clone(), lookup.clone())),
-            CanonicalKey::Assembly(resolution) => self
-                .shared
-                .reflection_registry
-                .runtime_assembly_objects
-                .contains_key(resolution),
-        };
-        if published {
-            return Ok(NativeCanonicalProbe::Ready);
         }
-        let needed = self
-            .shared
-            .canonical
-            .request_needed(self.thread_id.get())
-            .map_err(|error| {
-                dotnet_types::error::ExecutionError::InternalError(
-                    error.describe().into_boxed_str(),
-                )
-            })?;
-        if !needed {
-            // The owner, or an executor without a service, materializes directly on retry.
-            return Ok(NativeCanonicalProbe::Ready);
-        }
-        match self.shared.canonical.request(key) {
-            Ok(wait) => Ok(NativeCanonicalProbe::Waiting(Box::new(wait))),
-            Err(error) => Err(dotnet_types::error::ExecutionError::InternalError(
-                error.describe().into_boxed_str(),
-            )
-            .into()),
-        }
+        Ok(dotnet_vm_ops::effects::NativeCanonicalProbe::Ready(
+            self.materialize_canonical_key(key)?,
+        ))
+    }
+
+    fn materialize_canonical_key(
+        &mut self,
+        key: &dotnet_vm_ops::effects::CanonicalKey,
+    ) -> Result<ObjectRef<'gc>, dotnet_types::error::VmError> {
+        #[cfg(feature = "multithreading")]
+        use dotnet_intrinsics_reflection::common;
+        use dotnet_intrinsics_reflection::types;
+        use dotnet_vm_ops::effects::CanonicalKey;
+        Ok(match key {
+            CanonicalKey::String(chars) => {
+                let ptr = self.materialize_canonical_string(chars);
+                // SAFETY: F1.GcHandleRooted; F6.NoEscapeAcrossArena — the shared table roots the winner and retains its arena.
+                ObjectRef(Some(unsafe { gc_arena::Gc::from_ptr(ptr.as_ptr().cast()) }))
+            }
+            #[cfg(feature = "multithreading")]
+            CanonicalKey::Type(ty) => common::materialize_runtime_type(self, ty.clone())?,
+            #[cfg(feature = "multithreading")]
+            CanonicalKey::Method(method, lookup) => {
+                common::materialize_runtime_method_obj(self, method.clone(), lookup.clone())?
+            }
+            #[cfg(feature = "multithreading")]
+            CanonicalKey::Field(field, lookup) => {
+                common::materialize_runtime_field_obj(self, field.clone(), lookup.clone())?
+            }
+            #[cfg(feature = "multithreading")]
+            CanonicalKey::Property(accessor, lookup) => {
+                types::materialize_runtime_property_obj(self, accessor.clone(), lookup.clone())?
+            }
+            CanonicalKey::Assembly(resolution) => {
+                types::materialize_runtime_assembly(self, resolution.clone())?
+            }
+        })
     }
 
     /// Materialize at most `max` queued canonical requests. Runs inside the owner's active
@@ -173,61 +213,18 @@ impl<'gc> VesContext<'_, 'gc> {
     #[cfg(feature = "multithreading")]
     pub(crate) fn service_canonical_batch(&mut self, max: usize) -> usize {
         use crate::threading::canonical::CanonicalError;
-        use dotnet_vm_ops::effects::CanonicalKey;
         let batch = self.shared.canonical.take_batch(max);
         let served = batch.len();
         for request in batch {
-            let outcome = match &request.key {
-                CanonicalKey::String(chars) => {
-                    self.materialize_canonical_string(chars);
-                    Ok(())
-                }
-                CanonicalKey::Type(ty) => {
-                    dotnet_intrinsics_reflection::common::materialize_runtime_type(self, ty.clone())
-                        .map(|_| ())
-                        .map_err(|error| CanonicalError::Materialization(error.to_string()))
-                }
-                CanonicalKey::Method(method, lookup) => {
-                    dotnet_intrinsics_reflection::common::materialize_runtime_method_obj(
-                        self,
-                        method.clone(),
-                        lookup.clone(),
-                    )
-                    .map(|_| ())
-                    .map_err(|error| CanonicalError::Materialization(error.to_string()))
-                }
-                CanonicalKey::Field(field, lookup) => {
-                    dotnet_intrinsics_reflection::common::materialize_runtime_field_obj(
-                        self,
-                        field.clone(),
-                        lookup.clone(),
-                    )
-                    .map(|_| ())
-                    .map_err(|error| CanonicalError::Materialization(error.to_string()))
-                }
-                CanonicalKey::Property(accessor, lookup) => {
-                    dotnet_intrinsics_reflection::types::materialize_runtime_property_obj(
-                        self,
-                        accessor.clone(),
-                        lookup.clone(),
-                    )
-                    .map(|_| ())
-                    .map_err(|error| CanonicalError::Materialization(error.to_string()))
-                }
-                CanonicalKey::Assembly(resolution) => {
-                    dotnet_intrinsics_reflection::types::materialize_runtime_assembly(
-                        self,
-                        resolution.clone(),
-                    )
-                    .map(|_| ())
-                    .map_err(|error| {
-                        CanonicalError::Materialization(format!(
-                            "request {} failed: {error}",
-                            request.id
-                        ))
-                    })
-                }
-            };
+            let outcome = self
+                .materialize_canonical_key(&request.key)
+                .map(|_| ())
+                .map_err(|error| {
+                    CanonicalError::Materialization(format!(
+                        "request {} failed: {error}",
+                        request.id
+                    ))
+                });
             self.shared.canonical.finish(request, outcome);
         }
         served
@@ -250,9 +247,9 @@ impl<'a, 'gc> TypedStackOps<'gc> for VesContext<'a, 'gc> {
         } else {
             #[cfg(feature = "multithreading")]
             if self.shared.canonical.must_queue(self.thread_id.get()) {
-                // The service allocates misses in its long-lived arena before the retry.
-                return self.await_canonical_then_retry(
+                return self.push_canonical_key(
                     dotnet_vm_ops::effects::CanonicalKey::String(chars.to_vec()),
+                    0,
                 );
             }
             self.materialize_canonical_string(chars)

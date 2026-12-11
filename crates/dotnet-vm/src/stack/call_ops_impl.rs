@@ -1,11 +1,11 @@
 use crate::{
     BasePointer, ByteOffset, MethodInfo, ResolutionContext, StepResult,
-    resolution::TypeResolutionExt,
+    resolution::{TypeResolutionExt, ValueResolution},
     stack::{
         context::VesContext,
         ops::{
-            ArgumentOps, CallArgumentBufferOps, EvalStackOps, ExceptionOps, LoaderOps, ThreadOps,
-            UnifiedDispatchTarget, VmCallOps, VmLoaderOps, VmResolutionOps,
+            ArgumentOps, CallArgumentBufferOps, EvalStackOps, ExceptionOps, IntrinsicDispatchOps,
+            LoaderOps, ThreadOps, UnifiedDispatchTarget, VmCallOps, VmLoaderOps, VmResolutionOps,
         },
         receiver_object_generics,
     },
@@ -159,17 +159,37 @@ fn allocate_frame_homes(
     })
 }
 
-impl<'a, 'gc> VmCallOps<'gc> for VesContext<'a, 'gc> {
-    #[inline]
-    fn return_frame(&mut self) -> StepResult {
-        VesContext::return_frame(self)
+impl<'a, 'gc> VesContext<'a, 'gc> {
+    pub(crate) fn invoke_value_constructor(
+        &mut self,
+        home: dotnet_vm_data::frame_homes::ConstructorResult,
+        invoke: impl FnOnce(&mut Self) -> StepResult,
+    ) -> StepResult {
+        assert!(
+            self.call_state
+                .installing_constructor
+                .replace(home)
+                .is_none()
+        );
+        let result = invoke(self);
+        if let Some(home) = self.call_state.installing_constructor.take() {
+            match result {
+                StepResult::Continue => {
+                    let value = dotnet_vm_ops::vm_try!(self.extract_constructor_home(home));
+                    self.push(value);
+                }
+                StepResult::Yield => {
+                    return StepResult::internal_error(
+                        "value constructor suspended without taking its receiver home",
+                    );
+                }
+                _ => {}
+            }
+        }
+        result
     }
 
-    fn enter_synchronized_method(&mut self) -> StepResult {
-        VesContext::enter_synchronized_method(self)
-    }
-
-    fn prepare_constructor_receiver(
+    pub(crate) fn allocate_constructor_home(
         &mut self,
         instance: ObjectInstance<'gc>,
     ) -> Result<
@@ -188,9 +208,9 @@ impl<'a, 'gc> VmCallOps<'gc> for VesContext<'a, 'gc> {
         ));
         let serial = self.frame_stack.issue_home_serial();
         let frame = self.frame_stack.current_frame_mut();
-        let address = frame
+        let (address, lease) = frame
             .homes
-            .allocate_temporary(layout, serial, &mut frame.state.allocations)
+            .allocate_constructor(layout, serial, &mut frame.state.allocations)
             .map_err(|error| {
                 TypeResolutionError::MassiveAllocation(
                     format!("constructor receiver allocation failed: {error:?}").into(),
@@ -201,7 +221,6 @@ impl<'a, 'gc> VmCallOps<'gc> for VesContext<'a, 'gc> {
             // layout and size and does not overlap the source instance storage.
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), address.as_ptr(), bytes.len()) };
         });
-        let result_slot = self.evaluation_stack.top_of_stack();
         let pointer = ManagedPtr::new_frame_home(
             address,
             instance.description.clone(),
@@ -210,20 +229,19 @@ impl<'a, 'gc> VmCallOps<'gc> for VesContext<'a, 'gc> {
             false,
         );
         let result = ConstructorResult {
-            result_slot,
+            lease,
             serial,
             description: instance.description,
             generics: instance.generics,
             fields,
         };
-        self.push(StackValue::null());
         Ok((result, StackValue::ManagedPtr(pointer.into())))
     }
 
-    fn complete_constructor_receiver(
+    pub(super) fn extract_constructor_home(
         &mut self,
         result: dotnet_vm_data::frame_homes::ConstructorResult,
-    ) -> Result<(), TypeResolutionError> {
+    ) -> Result<StackValue<'gc>, TypeResolutionError> {
         use dotnet_value::storage::FieldStorage;
         let address = dotnet_value::pointer::frame_home_window(
             self,
@@ -245,42 +263,48 @@ impl<'a, 'gc> VmCallOps<'gc> for VesContext<'a, 'gc> {
             result.generics,
             FieldStorage::new(result.fields, bytes),
         );
-        self.evaluation_stack
-            .set_slot(result.result_slot, StackValue::ValueType(instance));
-        Ok(())
+        Ok(StackValue::ValueType(instance))
+    }
+}
+
+impl<'a, 'gc> VmCallOps<'gc> for VesContext<'a, 'gc> {
+    #[inline]
+    fn return_frame(&mut self) -> StepResult {
+        VesContext::return_frame(self)
     }
 
-    fn defer_native_constructor_receiver(
+    fn construct_intrinsic_value(
         &mut self,
-        method: &MethodDescription,
-        result: dotnet_vm_data::frame_homes::ConstructorResult,
-    ) -> bool {
-        if let Some(work) = self.call_state.native.last_mut()
-            && work.constructor
-            && work.method.0 == *method
-            && work.caller_depth == self.frame_stack.len()
-            && self.frame_stack.current_frame().segment == work.caller_frame.segment
-            && self.frame_stack.current_frame().identity == work.caller_frame.frame
-            && work.caller_ip == self.frame_stack.state().ip
-        {
-            assert!(work.constructor_result.is_none());
-            work.constructor_result = Some(result);
-            true
-        } else {
-            false
-        }
-    }
-
-    fn defer_constructor_receiver(
-        &mut self,
-        result: dotnet_vm_data::frame_homes::ConstructorResult,
-    ) {
-        let frame = self.frame_stack.current_frame_mut();
-        assert!(
-            frame.constructor_result.is_none(),
-            "constructor completion already installed"
+        method: MethodDescription,
+        lookup: &GenericLookup,
+    ) -> StepResult {
+        let instance = dotnet_vm_ops::vm_try!(
+            self.current_context()
+                .for_type_with_generics(method.parent.clone(), lookup)
+                .new_object(method.parent.clone())
         );
-        frame.constructor_result = Some(Box::new(result));
+        let args = self.pop_multiple(method.signature().parameters.len());
+        let (home, pointer) = dotnet_vm_ops::vm_try!(self.allocate_constructor_home(instance));
+        self.push(pointer);
+        for arg in args {
+            self.push(arg);
+        }
+        self.invoke_value_constructor(home, |ctx| {
+            ctx.dispatch_intrinsic_constructor(
+                method,
+                lookup,
+                dotnet_vm_ops::effects::NativeConstructorKind::ValueType,
+            )
+        })
+    }
+
+    fn construct_managed(
+        &mut self,
+        object_type: TypeDescription,
+        method: MethodDescription,
+        lookup: GenericLookup,
+    ) -> StepResult {
+        self.start_managed_construction(object_type, method, lookup)
     }
 
     fn constructor_frame(
@@ -296,24 +320,22 @@ impl<'a, 'gc> VmCallOps<'gc> for VesContext<'a, 'gc> {
         let num_params = method.signature.parameters.len();
         self.pop_call_args_into_buffer(num_params);
         let mut args = std::mem::take(&mut self.call_state.arguments);
+        use dotnet_vm_data::stack::FrameConstruction;
         let completion = if is_value_type {
-            let (result, pointer) = self.prepare_constructor_receiver(instance)?;
+            let (home, pointer) = self.allocate_constructor_home(instance)?;
             self.push(pointer);
-            Some(result)
+            FrameConstruction::Value(Box::new(home))
         } else {
-            let in_heap = self.alloc_obj_ref(gc, instance);
-            self.push(StackValue::ObjectRef(in_heap));
-            self.push(StackValue::ObjectRef(in_heap));
-            None
+            let receiver = self.alloc_obj_ref(gc, instance);
+            self.push(StackValue::ObjectRef(receiver));
+            FrameConstruction::Reference(receiver)
         };
         for arg in args.drain(..) {
             self.push(arg);
         }
         self.call_state.arguments = args;
         self.call_frame(method, generic_inst)?;
-        if let Some(result) = completion {
-            self.defer_constructor_receiver(result);
-        }
+        self.frame_stack.current_frame_mut().constructor_result = Some(completion);
         Ok(())
     }
 
@@ -360,7 +382,13 @@ impl<'a, 'gc> VmCallOps<'gc> for VesContext<'a, 'gc> {
             argument_base,
             return_destination,
             true,
-        )
+        )?;
+        if let Some(home) = self.call_state.installing_constructor.take() {
+            self.frame_stack.current_frame_mut().constructor_result = Some(
+                dotnet_vm_data::stack::FrameConstruction::Value(Box::new(home)),
+            );
+        }
+        Ok(())
     }
 
     #[inline]
@@ -670,30 +698,71 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
         let Some(destination) = self.call_state.dispatch_destination else {
             return StepResult::internal_error("redirect has no installed return destination");
         };
-        let Some(caller) = self.frame_stack.frames.last() else {
-            return StepResult::internal_error("redirect has no live caller frame");
-        };
-        let count = method.signature().parameters.len() + usize::from(method.signature().instance);
-        if caller.stack_height.as_usize() < count {
-            return StepResult::internal_error("redirect argument window underflow");
+        let string_constructor =
+            method.method().name == ".ctor" && method.parent.type_name() == "System.String";
+        let count = method.signature().parameters.len()
+            + usize::from(method.signature().instance && !string_constructor);
+        match self.retain_invocation(method, generics, destination, count) {
+            Ok(invocation) => self.enqueue_invocation(invocation),
+            Err(result) => result,
         }
-        self.pop_call_args_into_buffer(count);
-        let arguments = std::mem::take(&mut self.call_state.arguments);
-        let caller = self.frame_stack.current_frame();
-        let pending = super::context::PendingInvocation {
+    }
+
+    fn retain_invocation(
+        &mut self,
+        method: MethodDescription,
+        generics: GenericLookup,
+        destination: dotnet_vm_data::FrameReturnDestination,
+        argument_count: usize,
+    ) -> Result<super::context::PendingInvocation<'gc>, StepResult> {
+        let Some(caller) = self.frame_stack.frames.last() else {
+            return Err(StepResult::internal_error(
+                "invocation has no live caller frame",
+            ));
+        };
+        if caller.stack_height.as_usize() < argument_count {
+            return Err(StepResult::internal_error(
+                "invocation argument window underflow",
+            ));
+        }
+        let caller_address = dotnet_vm_data::FrameAddress {
+            segment: caller.segment,
+            frame: caller.identity,
+        };
+        let instruction = caller.state.ip;
+        let caller_depth = self.frame_stack.len();
+        let mut arguments = self.pop_multiple(argument_count);
+        // INVARIANT: F6.NativePointerDescriptor — static addresses are re-resolved from their
+        // owner and offset when the retained target is dispatched after a collection.
+        for value in &mut arguments {
+            if let StackValue::ManagedPtr(pointer) = value
+                && matches!(
+                    pointer.origin(),
+                    dotnet_value::pointer::PointerOrigin::Static(_)
+                )
+            {
+                *pointer = dotnet_value::pointer::ManagedPtr::from_info_full(
+                    dotnet_value::pointer::ManagedPtrInfo {
+                        address: None,
+                        origin: pointer.origin().clone(),
+                        offset: pointer.pointer_offset(),
+                    },
+                    pointer.inner_type(),
+                    pointer.is_pinned(),
+                )
+                .into();
+            }
+        }
+        Ok(super::context::PendingInvocation {
             method: crate::CollectableMethodDescription(method),
             generics,
             arguments,
             destination,
-            caller: dotnet_vm_data::FrameAddress {
-                segment: caller.segment,
-                frame: caller.identity,
-            },
-            caller_depth: self.frame_stack.len(),
-            instruction: caller.state.ip,
+            caller: caller_address,
+            caller_depth,
+            instruction,
             stack_height: self.top_of_stack(),
-        };
-        self.enqueue_invocation(pending)
+        })
     }
 
     pub(crate) fn enqueue_invocation(
@@ -720,67 +789,28 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
             return StepResult::Continue;
         };
 
-        let native_destination = self
-            .call_state
-            .installing_native_destination
-            .take()
-            .or_else(|| self.call_state.installing_native_child_destination.take());
         let signature = method.signature();
         let string_constructor =
             method.method().name == ".ctor" && method.parent.type_name() == "System.String";
         let argument_count =
             signature.parameters.len() + usize::from(signature.instance && !string_constructor);
-        let stack_height = self.top_of_stack();
-        let Some(argument_base) = stack_height.checked_sub(argument_count) else {
-            return StepResult::internal_error("prepared call operand underflow");
-        };
-        let frame = self.frame_stack.current_frame();
-        let destination = self
-            .call_state
-            .dispatch_destination
-            .or_else(|| native_destination.map(dotnet_vm_data::FrameReturnDestination::Native))
-            .unwrap_or_else(|| {
-                let remaining_height = frame
-                    .stack_height
-                    .checked_sub(argument_count)
-                    .expect("prepared call arguments belong to the current caller");
-                dotnet_vm_data::FrameReturnDestination::Caller {
-                    address: dotnet_vm_data::FrameAddress {
-                        segment: frame.segment,
-                        frame: frame.identity,
-                    },
-                    instruction: frame.state.ip,
-                    stack_height: remaining_height,
-                    stack_base: argument_base,
-                }
-            });
-        let contract = super::context::PreparedCallContract {
-            caller: dotnet_vm_data::FrameAddress {
-                segment: frame.segment,
-                frame: frame.identity,
+        let destination = match self.call_state.dispatch_destination {
+            Some(destination) => destination,
+            None => match self.invocation_destination(method, Some(argument_count)) {
+                Ok(destination) => destination,
+                Err(error) => return StepResult::Error(error),
             },
-            instruction: frame.state.ip,
-            stack_height,
-            argument_count,
-            has_return: string_constructor || signature.return_type.1.is_some(),
+        };
+        let invocation = match self.retain_invocation(
+            method.clone(),
+            lookup.clone(),
             destination,
+            argument_count,
+        ) {
+            Ok(invocation) => invocation,
+            Err(result) => return result,
         };
-        let result = self.initialize_type_then(
-            target,
-            lookup,
-            super::context::NativeCompletion::PreparedCall {
-                target: dotnet_vm_ops::prepared_call::CallTarget::new(
-                    method.clone(),
-                    lookup.clone(),
-                ),
-                contract,
-            },
-        );
-        if result == StepResult::Continue {
-            self.call_state.installing_native_destination = native_destination;
-            self.call_state.installing_native_child_destination = native_destination;
-        }
-        result
+        self.initialize_type_then(target, lookup, Some(invocation), None)
     }
 
     pub(crate) fn method_initialization_target(
@@ -801,10 +831,14 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
         if !(is_static || is_value_type || method.method().name == ".ctor") {
             return Ok(None);
         }
+        // Static storage is keyed per declaring-type instantiation, so the ready check trims
+        // the call-site generics exactly as `initialize_type_then` does; a method-generic call
+        // would otherwise never observe its type as initialized.
+        let key = crate::stack::native_effects::initializer_key(&method.parent, lookup);
         let state = self
             .shared
             .statics
-            .get_init_state(method.parent.clone(), lookup);
+            .get_init_state(method.parent.clone(), &key);
         if state == crate::statics::InitState::Initialized
             || state == crate::statics::InitState::Initializing(self.thread_id().as_u64())
         {
@@ -841,10 +875,11 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
             return false;
         }
 
+        let key = crate::stack::native_effects::initializer_key(&method.parent, lookup);
         matches!(
             self.shared
                 .statics
-                .get_init_state(method.parent.clone(), lookup),
+                .get_init_state(method.parent.clone(), &key),
             crate::statics::InitState::Initializing(owner)
                 if owner == crate::stack::ops::ThreadOps::thread_id(self).as_u64()
         ) && !crate::intrinsics::metadata::may_intercept_cctor(method, self.loader())

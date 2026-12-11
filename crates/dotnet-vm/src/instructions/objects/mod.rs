@@ -227,42 +227,7 @@ pub fn new_object<'gc, T: VesOps<'gc>>(ctx: &mut T, ctor: &UserMethod) -> StepRe
             let is_value_type =
                 dotnet_vm_ops::vm_try!(ctx.resolver().is_value_type(method.parent.clone()));
             if is_value_type && method_name == ".ctor" && parent_name != "System.String" {
-                let arg_count = method.signature().parameters.len();
-                let args = ctx.pop_multiple(arg_count);
-
-                let res_ctx = ctx
-                    .current_context()
-                    .for_type_with_generics(method.parent.clone(), &lookup);
-                let instance = dotnet_vm_ops::vm_try!(res_ctx.new_object(method.parent.clone()));
-
-                let (completion, pointer) =
-                    dotnet_vm_ops::vm_try!(ctx.prepare_constructor_receiver(instance));
-                ctx.push(pointer);
-                for arg in args {
-                    ctx.push(arg);
-                }
-
-                let res = ctx.dispatch_intrinsic_constructor(
-                    method.clone(),
-                    &lookup,
-                    dotnet_vm_ops::effects::NativeConstructorKind::ValueType,
-                );
-                match res {
-                    StepResult::Continue => {
-                        dotnet_vm_ops::vm_try!(ctx.complete_constructor_receiver(completion));
-                    }
-                    StepResult::Yield => {
-                        let _ = ctx.defer_native_constructor_receiver(&method, completion);
-                        return res;
-                    }
-                    StepResult::FramePushed => {
-                        ctx.defer_constructor_receiver(completion);
-                        return res;
-                    }
-                    _ => return res,
-                }
-
-                return StepResult::Continue;
+                return ctx.construct_intrinsic_value(method, &lookup);
             }
 
             return ctx.dispatch_intrinsic_constructor(
@@ -276,26 +241,7 @@ pub fn new_object<'gc, T: VesOps<'gc>>(ctx: &mut T, ctor: &UserMethod) -> StepRe
             );
         }
 
-        let res = ctx.initialize_static_storage(object_type.clone(), lookup.clone());
-        if res != StepResult::Continue {
-            return res;
-        }
-
-        let res_ctx = ctx
-            .current_context()
-            .for_type_with_generics(object_type.clone(), &lookup);
-        let instance = dotnet_vm_ops::vm_try!(res_ctx.new_object(object_type));
-
-        dotnet_vm_ops::vm_try!(ctx.constructor_frame(
-            instance,
-            dotnet_vm_ops::vm_try!(ctx.shared().caches.get_method_info(
-                method,
-                &lookup,
-                ctx.shared().clone()
-            )),
-            lookup,
-        ));
-        StepResult::FramePushed
+        ctx.construct_managed(object_type, method, lookup)
     }
 }
 

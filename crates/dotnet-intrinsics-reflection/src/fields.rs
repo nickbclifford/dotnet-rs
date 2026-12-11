@@ -189,11 +189,12 @@ async fn field_type_async(mut fx: VmEffects, declaring: bool) -> NativeResult {
             vm.with(|region| region.reflection_field_type_target(&receiver, declaring))??;
         (receiver, target)
     };
-    fx.await_canonical(dotnet_vm_ops::effects::CanonicalKey::Type(target.clone()))
+    let result = fx
+        .await_canonical(dotnet_vm_ops::effects::CanonicalKey::Type(target))
         .await?;
     fx.vm()
         .await?
-        .with(|region| region.reflection_type_complete(target))??;
+        .push_value(dotnet_vm_ops::effects::NativeValue::Value(result))?;
     drop(receiver);
     Ok(())
 }
@@ -357,16 +358,24 @@ async fn static_field_access(mut fx: VmEffects) -> NativeResult {
         }
         Err(error) => return Err(error),
     }
-    #[cfg(feature = "multithreading")]
-    if value.is_none()
-        && let Some(pointer_type) = _pointer_type
-    {
-        fx.await_canonical(dotnet_vm_ops::effects::CanonicalKey::Type(pointer_type))
-            .await?;
-    }
-    fx.vm()
-        .await?
-        .reflection_static_complete(&field, &lookup, value.as_ref())
+    let pointer_wrapper = if value.is_none() {
+        match _pointer_type {
+            #[cfg(feature = "multithreading")]
+            Some(pointer_type) => Some(
+                fx.await_canonical(dotnet_vm_ops::effects::CanonicalKey::Type(pointer_type))
+                    .await?,
+            ),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    fx.vm().await?.reflection_static_complete(
+        &field,
+        &lookup,
+        value.as_ref(),
+        pointer_wrapper.as_ref(),
+    )
 }
 
 /// Complete a static access only after the initializer effect has returned.
@@ -375,6 +384,7 @@ pub fn complete_static_field<'gc, T: ReflectionIntrinsicHost<'gc>>(
     field: &FieldDescription,
     lookup: &GenericLookup,
     value: Option<StackValue<'gc>>,
+    pointer_wrapper: Option<ObjectRef<'gc>>,
 ) -> StepResult {
     let field_type: dotnetdll::prelude::MethodType = field.field().return_type.clone().into();
     let concrete = dotnet_vm_ops::vm_try!(lookup.make_concrete(
@@ -417,8 +427,10 @@ pub fn complete_static_field<'gc, T: ReflectionIntrinsicHost<'gc>>(
             let StackValue::NativeInt(word) = value else {
                 return StepResult::internal_error("invalid static pointer value");
             };
-            let boxed =
-                dotnet_vm_ops::vm_try!(box_reflection_pointer(ctx, &concrete, &word.to_ne_bytes()));
+            let boxed = dotnet_vm_ops::vm_try!(match pointer_wrapper {
+                Some(ty) => box_pointer_with_type(ctx, ty, &word.to_ne_bytes()),
+                None => box_reflection_pointer(ctx, &concrete, &word.to_ne_bytes()),
+            });
             ctx.push_obj(boxed);
         } else if let StackValue::ObjectRef(obj) = value {
             ctx.push_obj(obj);
@@ -439,28 +451,6 @@ pub fn intrinsic_field_info_get_value<'gc, T: ReflectionIntrinsicHost<'gc>>(
     _method: MethodDescription,
     _generics: &GenericLookup,
 ) -> StepResult {
-    #[cfg(feature = "multithreading")]
-    if let StackValue::ObjectRef(this) = ctx.peek_stack_at(1)
-        && let Ok((field, lookup)) = crate::common::resolve_runtime_field(ctx, this)
-        && !field.field().static_member
-        && !field.field().literal
-        && let Ok(concrete) = lookup.make_concrete(
-            field.resolution(),
-            field.field().return_type.clone(),
-            ctx.loader().as_ref(),
-        )
-        && matches!(
-            concrete.get(),
-            dotnetdll::prelude::BaseType::ValuePointer(..)
-        )
-        && let Some(pointer_type) = runtime_type_from_concrete(ctx.loader().as_ref(), &concrete)
-        && let Some(step) = crate::common::await_canonical_object(
-            ctx,
-            dotnet_vm_ops::effects::CanonicalKey::Type(pointer_type),
-        )
-    {
-        return step;
-    }
     // Argument layout: `this` (FieldInfo), then `obj`. Pop in reverse order.
     let obj = ctx.pop();
     let this = ctx.pop_obj();
@@ -496,6 +486,13 @@ pub fn intrinsic_field_info_get_value<'gc, T: ReflectionIntrinsicHost<'gc>>(
             concrete_field_type.get(),
             dotnetdll::prelude::BaseType::ValuePointer(..)
         ) {
+            #[cfg(feature = "multithreading")]
+            if let Some(target) =
+                runtime_type_from_concrete(ctx.loader().as_ref(), &concrete_field_type)
+                && let Some(step) = ctx.reflection_box_pointer_on_miss(target, &field_bytes)
+            {
+                return step;
+            }
             let boxed = dotnet_vm_ops::vm_try!(box_reflection_pointer(
                 ctx,
                 &concrete_field_type,
@@ -646,12 +643,20 @@ fn box_reflection_pointer<'gc, T: ReflectionIntrinsicHost<'gc>>(
     field_type: &ConcreteType,
     word: &[u8],
 ) -> Result<ObjectRef<'gc>, dotnet_types::error::VmError> {
-    let pointer_td = ctx.loader().corlib_type("System.Reflection.Pointer")?;
     let runtime_type =
         runtime_type_from_concrete(ctx.loader().as_ref(), field_type).ok_or_else(|| {
             dotnet_types::error::ExecutionError::InternalError("unresolvable pointer type".into())
         })?;
     let type_obj = crate::common::get_runtime_type(ctx, runtime_type);
+    box_pointer_with_type(ctx, type_obj, word)
+}
+
+pub fn box_pointer_with_type<'gc>(
+    ctx: &mut impl ReflectionIntrinsicHost<'gc>,
+    type_obj: ObjectRef<'gc>,
+    word: &[u8],
+) -> Result<ObjectRef<'gc>, dotnet_types::error::VmError> {
+    let pointer_td = ctx.loader().corlib_type("System.Reflection.Pointer")?;
     let object = ctx.new_object(pointer_td.clone())?;
     let gc = ctx.gc_with_token(&ctx.no_active_borrows_token());
     let obj_ref = ctx.alloc_obj_ref(gc, object);

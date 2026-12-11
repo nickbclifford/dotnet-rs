@@ -67,10 +67,12 @@ pub(crate) struct NativeActivation<'gc> {
     pub ambient_exception: Option<ExceptionState<'gc>>,
     pub roots: gc_arena::DynamicRootSet<'gc>,
     pub operands: Vec<StackValue<'gc>>,
-    /// Rooted call operands retained while a redirected target initializes or retries.
-    pub prepared_operands: Vec<StackValue<'gc>>,
     pub outputs: Vec<StackValue<'gc>>,
-    pub completion: NativeCompletion<'gc>,
+    /// A selected target retained while its declaring type initializes.
+    pub resume_invocation: Option<PendingInvocation<'gc>>,
+    /// A parent native call to resume after its target initializer succeeds.
+    #[collect(require_static)]
+    pub resume_native_parent: Option<dotnet_vm_data::NativeReturnDestination>,
     pub id: dotnet_vm_data::NativeId,
     /// Driver turn of the most recent actual future poll.
     #[collect(require_static)]
@@ -87,7 +89,7 @@ pub(crate) struct NativeActivation<'gc> {
     pub output: NativeOutput,
     #[collect(require_static)]
     pub constructor_result: Option<dotnet_vm_data::frame_homes::ConstructorResult>,
-    pub constructor: bool,
+    pub synchronized_entry: bool,
 }
 
 #[derive(Clone, Collect)]
@@ -114,18 +116,6 @@ pub(crate) struct PendingSyncInvocation<'gc> {
     pub arguments: Vec<StackValue<'gc>>,
 }
 
-#[derive(Clone, Copy, Collect)]
-#[collect(require_static)]
-pub(crate) struct PreparedCallContract {
-    pub caller: dotnet_vm_data::FrameAddress,
-    pub instruction: usize,
-    /// Caller stack height with the complete operand window still present.
-    pub stack_height: crate::StackSlotIndex,
-    pub argument_count: usize,
-    pub has_return: bool,
-    pub destination: dotnet_vm_data::FrameReturnDestination,
-}
-
 #[derive(Collect)]
 #[collect(no_drop, gc_lifetime = 'gc)]
 pub(crate) struct PendingInvocation<'gc> {
@@ -142,31 +132,6 @@ pub(crate) struct PendingInvocation<'gc> {
     pub stack_height: crate::StackSlotIndex,
 }
 
-#[derive(Collect)]
-#[collect(no_drop, gc_lifetime = 'gc)]
-pub(crate) enum NativeCompletion<'gc> {
-    /// Deliver the native result through its ordinary frame or caller destination.
-    Normal,
-    /// Retry the interrupted instruction with its entry operands and IP unchanged.
-    Retry,
-    /// Initialize a redirected target before dispatching its committed operands.
-    PreparedCall {
-        #[collect(require_static)]
-        target: dotnet_vm_ops::prepared_call::CallTarget,
-        contract: PreparedCallContract,
-    },
-    /// Dispatch a redirected target after its initializer preflight has completed.
-    PreparedCallReady {
-        #[collect(require_static)]
-        target: dotnet_vm_ops::prepared_call::CallTarget,
-        contract: PreparedCallContract,
-    },
-    /// Resume the waiting operation packet after its target preflight completes.
-    ResumePendingCall(#[collect(require_static)] dotnet_vm_data::NativeReturnDestination),
-    /// Make a queued redirect runnable after its target initializer completes.
-    ResumePendingInvocation(PendingInvocation<'gc>),
-}
-
 #[derive(Collect, Default)]
 #[collect(no_drop, gc_lifetime = 'gc)]
 pub struct CallState<'gc> {
@@ -178,6 +143,9 @@ pub struct CallState<'gc> {
     pub(crate) selected_sync_candidate: Option<SelectedSyncBackend>,
     /// The selected synchronous invocation and its sole traced operand ownership across a yield.
     pub(crate) pending_sync_invocation: Option<PendingSyncInvocation<'gc>>,
+    /// Receiver home offered to the first callee installed by intrinsic construction.
+    #[collect(require_static)]
+    pub(crate) installing_constructor: Option<dotnet_vm_data::frame_homes::ConstructorResult>,
     pub(crate) last_native_id: u64,
     /// Destination inherited by a dispatch redirect until its target frame is installed.
     #[collect(require_static)]
@@ -283,6 +251,8 @@ impl<'gc> CallState<'gc> {
         &mut self,
         frames: &mut FrameStack<'gc>,
         stack: &mut EvaluationStack<'gc>,
+        shared: &SharedGlobalState,
+        owner: dotnet_utils::ArenaId,
     ) {
         self.installing_native_destination = None;
         self.installing_native_child_destination = None;
@@ -307,9 +277,19 @@ impl<'gc> CallState<'gc> {
                     frame.segment == work.caller_frame.segment
                         && frame.identity == work.caller_frame.frame
                 });
+            if work.synchronized_entry
+                && let Some(frame) = frames.frame_by_address_mut(work.caller_frame)
+                && matches!(
+                    frame.sync_entry,
+                    dotnet_vm_data::SynchronizedEntryState::Pending(_)
+                )
+            {
+                frame.sync_entry = dotnet_vm_data::SynchronizedEntryState::NotEntered;
+            }
             if owns_window {
                 while frames.len() > work.caller_depth {
-                    let frame = frames.pop().expect("native child frame");
+                    let mut frame = frames.pop().expect("native child frame");
+                    super::synchronized::release_frame_monitor(shared, owner, &mut frame);
                     stack.truncate(frame.base.arguments);
                     frames.recycle_frame(frame);
                 }
@@ -323,6 +303,9 @@ impl<'gc> CallState<'gc> {
             retired.push(work);
         }
         if had_suspended {
+            for frame in frames.suspended_frames.iter_mut().rev() {
+                super::synchronized::release_frame_monitor(shared, owner, frame);
+            }
             frames.clear_suspended();
             stack.clear_suspended();
         }
@@ -337,6 +320,7 @@ impl<'gc> CallState<'gc> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DriverAction {
+    SynchronizedEntry,
     SelectedSync,
     PendingInvocation,
     Return,
@@ -366,6 +350,28 @@ pub struct VesContext<'a, 'gc> {
 }
 
 impl DriverAction {
+    fn synchronized_entry_ready(call_state: &CallState<'_>, frame_stack: &FrameStack<'_>) -> bool {
+        let Some(frame) = frame_stack.frames.last() else {
+            return false;
+        };
+        if !frame.state.info_handle.synchronized
+            || !matches!(
+                frame.sync_entry,
+                dotnet_vm_data::SynchronizedEntryState::NotEntered
+            )
+        {
+            return false;
+        }
+        let address = dotnet_vm_data::FrameAddress {
+            segment: frame.segment,
+            frame: frame.identity,
+        };
+        !call_state
+            .native
+            .iter()
+            .any(|work| work.synchronized_entry && work.caller_frame == address)
+    }
+
     /// Select the next transition from the passive execution state.
     ///
     /// This reads only the call state, frame stack and exception mode, so the driver can choose
@@ -377,6 +383,9 @@ impl DriverAction {
         frame_stack: &FrameStack<'_>,
         exception_mode: &ExceptionState<'_>,
     ) -> Self {
+        if Self::synchronized_entry_ready(call_state, frame_stack) {
+            return Self::SynchronizedEntry;
+        }
         if call_state.pending_sync_invocation.is_none()
             && call_state.pending_invocation.is_none()
             && !call_state.return_pending
@@ -440,6 +449,7 @@ impl VesContext<'_, '_> {
 
     pub(crate) fn execute_driver_action(&mut self, action: DriverAction) -> StepResult {
         match action {
+            DriverAction::SynchronizedEntry => self.start_synchronized_frame_entry(),
             DriverAction::SelectedSync => match self.resume_pending_sync_invocation() {
                 StepResult::Jump(target) => {
                     self.branch(target);
@@ -883,7 +893,7 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
         }
 
         let signature = frame.state.info_handle.signature;
-        let return_value = if let ReturnType(_, Some(_)) = &signature.return_type {
+        let mut return_value = if let ReturnType(_, Some(_)) = &signature.return_type {
             let return_slot_index = (frame.base.stack + frame.stack_height)
                 .checked_sub(1)
                 .expect(
@@ -901,6 +911,21 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
             Some(dotnet_vm_data::FrameReturnDestination::Native(destination)) => Some(destination),
             _ => None,
         };
+        if let Some(result) = frame.constructor_result.take() {
+            use dotnet_vm_data::stack::FrameConstruction;
+            let value = match result {
+                FrameConstruction::Reference(receiver) => StackValue::ObjectRef(receiver),
+                FrameConstruction::Value(home) => match self.extract_constructor_home(*home) {
+                    Ok(value) => value,
+                    Err(error) => {
+                        self.frame_stack.recycle_frame(frame);
+                        return StepResult::Error(error.into());
+                    }
+                },
+            };
+            return_value = Some(value);
+        }
+
         if let Some(destination) = native_destination {
             self.frame_stack.recycle_frame(frame);
             return match self.deliver_native_return(destination, return_value) {
@@ -951,13 +976,6 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
             self.push(return_value);
         }
 
-        if let Some(result) = frame.constructor_result.take()
-            && let Err(error) = self.complete_constructor_receiver(*result)
-        {
-            self.frame_stack.recycle_frame(frame);
-            return StepResult::Error(error.into());
-        }
-
         self.frame_stack.recycle_frame(frame);
         StepResult::Continue
     }
@@ -986,11 +1004,11 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
             {
                 break;
             }
-            self.call_state
-                .native
-                .pop()
-                .expect("native boundary")
-                .cleanup();
+            let work = self.call_state.native.pop().expect("native boundary");
+            if work.synchronized_entry {
+                self.cancel_synchronized_entry(work.caller_frame);
+            }
+            work.cleanup();
         }
     }
 

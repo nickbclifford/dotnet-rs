@@ -18,11 +18,10 @@ fn address_error<'gc, T: ExceptionOps<'gc>>(
     }
 }
 
-/// `break` is a debugger hook with no effect here, except in the slot a synchronized method
-/// reserves at index 0 for acquiring its monitor.
+/// `break` is a debugger hook and has no execution effect.
 #[dotnet_instruction(Breakpoint)]
-pub fn breakpoint<'gc, T: crate::stack::ops::VmCallOps<'gc>>(ctx: &mut T) -> StepResult {
-    ctx.enter_synchronized_method()
+pub fn breakpoint<T: ?Sized>(_ctx: &mut T) -> StepResult {
+    StepResult::Continue
 }
 
 #[dotnet_instruction(NoOperation)]

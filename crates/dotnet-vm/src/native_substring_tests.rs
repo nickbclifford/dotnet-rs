@@ -3362,10 +3362,7 @@ fn native_operation_destination_is_segment_bound_and_single_use() {
                     assert_eq!(ctx.call_state.native.len(), 1);
                     assert!(ctx.call_state.native.last().unwrap().pending.is_none());
                 }
-                let execution = &mut engine.stack.execution;
-                execution
-                    .call_state
-                    .cleanup_native(&mut execution.frame_stack, &mut execution.evaluation_stack);
+                engine.cleanup_native_execution();
             })
         })
         .unwrap();
@@ -3970,7 +3967,7 @@ fn native_activation_calls_suspending_intrinsic() {
 }
 
 #[test]
-fn prepared_sync_intrinsic_returns_value_to_il_after_initializer() {
+fn retained_sync_invocation_returns_value_after_initializer_gc() {
     use crate::stack::ops::VmCallOps;
 
     let mut executor = executor();
@@ -4032,7 +4029,7 @@ fn prepared_sync_intrinsic_returns_value_to_il_after_initializer() {
         .caches
         .get_method_info(caller, &GenericLookup::default(), executor.shared.clone())
         .unwrap();
-    crate::stack::native_effects::PREPARED_CALL_STOP_AFTER_PREFLIGHT.set(true);
+    crate::stack::native_effects::PENDING_INVOCATION_STOP_AFTER_INITIALIZER.set(true);
     let parked = executor
         .with_arena(|arena| {
             arena.mutate_root(|gc, engine| {
@@ -4048,10 +4045,8 @@ fn prepared_sync_intrinsic_returns_value_to_il_after_initializer() {
                     if result == StepResult::Yield {
                         let execution = &engine.stack.execution;
                         assert!(execution.evaluation_stack.stack.is_empty());
-                        assert!(execution.call_state.native.iter().any(|work| matches!(
-                            &work.completion,
-                            crate::stack::context::NativeCompletion::PreparedCallReady { .. }
-                        )));
+                        assert!(execution.call_state.pending_invocation.is_some());
+                        assert!(execution.call_state.native.is_empty());
                         return true;
                     }
                 }
@@ -4061,7 +4056,7 @@ fn prepared_sync_intrinsic_returns_value_to_il_after_initializer() {
         .unwrap();
     assert!(
         parked,
-        "prepared dispatch did not stop after initializer preflight"
+        "retained invocation did not stop after initializer completion"
     );
     collect(&mut executor);
     executor
@@ -4090,11 +4085,11 @@ fn prepared_sync_intrinsic_returns_value_to_il_after_initializer() {
                         return;
                     }
                 }
-                panic!("the prepared intrinsic did not reach its caller's return instruction");
+                panic!("the retained intrinsic did not reach its caller's return instruction");
             });
         })
         .unwrap();
-    crate::stack::native_effects::PREPARED_CALL_STOP_AFTER_PREFLIGHT.set(false);
+    crate::stack::native_effects::PENDING_INVOCATION_STOP_AFTER_INITIALIZER.set(false);
 }
 
 fn native_committed_redirect_body(
@@ -4141,7 +4136,6 @@ fn native_committed_redirect_body(
 
 #[test]
 fn queued_redirect_keeps_changed_operand_rooted_through_initializer() {
-    use crate::stack::context::NativeCompletion;
     use dotnet_vm_data::FrameReturnDestination;
     use dotnetdll::resolved::types::TypeDefinition;
 
@@ -4291,11 +4285,14 @@ fn queued_redirect_keeps_changed_operand_rooted_through_initializer() {
         .with_arena(|arena| {
             arena.mutate(|_, engine| {
                 let execution = &engine.stack.execution;
-                let NativeCompletion::ResumePendingInvocation(pending) =
-                    &execution.call_state.native.first().unwrap().completion
-                else {
-                    panic!("initializer must own the waiting redirect");
-                };
+                let pending = execution
+                    .call_state
+                    .native
+                    .first()
+                    .unwrap()
+                    .resume_invocation
+                    .as_ref()
+                    .expect("initializer must own the waiting redirect");
                 assert!(execution.call_state.pending_invocation.is_none());
                 assert_eq!(execution.evaluation_stack.stack.len(), 1);
                 let [StackValue::ObjectRef(ObjectRef(Some(operand)))] =
@@ -4329,10 +4326,11 @@ fn queued_redirect_keeps_changed_operand_rooted_through_initializer() {
                         .is_some(),
                     "the transformed redirect operand remains rooted through full collection"
                 );
-                assert!(matches!(
-                    &engine.stack.execution.call_state.native[0].completion,
-                    NativeCompletion::ResumePendingInvocation(_)
-                ));
+                assert!(
+                    engine.stack.execution.call_state.native[0]
+                        .resume_invocation
+                        .is_some()
+                );
             })
         })
         .unwrap();
@@ -4563,8 +4561,8 @@ fn queued_redirect_resumes_real_sync_target_after_safepoint_yield() {
         .unwrap();
     assert_eq!(
         crate::stack::native_effects::SYNC_TARGET_SAFEPOINT_CHECKS.get(),
-        3,
-        "the target completed after one interrupted entry check"
+        2,
+        "the target completed after one interrupted and one successful entry check"
     );
     crate::stack::native_effects::SYNC_TARGET_STOP_AT_SAFEPOINT.set(false);
 }
@@ -4726,17 +4724,17 @@ fn committed_redirect_initializer_resumes_without_replay() {
                     engine.stack.execution.evaluation_stack.stack.is_empty(),
                     "the operation call packet must remain rooted off the interrupted stack"
                 );
-                assert!(matches!(
-                    &engine
+                assert!(
+                    engine
                         .stack
                         .execution
                         .call_state
                         .native
                         .last()
                         .unwrap()
-                        .completion,
-                    crate::stack::context::NativeCompletion::ResumePendingCall(_)
-                ));
+                        .resume_native_parent
+                        .is_some()
+                );
                 assert!(
                     engine
                         .stack
@@ -5364,7 +5362,8 @@ fn committed_sync_invocation_selects_and_completes_once() {
     assert_eq!(COMMITTED_CALL_EFFECTS.get(), 1);
     assert_eq!(
         crate::stack::native_effects::SYNC_TARGET_SAFEPOINT_CHECKS.get(),
-        3
+        2,
+        "one entry check per attempt, with no post-publication safepoint"
     );
     assert_eq!(
         crate::stack::native_effects::SYNC_INVOCATION_SELECTIONS.get(),
@@ -5537,8 +5536,8 @@ fn committed_call_gc_stop_precedes_sync_child_completion() {
     assert_eq!(COMMITTED_CALL_EFFECTS.get(), 0);
     assert_eq!(
         crate::stack::native_effects::SYNC_TARGET_SAFEPOINT_CHECKS.get(),
-        3,
-        "the target continuation resumed the entry check and one argument safepoint"
+        2,
+        "the target resumed at its sole pre-publication safepoint"
     );
     assert_eq!(
         crate::stack::native_effects::COMMITTED_CALL_TRANSFERS.get(),
@@ -6427,6 +6426,7 @@ fn boundary_executor_with_initializer(
         "Object",
         "Exception",
         "ArgumentException",
+        "NullReferenceException",
         "ArgumentOutOfRangeException",
         "AccessViolationException",
         "Enum",
@@ -6960,11 +6960,7 @@ fn static_store_operand_collection(complete: bool) {
         executor
             .with_arena(|arena| {
                 arena.mutate_root(|_, engine| {
-                    let execution = &mut engine.stack.execution;
-                    execution.call_state.cleanup_native(
-                        &mut execution.frame_stack,
-                        &mut execution.evaluation_stack,
-                    );
+                    engine.cleanup_native_execution();
                 })
             })
             .unwrap();
@@ -7386,10 +7382,7 @@ fn native_initializer_abandoned_claim_fails_on_cleanup() {
     executor
         .with_arena(|arena| {
             arena.mutate_root(|_, engine| {
-                let execution = &mut engine.stack.execution;
-                execution
-                    .call_state
-                    .cleanup_native(&mut execution.frame_stack, &mut execution.evaluation_stack);
+                engine.cleanup_native_execution();
             })
         })
         .unwrap();
@@ -7471,7 +7464,6 @@ fn pending_finalizer_retries_after_monitor_is_released() {
 #[cfg(not(feature = "multithreading"))]
 #[test]
 fn finalizer_cannot_reenter_parked_initializer_fast_paths() {
-    use crate::stack::context::NativeCompletion;
     use crate::stack::ops::{StaticFieldAction, StaticFieldKind, VmResolutionOps};
     use crate::statics::StaticInitResult;
     use dotnet_types::members::FieldDescription;
@@ -7556,11 +7548,7 @@ fn finalizer_cannot_reenter_parked_initializer_fast_paths() {
                             kind: StaticFieldKind::Load { volatile: false },
                         })
                     } else {
-                        ctx.initialize_type_then(
-                            subject,
-                            &GenericLookup::default(),
-                            NativeCompletion::Retry,
-                        )
+                        ctx.initialize_type_then(subject, &GenericLookup::default(), None, None)
                     }
                 })
             })
@@ -7980,12 +7968,9 @@ fn native_initializer_failure_survives_owner_retirement_and_collection() {
                     owner
                         .with_arena(|arena| {
                             arena.mutate_root(|_, engine| {
-                                let execution = &mut engine.stack.execution;
-                                execution.call_state.cleanup_native(
-                                    &mut execution.frame_stack,
-                                    &mut execution.evaluation_stack,
-                                );
-                                *execution = crate::stack::context::ThreadContext::default();
+                                engine.cleanup_native_execution();
+                                engine.stack.execution =
+                                    crate::stack::context::ThreadContext::default();
                             })
                         })
                         .unwrap();
@@ -8013,12 +7998,8 @@ fn native_initializer_failure_survives_owner_retirement_and_collection() {
         owner
             .with_arena(|arena| {
                 arena.mutate_root(|_, engine| {
-                    let execution = &mut engine.stack.execution;
-                    execution.call_state.cleanup_native(
-                        &mut execution.frame_stack,
-                        &mut execution.evaluation_stack,
-                    );
-                    *execution = crate::stack::context::ThreadContext::default();
+                    engine.cleanup_native_execution();
+                    engine.stack.execution = crate::stack::context::ThreadContext::default();
                 })
             })
             .unwrap();
@@ -8415,10 +8396,7 @@ fn native_capture_destination_does_not_match_a_stale_same_depth_frame() {
                     "a different frame identity at the same depth is not a capture boundary"
                 );
                 drop(ctx);
-                let execution = &mut engine.stack.execution;
-                execution
-                    .call_state
-                    .cleanup_native(&mut execution.frame_stack, &mut execution.evaluation_stack);
+                engine.cleanup_native_execution();
             })
         })
         .unwrap();
@@ -10377,9 +10355,7 @@ fn real_typed_callback_control_is_revoked_before_abandoned_future_drop() {
                     control: work.owner.control.clone(),
                     rejected: rejected.clone(),
                 }));
-                execution
-                    .call_state
-                    .cleanup_native(&mut execution.frame_stack, &mut execution.evaluation_stack);
+                engine.cleanup_native_execution();
             })
         })
         .unwrap();
@@ -10543,7 +10519,6 @@ fn worker_teardown_cleans_native_before_retiring_caller() {
 #[cfg(feature = "multithreading")]
 #[test]
 fn trigger_initializer_host_error_releases_waiter() {
-    use dotnet_vm_ops::StaticsOps;
     use std::{
         sync::mpsc,
         time::{Duration, Instant},
@@ -10589,9 +10564,11 @@ fn trigger_initializer_host_error_releases_waiter() {
                         arena.mutate_root(|gc, engine| {
                             // SAFETY: F1.GcHandleRooted — the engine is rooted throughout this mutation.
                             let gc = unsafe { test_gc_handle(gc, engine) };
-                            let result = engine.ves_context(gc).initialize_static_storage(
+                            let result = engine.ves_context(gc).initialize_type_then(
                                 subject.clone(),
-                                GenericLookup::default(),
+                                &GenericLookup::default(),
+                                None,
+                                None,
                             );
                             assert!(!matches!(
                                 result,
@@ -11784,7 +11761,6 @@ fn test_failing_value_constructor(
 
 #[test]
 fn native_newobj_completes_string_and_value_receiver_after_gc() {
-    use crate::stack::ops::VmCallOps;
     use dotnet_value::{
         layout::{FieldLayoutManager, GcDesc},
         object::Object as ObjectInstance,
@@ -11820,7 +11796,7 @@ fn native_newobj_completes_string_and_value_receiver_after_gc() {
                             FieldStorage::new(layout, vec![0]),
                         );
                         let (completion, pointer) =
-                            ctx.prepare_constructor_receiver(instance).unwrap();
+                            ctx.allocate_constructor_home(instance).unwrap();
                         ctx.push(pointer);
                         Some(completion)
                     } else {
@@ -11833,20 +11809,22 @@ fn native_newobj_completes_string_and_value_receiver_after_gc() {
                     } else {
                         test_string_constructor
                     };
-                    assert_eq!(
+                    let invoke = |ctx: &mut crate::stack::VesContext<'_, '_>| {
                         ctx.start_native(
                             method.clone(),
                             NativeDispatchMode::Constructor(kind),
                             &GenericLookup::default(),
                             None,
                             None,
-                            entry
-                        ),
-                        StepResult::Yield
-                    );
-                    if let Some(completion) = completion {
-                        assert!(ctx.defer_native_constructor_receiver(&method, completion));
-                    }
+                            entry,
+                        )
+                    };
+                    let step = if let Some(home) = completion {
+                        ctx.invoke_value_constructor(home, invoke)
+                    } else {
+                        invoke(&mut ctx)
+                    };
+                    assert_eq!(step, StepResult::Yield);
                     assert_eq!(ctx.advance_native_effect(), StepResult::Yield);
                 })
             })
@@ -11861,7 +11839,7 @@ fn native_newobj_completes_string_and_value_receiver_after_gc() {
                     let result = ctx.advance_native_effect();
                     if fail {
                         assert!(matches!(result, StepResult::Error(_)));
-                        assert!(matches!(ctx.pop(), StackValue::ObjectRef(ObjectRef(None))));
+                        assert_eq!(ctx.frame_stack.current_frame().stack_height.as_usize(), 0);
                         assert!(ctx.call_state.native.is_empty());
                         return;
                     }
@@ -12615,4 +12593,354 @@ fn thread_static_cleanup_on_worker_error_and_unwind() {
         }
     }
     shared.shutdown_workers();
+}
+
+#[test]
+fn managed_newobj_retains_receiver_until_publication() {
+    managed_newobj_case(false, "success");
+    managed_newobj_case(true, "success");
+}
+
+#[test]
+fn managed_newobj_abort_after_receiver_mutation() {
+    managed_newobj_case(false, "abort");
+    managed_newobj_case(true, "abort");
+}
+
+#[test]
+fn managed_newobj_throw_after_receiver_mutation() {
+    managed_newobj_case(false, "throw");
+    managed_newobj_case(true, "throw");
+}
+
+fn managed_newobj_case(is_value: bool, outcome: &str) {
+    use crate::stack::ops::VmCallOps;
+
+    {
+        let (mut executor, _) = boundary_executor_with_initializer(false, true);
+        let mut assembly = Resolution::new(Module::new("Construction.dll"));
+        assembly.assembly = Some(Assembly::new("Construction"));
+        let core = assembly.push_assembly_reference(ExternalAssemblyReference::new("mscorlib"));
+        let base = assembly.push_type_reference(ExternalTypeReference::new(
+            Some("System".into()),
+            if is_value { "ValueType" } else { "Object" },
+            ResolutionScope::Assembly(core),
+        ));
+        let mut subject = TypeDefinition::new(None, "Constructed");
+        subject.extends = Some(base.into());
+        let subject = assembly.push_type_definition(subject);
+        let field = assembly.push_field(
+            subject,
+            Field::instance(
+                Accessibility::Public,
+                "payload",
+                MemberType::Base(Box::new(BaseType::Int32)),
+            ),
+        );
+        let mut signature = parameterless_i32_signature();
+        signature.return_type = ReturnType(vec![], None);
+        let mut cctor = Method::new(
+            Accessibility::Private,
+            signature.clone(),
+            ".cctor",
+            Some(make_test_method!(max_stack: 0, instructions: vec![Instruction::Return])),
+        );
+        cctor.runtime_special_name = true;
+        assembly.push_method(subject, cctor);
+        signature.instance = true;
+        signature.parameters.push(Parameter(
+            vec![],
+            ParameterType::Value(MethodType::Base(Box::new(BaseType::Int32))),
+        ));
+        let mut instructions = vec![
+            Instruction::LoadArgument(0),
+            Instruction::LoadArgument(1),
+            Instruction::StoreField {
+                unaligned: None,
+                volatile: false,
+                param0: FieldSource::Definition(field),
+            },
+        ];
+        if outcome == "throw" {
+            instructions.extend([Instruction::LoadNull, Instruction::Throw]);
+        } else {
+            instructions.push(Instruction::Return);
+        }
+        let ctor = assembly.push_method(
+            subject,
+            Method::new(
+                Accessibility::Public,
+                signature,
+                ".ctor",
+                Some(make_test_method!(max_stack: 2, instructions: instructions)),
+            ),
+        );
+        let caller = assembly.push_type_definition(TypeDefinition::new(None, "Caller"));
+        assembly.push_method(
+            caller,
+            Method::new(
+                Accessibility::Public,
+                parameterless_i32_signature(),
+                "Create",
+                Some(make_test_method!(max_stack: 1, instructions: vec![
+                    Instruction::LoadConstantInt32(42),
+                    Instruction::NewObject(UserMethod::Definition(ctor)),
+                    Instruction::Pop,
+                    Instruction::LoadConstantInt32(43),
+                    Instruction::NewObject(UserMethod::Definition(ctor)),
+                    Instruction::Pop,
+                    Instruction::LoadConstantInt32(0),
+                    Instruction::Return,
+                ])),
+            ),
+        );
+        let assembly = executor.shared.loader.register_owned_assembly(assembly);
+        let caller = MethodDescription::new(
+            TypeDescription::new(assembly.clone(), caller),
+            GenericLookup::default(),
+            assembly,
+            MethodMemberIndex::Method(0),
+        );
+        let caller = executor
+            .shared
+            .caches
+            .get_method_info(caller, &GenericLookup::default(), executor.shared.clone())
+            .unwrap();
+        executor
+            .with_arena(|arena| {
+                arena.mutate_root(|gc, engine| {
+                    // SAFETY: F1.GcHandleRooted — engine is the live arena root.
+                    let gc = unsafe { test_gc_handle(gc, engine) };
+                    engine
+                        .ves_context(gc)
+                        .call_frame(caller, GenericLookup::default())
+                        .unwrap();
+                    for _ in 0..64 {
+                        let result = engine.step(gc);
+                        assert!(!matches!(result, StepResult::Error(_)), "{result:?}");
+                        let execution = &engine.stack.execution;
+                        let frame = execution.frame_stack.current_frame();
+                        if frame.state.info_handle.source.method().name == ".ctor"
+                            && frame.state.ip == 3
+                        {
+                            assert!(
+                                execution.frame_stack.frames.iter().any(|frame| frame
+                                    .state
+                                    .info_handle
+                                    .source
+                                    .method()
+                                    .name
+                                    == "Create"
+                                    && frame.stack_height.as_usize() == 0)
+                            );
+                            return;
+                        }
+                    }
+                    panic!("constructor did not reach its return");
+                })
+            })
+            .unwrap();
+        collect(&mut executor);
+        if outcome != "success" {
+            if outcome == "abort" {
+                executor.shared.abort_signal().request_abort();
+                assert!(matches!(executor.run(), ExecutorResult::Error(_)));
+            } else {
+                assert!(matches!(executor.run(), ExecutorResult::Threw(_)));
+            }
+            executor
+                .with_arena(|arena| {
+                    arena.mutate(|_, engine| {
+                        let state = &engine.stack.execution;
+                        assert!(state.call_state.native.is_empty());
+                        assert!(
+                            state.frame_stack.frames.iter().all(|f| f
+                                .state
+                                .info_handle
+                                .source
+                                .method()
+                                .name
+                                != ".ctor")
+                        );
+                        assert!(state.evaluation_stack.stack.is_empty());
+                    })
+                })
+                .unwrap();
+            return;
+        }
+        executor
+            .with_arena(|arena| {
+                arena.mutate_root(|gc, engine| {
+                    // SAFETY: F1.GcHandleRooted — engine is the live arena root.
+                    let gc = unsafe { test_gc_handle(gc, engine) };
+                    for _ in 0..32 {
+                        let result = engine.step(gc);
+                        assert!(!matches!(result, StepResult::Error(_)), "{result:?}");
+                        let execution = &engine.stack.execution;
+                        let frame = execution.frame_stack.current_frame();
+                        if frame.state.info_handle.source.method().name == "Create"
+                            && frame.state.ip == 2
+                        {
+                            assert_eq!(frame.stack_height.as_usize(), 1);
+                            assert!(execution.call_state.native.is_empty());
+                            match engine.ves_context(gc).peek_stack_at(0) {
+                                StackValue::ValueType(value) if is_value => {
+                                    value.with_data(|bytes| assert_eq!(bytes, &42i32.to_ne_bytes()))
+                                }
+                                StackValue::ObjectRef(value) if !is_value => {
+                                    value.as_object(|value| {
+                                        value.with_data(|bytes| {
+                                            assert_eq!(bytes, &42i32.to_ne_bytes())
+                                        })
+                                    })
+                                }
+                                other => panic!("unexpected construction result: {other:?}"),
+                            }
+                            for _ in 0..3 {
+                                let step = engine.step(gc);
+                                assert!(!matches!(step, StepResult::Error(_)), "{step:?}");
+                            }
+                            let execution = &engine.stack.execution;
+                            assert!(execution.call_state.native.is_empty());
+                            assert_eq!(
+                                execution
+                                    .frame_stack
+                                    .current_frame()
+                                    .state
+                                    .info_handle
+                                    .source
+                                    .method()
+                                    .name,
+                                ".ctor"
+                            );
+                            assert_eq!(execution.frame_stack.current_frame().state.ip, 0);
+                            return;
+                        }
+                    }
+                    panic!("construction did not publish");
+                })
+            })
+            .unwrap();
+    }
+}
+
+#[test]
+fn string_newobj_selects_sync_or_retained_result() {
+    use crate::stack::native_effects::INVOCATION_ALLOCATIONS;
+    use crate::stack::ops::VmCallOps;
+    let mut executor = executor();
+    let mut core = Resolution::new(Module::new("mscorlib.dll"));
+    core.assembly = Some(Assembly::new("mscorlib"));
+    for name in ["Object", "Enum", "ValueType"] {
+        core.push_type_definition(TypeDefinition::new(Some("System".into()), name));
+    }
+    let string = core.push_type_definition(TypeDefinition::new(Some("System".into()), "String"));
+    let mut signature = parameterless_i32_signature();
+    signature.instance = true;
+    signature.return_type = ReturnType(vec![], None);
+    signature.parameters = [BaseType::Char, BaseType::Int32]
+        .into_iter()
+        .map(|ty| Parameter(vec![], ParameterType::Value(MethodType::Base(Box::new(ty)))))
+        .collect();
+    let ctor = core.push_method(
+        string,
+        Method::new(Accessibility::Public, signature, ".ctor", None),
+    );
+    let owner = core.push_type_definition(TypeDefinition::new(None, "StringCaller"));
+    let large = (dotnet_vm_ops::effects::BULK_CHUNK_SIZE / 2 + 1) as i32;
+    for count in [3, large] {
+        core.push_method(
+            owner,
+            Method::new(
+                Accessibility::Public,
+                parameterless_i32_signature(),
+                format!("Create{count}"),
+                Some(make_test_method!(max_stack: 2, instructions: vec![
+                    Instruction::LoadConstantInt32(65), Instruction::LoadConstantInt32(count),
+                    Instruction::NewObject(UserMethod::Definition(ctor)), Instruction::Pop,
+                    Instruction::LoadConstantInt32(0), Instruction::Return,
+                ])),
+            ),
+        );
+    }
+    let core = executor.shared.loader.register_owned_assembly(core);
+    for (index, count) in [3, large].into_iter().enumerate() {
+        let caller = MethodDescription::new(
+            TypeDescription::new(core.clone(), owner),
+            GenericLookup::default(),
+            core.clone(),
+            MethodMemberIndex::Method(index),
+        );
+        let caller = executor
+            .shared
+            .caches
+            .get_method_info(caller, &GenericLookup::default(), executor.shared.clone())
+            .unwrap();
+        INVOCATION_ALLOCATIONS.set((0, 0));
+        executor
+            .with_arena(|arena| {
+                arena.mutate_root(|gc, engine| {
+                    // SAFETY: F1.GcHandleRooted — engine is the live arena root.
+                    let gc = unsafe { test_gc_handle(gc, engine) };
+                    engine
+                        .ves_context(gc)
+                        .call_frame(caller, GenericLookup::default())
+                        .unwrap();
+                    for _ in 0..3 {
+                        let step = engine.step(gc);
+                        assert!(!matches!(step, StepResult::Error(_)), "{step:?}");
+                    }
+                    let execution = &engine.stack.execution;
+                    assert_eq!(
+                        execution.frame_stack.current_frame().state.ip,
+                        if count == large { 2 } else { 3 }
+                    );
+                    assert_eq!(
+                        execution
+                            .frame_stack
+                            .current_frame()
+                            .stack_height
+                            .as_usize(),
+                        usize::from(count != large)
+                    );
+                })
+            })
+            .unwrap();
+        assert_eq!(
+            INVOCATION_ALLOCATIONS.get(),
+            if count == large { (1, 1) } else { (0, 0) }
+        );
+        collect(&mut executor);
+        executor
+            .with_arena(|arena| {
+                arena.mutate_root(|gc, engine| {
+                    // SAFETY: F1.GcHandleRooted — engine is the live arena root.
+                    let gc = unsafe { test_gc_handle(gc, engine) };
+                    for _ in 0..8 {
+                        if engine.stack.execution.frame_stack.current_frame().state.ip == 3 {
+                            let ctx = engine.ves_context(gc);
+                            assert!(ctx.call_state.native.is_empty());
+                            assert_eq!(ctx.frame_stack.current_frame().stack_height.as_usize(), 1);
+                            let StackValue::ObjectRef(value) = ctx.peek_stack_at(0) else {
+                                panic!("expected string")
+                            };
+                            value.as_heap_storage(|storage| {
+                                let HeapStorage::Str(chars) = storage else {
+                                    panic!("expected string storage")
+                                };
+                                assert_eq!(chars.len(), count as usize);
+                                assert_eq!(chars[0], 65);
+                                assert_eq!(chars[chars.len() / 2], 65);
+                                assert_eq!(chars[chars.len() - 1], 65);
+                            });
+                            return;
+                        }
+                        let step = engine.step(gc);
+                        assert!(!matches!(step, StepResult::Error(_)), "{step:?}");
+                    }
+                    panic!("string constructor did not publish");
+                })
+            })
+            .unwrap();
+    }
 }

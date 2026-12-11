@@ -46,7 +46,15 @@ static class Program
         FieldInfo field = type.GetField("Field")!;
         PropertyInfo property = type.GetProperty("Property")!;
         PropertyInfo enumerated = FindProperty(type)!;
-        bool shape = type.GetInterfaces().Length == 1
+        var methods = type.GetMethods(BindingFlags.Public | BindingFlags.Instance | BindingFlags.DeclaredOnly);
+        bool foundEcho = false, foundCode = false;
+        foreach (MethodInfo member in methods)
+        {
+            foundEcho |= ReferenceEquals(member, echo);
+            foundCode |= member.Name == "Code";
+        }
+        bool shape = foundEcho && foundCode
+            && type.GetInterfaces().Length == 1
             && type.GetInterface(typeof(ICanonicalShape).Name) == typeof(ICanonicalShape)
             && typeof(CanonicalTarget<>).GetGenericTypeDefinition() == typeof(CanonicalTarget<>)
             && typeof(CanonicalTarget<>).GetGenericArguments().Length == 1

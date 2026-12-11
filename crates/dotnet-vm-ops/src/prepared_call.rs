@@ -1,25 +1,6 @@
-//! Resolved call targets and delegate argument binding.
+//! Delegate argument-binding helpers.
 
-use dotnet_types::{generics::GenericLookup, members::MethodDescription};
-
-/// A resolved method plus generic lookup to dispatch.
-#[derive(Clone)]
-pub struct CallTarget {
-    method: MethodDescription,
-    lookup: GenericLookup,
-}
-
-impl CallTarget {
-    #[must_use]
-    pub fn new(method: MethodDescription, lookup: GenericLookup) -> Self {
-        Self { method, lookup }
-    }
-
-    #[must_use]
-    pub fn into_parts(self) -> (MethodDescription, GenericLookup) {
-        (self.method, self.lookup)
-    }
-}
+use dotnet_types::members::MethodDescription;
 
 /// Whether a delegate's target object fills the first parameter slot of `method` (a closed
 /// delegate) rather than the first `Invoke` argument doing so (an open one).

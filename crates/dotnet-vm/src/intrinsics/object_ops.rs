@@ -524,8 +524,10 @@ pub(super) fn object_get_type<
             _ => None,
         };
         if let Some(target) = candidate
-            && let Some(step) =
-                ctx.await_reflection_object(crate::stack::ops::ReflectionObjectKey::Type(&target))
+            && let Some(step) = ctx.push_reflection_object_on_miss(
+                crate::stack::ops::ReflectionObjectKey::Type(&target),
+                1,
+            )
         {
             return step;
         }

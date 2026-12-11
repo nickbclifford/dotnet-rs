@@ -245,8 +245,13 @@ Under `multithreading`, canonical reflection objects (types, methods, fields, pr
 assemblies) and canonical strings (literals, `String.Empty`, interned strings) are homed in the
 dedicated finalizer executor's arena, which is retained until shutdown. A non-owner activation that
 misses the authoritative table queues a plain-data `CanonicalKey` with `threading/canonical.rs`,
-suspends without holding its arena mutation, and retries the rooted table lookup when the service
-completes the request. A request ends with `Canceled` (every waiter dropped it first), `Shutdown`
+suspends without holding its arena mutation, and re-probes the table when the service completes the
+request; a wake is not proof of publication. The probe returns a rooted object (`Ready` carries the
+`ObjectRef`, including the owner or inactive-service case where the probing activation materializes
+the key itself), so literal, token, reflection and synchronized type-object lookups push the result
+without redispatching. A multi-key query (member arrays) keeps its ordered rooted results until the
+array is published. Where a miss is detected before any operand is consumed, the call is replaced by
+one operation that consumes the operands and owns the rest of the workflow. A request ends with `Canceled` (every waiter dropped it first), `Shutdown`
 or `Materialization` (the owner could not build the object). The tables are rooted as described in
 [Shared reflection roots](GC_AND_MEMORY_SAFETY.md#shared-reflection-roots).
 
@@ -344,6 +349,21 @@ storage.
 
 ## Monitor Synchronization (`sync/`)
 
+### Synchronized method entry (`stack/synchronized.rs`)
+
+A synchronized frame carries an explicit `SynchronizedEntryState` (`NotEntered`, `Pending(lock)`,
+`Entered(lock)`, `Failed`) in place of the former synthetic `break` at IL 0 and the
+IP-as-ownership convention; branch targets and exception ranges are not shifted. The common driver
+starts entry through an operation that resolves the lock object (the instance, or the canonical type
+object for a static method), acquires the monitor and publishes `Entered` on the validated frame
+address in the same non-suspending VM transition as the successful `try_enter`. The body cannot
+run until the frame is `Entered`. Cancelling a pending entry releases nothing (an outer recursive
+level is untouched); a frame that has been entered releases its single level once on normal return
+or unwind, after its handlers, and `tail.` is ignored when leaving a synchronized method.
+`jmp`, abandoned child/filter frames and executor teardown release through the same state.
+When retiring a finalizer segment, cleanup uses that segment's logical owner before restoring the
+caller.
+
 ### `SyncManagerOps` and `SyncBlockOps` Traits (`sync/mod.rs`)
 
 Implements .NET's `Monitor.Enter`/`Monitor.Exit` semantics (the `lock` keyword) and `wait`/`pulse` signals.
@@ -425,8 +445,11 @@ publishes success or failure and wakes waiters; abandoning it publishes failure 
 managed code. Wait registrations are held by the activation and block outside mutations in
 bounded intervals. `Executor` releases them before a GC stop or collection so the resumed effect
 probes and checks for a cycle again. Notifications make the waiter eligible to re-probe.
-`VesContext::initialize_static_storage` uses the same path (`initialize_type_then` with
-`InitializerResume::Retry`).
+`VesContext::initialize_static_storage` and `initialize_type_then` use the same path. A committed
+workflow (managed `newobj`, retained invocation, reflection call) hands its retained invocation to
+the initializer activation, which enqueues it exactly once on success; on failure the invocation
+is dropped before the capturing boundary exposes `TypeInitializationException`. No workflow
+re-executes its instruction after an initializer.
 
 ### Threading ↔ Executor
 Each `Executor` owns a `GCArena`: directly in ST and via a private owner-qualified TLS slot in MT. Thread creation (`threading/basic.rs`) spawns a new OS thread, which creates its own `Executor` and registers with the `ThreadManager`. Allocation identity remains the `ArenaId` used by the GC and existing pointer serialization; managed execution uses a logical owner key, and the guest-visible managed `Thread` ID is separate. In ST the finalizer segment has a distinct logical owner and rooted `Thread` from the parked caller, without changing arena ownership or pointer bytes.

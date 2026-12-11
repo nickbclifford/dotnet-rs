@@ -287,12 +287,11 @@ fn preflight_runtime_method_objects<'gc, T: ReflectionIntrinsicHost<'gc>>(
         }
         _ => unreachable!(),
     }
-    for key in keys {
-        if let Some(step) = crate::common::await_canonical_object(ctx, key) {
-            return Some(step);
-        }
+    if name == "GetGenericArguments" {
+        ctx.reflection_push_canonical_array_on_miss(keys, count + 1, WellKnown::Type)
+    } else {
+        ctx.reflection_push_canonical_on_miss(keys.pop()?, count + 1)
     }
-    None
 }
 
 #[dotnet_intrinsic("string System.Reflection.MethodInfo::get_Name()")]

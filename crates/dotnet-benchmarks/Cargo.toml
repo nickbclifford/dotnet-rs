@@ -79,5 +79,9 @@ harness = false
 name = "runtime_primitives"
 harness = false
 
+[[bench]]
+name = "synchronized"
+harness = false
+
 [lints]
 workspace = true

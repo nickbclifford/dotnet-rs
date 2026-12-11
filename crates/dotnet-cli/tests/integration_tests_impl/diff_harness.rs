@@ -504,6 +504,10 @@ diff_test!(
     statics_cctor_success_triggers_matches_dotnet,
     "tests/fixtures/statics/cctor_success_triggers_42.cs"
 );
+diff_test!(
+    statics_cctor_generic_method_call_matches_dotnet,
+    "tests/fixtures/statics/cctor_generic_method_call_42.cs"
+);
 #[cfg(all(feature = "multithreading", not(feature = "fuzzing")))]
 diff_test!(
     reflection_invoke_argument_race_42_matches_dotnet,
@@ -817,6 +821,12 @@ diff_test!(
 
 #[cfg(feature = "multithreading")]
 diff_test!(
+    canonical_field_access_mt_42_matches_dotnet,
+    "tests/fixtures/threading/canonical_field_access_mt_42.cs"
+);
+
+#[cfg(feature = "multithreading")]
+diff_test!(
     canonical_join_race_mt_42_matches_dotnet,
     "tests/fixtures/threading/canonical_join_race_mt_42.cs"
 );
@@ -825,6 +835,17 @@ diff_test!(
 diff_test!(
     threading_monitor_contended_lock_42_matches_dotnet,
     "tests/fixtures/threading/monitor_contended_lock_42.cs"
+);
+
+diff_test!(
+    threading_synchronized_entry_single_42_matches_dotnet,
+    "tests/fixtures/threading/synchronized_entry_single_42.cs"
+);
+
+#[cfg(feature = "multithreading")]
+diff_test!(
+    threading_synchronized_method_42_matches_dotnet,
+    "tests/fixtures/threading/synchronized_method_42.cs"
 );
 
 diff_test!(

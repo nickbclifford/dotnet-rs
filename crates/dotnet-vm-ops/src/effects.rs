@@ -342,9 +342,9 @@ pub enum CanonicalKey {
 }
 
 /// Result of probing the canonical table during a branded access.
-pub enum NativeCanonicalProbe {
-    /// The authoritative table now holds the key; the caller retries its lookup.
-    Ready,
+pub enum NativeCanonicalProbe<'gc> {
+    /// The authoritative object, published or materialized locally.
+    Ready(ObjectRef<'gc>),
     /// The canonical service owns materialization; park until completion, then probe again.
     Waiting(Box<dyn NativeInitWait>),
 }
@@ -425,7 +425,10 @@ pub trait NativeBackend<'gc> {
     ) -> Result<ObjectRef<'gc>, VmError> {
         Err(internal("native initialization unavailable"))
     }
-    fn canonical_probe(&mut self, _key: &CanonicalKey) -> Result<NativeCanonicalProbe, VmError> {
+    fn canonical_probe(
+        &mut self,
+        _key: &CanonicalKey,
+    ) -> Result<NativeCanonicalProbe<'gc>, VmError> {
         Err(internal("native canonical service unavailable"))
     }
     /// Resolve the declaring or field type corresponding to a runtime field.
@@ -437,26 +440,11 @@ pub trait NativeBackend<'gc> {
     ) -> Result<dotnet_types::runtime::RuntimeType, VmError> {
         Err(internal("native field type lookup unavailable"))
     }
-    /// Fetch a canonical runtime type wrapper.
-    #[cfg(feature = "multithreading")]
-    fn reflection_type_object(
-        &mut self,
-        _target: dotnet_types::runtime::RuntimeType,
-    ) -> Result<ObjectRef<'gc>, VmError> {
-        Err(internal("native type lookup unavailable"))
-    }
     /// Resolve the assembly corresponding to a runtime type.
     fn reflection_assembly_target(
         &mut self,
         _object: ObjectRef<'gc>,
     ) -> Result<dotnet_types::resolution::ResolutionS, VmError> {
-        Err(internal("native assembly lookup unavailable"))
-    }
-    /// Return the canonical wrapper after service completion.
-    fn reflection_assembly_object(
-        &mut self,
-        _resolution: dotnet_types::resolution::ResolutionS,
-    ) -> Result<ObjectRef<'gc>, VmError> {
         Err(internal("native assembly lookup unavailable"))
     }
     fn wrap_reflection_failure(
@@ -529,18 +517,12 @@ pub trait NativeBackend<'gc> {
             "native recorded reflection unavailable",
         )))
     }
-    fn reflection_method_object(
-        &mut self,
-        _method: &dotnet_types::members::MethodDescription,
-        _lookup: &dotnet_types::generics::GenericLookup,
-    ) -> Result<ObjectRef<'gc>, VmError> {
-        Err(internal("native canonical method unavailable"))
-    }
     fn reflection_static_complete(
         &mut self,
         _field: &dotnet_types::members::FieldDescription,
         _lookup: &dotnet_types::generics::GenericLookup,
         _value: Option<StackValue<'gc>>,
+        _pointer_wrapper: Option<ObjectRef<'gc>>,
     ) -> Result<Option<StackValue<'gc>>, NativePrepareError<'gc>> {
         Err(internal("native static reflection unavailable").into())
     }
@@ -629,7 +611,7 @@ pub struct NativeTarget<'gc> {
 /// What a reflection invocation does once its operands are validated.
 pub enum NativeReflectionPlan<'gc> {
     /// Call the target with marshalled arguments.
-    Call(Box<NativePreparedCall<'gc>>),
+    Call(Box<NativeReflectionArguments<'gc>>),
     /// Return this value without calling anything (`Activator` creating a default struct).
     Value(StackValue<'gc>),
 }
@@ -653,7 +635,7 @@ pub struct NativeReflectionCall {
 }
 
 /// Arguments produced during one synchronous reflection marshalling operation.
-pub struct NativePreparedCall<'gc> {
+pub struct NativeReflectionArguments<'gc> {
     pub method: dotnet_types::members::MethodDescription,
     pub generics: dotnet_types::generics::GenericLookup,
     pub arguments: Vec<StackValue<'gc>>,
@@ -939,15 +921,6 @@ impl<'gc, 'a> NativeRegion<'gc, 'a> {
         self.backend
             .reflection_field_type_target(receiver, declaring)
     }
-    /// Push a canonical runtime type wrapper after a request completes.
-    #[cfg(feature = "multithreading")]
-    pub fn reflection_type_complete(
-        &mut self,
-        target: dotnet_types::runtime::RuntimeType,
-    ) -> Result<(), VmError> {
-        let object = self.backend.reflection_type_object(target)?;
-        self.backend.push_output(StackValue::ObjectRef(object))
-    }
     /// Resolve an assembly from a rooted type receiver.
     pub fn reflection_assembly_target(
         &mut self,
@@ -957,14 +930,6 @@ impl<'gc, 'a> NativeRegion<'gc, 'a> {
             return Err(internal("invalid runtime type receiver"));
         };
         self.backend.reflection_assembly_target(receiver)
-    }
-    /// Push the canonical assembly wrapper after a request completes.
-    pub fn reflection_assembly_complete(
-        &mut self,
-        resolution: dotnet_types::resolution::ResolutionS,
-    ) -> Result<(), VmError> {
-        let object = self.backend.reflection_assembly_object(resolution)?;
-        self.backend.push_output(StackValue::ObjectRef(object))
     }
     /// Copy a traced value into this activation's root set.
     pub fn root(&self, value: StackValue<'gc>) -> Result<RootedValue, VmError> {
@@ -1028,25 +993,23 @@ impl<'gc, 'a> NativeRegion<'gc, 'a> {
             }
         }
     }
-    pub fn reflection_method_complete(
-        &mut self,
-        method: &dotnet_types::members::MethodDescription,
-        lookup: &dotnet_types::generics::GenericLookup,
-    ) -> NativeResult {
-        let object = self.backend.reflection_method_object(method, lookup)?;
-        self.backend.push_output(StackValue::ObjectRef(object))?;
-        Ok(())
-    }
     fn reflection_static_complete(
         &mut self,
         field: &dotnet_types::members::FieldDescription,
         lookup: &dotnet_types::generics::GenericLookup,
         value: Option<&RootedValue>,
+        pointer_wrapper: Option<&RootedValue>,
     ) -> NativeResult {
         let value = value.map(|value| self.fetch(value)).transpose()?;
+        let pointer_wrapper = pointer_wrapper
+            .map(|root| match self.fetch(root)? {
+                StackValue::ObjectRef(object) => Ok(object),
+                _ => Err(internal("invalid pointer type wrapper")),
+            })
+            .transpose()?;
         match self
             .backend
-            .reflection_static_complete(field, lookup, value)
+            .reflection_static_complete(field, lookup, value, pointer_wrapper)
         {
             Ok(value) => {
                 if let Some(value) = value {
@@ -1127,8 +1090,16 @@ impl<'gc, 'a> NativeRegion<'gc, 'a> {
         )
     }
 
-    fn canonical_probe(&mut self, key: &CanonicalKey) -> Result<NativeCanonicalProbe, VmError> {
-        self.backend.canonical_probe(key)
+    fn canonical_probe(
+        &mut self,
+        key: &CanonicalKey,
+    ) -> Result<Result<RootedValue, Box<dyn NativeInitWait>>, VmError> {
+        match self.backend.canonical_probe(key)? {
+            NativeCanonicalProbe::Ready(object) => {
+                Ok(Ok(self.root(StackValue::ObjectRef(object))?))
+            }
+            NativeCanonicalProbe::Waiting(wait) => Ok(Err(wait)),
+        }
     }
 
     fn wrap_initializer_failure(
@@ -1844,15 +1815,18 @@ impl VmEffects {
     }
     /// Park until the canonical service has published `key`, retrying the probe after every
     /// wake so a GC stop or released wait never loses the request.
-    pub async fn await_canonical(&mut self, key: CanonicalKey) -> NativeResult {
+    pub async fn await_canonical(
+        &mut self,
+        key: CanonicalKey,
+    ) -> Result<RootedValue, NativeFailure> {
         loop {
             let probe = {
                 let mut vm = self.vm().await?;
                 vm.with(|region| region.canonical_probe(&key))??
             };
             match probe {
-                NativeCanonicalProbe::Ready => return Ok(()),
-                NativeCanonicalProbe::Waiting(wait) => self.wait_initializer(wait).await?,
+                Ok(value) => return Ok(value),
+                Err(wait) => self.wait_initializer(wait).await?,
             }
         }
     }
@@ -2148,8 +2122,11 @@ impl<'fx> VmAccess<'fx> {
         field: &dotnet_types::members::FieldDescription,
         lookup: &dotnet_types::generics::GenericLookup,
         value: Option<&RootedValue>,
+        pointer_wrapper: Option<&RootedValue>,
     ) -> NativeResult {
-        self.with(|region| region.reflection_static_complete(field, lookup, value))?
+        self.with(|region| {
+            region.reflection_static_complete(field, lookup, value, pointer_wrapper)
+        })?
     }
     pub fn prepare_reflection(&mut self) -> Result<NativeReflectionStep, NativeFailure> {
         self.with(|region| region.prepare_reflection())?

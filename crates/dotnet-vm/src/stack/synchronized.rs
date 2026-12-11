@@ -1,60 +1,29 @@
 //! `MethodImplOptions.Synchronized` methods (ECMA-335 §II.23.1.11, §I.12.4.1.5).
 //!
-//! A synchronized method holds the monitor of `this` (instance) or of the declaring type's
-//! `Type` object (static) from entry until it exits by any path. Entry reuses the
-//! `Monitor.Enter` intrinsic, so a contended acquisition parks through the same native-effect
-//! path as an explicit `Monitor.Enter`. The method's instruction stream reserves index 0 for
-//! that call (see `MethodInfo::synchronized`); the monitor is released when the frame returns or
-//! unwinds.
+//! Entry runs as a frame transition before the first body instruction. The native monitor probe
+//! publishes ownership on the identified frame in the same non-suspending transition that wins
+//! acquisition; ordinary frame return and unwind release the published level.
 
+#[cfg(not(feature = "multithreading"))]
+use crate::stack::ops::ReflectionLookupOps;
 use crate::{
     StepResult,
+    error::VmError,
     stack::{
         context::VesContext,
-        ops::{ArgumentOps, EvalStackOps, ExceptionOps, ReflectionLookupOps, ThreadOps},
+        native_effects::NativeEntry,
+        ops::{ArgumentOps, EvalStackOps, ExceptionOps, ThreadOps},
     },
 };
-use dotnet_types::{
-    generics::GenericLookup,
-    members::MethodDescription,
-    runtime::{RuntimeType, runtime_type_from_concrete},
-};
+use dotnet_types::runtime::{RuntimeType, runtime_type_from_concrete};
 use dotnet_utils::ArgumentIndex;
 use dotnet_value::{StackValue, object::ObjectRef};
+use dotnet_vm_data::StackFrame;
+use dotnet_vm_data::{FrameAddress, SynchronizedEntryState};
 use dotnet_vm_ops::NULL_REF_MSG;
-use dotnetdll::prelude::MethodMemberIndex;
 
 impl<'a, 'gc> VesContext<'a, 'gc> {
-    /// The `static void Monitor.Enter(object)` overload.
-    fn monitor_enter_method(&self) -> Result<MethodDescription, StepResult> {
-        let monitor = self
-            .shared
-            .loader
-            .corlib_type("System.Threading.Monitor")
-            .map_err(|error| StepResult::Error(error.into()))?;
-        monitor
-            .definition()
-            .methods
-            .iter()
-            .enumerate()
-            .find_map(|(index, method)| {
-                if method.name != "Enter" {
-                    return None;
-                }
-                let desc = MethodDescription::new(
-                    monitor.clone(),
-                    GenericLookup::default(),
-                    monitor.resolution.clone(),
-                    MethodMemberIndex::Method(index),
-                );
-                let signature = desc.signature();
-                (!signature.instance && signature.parameters.len() == 1).then_some(desc)
-            })
-            .ok_or_else(|| StepResult::not_implemented("System.Threading.Monitor.Enter(object)"))
-    }
-
-    /// The `Type` object a static synchronized method locks: the closed declaring type.
-    fn synchronized_type_object(&mut self) -> Result<ObjectRef<'gc>, StepResult> {
+    fn synchronized_runtime_type(&self) -> Result<RuntimeType, StepResult> {
         let frame = self.frame_stack.current_frame();
         let parent = frame.state.info_handle.source.parent.clone();
         let arity = parent.definition().generic_parameters.len();
@@ -73,97 +42,187 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
                 })?;
             RuntimeType::Generic(parent, arguments)
         };
-        #[cfg(feature = "multithreading")]
-        if let Some(step) = self
-            .await_reflection_object(crate::stack::ops::ReflectionObjectKey::Type(&runtime_type))
-        {
-            return Err(step);
-        }
-        Ok(self.get_runtime_type(runtime_type))
+        Ok(runtime_type)
     }
 
-    pub(crate) fn enter_synchronized_method(&mut self) -> StepResult {
+    /// Start entry for the current synchronized frame. This is called by the common driver, not
+    /// by an instruction in the method body.
+    pub(crate) fn start_synchronized_frame_entry(&mut self) -> StepResult {
         let frame = self.frame_stack.current_frame();
-        // Only the reserved slot acquires; a `break` elsewhere is a debugger hook.
-        if frame.state.ip != 0 || !frame.state.info_handle.synchronized {
-            return StepResult::Continue;
+        if !frame.state.info_handle.synchronized
+            || !matches!(frame.sync_entry, SynchronizedEntryState::NotEntered)
+        {
+            return StepResult::internal_error("invalid synchronized frame-entry transition");
         }
-        // `sync_lock` records the monitor object, not ownership (see `held_monitor`). A yielded
-        // or parked acquisition re-runs this slot with the monitor object still on
-        // the stack, so it is pushed once.
-        if frame.sync_lock.is_none() {
-            let lock = if frame.state.info_handle.signature.instance {
-                match self.get_argument(ArgumentIndex::new(0)) {
-                    StackValue::ObjectRef(object) => object,
-                    // Value types with synchronized methods are rejected during type resolution.
-                    // Other invalid receiver shapes have no object identity to lock.
-                    _ => return StepResult::Continue,
-                }
-            } else {
-                match self.synchronized_type_object() {
-                    Ok(object) => object,
-                    Err(step) => return step,
+        let method = frame.state.info_handle.source.clone();
+        let lookup = frame.generic_inst.clone();
+        let instance = frame.state.info_handle.signature.instance;
+        let (key, count): (Option<dotnet_vm_ops::effects::CanonicalKey>, usize) = if instance {
+            let receiver = match self.get_argument(ArgumentIndex::new(0)) {
+                StackValue::ObjectRef(receiver) => receiver,
+                _ => {
+                    self.frame_stack.current_frame_mut().sync_entry =
+                        SynchronizedEntryState::Failed;
+                    return StepResult::internal_error(
+                        "synchronized instance receiver is not an object",
+                    );
                 }
             };
-            if lock.0.is_none() {
+            if receiver.0.is_none() {
+                self.frame_stack.current_frame_mut().sync_entry = SynchronizedEntryState::Failed;
                 return self
                     .throw_by_name_with_message("System.NullReferenceException", NULL_REF_MSG);
             }
-            self.frame_stack.current_frame_mut().sync_lock = Some(lock);
-            self.push(StackValue::ObjectRef(lock));
+            self.push(StackValue::ObjectRef(receiver));
+            (None, 1)
+        } else {
+            let runtime_type = match self.synchronized_runtime_type() {
+                Ok(runtime_type) => runtime_type,
+                Err(step) => {
+                    self.frame_stack.current_frame_mut().sync_entry =
+                        SynchronizedEntryState::Failed;
+                    return step;
+                }
+            };
+            #[cfg(feature = "multithreading")]
+            {
+                (
+                    Some(dotnet_vm_ops::effects::CanonicalKey::Type(runtime_type)),
+                    0,
+                )
+            }
+            #[cfg(not(feature = "multithreading"))]
+            {
+                let object = self.get_runtime_type(runtime_type);
+                self.push(StackValue::ObjectRef(object));
+                (None, 1)
+            }
+        };
+
+        self.start_native_inner(
+            method,
+            &lookup,
+            None,
+            None,
+            NativeEntry::SynchronizedEntry {
+                count,
+                body: Box::new(move |mut effects| {
+                    Box::pin(async move {
+                        let object = if let Some(key) = key {
+                            effects.0.await_canonical(key).await?
+                        } else {
+                            let mut vm = effects.0.vm().await?;
+                            vm.pop_object()?
+                        };
+                        if effects.0.monitor_enter(object, None).await? {
+                            Ok(())
+                        } else {
+                            Err(dotnet_vm_ops::effects::NativeFailure::Host(
+                                dotnet_types::error::ExecutionError::InternalError(
+                                    "synchronized monitor entry did not acquire".into(),
+                                )
+                                .into(),
+                            ))
+                        }
+                    })
+                }),
+            },
+            dotnet_vm_ops::effects::NativeDispatchMode::Call,
+        )
+    }
+
+    pub(crate) fn mark_synchronized_entry_pending(
+        &mut self,
+        address: FrameAddress,
+        lock: ObjectRef<'gc>,
+    ) -> Result<(), VmError> {
+        let Some(frame) = self.frame_stack.frame_by_address_mut(address) else {
+            return Err(dotnet_types::error::ExecutionError::InternalError(
+                "synchronized entry target frame is no longer live".into(),
+            )
+            .into());
+        };
+        if !frame.state.info_handle.synchronized
+            || !matches!(frame.sync_entry, SynchronizedEntryState::NotEntered)
+            || lock.0.is_none()
+        {
+            return Err(dotnet_types::error::ExecutionError::InternalError(
+                "invalid synchronized entry ownership transition".into(),
+            )
+            .into());
         }
-        match self.monitor_enter_method() {
-            Ok(enter) => self.dispatch_method(enter, GenericLookup::default()),
-            Err(step) => step,
+        frame.sync_entry = SynchronizedEntryState::Pending(lock);
+        Ok(())
+    }
+
+    /// Publish the single acquired monitor level on the requested frame. The caller has just
+    /// won `SyncBlock::try_enter` and must not suspend between acquisition and this write.
+    pub(crate) fn publish_synchronized_entry(
+        &mut self,
+        address: FrameAddress,
+    ) -> Result<(), VmError> {
+        let Some(frame) = self.frame_stack.frame_by_address_mut(address) else {
+            return Err(dotnet_types::error::ExecutionError::InternalError(
+                "synchronized entry target frame is no longer live".into(),
+            )
+            .into());
+        };
+        let SynchronizedEntryState::Pending(lock) = frame.sync_entry else {
+            return Err(dotnet_types::error::ExecutionError::InternalError(
+                "synchronized entry acquired without a pending frame".into(),
+            )
+            .into());
+        };
+        frame.sync_entry = SynchronizedEntryState::Entered(lock);
+        Ok(())
+    }
+
+    pub(crate) fn fail_synchronized_entry(&mut self, address: FrameAddress) {
+        if let Some(frame) = self.frame_stack.frame_by_address_mut(address)
+            && !matches!(frame.sync_entry, SynchronizedEntryState::Entered(_))
+        {
+            frame.sync_entry = SynchronizedEntryState::Failed;
         }
     }
 
-    /// Releases the monitor a synchronized frame holds, if any. The lock is released after the
-    /// method's own handlers have run, matching a JIT-emitted `try`/`finally` around the body.
-    pub(crate) fn release_synchronized_lock(
-        &mut self,
-        frame: &mut dotnet_vm_data::StackFrame<'gc>,
-    ) {
-        let pending = frame.sync_lock.take();
-        let Some(lock) = held_monitor(pending, frame.state.ip) else {
-            return;
-        };
-        let thread_id = ThreadOps::thread_id(self);
-        let released = lock
-            .sync_block_index()
-            .and_then(|index| {
-                use crate::sync::SyncManagerOps;
-                self.shared.sync_blocks.get_sync_block(index)
-            })
-            .is_some_and(|block| {
-                use crate::sync::SyncBlockOps;
-                block.exit(thread_id)
-            });
-        // The frame moved past the acquisition slot, so it holds one level of this monitor.
+    pub(crate) fn cancel_synchronized_entry(&mut self, address: FrameAddress) {
+        if let Some(frame) = self.frame_stack.frame_by_address_mut(address)
+            && matches!(frame.sync_entry, SynchronizedEntryState::Pending(_))
+        {
+            frame.sync_entry = SynchronizedEntryState::NotEntered;
+        }
+    }
+
+    pub(crate) fn synchronized_entry_is_owned(&self, address: FrameAddress) -> bool {
+        self.frame_stack
+            .frames
+            .iter()
+            .chain(self.frame_stack.suspended_frames.iter())
+            .find(|frame| frame.segment == address.segment && frame.identity == address.frame)
+            .is_some_and(|frame| matches!(frame.sync_entry, SynchronizedEntryState::Entered(_)))
+    }
+
+    /// Releases the monitor a synchronized frame owns, after its handlers have run.
+    pub(crate) fn release_synchronized_lock(&mut self, frame: &mut StackFrame<'gc>) {
+        let released = release_frame_monitor(self.shared, ThreadOps::thread_id(self), frame);
         debug_assert!(released, "synchronized frame lost its monitor");
     }
 }
 
-/// The monitor a frame holds. `sync_lock` is set when the acquisition slot starts, before
-/// `Monitor.Enter` has completed, so the frame holds it only once execution has moved past
-/// index 0. Releasing earlier would drop a level of an outer recursive hold of the same monitor.
-fn held_monitor<T>(pending: Option<T>, ip: usize) -> Option<T> {
-    pending.filter(|_| ip > 0)
-}
+/// Retire a frame's recorded monitor level. Abandoned frames may already have released their
+/// level as part of an interrupted Monitor.Wait, so teardown does not require a successful exit.
+pub(crate) fn release_frame_monitor(
+    shared: &crate::state::SharedGlobalState,
+    owner: dotnet_utils::ArenaId,
+    frame: &mut StackFrame<'_>,
+) -> bool {
+    use crate::sync::{SyncBlockOps, SyncManagerOps};
 
-#[cfg(test)]
-mod tests {
-    use super::held_monitor;
-
-    #[test]
-    fn unfinished_acquisition_holds_nothing() {
-        assert_eq!(held_monitor(Some(1), 0), None);
-    }
-
-    #[test]
-    fn completed_acquisition_holds_the_monitor() {
-        assert_eq!(held_monitor(Some(1), 1), Some(1));
-        assert_eq!(held_monitor(Some(1), 40), Some(1));
-        assert_eq!(held_monitor::<i32>(None, 5), None);
-    }
+    let entry = std::mem::take(&mut frame.sync_entry);
+    let SynchronizedEntryState::Entered(lock) = entry else {
+        return true;
+    };
+    lock.sync_block_index()
+        .and_then(|index| shared.sync_blocks.get_sync_block(index))
+        .is_some_and(|block| block.exit(owner))
 }

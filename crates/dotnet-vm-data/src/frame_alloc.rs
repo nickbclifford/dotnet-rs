@@ -115,6 +115,11 @@ impl FrameAllocations {
         Ok(block)
     }
 
+    pub(crate) fn release_external_charge(&mut self, charge: usize) {
+        self.used -= charge;
+        THREAD_BYTES.set(THREAD_BYTES.get() - charge);
+    }
+
     /// Release all blocks and return their charges to the current thread.
     pub fn release_all(&mut self) {
         self.blocks.clear();

@@ -216,14 +216,51 @@ impl<'gc> ExecutionEngine<'gc> {
         }
     }
 
-    pub(crate) fn retire_finalizer_segment(&mut self) {
-        let Some(mut caller) = self.stack.parked_finalizer_caller.take() else {
-            return;
-        };
+    fn logical_monitor_owner(&self) -> dotnet_utils::ArenaId {
+        #[cfg(not(feature = "multithreading"))]
+        if self.stack.parked_finalizer_caller.is_some() {
+            return dotnet_utils::ArenaId::new(u64::MAX - 2);
+        }
+        self.stack.thread_id.get()
+    }
+
+    pub(crate) fn cleanup_native_execution(&mut self) {
+        let owner = self.logical_monitor_owner();
         let active = &mut self.stack.execution;
-        active
-            .call_state
-            .cleanup_native(&mut active.frame_stack, &mut active.evaluation_stack);
+        active.call_state.cleanup_native(
+            &mut active.frame_stack,
+            &mut active.evaluation_stack,
+            &self.stack.shared,
+            owner,
+        );
+    }
+
+    fn abandon_active_execution(&mut self) {
+        let owner = self.logical_monitor_owner();
+        self.cleanup_native_execution();
+        let frames = &mut self.stack.execution.frame_stack;
+        for frame in frames
+            .frames
+            .iter_mut()
+            .chain(&mut frames.suspended_frames)
+            .rev()
+        {
+            crate::stack::synchronized::release_frame_monitor(&self.stack.shared, owner, frame);
+        }
+    }
+
+    pub(crate) fn abandon_execution(&mut self) {
+        self.retire_finalizer_segment();
+        self.abandon_active_execution();
+    }
+
+    pub(crate) fn retire_finalizer_segment(&mut self) {
+        if self.stack.parked_finalizer_caller.is_none() {
+            return;
+        }
+        self.abandon_active_execution();
+        let mut caller = self.stack.parked_finalizer_caller.take().unwrap();
+        let active = &self.stack.execution;
         // INVARIANT: F10.FrameHomeChecked — serials issued by the finalizer remain retired after restoration.
         caller.frame_stack.inherit_home_serial(&active.frame_stack);
         caller.call_state.last_native_id = caller
@@ -244,10 +281,7 @@ impl<'gc> ExecutionEngine<'gc> {
     pub fn step(&mut self, gc: GCHandle<'gc>) -> StepResult {
         let result = drive_segment::<true, _>(self, gc);
         if matches!(result, StepResult::Error(_)) {
-            self.stack.execution.call_state.cleanup_native(
-                &mut self.stack.execution.frame_stack,
-                &mut self.stack.execution.evaluation_stack,
-            );
+            self.cleanup_native_execution();
         }
         self.finish_finalizer_segment(result)
     }

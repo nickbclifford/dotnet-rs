@@ -379,6 +379,12 @@ impl ExceptionHandlingSystem {
                 break;
             }
             let frame = &ctx.frame_stack().frames[frame_index];
+            if matches!(
+                frame.sync_entry,
+                dotnet_vm_data::SynchronizedEntryState::Failed
+            ) {
+                continue;
+            }
             let ip = frame.state.ip;
             let exceptions = frame.state.info_handle.exceptions.clone();
 
@@ -644,96 +650,107 @@ impl ExceptionHandlingSystem {
 
         // Unwind from the cursor's frame down to the target frame
         for frame_index in (target_frame..=cursor.frame_index).rev() {
-            let (ip, exceptions) = {
+            let (entry_failed, ip, exceptions) = {
                 let frame = &ctx.frame_stack().frames[frame_index];
-                (frame.state.ip, frame.state.info_handle.exceptions.clone())
+                (
+                    matches!(
+                        frame.sync_entry,
+                        dotnet_vm_data::SynchronizedEntryState::Failed
+                    ),
+                    frame.state.ip,
+                    frame.state.info_handle.exceptions.clone(),
+                )
             };
 
-            let section_start = if frame_index == cursor.frame_index {
-                cursor.section_index
-            } else {
-                0
-            };
+            if !entry_failed {
+                let section_start = if frame_index == cursor.frame_index {
+                    cursor.section_index
+                } else {
+                    0
+                };
 
-            for (section_index, section) in exceptions.iter().enumerate().skip(section_start) {
-                // If we are in the target frame, stop before processing the target section or anything beyond it.
-                if let UnwindTarget::Handler(target_h) = target
-                    && frame_index == target_h.frame_index
-                    && section_index >= target_h.section_index
-                {
-                    break;
-                }
+                for (section_index, section) in exceptions.iter().enumerate().skip(section_start) {
+                    // If we are in the target frame, stop before processing the target section or anything beyond it.
+                    if let UnwindTarget::Handler(target_h) = target
+                        && frame_index == target_h.frame_index
+                        && section_index >= target_h.section_index
+                    {
+                        break;
+                    }
 
-                if !Self::is_exiting_section(section, ip, target) {
-                    continue;
-                }
+                    if !Self::is_exiting_section(section, ip, target) {
+                        continue;
+                    }
 
-                let handler_start =
-                    if frame_index == cursor.frame_index && section_index == cursor.section_index {
+                    let handler_start = if frame_index == cursor.frame_index
+                        && section_index == cursor.section_index
+                    {
                         cursor.handler_index
                     } else {
                         0
                     };
 
-                for (handler_index, handler) in
-                    section.handlers.iter().enumerate().skip(handler_start)
-                {
-                    let handler_kind = handler.kind.clone();
-                    let handler_instructions = handler.instructions.clone();
+                    for (handler_index, handler) in
+                        section.handlers.iter().enumerate().skip(handler_start)
+                    {
+                        let handler_kind = handler.kind.clone();
+                        let handler_instructions = handler.instructions.clone();
 
-                    // If we are currently inside this handler, we are either re-throwing
-                    // or leaving it. In both cases, we don't run it again.
-                    if handler_instructions.contains(&ip) {
-                        // If we are leaving a catch or filter, it's no longer on the active exception stack.
-                        if matches!(
-                            handler_kind,
-                            HandlerKind::Catch(_) | HandlerKind::Filter { .. }
-                        ) {
-                            ctx.frame_stack_mut().frames[frame_index]
-                                .exception_stack
-                                .pop();
+                        // If we are currently inside this handler, we are either re-throwing
+                        // or leaving it. In both cases, we don't run it again.
+                        if handler_instructions.contains(&ip) {
+                            // If we are leaving a catch or filter, it's no longer on the active exception stack.
+                            if matches!(
+                                handler_kind,
+                                HandlerKind::Catch(_) | HandlerKind::Filter { .. }
+                            ) {
+                                ctx.frame_stack_mut().frames[frame_index]
+                                    .exception_stack
+                                    .pop();
+                            }
+                            continue;
                         }
-                        continue;
-                    }
 
-                    // Finally blocks always run during unwind.
-                    // Fault blocks only run if an exception is active.
-                    let should_run = match &handler_kind {
-                        HandlerKind::Finally => true,
-                        HandlerKind::Fault => exception.is_some(),
-                        _ => false,
-                    };
-
-                    if should_run {
-                        let handler_start_ip = handler_instructions.start;
-
-                        // Set up the cursor to resume unwinding after this handler finishes.
-                        let next_cursor = if handler_index + 1 < section.handlers.len() {
-                            HandlerAddress {
-                                frame_index,
-                                section_index,
-                                handler_index: handler_index + 1,
-                            }
-                        } else {
-                            HandlerAddress {
-                                frame_index,
-                                section_index: section_index + 1,
-                                handler_index: 0,
-                            }
+                        // Finally blocks always run during unwind.
+                        // Fault blocks only run if an exception is active.
+                        let should_run = match &handler_kind {
+                            HandlerKind::Finally => true,
+                            HandlerKind::Fault => exception.is_some(),
+                            _ => false,
                         };
 
-                        *ctx.exception_mode_mut() = ExceptionState::ExecutingHandler(UnwindState {
-                            exception,
-                            target,
-                            cursor: next_cursor,
-                            nested_filter,
-                        });
+                        if should_run {
+                            let handler_start_ip = handler_instructions.start;
 
-                        let frame = &mut ctx.frame_stack_mut().frames[frame_index];
-                        frame.state.ip = handler_start_ip;
-                        frame.stack_height = StackSlotIndex::new(0);
+                            // Set up the cursor to resume unwinding after this handler finishes.
+                            let next_cursor = if handler_index + 1 < section.handlers.len() {
+                                HandlerAddress {
+                                    frame_index,
+                                    section_index,
+                                    handler_index: handler_index + 1,
+                                }
+                            } else {
+                                HandlerAddress {
+                                    frame_index,
+                                    section_index: section_index + 1,
+                                    handler_index: 0,
+                                }
+                            };
 
-                        return StepResult::Exception;
+                            *ctx.exception_mode_mut() =
+                                ExceptionState::ExecutingHandler(UnwindState {
+                                    exception,
+                                    target,
+                                    cursor: next_cursor,
+                                    nested_filter,
+                                });
+
+                            let frame = &mut ctx.frame_stack_mut().frames[frame_index];
+                            frame.state.ip = handler_start_ip;
+                            frame.stack_height = StackSlotIndex::new(0);
+
+                            return StepResult::Exception;
+                        }
                     }
                 }
             }

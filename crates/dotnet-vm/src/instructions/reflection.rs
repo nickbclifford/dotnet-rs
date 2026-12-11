@@ -72,22 +72,30 @@ pub fn ldtoken_type<'gc, T: VesOps<'gc>>(ctx: &mut T, param0: &MethodType) -> St
 
     #[cfg(feature = "multithreading")]
     if let Some(step) =
-        ctx.await_reflection_object(crate::stack::ops::ReflectionObjectKey::Type(&runtime_type))
+        ctx.await_token_object(crate::stack::ops::ReflectionObjectKey::Type(&runtime_type))
     {
         return step;
     }
     let rt_obj = ctx.get_runtime_type(runtime_type);
 
+    let result = dotnet_vm_ops::vm_try!(complete_type_token(ctx, rt_obj));
+    ctx.push(result);
+    StepResult::Continue
+}
+
+pub(crate) fn complete_type_token<'gc>(
+    ctx: &mut impl VesOps<'gc>,
+    rt_obj: dotnet_value::object::ObjectRef<'gc>,
+) -> Result<StackValue<'gc>, dotnet_types::error::VmError> {
     let res_ctx = ctx.current_context();
-    let rth = dotnet_vm_ops::vm_try!(ctx.loader().corlib_wkt(WellKnown::RuntimeTypeHandle));
-    let instance = dotnet_vm_ops::vm_try!(res_ctx.new_object(rth.clone()));
+    let rth = ctx.loader().corlib_wkt(WellKnown::RuntimeTypeHandle)?;
+    let instance = res_ctx.new_object(rth.clone())?;
     ctx.loader()
         .rth_value_field(&instance.instance_storage, rth)
         .expect("validated RuntimeTypeHandle support slot")
         .write(rt_obj);
 
-    ctx.push(StackValue::ValueType(instance));
-    StepResult::Continue
+    Ok(StackValue::ValueType(instance))
 }
 
 #[dotnet_instruction(LoadTokenMethod(param0))]
@@ -98,23 +106,31 @@ pub fn ldtoken_method<'gc, T: VesOps<'gc>>(ctx: &mut T, param0: &MethodSource) -
     );
 
     #[cfg(feature = "multithreading")]
-    if let Some(step) = ctx.await_reflection_object(crate::stack::ops::ReflectionObjectKey::Method(
+    if let Some(step) = ctx.await_token_object(crate::stack::ops::ReflectionObjectKey::Method(
         &method, &lookup,
     )) {
         return step;
     }
     let method_obj = ctx.get_runtime_method_obj(method, lookup);
 
+    let result = dotnet_vm_ops::vm_try!(complete_method_token(ctx, method_obj));
+    ctx.push(result);
+    StepResult::Continue
+}
+
+pub(crate) fn complete_method_token<'gc>(
+    ctx: &mut impl VesOps<'gc>,
+    method_obj: dotnet_value::object::ObjectRef<'gc>,
+) -> Result<StackValue<'gc>, dotnet_types::error::VmError> {
     let res_ctx = ctx.current_context();
-    let rmh = dotnet_vm_ops::vm_try!(ctx.loader().corlib_wkt(WellKnown::RuntimeMethodHandle));
-    let instance = dotnet_vm_ops::vm_try!(res_ctx.new_object(rmh.clone()));
+    let rmh = ctx.loader().corlib_wkt(WellKnown::RuntimeMethodHandle)?;
+    let instance = res_ctx.new_object(rmh.clone())?;
     ctx.loader()
         .rmh_value_field(&instance.instance_storage, rmh)
         .expect("validated RuntimeMethodHandle support slot")
         .write(method_obj);
 
-    ctx.push(StackValue::ValueType(instance));
-    StepResult::Continue
+    Ok(StackValue::ValueType(instance))
 }
 
 #[dotnet_instruction(LoadTokenField(param0))]
@@ -122,21 +138,29 @@ pub fn ldtoken_field<'gc, T: VesOps<'gc>>(ctx: &mut T, param0: &FieldSource) -> 
     let (field, lookup) = dotnet_vm_ops::vm_try!(ctx.locate_field(*param0));
 
     #[cfg(feature = "multithreading")]
-    if let Some(step) = ctx.await_reflection_object(crate::stack::ops::ReflectionObjectKey::Field(
+    if let Some(step) = ctx.await_token_object(crate::stack::ops::ReflectionObjectKey::Field(
         &field, &lookup,
     )) {
         return step;
     }
     let field_obj = ctx.get_runtime_field_obj(field, lookup);
 
+    let result = dotnet_vm_ops::vm_try!(complete_field_token(ctx, field_obj));
+    ctx.push(result);
+    StepResult::Continue
+}
+
+pub(crate) fn complete_field_token<'gc>(
+    ctx: &mut impl VesOps<'gc>,
+    field_obj: dotnet_value::object::ObjectRef<'gc>,
+) -> Result<StackValue<'gc>, dotnet_types::error::VmError> {
     let res_ctx = ctx.current_context();
-    let rfh = dotnet_vm_ops::vm_try!(ctx.loader().corlib_wkt(WellKnown::RuntimeFieldHandle));
-    let instance = dotnet_vm_ops::vm_try!(res_ctx.new_object(rfh.clone()));
+    let rfh = ctx.loader().corlib_wkt(WellKnown::RuntimeFieldHandle)?;
+    let instance = res_ctx.new_object(rfh.clone())?;
     ctx.loader()
         .rfh_value_field(&instance.instance_storage, rfh)
         .expect("validated RuntimeFieldHandle support slot")
         .write(field_obj);
 
-    ctx.push(StackValue::ValueType(instance));
-    StepResult::Continue
+    Ok(StackValue::ValueType(instance))
 }

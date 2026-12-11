@@ -479,12 +479,8 @@ impl Executor {
         // The finished segment cannot retain its stack or resume after publication.
         let cleanup = executor.with_arena(|arena| {
             arena.mutate_root(|_, c| {
-                c.retire_finalizer_segment();
-                let execution = &mut c.stack.execution;
-                execution
-                    .call_state
-                    .cleanup_native(&mut execution.frame_stack, &mut execution.evaluation_stack);
-                *execution = crate::stack::context::ThreadContext::default();
+                c.abandon_execution();
+                c.stack.execution = crate::stack::context::ThreadContext::default();
                 if retained.is_some() {
                     c.stack.local.managed_threads.clear_current();
                 }
@@ -617,12 +613,8 @@ impl Executor {
         executor.shared.pool.worker_exited();
         let cleanup = executor.with_arena(|arena| {
             arena.mutate_root(|_, c| {
-                c.retire_finalizer_segment();
-                let execution = &mut c.stack.execution;
-                execution
-                    .call_state
-                    .cleanup_native(&mut execution.frame_stack, &mut execution.evaluation_stack);
-                *execution = crate::stack::context::ThreadContext::default();
+                c.abandon_execution();
+                c.stack.execution = crate::stack::context::ThreadContext::default();
                 c.stack.local.managed_threads.clear_current();
             })
         });
@@ -767,13 +759,9 @@ impl Executor {
     fn clear_retired_roots(&mut self) {
         self.with_arena(|arena| {
             arena.mutate_root(|_, engine| {
-                engine.retire_finalizer_segment();
+                engine.abandon_execution();
                 let stack = &mut engine.stack;
-                let execution = &mut stack.execution;
-                execution
-                    .call_state
-                    .cleanup_native(&mut execution.frame_stack, &mut execution.evaluation_stack);
-                *execution = crate::stack::context::ThreadContext::default();
+                stack.execution = crate::stack::context::ThreadContext::default();
                 stack.heap_managed_ptr_decode_cache.clear();
                 stack.local.reflection.clear_object_caches();
                 stack.local.managed_threads.clear_current();
@@ -1337,11 +1325,7 @@ impl Executor {
 
         if let Err(error) = self.with_arena(|arena| {
             arena.mutate_root(|_, c| {
-                c.retire_finalizer_segment();
-                let execution = &mut c.stack.execution;
-                execution
-                    .call_state
-                    .cleanup_native(&mut execution.frame_stack, &mut execution.evaluation_stack);
+                c.abandon_execution();
             });
         }) {
             return ExecutorResult::Error(error);
@@ -1558,6 +1542,9 @@ impl Executor {
 
 impl Drop for Executor {
     fn drop(&mut self) {
+        let _ = self.with_arena(|arena| {
+            arena.mutate_root(|_, engine| engine.abandon_execution());
+        });
         self.publish_pending_finalizers();
         #[cfg(feature = "multithreading")]
         let retained = self.owner.take().map(RetainedArena::new);
@@ -1638,3 +1625,6 @@ mod tests {
 #[cfg(test)]
 #[path = "native_substring_tests.rs"]
 pub(crate) mod native_substring_tests;
+#[cfg(test)]
+#[path = "synchronized_tests.rs"]
+pub(crate) mod synchronized_tests;

@@ -1,6 +1,6 @@
 # Move suspending VM workflows into async operations
 
-**Status:** Not started
+**Status:** Complete — [exact-tree exit evidence](evidence/31-exit.md) (slice evidence: [construction](evidence/31-construction.md), [canonical](evidence/31-canonical.md), [synchronized](evidence/31-synchronized.md), [reflection](evidence/31-reflection.md)); the MT `string` +5–7% is a documented code-placement effect in an unchanged loop.
 
 **Outcome:** Construction, synchronized entry, canonical lookup and reflection invocation
 complete through the common operation/invocation protocol, with no replay

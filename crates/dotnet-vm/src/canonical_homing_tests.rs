@@ -189,6 +189,25 @@ fn canonical_homing_shutdown_closes_admission() {
 /// Each reflection key is materialized in the service arena and visible to all requesters.
 #[test]
 fn canonical_homing_token_objects_owner_and_race() {
+    run_token_homing(false, false, false);
+}
+
+#[test]
+fn canonical_homing_token_materialization_failure() {
+    run_token_homing(true, false, false);
+}
+
+#[test]
+fn canonical_homing_token_shutdown() {
+    run_token_homing(false, true, false);
+}
+
+#[test]
+fn canonical_homing_array_collection() {
+    run_token_homing(false, false, true);
+}
+
+fn run_token_homing(fail: bool, close: bool, array: bool) {
     use crate::stack::BasePointer;
     use dotnet_types::{
         TypeDescription,
@@ -214,6 +233,9 @@ fn canonical_homing_token_objects_owner_and_race() {
         ("System.Reflection", "ConstructorInfo"),
         ("System.Reflection", "FieldInfo"),
     ] {
+        if fail && name == "Type" {
+            continue;
+        }
         let mut ty = TypeDefinition::new(None, name);
         ty.namespace = Some(namespace.into());
         ty.extends = Some(UserType::Definition(object).into());
@@ -306,7 +328,58 @@ fn canonical_homing_token_objects_owner_and_race() {
         })
     })
     .unwrap();
-    assert!(matches!(main.run_entrypoint(), ExecutorResult::Exited(42)));
+    use crate::stack::native_effects::CLOSE_CANONICAL_BEFORE_TOKEN_PROBE;
+    CLOSE_CANONICAL_BEFORE_TOKEN_PROBE.with(|flag| flag.set(close));
+    use crate::stack::native_effects::CANONICAL_TOKEN_ARRAY;
+    CANONICAL_TOKEN_ARRAY.with(|flag| flag.set(array));
+    if array {
+        state
+            .collect_between_canonical_lookups
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    let result = main.run_entrypoint();
+    if array {
+        assert!(
+            !state
+                .collect_between_canonical_lookups
+                .swap(false, std::sync::atomic::Ordering::Relaxed)
+        );
+    }
+    if close {
+        assert!(!CLOSE_CANONICAL_BEFORE_TOKEN_PROBE.with(|flag| flag.replace(false)));
+        assert!(
+            format!("{result:?}").contains("shut down"),
+            "unexpected result: {result:?}"
+        );
+        assert!(
+            !state
+                .reflection_registry
+                .runtime_type_objects
+                .contains_key(&runtime_type)
+        );
+        return;
+    }
+    if fail {
+        assert!(
+            !matches!(result, ExecutorResult::Exited(42)),
+            "unexpected token success"
+        );
+        assert!(
+            !state
+                .reflection_registry
+                .runtime_type_objects
+                .contains_key(&runtime_type)
+        );
+        assert!(
+            matches!(
+                state.canonical.request(&CanonicalKey::Type(runtime_type)),
+                Err(crate::threading::canonical::CanonicalError::Materialization(_))
+            ),
+            "unexpected token result: {result:?}"
+        );
+        return;
+    }
+    assert!(matches!(result, ExecutorResult::Exited(42)));
     let owner = state.canonical.owner().unwrap();
     for key in [
         CanonicalKey::Type(runtime_type.clone()),
@@ -570,10 +643,20 @@ fn canonical_homing_reflection_owner_and_reverse_caches() {
     let _shutdown = ShutdownOnDrop(state.clone());
     let mut main = Executor::new(state.clone());
     main.entrypoint(entry).unwrap();
+    use std::sync::atomic::Ordering;
+    state
+        .collect_between_canonical_lookups
+        .store(true, Ordering::Relaxed);
     let result = main.run_entrypoint();
     assert!(
         matches!(result, ExecutorResult::Exited(42)),
         "fixture result: {result:?}"
+    );
+    assert!(
+        !state
+            .collect_between_canonical_lookups
+            .swap(false, Ordering::Relaxed),
+        "fixture did not collect between canonical lookups"
     );
     main.wait_for_foreground_workers();
     let owner = state.canonical.owner().expect("service owner");

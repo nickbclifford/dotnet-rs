@@ -235,12 +235,12 @@ pub async fn assembly_async(mut fx: VmEffects) -> NativeResult {
         let resolution = vm.with(|region| region.reflection_assembly_target(&receiver))??;
         (receiver, resolution)
     };
-    fx.await_canonical(CanonicalKey::Assembly(resolution.clone()))
+    let result = fx
+        .await_canonical(CanonicalKey::Assembly(resolution))
         .await?;
-    // Keep the receiver rooted until the result has been transferred to the evaluation stack.
     fx.vm()
         .await?
-        .with(|region| region.reflection_assembly_complete(resolution))??;
+        .push_value(dotnet_vm_ops::effects::NativeValue::Value(result))?;
     drop(receiver);
     Ok(())
 }
@@ -832,8 +832,9 @@ fn member_lookup_target<'gc, T: ReflectionIntrinsicHost<'gc>>(
 }
 
 /// Preflight every shared member wrapper an intrinsic may produce while all call operands are
-/// still on the evaluation stack. Each retry completes one missing key; only after the entire
-/// result set is canonical does the synchronous handler commit operands and build its result.
+/// still on the evaluation stack. A miss hands the whole ordered key set to one operation, which
+/// consumes the operands, awaits each key while retaining the rooted results and publishes the
+/// array once; a fully ready set stays on the synchronous handler.
 #[cfg(feature = "multithreading")]
 pub(crate) fn preflight_type_member_objects<'gc, T: ReflectionIntrinsicHost<'gc>>(
     ctx: &mut T,
@@ -843,55 +844,33 @@ pub(crate) fn preflight_type_member_objects<'gc, T: ReflectionIntrinsicHost<'gc>
 
     let name = method.method().name.as_ref();
     let parameter_count = method.signature().parameters.len();
-    let supported = matches!(
-        name,
-        "GetMethods"
-            | "GetMethodImpl"
-            | "GetConstructors"
-            | "GetConstructorImpl"
-            | "GetMembers"
-            | "GetMember"
-            | "GetFields"
-            | "GetField"
-            | "GetProperties"
-            | "GetPropertyImpl"
-    );
-    if !supported || !method.signature().instance {
+    let element = match name {
+        "GetMethods" => WellKnown::ReflectionMethodInfo,
+        "GetConstructors" => WellKnown::ReflectionConstructorInfo,
+        "GetFields" => WellKnown::ReflectionFieldInfo,
+        "GetProperties" => WellKnown::ReflectionPropertyInfo,
+        "GetMembers" | "GetMember" => WellKnown::ReflectionMemberInfo,
+        _ => return None,
+    };
+    if !method.signature().instance {
         return None;
     }
     let StackValue::ObjectRef(receiver) = ctx.peek_stack_at(parameter_count) else {
         return None;
     };
-    let Ok(target_type) = crate::common::resolve_runtime_type(ctx, receiver) else {
+    let target_type = crate::common::resolve_runtime_type(ctx, receiver).ok()?;
+    if matches!(name, "GetConstructors" | "GetFields" | "GetProperties")
+        && !matches!(target_type, RuntimeType::Type(_) | RuntimeType::Generic(..))
+    {
+        return None;
+    }
+    let (td, lookup) = member_lookup_target(ctx, &target_type)?;
+    let StackValue::Int32(flags) = ctx.peek_stack_at(0) else {
         return None;
     };
-    let (td, lookup) = member_lookup_target(ctx, &target_type)?;
-
-    let flags_offset = if matches!(
-        name,
-        "GetMethodImpl" | "GetConstructorImpl" | "GetPropertyImpl"
-    ) {
-        4
-    } else {
-        0
-    };
-    let flags = match ctx.peek_stack_at(flags_offset) {
-        StackValue::Int32(flags) => flags,
-        _ => return None,
-    };
     let ignore_case = flags & BINDING_FLAGS_IGNORE_CASE != 0;
-    let name_filter = if matches!(
-        name,
-        "GetField" | "GetMethodImpl" | "GetMember" | "GetPropertyImpl"
-    ) {
-        let name_offset = match name {
-            "GetMember" if parameter_count == 3 => 2,
-            "GetMember" => 1,
-            "GetMethodImpl" => parameter_count - 1,
-            "GetPropertyImpl" => parameter_count - 1,
-            _ => 1,
-        };
-        let StackValue::ObjectRef(name_object) = ctx.peek_stack_at(name_offset) else {
+    let name_filter = if name == "GetMember" {
+        let StackValue::ObjectRef(name_object) = ctx.peek_stack_at(parameter_count - 1) else {
             return None;
         };
         Some(string_from_heap_obj(name_object).ok()?)
@@ -929,22 +908,21 @@ pub(crate) fn preflight_type_member_objects<'gc, T: ReflectionIntrinsicHost<'gc>
         member_matches_binding_flags(is_public, is_static, flags)
     };
 
-    if member_types & (MEMBER_TYPES_METHOD | MEMBER_TYPES_CONSTRUCTOR) != 0 {
+    let mut keys = Vec::new();
+    for (kind, constructor) in [
+        (MEMBER_TYPES_METHOD, false),
+        (MEMBER_TYPES_CONSTRUCTOR, true),
+    ] {
+        if member_types & kind == 0 {
+            continue;
+        }
         for (index, member) in td.definition().methods.iter().enumerate() {
-            let constructor = member.name == ".ctor" || member.name == ".cctor";
-            let kind_selected = member_types
-                & if constructor {
-                    MEMBER_TYPES_CONSTRUCTOR
-                } else {
-                    MEMBER_TYPES_METHOD
-                }
-                != 0;
-            if !kind_selected
-                || (matches!(name, "GetMethods" | "GetMember") && constructor)
-                || (matches!(name, "GetConstructors" | "GetConstructorImpl")
-                    && member.name != ".ctor")
-                || !member_name_matches(&member.name)
-            {
+            let selected = if constructor {
+                member.name == ".ctor"
+            } else {
+                member.name != ".ctor" && member.name != ".cctor"
+            };
+            if !selected || !member_name_matches(&member.name) {
                 continue;
             }
             let is_public =
@@ -952,29 +930,13 @@ pub(crate) fn preflight_type_member_objects<'gc, T: ReflectionIntrinsicHost<'gc>
             if !binding_matches(is_public, !member.signature.instance) {
                 continue;
             }
-            if name == "GetMethodImpl" {
-                let generic_count_offset = 5;
-                if parameter_count == 7
-                    && let StackValue::Int32(generic_count) =
-                        ctx.peek_stack_at(generic_count_offset)
-                    && (generic_count < 0
-                        || member.generic_parameters.len() != generic_count as usize)
-                {
-                    continue;
-                }
-            }
             let description = MethodDescription::new(
                 td.clone(),
                 lookup.clone(),
                 td.resolution.clone(),
                 MethodMemberIndex::Method(index),
             );
-            if let Some(step) = crate::common::await_canonical_object(
-                ctx,
-                CanonicalKey::Method(description, lookup.clone()),
-            ) {
-                return Some(step);
-            }
+            keys.push(CanonicalKey::Method(description, lookup.clone()));
         }
     }
 
@@ -991,12 +953,7 @@ pub(crate) fn preflight_type_member_objects<'gc, T: ReflectionIntrinsicHost<'gc>
                 td.resolution.clone(),
                 index,
             );
-            if let Some(step) = crate::common::await_canonical_object(
-                ctx,
-                CanonicalKey::Field(description, lookup.clone()),
-            ) {
-                return Some(step);
-            }
+            keys.push(CanonicalKey::Field(description, lookup.clone()));
         }
     }
 
@@ -1010,15 +967,10 @@ pub(crate) fn preflight_type_member_objects<'gc, T: ReflectionIntrinsicHost<'gc>
             let Some(accessor) = property.getter.clone().or(property.setter.clone()) else {
                 continue;
             };
-            if let Some(step) = crate::common::await_canonical_object(
-                ctx,
-                CanonicalKey::Property(accessor, lookup.clone()),
-            ) {
-                return Some(step);
-            }
+            keys.push(CanonicalKey::Property(accessor, lookup.clone()));
         }
     }
-    None
+    ctx.reflection_push_canonical_array_on_miss(keys, parameter_count + 1, element)
 }
 
 fn method_parameter_runtime_types<'gc, T: ReflectionIntrinsicHost<'gc>>(
@@ -1112,6 +1064,13 @@ pub fn handle_get_method_impl<'gc, T: ReflectionIntrinsicHost<'gc>>(
                 }
             }
 
+            #[cfg(feature = "multithreading")]
+            if let Some(step) = ctx.reflection_push_canonical_on_miss(
+                dotnet_vm_ops::effects::CanonicalKey::Method(desc.clone(), lookup.clone()),
+                0,
+            ) {
+                return step;
+            }
             found_method = Some(crate::common::get_runtime_method_obj(
                 ctx,
                 desc,
@@ -1267,6 +1226,21 @@ pub fn handle_get_constructor_impl<'gc, T: ReflectionIntrinsicHost<'gc>>(
             );
         }
         if let Some((_, idx)) = found_constructor {
+            #[cfg(feature = "multithreading")]
+            {
+                let desc = MethodDescription::new(
+                    td.clone(),
+                    lookup.clone(),
+                    td.resolution.clone(),
+                    MethodMemberIndex::Method(idx),
+                );
+                if let Some(step) = ctx.reflection_push_canonical_on_miss(
+                    dotnet_vm_ops::effects::CanonicalKey::Method(desc, lookup.clone()),
+                    0,
+                ) {
+                    return step;
+                }
+            }
             let m = get_runtime_method_metadata(ctx, td, &lookup, idx);
             ctx.push_obj(m);
             return StepResult::Continue;
@@ -1626,6 +1600,13 @@ pub fn handle_get_field<'gc, T: ReflectionIntrinsicHost<'gc>>(
                     td.resolution.clone(),
                     index,
                 );
+                #[cfg(feature = "multithreading")]
+                if let Some(step) = ctx.reflection_push_canonical_on_miss(
+                    dotnet_vm_ops::effects::CanonicalKey::Field(desc.clone(), lookup.clone()),
+                    0,
+                ) {
+                    return step;
+                }
                 found_field = Some(crate::common::get_runtime_field_obj(
                     ctx,
                     desc,
@@ -2131,6 +2112,15 @@ pub fn handle_get_property_impl<'gc, T: ReflectionIntrinsicHost<'gc>>(
                 continue;
             }
 
+            #[cfg(feature = "multithreading")]
+            if let Some(accessor) = property.getter.clone().or(property.setter.clone())
+                && let Some(step) = ctx.reflection_push_canonical_on_miss(
+                    dotnet_vm_ops::effects::CanonicalKey::Property(accessor, lookup.clone()),
+                    0,
+                )
+            {
+                return step;
+            }
             found_property = Some(dotnet_vm_ops::vm_try!(create_runtime_property_obj(
                 ctx,
                 &target_type,

@@ -50,7 +50,7 @@ pub fn runtime_parameter_info_intrinsic_call<'gc, T: ReflectionIntrinsicHost<'gc
                         };
                         CanonicalKey::Type(runtime_type)
                     };
-                    if let Some(step) = crate::common::await_canonical_object(ctx, key) {
+                    if let Some(step) = ctx.reflection_push_canonical_on_miss(key, 1) {
                         return step;
                     }
                 }

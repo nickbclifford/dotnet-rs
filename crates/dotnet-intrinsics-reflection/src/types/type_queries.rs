@@ -284,12 +284,18 @@ pub(crate) fn preflight_runtime_type_query<'gc, T: ReflectionIntrinsicHost<'gc>>
         }
         _ => unreachable!(),
     }
-    for output in outputs {
-        if let Some(step) = crate::common::await_canonical_object(ctx, CanonicalKey::Type(output)) {
-            return Some(step);
-        }
+    if matches!(
+        name,
+        "GetGenericArguments" | "get_GenericArguments" | "GetInterfaces"
+    ) {
+        ctx.reflection_push_canonical_array_on_miss(
+            outputs.into_iter().map(CanonicalKey::Type).collect(),
+            count + 1,
+            WellKnown::Type,
+        )
+    } else {
+        ctx.reflection_push_canonical_on_miss(CanonicalKey::Type(outputs.pop()?), count + 1)
     }
-    None
 }
 
 #[dotnet_intrinsic("static System.Type System.Type::GetTypeFromHandle(System.RuntimeTypeHandle)")]
@@ -406,8 +412,7 @@ pub fn intrinsic_json_converter_get_type<'gc, T: ReflectionIntrinsicHost<'gc>>(
             }
         })();
         if let Some(target) = target
-            && let Some(step) =
-                crate::common::await_canonical_object(ctx, CanonicalKey::Type(target))
+            && let Some(step) = ctx.reflection_push_canonical_on_miss(CanonicalKey::Type(target), 1)
         {
             return step;
         }
@@ -1165,32 +1170,26 @@ pub fn handle_get_generic_arguments<'gc, T: ReflectionIntrinsicHost<'gc>>(
     ctx: &mut T,
     _generics: &GenericLookup,
 ) -> StepResult {
+    // Wrapper lookups can publish a canonical object even before the array is visible.
+    // Honor GC pressure only before consuming the receiver or materializing any wrapper.
+    if ctx.check_gc_safe_point() {
+        return StepResult::Yield;
+    }
     let gc = ctx.gc_with_token(&ctx.no_active_borrows_token());
     let obj = ctx.pop_obj();
     let target_type = dotnet_vm_ops::vm_try!(crate::common::resolve_runtime_type(ctx, obj));
     let args = match target_type {
-        RuntimeType::Generic(_, args) => args.clone(),
+        RuntimeType::Generic(_, args) => args,
         _ => vec![],
     };
-
-    if ctx.check_gc_safe_point() {
-        // A synchronous retry must preserve the receiver on the interpreter stack.
-        ctx.push_obj(obj);
-        return StepResult::Yield;
-    }
 
     let type_type_td = dotnet_vm_ops::vm_try!(ctx.loader().corlib_wkt(WellKnown::Type));
     let type_type = ConcreteType::from(type_type_td);
     let mut vector = dotnet_vm_ops::vm_try!(ctx.new_vector(type_type, args.len()));
-    for (i, (arg, chunk)) in args
+    for (arg, chunk) in args
         .into_iter()
         .zip(vector.get_mut().chunks_exact_mut(ObjectRef::SIZE))
-        .enumerate()
     {
-        if (i & 0x0f) == 0 && ctx.check_gc_safe_point() {
-            ctx.push_obj(obj);
-            return StepResult::Yield;
-        }
         let arg_obj = crate::common::get_runtime_type(ctx, arg);
         arg_obj.write(chunk);
     }
