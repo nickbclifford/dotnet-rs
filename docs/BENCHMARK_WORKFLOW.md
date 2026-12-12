@@ -71,6 +71,12 @@ behavior is not obvious from the name:
   not only dictionary lookup; it excludes VM creation and the first resource load.
 - `async_await`: repeated `TaskCompletionSource<T>` awaits that are completed synchronously by
   the caller, plus already-completed `ValueTask<T>` awaits.
+- `event_ready`: 128 fixed-work auto-reset Set/WaitOne(0) ready-path operations; this is available
+  in ST and MT and does not measure a host block.
+- `event_handoff` (MT only): four fixed-work managed-worker event handoffs with bounded test deadlines.
+- `worker_join` (MT only): eight fixed-work managed worker dispatches, 1 ms worker sleeps and Join.
+- `canonical_objects`: repeated Type, MethodInfo and FieldInfo lookup/reference-identity checks over
+  one canonical target type.
 - `json_dom`: repeated `System.Text.Json` DOM parse and property traversal.
 - `linq_pipeline`: filtering, projection, grouping, ordering, and aggregation over an in-memory dataset.
 - `ef_inmemory`: EF Core InMemory model discovery, change tracking, save, and translated query execution.

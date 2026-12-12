@@ -113,16 +113,23 @@ the engine's arena mutation and roots are live; a managed exception is kept dist
 error. Single-step and batched execution use the same transition consumer, and ordinary instructions
 remain batched.
 
-A `ParkTicket` is an owned, unbranded sleep/recheck descriptor tied to the current segment,
+A `ParkTicket` is an owned, unbranded wake/recheck descriptor tied to the current segment,
 activation and wait generation. The authoritative wait registration, grant, deadline, roots and
-cleanup stay in the execution context; a ticket neither owns nor grants them. The executor performs
-abort, collection/stop, canonical service and finalizer admission before sleep, drops the arena
-mutation while using the existing bounded 1–10 ms wait, then returns through scheduler service and
-validates ticket identity before advancing the exact registration inside a fresh mutation. A stale
-ticket cannot resume a suspended or replacement context, and a wake only requests a normal readiness
-recheck. Finalizer admission/restoration and installed, pool, and retired-worker guest execution use
-the same engine boundary while retaining their separate ownership and lifecycle policies. No
-notification-driven wait redesign is implied; that remains Plan 33's scope.
+cleanup stay in the execution context; a ticket neither owns nor grants them. Each executor also owns
+a sequenced host wake endpoint. The sequence is sampled before service and wait-condition probes,
+then carried through ticket validation and the host wait; publication between any of those points
+therefore causes another authoritative probe rather than a lost wake. The executor drops its arena
+mutation before waiting, using the original absolute deadline or an indefinite wait. Abort, GC stop,
+canonical and finalizer publication, pool requests, worker lifecycle changes and collection-exclusion
+release notify subscribed endpoints only after publishing their state. Finalizer owner startup/idle,
+pool claim/idle, foreground teardown and retired-owner settlement use the same wake ticket boundary;
+retired release continues to require the existing collection exclusion and drains leases only after
+unlocking it. Native-effect waits and idle services do not clip deadlines or use a polling sleep; only
+the separate MT stop-the-world participant-count condition retains its documented 10 ms lost-notify
+recheck. A stale ticket cannot resume a suspended or replacement context, and a wake never grants
+work or completes a semantic wait. The sequence/publication/handoff contract is registered as
+`F6.ExecutorWakeProtocol` in the [invariant registry](INVARIANT_REGISTRY.md); the bounded-fallback
+audit is in [Threading and Synchronization](THREADING_AND_SYNCHRONIZATION.md#executor-wake-protocol-and-bounded-fallback-audit).
 
 ### Dynamic code
 

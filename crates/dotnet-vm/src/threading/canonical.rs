@@ -5,15 +5,15 @@
 //! arena mutation while the service materializes the key. The queue below owns only plain data: keys, request
 //! identities and completion events. It never carries a `Gc` handle, a borrowed UTF-16 slice or
 //! an allocation; completion means "retry the rooted authoritative table lookup".
+use crate::wake::{WakeEndpoint, WakeSource, WakeSubscription};
 use dotnet_utils::{
     ArenaId,
-    sync::{Arc, Condvar, Mutex},
+    sync::{Arc, Mutex},
 };
-use dotnet_vm_ops::effects::{CanonicalKey, NativeInitSleeper, NativeInitWait};
+use dotnet_vm_ops::effects::{CanonicalKey, NativeInitRegistration, NativeInitWait};
 use std::{
     collections::{HashMap, VecDeque},
     sync::atomic::{AtomicUsize, Ordering},
-    time::Duration,
 };
 
 /// Terminal outcome of a request that did not publish its key.
@@ -42,7 +42,7 @@ impl CanonicalError {
 /// One completion event per request, shared by every activation waiting on its key.
 pub(crate) struct Completion {
     result: Mutex<Option<Result<(), CanonicalError>>>,
-    changed: Condvar,
+    wake_source: Arc<WakeSource>,
     interest: AtomicUsize,
 }
 
@@ -50,7 +50,7 @@ impl Completion {
     fn new() -> Self {
         Self {
             result: Mutex::new(None),
-            changed: Condvar::new(),
+            wake_source: Arc::new(WakeSource::default()),
             interest: AtomicUsize::new(0),
         }
     }
@@ -61,18 +61,12 @@ impl Completion {
         if result.is_none() {
             *result = Some(outcome);
         }
-        self.changed.notify_all();
+        drop(result);
+        self.wake_source.notify();
     }
 
     pub(crate) fn outcome(&self) -> Option<Result<(), CanonicalError>> {
         self.result.lock().clone()
-    }
-
-    fn wait(&self, duration: Duration) {
-        let mut result = self.result.lock();
-        if result.is_none() {
-            self.changed.wait_for(&mut result, duration);
-        }
     }
 }
 
@@ -92,16 +86,8 @@ impl NativeInitWait for CanonicalWait {
     fn ready(&self) -> bool {
         self.completion.outcome().is_some()
     }
-    fn sleeper(&self) -> Box<dyn NativeInitSleeper> {
-        Box::new(CanonicalSleeper(self.completion.clone()))
-    }
-}
-
-struct CanonicalSleeper(Arc<Completion>);
-
-impl NativeInitSleeper for CanonicalSleeper {
-    fn wait(&self, duration: Duration) {
-        self.0.wait(duration);
+    fn subscribe(&self, notify: Arc<dyn Fn() + Send + Sync>) -> Box<dyn NativeInitRegistration> {
+        Box::new(self.completion.wake_source.subscribe_notify(notify))
     }
 }
 
@@ -128,19 +114,24 @@ struct State {
 #[derive(Default)]
 pub(crate) struct CanonicalService {
     state: Mutex<State>,
-    /// Signaled by `request`, `close` and `open` so the owner idles without polling latency.
-    changed: Condvar,
+    wake_source: Arc<WakeSource>,
 }
 
 impl CanonicalService {
+    pub(crate) fn subscribe_wake(&self, endpoint: &Arc<WakeEndpoint>) -> WakeSubscription {
+        self.wake_source.subscribe(endpoint)
+    }
+
     /// Start admitting requests for `owner`. The owner has installed its prerequisites first.
     pub(crate) fn open(&self, owner: ArenaId) {
-        let mut state = self.state.lock();
-        if !state.closed {
-            state.owner = Some(owner);
-            state.open = true;
+        {
+            let mut state = self.state.lock();
+            if !state.closed {
+                state.owner = Some(owner);
+                state.open = true;
+            }
         }
-        self.changed.notify_all();
+        self.wake_source.notify();
     }
 
     /// Whether requests are currently served. Executors fall back to local allocation when the
@@ -189,24 +180,8 @@ impl CanonicalService {
         state.open || state.closed
     }
 
-    /// Block until the service is open or closed, or `limit` elapses.
-    pub(crate) fn wait_settled(&self, limit: Duration) {
-        let mut state = self.state.lock();
-        if !state.open && !state.closed {
-            self.changed.wait_for(&mut state, limit);
-        }
-    }
-
     pub(crate) fn has_work(&self) -> bool {
         !self.state.lock().queue.is_empty()
-    }
-
-    /// Owner idle wait: returns when a request, shutdown or `limit` arrives.
-    pub(crate) fn wait_for_work(&self, limit: Duration) {
-        let mut state = self.state.lock();
-        if state.queue.is_empty() && !state.closed {
-            self.changed.wait_for(&mut state, limit);
-        }
     }
 
     /// Queue `key`, or join its existing request. A terminal failure is shared by all waiters.
@@ -234,7 +209,8 @@ impl CanonicalService {
             key: key.clone(),
             completion: completion.clone(),
         });
-        self.changed.notify_all();
+        drop(state);
+        self.wake_source.notify();
         Ok(CanonicalWait { completion })
     }
 
@@ -278,7 +254,8 @@ impl CanonicalService {
             completion.complete(Err(CanonicalError::Shutdown));
         }
         state.pending.clear();
-        self.changed.notify_all();
+        drop(state);
+        self.wake_source.notify();
     }
 }
 
@@ -373,6 +350,68 @@ mod tests {
             Err(CanonicalError::Shutdown)
         ));
         assert!(!service.is_active());
+    }
+
+    #[test]
+    fn canonical_success_and_failure_publications_wake_waiters() {
+        for outcome in [
+            Ok(()),
+            Err(CanonicalError::Materialization("failure".into())),
+        ] {
+            let service = CanonicalService::default();
+            service.open(ArenaId::from(7));
+            let wait = service.request(&key("publication")).expect("admitted");
+            let request = service.take_batch(1).pop().expect("running request");
+            let endpoint = Arc::new(WakeEndpoint::new());
+            let observed = endpoint.observe();
+            let notify_endpoint = endpoint.clone();
+            let _subscription = wait.subscribe(Arc::new(move || notify_endpoint.notify()));
+            assert!(!wait.ready());
+            service.finish(request, outcome.clone());
+            endpoint.wait(observed, None);
+            assert!(wait.ready());
+            assert_eq!(wait.completion.outcome(), Some(outcome));
+        }
+    }
+
+    #[test]
+    fn canonical_close_wakes_suspended_requester_after_owner_takes_batch() {
+        use std::sync::mpsc;
+        use std::thread;
+
+        let service = Arc::new(CanonicalService::default());
+        service.open(ArenaId::from(7));
+        let wait = service.request(&key("shutdown")).expect("admitted");
+        let request = service.take_batch(1).pop().expect("owner took request");
+        let (registered, subscribed) = mpsc::channel();
+        let (release_owner, owner_release) = mpsc::channel();
+        let owner_service = service.clone();
+        let owner = thread::spawn(move || {
+            owner_release.recv().unwrap();
+            owner_service.finish(request, Ok(()));
+        });
+        let requester = thread::spawn(move || {
+            let endpoint = Arc::new(WakeEndpoint::new());
+            let observed = endpoint.observe();
+            let notify_endpoint = endpoint.clone();
+            let _subscription = wait.subscribe(Arc::new(move || notify_endpoint.notify()));
+            assert!(!wait.ready());
+            registered.send(()).unwrap();
+            endpoint.wait(observed, None);
+            assert_eq!(
+                wait.completion.outcome(),
+                Some(Err(CanonicalError::Shutdown))
+            );
+        });
+        subscribed.recv().unwrap();
+        service.close();
+        requester.join().unwrap();
+        release_owner.send(()).unwrap();
+        owner.join().unwrap();
+        assert!(matches!(
+            service.request(&key("shutdown")),
+            Err(CanonicalError::Shutdown)
+        ));
     }
 
     #[test]

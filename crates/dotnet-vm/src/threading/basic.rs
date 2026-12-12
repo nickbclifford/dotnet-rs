@@ -7,6 +7,7 @@ use crate::{
         CommandCompletionGuard, GCCommand, GCCoordinator, MarkPhaseCommand, SweepPhaseCommand,
     },
     threading::{IS_PERFORMING_GC, STWGuardOps, ThreadState},
+    wake::{WakeEndpoint, WakeSource, WakeSubscription},
 };
 use dotnet_runtime_memory::flush_write_barrier_buffer;
 use dotnet_tracer::Tracer;
@@ -231,8 +232,8 @@ pub struct ThreadManager {
     pub(super) threads: OrderedMutex<levels::ThreadRegistry, HashMap<ArenaId, Arc<ManagedThread>>>,
 
     gc_stop_requested: AtomicBool,
+    wake_source: Arc<WakeSource>,
     retired_wake: Mutex<bool>,
-    retired_signal: Condvar,
     /// Number of threads that have reached safe point during GC
     threads_at_safepoint: AtomicUsize,
     /// Condvar for notifying when all threads reach safe point
@@ -264,8 +265,8 @@ impl ThreadManager {
             threads: OrderedMutex::new(HashMap::new()),
 
             gc_stop_requested: AtomicBool::new(false),
+            wake_source: Arc::new(WakeSource::default()),
             retired_wake: Mutex::new(false),
-            retired_signal: Condvar::new(),
             threads_at_safepoint: AtomicUsize::new(0),
             all_threads_stopped: Condvar::new(),
             gc_coordination: OrderedMutex::new(()),
@@ -284,6 +285,7 @@ impl ThreadManager {
             .store(false, Ordering::Release);
         self.world_stopped.store(false, Ordering::Release);
         self.gc_stop_requested.store(false, Ordering::Release);
+        self.wake_source.notify();
         self.all_threads_stopped.notify_all();
 
         // Notify all arenas to check their resume condition
@@ -297,15 +299,17 @@ impl ThreadManager {
 
     pub(crate) fn shutdown_retired(&self) {
         *self.retired_wake.lock() = true;
-        self.retired_signal.notify_all();
+        self.wake_source.notify();
     }
 
-    pub(crate) fn wait_retired(&self) -> bool {
-        let mut shutdown = self.retired_wake.lock();
-        while !*shutdown && !self.gc_stop_requested.load(Ordering::Acquire) {
-            self.retired_signal.wait(&mut shutdown);
-        }
-        *shutdown
+    pub(crate) fn subscribe_wake(&self, endpoint: &Arc<WakeEndpoint>) -> WakeSubscription {
+        self.wake_source.subscribe(endpoint)
+    }
+
+    /// Whether retired owners may attempt their shutdown transition. Parking is performed on
+    /// their executor endpoint so lifecycle and exclusion releases can request another probe.
+    pub(crate) fn retired_shutdown_requested(&self) -> bool {
+        *self.retired_wake.lock()
     }
 
     pub fn set_coordinator(&self, coordinator: Weak<GCCoordinator>) {
@@ -524,8 +528,8 @@ impl super::ThreadManagerBackend for ThreadManager {
         {
             let _wake = self.retired_wake.lock();
             self.gc_stop_requested.store(true, Ordering::Release);
-            self.retired_signal.notify_all();
         }
+        self.wake_source.notify();
 
         // Initiator thread may not pass through `safe_point`, so flush its
         // deferred write-barrier buffer explicitly before waiting for mark.
@@ -569,8 +573,8 @@ impl super::ThreadManagerBackend for ThreadManager {
         {
             let _wake = self.retired_wake.lock();
             self.gc_stop_requested.store(true, Ordering::Release);
-            self.retired_signal.notify_all();
         }
+        self.wake_source.notify();
 
         loop {
             let (thread_count, current_id) = {
@@ -1021,6 +1025,29 @@ mod tests {
     use super::*;
     use crate::threading::ThreadManagerOps;
     use std::{sync::mpsc, thread, time::Duration};
+
+    #[test]
+    fn stop_and_resume_publications_wake_registered_endpoints() {
+        let manager = ThreadManager::new(Arc::new(AtomicBool::new(false)));
+        let endpoint = Arc::new(WakeEndpoint::new());
+        let _subscription = manager.subscribe_wake(&endpoint);
+        let initial = endpoint.observe();
+
+        let guard = manager.request_stop_the_world();
+        assert!(manager.is_gc_stop_requested());
+        let stopped = endpoint.observe();
+        assert!(
+            stopped >= initial + 2,
+            "initial and reasserted stops publish wakes"
+        );
+
+        drop(guard);
+        assert!(!manager.is_gc_stop_requested());
+        assert!(
+            endpoint.observe() > stopped,
+            "resume publication wakes subscribers"
+        );
+    }
 
     #[test]
     fn registration_waits_until_stopped_world_resumes() {

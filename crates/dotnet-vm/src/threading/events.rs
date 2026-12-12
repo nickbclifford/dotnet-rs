@@ -1,16 +1,21 @@
 //! VM-owned unnamed event state.
 
+use crate::wake::{WakeEndpoint, WakeSource, WakeSubscription};
 #[cfg(feature = "multithreading")]
 pub(crate) use dotnet_utils::sync::Arc as EventRef;
-#[cfg(feature = "multithreading")]
-use dotnet_utils::sync::Condvar;
-use dotnet_utils::sync::Mutex;
+use dotnet_utils::sync::{Arc, Mutex};
 #[cfg(not(feature = "multithreading"))]
 pub(crate) use std::rc::Rc as EventRef;
-use std::{
-    collections::VecDeque,
-    time::{Duration, Instant},
-};
+use std::{collections::VecDeque, time::Instant};
+
+#[cfg(all(test, feature = "multithreading"))]
+type EventSetTestHook = Box<dyn FnMut(Instant)>;
+
+#[cfg(all(test, feature = "multithreading"))]
+thread_local! {
+    pub(crate) static EVENT_SET_TEST_HOOK: std::cell::RefCell<Option<EventSetTestHook>> =
+        std::cell::RefCell::new(None);
+}
 
 #[derive(Default)]
 pub(crate) struct Events {
@@ -26,11 +31,9 @@ impl Events {
             state: Mutex::new(State {
                 signaled,
                 next: 0,
-                epoch: 0,
                 waiters: VecDeque::new(),
             }),
-            #[cfg(feature = "multithreading")]
-            changed: Condvar::new(),
+            wake_source: Arc::new(WakeSource::default()),
         }));
         Some(id)
     }
@@ -49,7 +52,6 @@ struct Waiter {
 struct State {
     signaled: bool,
     next: u64,
-    epoch: u64,
     waiters: VecDeque<Waiter>,
 }
 impl State {
@@ -73,8 +75,7 @@ impl State {
 pub(crate) struct Event {
     manual: bool,
     state: Mutex<State>,
-    #[cfg(feature = "multithreading")]
-    changed: Condvar,
+    wake_source: Arc<WakeSource>,
 }
 impl Event {
     pub(crate) fn set(&self) {
@@ -90,12 +91,22 @@ impl Event {
         } else {
             state.deliver_auto_reset_signal();
         }
-        state.epoch = state
-            .epoch
-            .checked_add(1)
-            .expect("event notification epoch exhausted");
-        #[cfg(feature = "multithreading")]
-        self.changed.notify_all();
+        drop(state);
+        #[cfg(all(test, feature = "multithreading"))]
+        EVENT_SET_TEST_HOOK.with(|hook| {
+            if let Some(callback) = hook.borrow_mut().as_mut() {
+                callback(Instant::now());
+            }
+        });
+        self.wake_source.notify();
+    }
+
+    pub(crate) fn subscribe_wake(&self, endpoint: &Arc<WakeEndpoint>) -> WakeSubscription {
+        self.wake_source.subscribe(endpoint)
+    }
+    #[cfg(test)]
+    pub(crate) fn wake_subscriber_count(&self) -> usize {
+        self.wake_source.subscriber_count()
     }
     pub(crate) fn reset(&self) {
         self.state.lock().signaled = false;
@@ -129,43 +140,22 @@ impl Event {
             deadline,
         }
     }
-    pub(crate) fn epoch(&self) -> u64 {
-        self.state.lock().epoch
-    }
     #[cfg(all(test, feature = "multithreading"))]
     pub(crate) fn notify_spurious(&self) {
-        let _state = self.state.lock();
-        self.changed.notify_all();
+        self.wake_source.notify();
     }
     #[cfg(all(test, feature = "multithreading"))]
     pub(crate) fn expire_waiters_for_test(&self) {
         let mut state = self.state.lock();
         for waiter in &mut state.waiters {
             if waiter.deadline.is_some() {
-                waiter.deadline = Some(Instant::now() - Duration::from_secs(1));
+                waiter.deadline = Some(Instant::now() - std::time::Duration::from_secs(1));
             }
         }
     }
     #[cfg(test)]
     pub(crate) fn waiter_count(&self) -> usize {
         self.state.lock().waiters.len()
-    }
-    #[cfg(feature = "multithreading")]
-    pub(crate) fn wait_for_change(&self, epoch: u64, duration: Duration) {
-        let mut state = self.state.lock();
-        if state.epoch == epoch {
-            #[cfg(test)]
-            crate::sync::WAIT_TEST_HOOK.with(|hook| {
-                if let Some(callback) = hook.borrow_mut().as_mut() {
-                    callback();
-                }
-            });
-            self.changed.wait_for(&mut state, duration);
-        }
-    }
-    #[cfg(not(feature = "multithreading"))]
-    pub(crate) fn wait_for_change(&self, _epoch: u64, duration: Duration) {
-        std::thread::sleep(duration);
     }
 }
 pub(crate) struct EventWait {
@@ -200,6 +190,7 @@ impl Drop for EventWait {
             return;
         };
         let mut state = self.event.state.lock();
+        let mut handed_off = false;
         if let Some(index) = state.waiters.iter().position(|w| w.id == id) {
             let granted = state
                 .waiters
@@ -208,13 +199,12 @@ impl Drop for EventWait {
             if granted && !self.event.manual {
                 state.expire_waiters(Instant::now());
                 state.deliver_auto_reset_signal();
-                state.epoch = state
-                    .epoch
-                    .checked_add(1)
-                    .expect("event notification epoch exhausted");
-                #[cfg(feature = "multithreading")]
-                self.event.changed.notify_all();
+                handed_off = true;
             }
+        }
+        drop(state);
+        if handed_off {
+            self.event.wake_source.notify();
         }
     }
 }
@@ -222,6 +212,28 @@ impl Drop for EventWait {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn auto_reset_cancellation_handoff_notifies_source_subscribers() {
+        let registry = Events::default();
+        let event = registry
+            .get(registry.create(false, false).unwrap())
+            .unwrap();
+        let endpoint = Arc::new(WakeEndpoint::new());
+        let _subscription = event.subscribe_wake(&endpoint);
+        let cancelled = event.begin(None);
+        let mut successor = event.begin(None);
+        let observed = endpoint.observe();
+
+        event.set();
+        assert_ne!(endpoint.observe(), observed);
+        let after_grant = endpoint.observe();
+        drop(cancelled);
+        assert_ne!(endpoint.observe(), after_grant);
+        assert_eq!(successor.poll(), Some(true));
+        assert_eq!(event.wake_subscriber_count(), 1);
+    }
 
     #[test]
     fn event_grants_deadlines_and_cancellation_are_serialized() {

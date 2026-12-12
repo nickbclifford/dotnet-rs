@@ -352,14 +352,28 @@ impl SharedReflectionRegistry {
     }
 }
 
+struct AbortControl {
+    requested: AtomicBool,
+    wake_source: Arc<crate::wake::WakeSource>,
+}
+
 /// A clonable handle used to request executor abortion without sharing VM state.
-#[derive(Clone, Debug)]
-pub struct AbortSignal(Arc<AtomicBool>);
+#[derive(Clone)]
+pub struct AbortSignal(Arc<AbortControl>);
+
+impl std::fmt::Debug for AbortSignal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AbortSignal")
+            .field("requested", &self.0.requested.load(Ordering::Acquire))
+            .finish()
+    }
+}
 
 impl AbortSignal {
     /// Requests that the associated executor stop at its next abort check.
     pub fn request_abort(&self) {
-        self.0.store(true, Ordering::Release);
+        self.0.requested.store(true, Ordering::Release);
+        self.0.wake_source.notify();
     }
 }
 
@@ -383,6 +397,7 @@ pub struct SharedGlobalState {
     #[cfg(feature = "multithreading")]
     fatal_worker_error: Mutex<Option<crate::error::VmError>>,
     pending_finalizer_arenas: AtomicUsize,
+    finalizer_work_wake: Arc<crate::wake::WakeSource>,
     #[cfg(feature = "multithreading")]
     pub(crate) finalizers: crate::finalizers::Finalizers,
     #[cfg(feature = "multithreading")]
@@ -403,7 +418,7 @@ pub struct SharedGlobalState {
     pub statics: Arc<StaticStorageManager>,
     pub gc_handles: dotnet_runtime_memory::handles::SharedGcHandles,
     pub last_instructions: Arc<Mutex<InstructionRingBuffer>>,
-    abort_requested: Arc<AtomicBool>,
+    abort_requested: Arc<AbortControl>,
     pub gc_coordinator: Arc<GCCoordinator>,
     /// Canonical literal objects; every arena traces this table until VM shutdown.
     pub(crate) interned_strings: DashMap<Vec<u16>, dotnet_value::object::ObjectPtr>,
@@ -492,6 +507,7 @@ impl SharedGlobalState {
             #[cfg(feature = "multithreading")]
             fatal_worker_error: Mutex::new(None),
             pending_finalizer_arenas: AtomicUsize::new(0),
+            finalizer_work_wake: Arc::new(crate::wake::WakeSource::default()),
             #[cfg(feature = "multithreading")]
             finalizers: Default::default(),
             #[cfg(feature = "multithreading")]
@@ -506,7 +522,10 @@ impl SharedGlobalState {
             statics,
             gc_handles: Default::default(),
             last_instructions,
-            abort_requested: Arc::new(AtomicBool::new(false)),
+            abort_requested: Arc::new(AbortControl {
+                requested: AtomicBool::new(false),
+                wake_source: Arc::new(crate::wake::WakeSource::default()),
+            }),
             gc_coordinator: Arc::new(GCCoordinator::new(stw_in_progress.clone())),
             interned_strings: DashMap::new(),
             #[cfg(feature = "multithreading")]
@@ -565,6 +584,19 @@ impl SharedGlobalState {
                 self.pending_finalizer_arenas.fetch_sub(1, Ordering::AcqRel);
             }
         }
+        self.finalizer_work_wake.notify();
+    }
+
+    pub(crate) fn subscribe_finalizer_work_wake(
+        &self,
+        endpoint: &Arc<crate::wake::WakeEndpoint>,
+    ) -> crate::wake::WakeSubscription {
+        self.finalizer_work_wake.subscribe(endpoint)
+    }
+
+    #[cfg(feature = "multithreading")]
+    pub(crate) fn notify_finalizer_service_started(&self) {
+        self.finalizer_work_wake.notify();
     }
 
     /// Returns the narrow thread-safe handle for requesting executor cancellation.
@@ -572,9 +604,16 @@ impl SharedGlobalState {
         AbortSignal(Arc::clone(&self.abort_requested))
     }
 
+    pub(crate) fn subscribe_abort_wake(
+        &self,
+        endpoint: &Arc<crate::wake::WakeEndpoint>,
+    ) -> crate::wake::WakeSubscription {
+        self.abort_requested.wake_source.subscribe(endpoint)
+    }
+
     /// Returns whether an abort has been requested for this executor.
     pub(crate) fn is_abort_requested(&self) -> bool {
-        self.abort_requested.load(Ordering::Acquire)
+        self.abort_requested.requested.load(Ordering::Acquire)
     }
 
     #[cfg(feature = "multithreading")]
@@ -822,6 +861,7 @@ unsafe impl<'gc> Collect<'gc> for ReflectionLocalState<'gc> {
 
 /// GC-managed state local to a single thread's arena.
 pub struct ArenaLocalState<'gc> {
+    pub(crate) wake: Arc<crate::wake::WakeEndpoint>,
     pub heap: HeapManager<'gc>,
     pub reflection: ReflectionLocalState<'gc>,
     pub active_borrows: Cell<usize>,
@@ -845,7 +885,12 @@ unsafe impl<'gc> Collect<'gc> for ArenaLocalState<'gc> {
 
 impl<'gc> ArenaLocalState<'gc> {
     pub fn new() -> Self {
+        Self::with_wake(Arc::new(crate::wake::WakeEndpoint::new()))
+    }
+
+    pub(crate) fn with_wake(wake: Arc<crate::wake::WakeEndpoint>) -> Self {
         Self {
+            wake,
             heap: HeapManager::new(),
             reflection: ReflectionLocalState::new(),
             active_borrows: Cell::new(0),
@@ -996,13 +1041,20 @@ mod abort_signal_tests {
     }
 
     #[test]
-    fn cloned_signal_requests_abort_on_shared_flag() {
-        let requested = Arc::new(AtomicBool::new(false));
-        let signal = AbortSignal(Arc::clone(&requested));
+    fn cloned_signal_requests_abort_on_shared_flag_and_wakes_subscribers() {
+        let control = Arc::new(AbortControl {
+            requested: AtomicBool::new(false),
+            wake_source: Arc::new(crate::wake::WakeSource::default()),
+        });
+        let signal = AbortSignal(Arc::clone(&control));
+        let endpoint = Arc::new(crate::wake::WakeEndpoint::new());
+        let _subscription = control.wake_source.subscribe(&endpoint);
+        let observed = endpoint.observe();
 
         signal.clone().request_abort();
 
-        assert!(requested.load(Ordering::Relaxed));
+        assert!(control.requested.load(Ordering::Relaxed));
+        assert_ne!(endpoint.observe(), observed);
     }
 }
 

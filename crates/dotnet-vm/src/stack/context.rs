@@ -228,23 +228,30 @@ impl<'gc> CallState<'gc> {
         self.driver_budget = None;
     }
 
-    pub(crate) fn release_initializer_waits(&mut self) -> Result<(), dotnet_types::error::VmError> {
+    pub(crate) fn prepare_native_waits_for_gc(
+        &mut self,
+    ) -> Result<(), dotnet_types::error::VmError> {
         for work in self.native.iter_mut().chain(
             self.suspended_native
                 .iter_mut()
                 .flat_map(|(_, segment)| segment.iter_mut()),
         ) {
-            if matches!(
-                work.wait,
-                Some(super::native_effects::PendingWait::Initializer(..))
-            ) {
-                let Some(super::native_effects::PendingWait::Initializer(generation, registration)) =
-                    work.wait.take()
+            use super::native_effects::PendingWait;
+            if matches!(work.wait, Some(PendingWait::Initializer(..))) {
+                let Some(super::native_effects::PendingWait::Initializer(
+                    generation,
+                    registration,
+                    subscription,
+                )) = work.wait.take()
                 else {
                     unreachable!("initializer wait changed")
                 };
+                drop(subscription);
                 drop(registration);
                 work.owner.control.reply_initializer(generation)?;
+            } else if let Some(wait) = work.wait.as_mut() {
+                // Keep the guest wait and its roots; a resumed probe subscribes again if needed.
+                wait.detach_wake_subscriptions();
             }
         }
         Ok(())

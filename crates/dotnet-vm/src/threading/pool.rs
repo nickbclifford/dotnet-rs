@@ -1,8 +1,34 @@
 //! Request accounting for CoreLib's managed work queue.
 
 #[cfg(feature = "multithreading")]
-use dotnet_utils::sync::Condvar;
+use crate::wake::{WakeEndpoint, WakeSource, WakeSubscription, WakeTicket};
+#[cfg(feature = "multithreading")]
+use dotnet_utils::sync::Arc;
 use dotnet_utils::sync::{AtomicU64, Mutex, Ordering};
+
+#[cfg(all(test, feature = "multithreading"))]
+#[derive(Clone, Copy)]
+pub(crate) enum PoolWaitTestPoint {
+    BeforeHostWait,
+    AfterHostWait,
+}
+
+#[cfg(all(test, feature = "multithreading"))]
+type PoolWaitTestHook = Box<dyn FnMut(PoolWaitTestPoint)>;
+#[cfg(all(test, feature = "multithreading"))]
+thread_local! {
+    pub(crate) static POOL_WAIT_TEST_HOOK: std::cell::RefCell<Option<PoolWaitTestHook>> =
+        std::cell::RefCell::new(None);
+}
+
+#[cfg(all(test, feature = "multithreading"))]
+fn pool_wait_test_hook(point: PoolWaitTestPoint) {
+    POOL_WAIT_TEST_HOOK.with(|hook| {
+        if let Some(callback) = hook.borrow_mut().as_mut() {
+            callback(point);
+        }
+    });
+}
 
 struct PoolCounts {
     requests: usize,
@@ -22,7 +48,7 @@ pub(crate) struct ThreadPool {
     cap: usize,
     completed: AtomicU64,
     #[cfg(feature = "multithreading")]
-    changed: Condvar,
+    wake_source: Arc<WakeSource>,
 }
 
 impl Default for ThreadPool {
@@ -44,7 +70,7 @@ impl Default for ThreadPool {
             cap: parallelism.max(2),
             completed: AtomicU64::new(0),
             #[cfg(feature = "multithreading")]
-            changed: Condvar::new(),
+            wake_source: Arc::new(WakeSource::default()),
         }
     }
 }
@@ -53,32 +79,36 @@ impl ThreadPool {
     /// Reserve a worker under the same lock as the request and idle count.
     #[cfg(feature = "multithreading")]
     pub(crate) fn request(&self) -> bool {
-        let mut state = self.counts.lock();
-        state.requests = state
-            .requests
-            .checked_add(1)
-            .expect("pool request count exhausted");
-        let spawn = if state.requests > state.idle && state.workers < self.cap {
-            state.workers += 1;
-            true
-        } else {
-            false
+        let spawn = {
+            let mut state = self.counts.lock();
+            state.requests = state
+                .requests
+                .checked_add(1)
+                .expect("pool request count exhausted");
+            if state.requests > state.idle && state.workers < self.cap {
+                state.workers += 1;
+                true
+            } else {
+                false
+            }
         };
-        self.changed.notify_one();
+        self.wake_source.notify();
         spawn
     }
 
     #[cfg(not(feature = "multithreading"))]
     pub(crate) fn request(&self) {
-        let mut state = self.counts.lock();
-        state.requests = state
-            .requests
-            .checked_add(1)
-            .expect("pool request count exhausted");
+        {
+            let mut state = self.counts.lock();
+            state.requests = state
+                .requests
+                .checked_add(1)
+                .expect("pool request count exhausted");
+        }
     }
 
     #[cfg(feature = "multithreading")]
-    pub(crate) fn claim_or_wait(&self) -> bool {
+    pub(crate) fn claim_or_wait(&self, endpoint: &WakeEndpoint, ticket: WakeTicket) -> bool {
         {
             let mut state = self.counts.lock();
             if state.requests != 0 {
@@ -110,11 +140,21 @@ impl ThreadPool {
         }
         let mut state = self.counts.lock();
         if state.requests == 0 {
-            self.changed
-                .wait_for(&mut state, std::time::Duration::from_millis(10));
+            drop(state);
+            #[cfg(test)]
+            pool_wait_test_hook(PoolWaitTestPoint::BeforeHostWait);
+            ticket.wait(endpoint);
+            #[cfg(test)]
+            pool_wait_test_hook(PoolWaitTestPoint::AfterHostWait);
+            state = self.counts.lock();
         }
         state.idle -= 1;
         false
+    }
+
+    #[cfg(feature = "multithreading")]
+    pub(crate) fn subscribe_wake(&self, endpoint: &Arc<WakeEndpoint>) -> WakeSubscription {
+        self.wake_source.subscribe(endpoint)
     }
 
     #[cfg(feature = "multithreading")]
@@ -124,14 +164,22 @@ impl ThreadPool {
 
     #[cfg(feature = "multithreading")]
     pub(crate) fn worker_exited(&self) {
-        let mut state = self.counts.lock();
-        state.workers -= 1;
-        state.live -= 1;
+        {
+            let mut state = self.counts.lock();
+            state.workers -= 1;
+            state.live -= 1;
+        }
+        self.wake_source.notify();
     }
 
     #[cfg(all(test, feature = "multithreading"))]
     pub(crate) fn pending_requests_for_test(&self) -> usize {
         self.counts.lock().requests
+    }
+
+    #[cfg(all(test, feature = "multithreading"))]
+    pub(crate) fn notify_for_test(&self) {
+        self.wake_source.notify();
     }
 
     pub(crate) fn completed(&self) {
@@ -178,8 +226,18 @@ impl ThreadPool {
 #[cfg(all(test, feature = "multithreading"))]
 mod tests {
     use super::ThreadPool;
-    use crate::stack::native_effects::{WAIT_TEST_HOOK, WaitTestPoint};
+    use crate::{
+        stack::native_effects::{WAIT_TEST_HOOK, WaitTestPoint},
+        wake::{WakeEndpoint, WakeTicket},
+    };
     use dotnet_utils::sync::Arc;
+
+    fn claim(pool: &ThreadPool) -> bool {
+        let endpoint = Arc::new(WakeEndpoint::new());
+        let _subscription = pool.subscribe_wake(&endpoint);
+        let ticket = WakeTicket::observe(&endpoint, None);
+        pool.claim_or_wait(&endpoint, ticket)
+    }
 
     #[test]
     fn reservations_are_capped_and_idle_workers_are_reused() {
@@ -198,7 +256,7 @@ mod tests {
         }
         assert_eq!(pool.worker_count(), 2);
         for _ in 0..10 {
-            assert!(pool.claim_or_wait());
+            assert!(claim(&pool));
         }
         let other = pool.clone();
         WAIT_TEST_HOOK.with(|hook| {
@@ -208,10 +266,45 @@ mod tests {
                 }
             }))
         });
-        assert!(!pool.claim_or_wait());
+        assert!(!claim(&pool));
         WAIT_TEST_HOOK.with(|hook| drop(hook.borrow_mut().take()));
-        assert!(pool.claim_or_wait());
+        assert!(claim(&pool));
         assert_eq!(pool.worker_count(), 2);
+    }
+
+    #[test]
+    fn request_during_condvar_handoff_wakes_idle_worker() {
+        use std::{sync::mpsc, thread, time::Duration};
+
+        let pool = Arc::new(ThreadPool::default());
+        pool.counts.lock().workers = 1;
+        let endpoint = Arc::new(WakeEndpoint::new());
+        let _subscription = pool.subscribe_wake(&endpoint);
+        let observed = endpoint.observe();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let worker_pool = Arc::clone(&pool);
+        let worker_endpoint = Arc::clone(&endpoint);
+        let worker = thread::spawn(move || {
+            crate::wake::WAKE_WAIT_TEST_HOOK.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    entered_tx.send(()).unwrap();
+                }));
+            });
+            let claimed =
+                worker_pool.claim_or_wait(&worker_endpoint, WakeTicket::new(observed, None));
+            crate::wake::WAKE_WAIT_TEST_HOOK.with(|hook| drop(hook.borrow_mut().take()));
+            claimed
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("pool worker must hold the endpoint at condvar handoff");
+
+        assert!(!pool.request());
+        assert!(!worker.join().unwrap());
+        assert_eq!(pool.counts.lock().idle, 0);
+        assert_eq!(pool.pending_requests_for_test(), 1);
+        assert!(claim(&pool));
+        assert_eq!(pool.pending_requests_for_test(), 0);
     }
 
     #[test]
@@ -234,9 +327,9 @@ mod tests {
                     }
                 }))
             });
-            assert!(!pool.claim_or_wait());
+            assert!(!claim(&pool));
             WAIT_TEST_HOOK.with(|hook| drop(hook.borrow_mut().take()));
-            assert!(pool.claim_or_wait());
+            assert!(claim(&pool));
             assert_eq!(pool.counts.lock().requests, 0);
         }
     }

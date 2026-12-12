@@ -23,6 +23,7 @@
 use crate::{
     sync::{HeldLockLevel, OrderedMutex, OrderedMutexGuard, Ordering, levels},
     threading::execute_gc_command_for_current_thread,
+    wake::{WakeEndpoint, WakeSource, WakeSubscription},
 };
 #[cfg(feature = "multithreading")]
 use dotnet_utils::{
@@ -55,12 +56,47 @@ pub struct ArenaGcPressureMetrics {
 }
 
 #[cfg(feature = "multithreading")]
+struct CollectionLockRelease<'a> {
+    lock: Option<OrderedMutexGuard<'a, levels::CollectionLock, ()>>,
+    wake_source: Arc<WakeSource>,
+}
+
+#[cfg(feature = "multithreading")]
+impl<'a> CollectionLockRelease<'a> {
+    fn new(
+        lock: OrderedMutexGuard<'a, levels::CollectionLock, ()>,
+        wake_source: Arc<WakeSource>,
+    ) -> Self {
+        Self {
+            lock: Some(lock),
+            wake_source,
+        }
+    }
+
+    fn held_level(&self) -> HeldLockLevel<levels::CollectionLock> {
+        self.lock
+            .as_ref()
+            .expect("collection lock release guard is active")
+            .held_level()
+    }
+}
+
+#[cfg(feature = "multithreading")]
+impl Drop for CollectionLockRelease<'_> {
+    fn drop(&mut self) {
+        drop(self.lock.take());
+        self.wake_source.notify();
+    }
+}
+
+#[cfg(feature = "multithreading")]
 /// Coordinates stop-the-world collections across multiple thread-local arenas.
 pub struct GCCoordinator {
     /// thread_id -> arena metadata
     arenas: OrderedMutex<levels::CoordinatorArenas, HashMap<dotnet_utils::ArenaId, ArenaHandle>>,
     /// Global lock held during collection
     collection_lock: OrderedMutex<levels::CollectionLock, ()>,
+    exclusion_wake: Arc<WakeSource>,
     /// Flag indicating if a stop-the-world pause is in progress (shared with arenas)
     stw_in_progress: Arc<AtomicBool>,
     /// Sticky flag set by allocation pressure to accelerate `should_collect`.
@@ -139,6 +175,7 @@ impl GCCoordinator {
         Self {
             arenas: OrderedMutex::new(HashMap::new()),
             collection_lock: OrderedMutex::new(()),
+            exclusion_wake: Arc::new(WakeSource::default()),
             stw_in_progress,
             needs_any_collection: Arc::new(AtomicBool::new(false)),
             dependents_changed: AtomicBool::new(false),
@@ -168,8 +205,33 @@ impl GCCoordinator {
     }
 
     pub(crate) fn try_exclude_collection<R>(&self, f: impl FnOnce() -> R) -> Option<R> {
-        let _lock = self.collection_lock.try_lock()?;
-        Some(f())
+        let lock = self.collection_lock.try_lock()?;
+        let lock = CollectionLockRelease::new(lock, Arc::clone(&self.exclusion_wake));
+        let result = f();
+        drop(lock);
+        Some(result)
+    }
+
+    /// If exclusion is busy, subscribe and retry before returning a registration to park with.
+    /// A successful probe removes its registration before unlocking so it cannot wake itself
+    /// merely by checking a predicate that is still false.
+    pub(crate) fn try_exclude_collection_or_subscribe<R>(
+        &self,
+        endpoint: &Arc<WakeEndpoint>,
+        f: impl FnOnce() -> R,
+    ) -> Result<R, WakeSubscription> {
+        let mut f = Some(f);
+        if let Some(result) = self.try_exclude_collection(|| f.take().unwrap()()) {
+            return Ok(result);
+        }
+        let mut subscription = Some(self.exclusion_wake.subscribe(endpoint));
+        match self.try_exclude_collection(|| {
+            drop(subscription.take());
+            f.take().unwrap()()
+        }) {
+            Some(result) => Ok(result),
+            None => Err(subscription.unwrap()),
+        }
     }
 
     /// Register a thread-local arena with the coordinator.
@@ -221,6 +283,7 @@ impl GCCoordinator {
     /// setting `stw_in_progress`.
     pub fn begin_collection(&self) -> Option<CollectionSession<'_>> {
         let lock = self.collection_lock.try_lock()?;
+        let lock = CollectionLockRelease::new(lock, Arc::clone(&self.exclusion_wake));
         self.enter_collecting_state(lock.held_level(), "begin_collection");
         Some(CollectionSession::new(self, lock))
     }
@@ -398,17 +461,14 @@ impl Default for GCCoordinator {
 pub struct CollectionSession<'coord> {
     coordinator: &'coord GCCoordinator,
     /// Holds the coordinator's `collection_lock` for the duration of the session.
-    lock: Option<OrderedMutexGuard<'coord, levels::CollectionLock, ()>>,
+    lock: Option<CollectionLockRelease<'coord>>,
     arena_snapshot_scratch: RefCell<Vec<ArenaHandle>>,
     _debug_lock_guard: CollectionLockDebugGuard,
 }
 
 #[cfg(feature = "multithreading")]
 impl<'coord> CollectionSession<'coord> {
-    fn new(
-        coordinator: &'coord GCCoordinator,
-        lock: OrderedMutexGuard<'coord, levels::CollectionLock, ()>,
-    ) -> Self {
+    fn new(coordinator: &'coord GCCoordinator, lock: CollectionLockRelease<'coord>) -> Self {
         Self {
             coordinator,
             lock: Some(lock),
@@ -1382,6 +1442,44 @@ mod tests {
     // forever after a mid-collection panic, making all subsequent GC
     // attempts silently skip (`begin_collection` returns `None`).
     // ------------------------------------------------------------------
+    #[test]
+    fn failed_exclusion_attempt_is_woken_after_collection_unlock() {
+        use crate::wake::{WakeEndpoint, WakeTicket};
+        use std::{sync::mpsc, thread};
+
+        let coordinator = Arc::new(GCCoordinator::new(Arc::new(AtomicBool::new(false))));
+        let endpoint = Arc::new(WakeEndpoint::new());
+        let session = coordinator.begin_collection().unwrap();
+        let observed = endpoint.observe();
+        let ticket = WakeTicket::new(observed, None);
+
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (woke_tx, woke_rx) = mpsc::channel();
+        let waiting_endpoint = Arc::clone(&endpoint);
+        let waiting_coordinator = Arc::clone(&coordinator);
+        let waiter = thread::spawn(move || {
+            let _subscription = waiting_coordinator
+                .try_exclude_collection_or_subscribe(&waiting_endpoint, || ())
+                .expect_err("collection should hold exclusion");
+            ready_tx.send(()).unwrap();
+            ticket.wait(&waiting_endpoint);
+            woke_tx.send(waiting_endpoint.observe()).unwrap();
+        });
+        let watchdog = std::time::Duration::from_secs(5);
+        ready_rx.recv_timeout(watchdog).unwrap();
+        drop(session);
+        assert!(woke_rx.recv_timeout(watchdog).unwrap() > observed);
+        waiter.join().unwrap();
+
+        // A successful exclusion probe that finds no work must not invalidate its own ticket.
+        let after_release = endpoint.observe();
+        assert!(matches!(
+            coordinator.try_exclude_collection_or_subscribe(&endpoint, || false),
+            Ok(false)
+        ));
+        assert_eq!(endpoint.observe(), after_release);
+    }
+
     #[test]
     fn test_collection_session_cleanup_on_panic() {
         use std::panic;

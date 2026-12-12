@@ -2,19 +2,17 @@
 
 use crate::ExecutorResult;
 #[cfg(feature = "multithreading")]
+use crate::wake::{WakeEndpoint, WakeSource, WakeSubscription, WakeTicket};
+#[cfg(feature = "multithreading")]
 use dotnet_utils::sync::{Arc, Mutex};
 #[cfg(feature = "multithreading")]
 use dotnet_value::object::ObjectPtr;
-#[cfg(all(feature = "multithreading", loom))]
-use loom::sync::{Condvar as SignalCondvar, Mutex as SignalMutex};
 #[cfg(all(feature = "multithreading", loom))]
 use loom::thread::{self, JoinHandle};
 #[cfg(feature = "multithreading")]
 use std::collections::HashMap;
 #[cfg(feature = "multithreading")]
 use std::sync::{Arc as StdArc, atomic::AtomicBool};
-#[cfg(all(feature = "multithreading", not(loom)))]
-use std::sync::{Condvar as SignalCondvar, Mutex as SignalMutex};
 #[cfg(all(feature = "multithreading", not(loom)))]
 use std::thread::{self, JoinHandle};
 
@@ -50,7 +48,7 @@ struct RegistryState {
     joins_in_progress: usize,
     #[cfg(test)]
     joins_completed: usize,
-    completion_signal: StdArc<(SignalMutex<()>, SignalCondvar)>,
+    wake_source: Arc<WakeSource>,
     // Keys and delegate pointers are inert: their allocations remain rooted by arena-local
     // records while the worker can use them, and the registry never dereferences them.
     // Completed entries may outlive their allocations and are replaced on address reuse.
@@ -113,19 +111,6 @@ impl WorkerCompletion {
         }
     }
 
-    pub(crate) fn wait(&self, duration: std::time::Duration) {
-        let signal = self.state.lock().completion_signal.clone();
-        let guard = signal.0.lock().unwrap_or_else(|e| e.into_inner());
-        if !self.is_finished() {
-            drop(
-                signal
-                    .1
-                    .wait_timeout(guard, duration)
-                    .unwrap_or_else(|e| e.into_inner()),
-            );
-        }
-    }
-
     #[cfg(test)]
     pub(crate) fn index(&self) -> usize {
         self.index
@@ -155,6 +140,23 @@ impl WorkerCompletion {
 
 #[cfg(feature = "multithreading")]
 impl WorkerRegistry {
+    #[cfg(test)]
+    pub(crate) fn wake_subscriber_count(&self) -> usize {
+        self.state.lock().wake_source.subscriber_count()
+    }
+
+    pub(crate) fn subscribe_wake(&self, notify: Arc<dyn Fn() + Send + Sync>) -> WakeSubscription {
+        let source = Arc::clone(&self.state.lock().wake_source);
+        source.subscribe_notify(notify)
+    }
+
+    fn subscribe_shutdown_wake(&self) -> (Arc<WakeEndpoint>, WakeSubscription) {
+        let endpoint = Arc::new(WakeEndpoint::new());
+        let notify_endpoint = Arc::clone(&endpoint);
+        let subscription = self.subscribe_wake(Arc::new(move || notify_endpoint.notify()));
+        (endpoint, subscription)
+    }
+
     pub(crate) fn register_managed_thread(
         &self,
         thread: ObjectPtr,
@@ -178,14 +180,18 @@ impl WorkerRegistry {
     }
 
     pub(crate) fn set_background(&self, thread: ObjectPtr, background: bool) -> bool {
-        let mut state = self.state.lock();
-        let Some(metadata) = state.threads.get_mut(&thread) else {
-            return false;
+        let wake_source = {
+            let mut state = self.state.lock();
+            let Some(metadata) = state.threads.get_mut(&thread) else {
+                return false;
+            };
+            metadata.background = background;
+            if let Some(index) = metadata.completion_index {
+                state.entries[index].background = background;
+            }
+            Arc::clone(&state.wake_source)
         };
-        metadata.background = background;
-        if let Some(index) = metadata.completion_index {
-            state.entries[index].background = background;
-        }
+        wake_source.notify();
         true
     }
 
@@ -264,9 +270,9 @@ impl WorkerRegistry {
                     | Lifecycle::Leaked(outcome) => outcome.take(),
                 };
                 state.entries[index].lifecycle = Lifecycle::Leaked(outcome);
-                let signal = state.completion_signal.clone();
+                let wake_source = Arc::clone(&state.wake_source);
                 drop(state);
-                notify_completion(&signal);
+                wake_source.notify();
             }
             let mut state = published.lock();
             if matches!(state.entries[index].lifecycle, Lifecycle::Released(_)) {
@@ -280,6 +286,9 @@ impl WorkerRegistry {
             finalizer,
             release_allowed: !pool_background && !finalizer,
         });
+        let wake_source = Arc::clone(&state.wake_source);
+        drop(state);
+        wake_source.notify();
         WorkerCompletion {
             state: Arc::clone(&self.state),
             index,
@@ -401,12 +410,16 @@ impl WorkerRegistry {
         };
         for handle in handles {
             let _ = handle.join();
-            let mut state = self.state.lock();
-            state.joins_in_progress -= 1;
-            #[cfg(test)]
-            {
-                state.joins_completed += 1;
-            }
+            let wake_source = {
+                let mut state = self.state.lock();
+                state.joins_in_progress -= 1;
+                #[cfg(test)]
+                {
+                    state.joins_completed += 1;
+                }
+                Arc::clone(&state.wake_source)
+            };
+            wake_source.notify();
         }
     }
 
@@ -414,17 +427,34 @@ impl WorkerRegistry {
     /// native thread, including workers that a retired owner starts while finishing finalizers
     /// after the signal. Concurrent shutdown callers also wait for each other's claimed joins.
     pub(crate) fn shutdown(&self, signal: impl FnOnce()) {
+        let mut endpoint = None;
+        let mut subscription = None;
+
         // The caller has stopped being a GC participant before waiting here. A `Finalizing`
         // worker can start another worker, so it must finish before the handle set is final.
         loop {
+            if endpoint.is_none() {
+                if Self::quiescent_locked(&self.state.lock()) {
+                    break;
+                }
+                let (next_endpoint, next_subscription) = self.subscribe_shutdown_wake();
+                endpoint = Some(next_endpoint);
+                subscription = Some(next_subscription);
+                continue;
+            }
+            let endpoint = endpoint.as_ref().expect("shutdown endpoint was installed");
+            let ticket = WakeTicket::observe(endpoint, None);
             if Self::quiescent_locked(&self.state.lock()) {
                 break;
             }
-            shutdown_backoff();
+            ticket.wait(endpoint);
         }
         signal();
         loop {
-            let handles = {
+            let ticket = endpoint
+                .as_ref()
+                .map(|endpoint| WakeTicket::observe(endpoint, None));
+            let (handles, done) = {
                 let mut state = self.state.lock();
                 let handles = state
                     .entries
@@ -434,24 +464,39 @@ impl WorkerRegistry {
                 // Account for the claim atomically with removal so another shutdown cannot
                 // observe an empty registry and return before these joins complete.
                 state.joins_in_progress += handles.len();
-                handles
+                let done = handles.is_empty() && state.joins_in_progress == 0;
+                (handles, done)
             };
+            if done {
+                break;
+            }
             if handles.is_empty() {
-                if self.state.lock().joins_in_progress == 0 {
-                    break;
+                if let Some(endpoint) = &endpoint {
+                    ticket
+                        .expect("installed shutdown endpoint has a wake ticket")
+                        .wait(endpoint);
+                } else {
+                    let (next_endpoint, next_subscription) = self.subscribe_shutdown_wake();
+                    endpoint = Some(next_endpoint);
+                    subscription = Some(next_subscription);
                 }
-                shutdown_backoff();
+                continue;
             }
             for handle in handles {
                 let _ = handle.join();
-                let mut state = self.state.lock();
-                state.joins_in_progress -= 1;
-                #[cfg(test)]
-                {
-                    state.joins_completed += 1;
-                }
+                let wake_source = {
+                    let mut state = self.state.lock();
+                    state.joins_in_progress -= 1;
+                    #[cfg(test)]
+                    {
+                        state.joins_completed += 1;
+                    }
+                    Arc::clone(&state.wake_source)
+                };
+                wake_source.notify();
             }
         }
+        drop(subscription);
     }
 }
 
@@ -466,16 +511,6 @@ fn join_ready(handle: &JoinHandle<()>) -> bool {
 #[cfg(all(feature = "multithreading", loom))]
 fn join_ready(_handle: &JoinHandle<()>) -> bool {
     true
-}
-
-#[cfg(all(feature = "multithreading", not(loom)))]
-fn shutdown_backoff() {
-    thread::sleep(std::time::Duration::from_millis(1));
-}
-
-#[cfg(all(feature = "multithreading", loom))]
-fn shutdown_backoff() {
-    thread::yield_now();
 }
 
 /// Only the owner that completed managed execution may enter the retirement service.
@@ -512,7 +547,7 @@ impl RunningWorker {
         result: ExecutorResult,
         cleanup: impl FnOnce(),
     ) -> CompletedWorker {
-        let signal = {
+        let wake_source = {
             let mut state = self.state.lock();
             assert!(matches!(
                 state.entries[self.index].lifecycle,
@@ -521,31 +556,25 @@ impl RunningWorker {
             state.entries[self.index].lifecycle = Lifecycle::Completed(Some(Ok(result)));
             // Completion is not observable while this lock covers owner cleanup.
             cleanup();
-            state.completion_signal.clone()
+            Arc::clone(&state.wake_source)
         };
-        notify_completion(&signal);
+        wake_source.notify();
         CompletedWorker(self)
     }
-}
-
-#[cfg(feature = "multithreading")]
-fn notify_completion(signal: &(SignalMutex<()>, SignalCondvar)) {
-    // Check completion while holding this same lock, so notification cannot be lost
-    // between the check and parking on the condition variable.
-    let _guard = signal.0.lock().unwrap_or_else(|e| e.into_inner());
-    signal.1.notify_all();
 }
 
 #[cfg(feature = "multithreading")]
 impl CompletedWorker {
     pub(crate) fn retire(self) -> RetiredWorker {
         let mut state = self.0.state.lock();
+        let wake_source = Arc::clone(&state.wake_source);
         let entry = &mut state.entries[self.0.index];
         let Lifecycle::Completed(outcome) = &mut entry.lifecycle else {
             panic!("retirement requires completed worker");
         };
         entry.lifecycle = Lifecycle::Retired(outcome.take());
         drop(state);
+        wake_source.notify();
         RetiredWorker(self.0)
     }
 }
@@ -554,65 +583,88 @@ impl CompletedWorker {
 impl RetiredWorker {
     /// The caller holds collection exclusion and has rechecked a post-sweep empty arena.
     pub(crate) fn begin_release(&self) -> Option<ReleasingWorker> {
-        let mut state = self.0.state.lock();
-        let entry = &mut state.entries[self.0.index];
-        if !entry.release_allowed {
-            return None;
-        }
-        let Lifecycle::Retired(outcome) = &mut entry.lifecycle else {
-            return None;
+        let (releasing, wake_source) = {
+            let mut state = self.0.state.lock();
+            let entry = &mut state.entries[self.0.index];
+            if !entry.release_allowed {
+                return None;
+            }
+            let Lifecycle::Retired(outcome) = &mut entry.lifecycle else {
+                return None;
+            };
+            entry.lifecycle = Lifecycle::Releasing(outcome.take());
+            (
+                ReleasingWorker {
+                    state: self.0.state.clone(),
+                    index: self.0.index,
+                    finished: false,
+                },
+                Arc::clone(&state.wake_source),
+            )
         };
-        entry.lifecycle = Lifecycle::Releasing(outcome.take());
-        Some(ReleasingWorker {
-            state: self.0.state.clone(),
-            index: self.0.index,
-            finished: false,
-        })
+        wake_source.notify();
+        Some(releasing)
     }
 
     // Evaluate abort while holding the lifecycle lock shared with quiescence checks.
     pub(crate) fn begin_finalizing(&self, aborted: impl FnOnce() -> bool) -> bool {
-        let mut state = self.0.state.lock();
-        if aborted() {
-            return false;
-        }
-        let entry = &mut state.entries[self.0.index];
-        let Lifecycle::Retired(outcome) = &mut entry.lifecycle else {
-            panic!("finalization requires a retired worker");
+        let wake_source = {
+            let mut state = self.0.state.lock();
+            if aborted() {
+                return false;
+            }
+            let entry = &mut state.entries[self.0.index];
+            let Lifecycle::Retired(outcome) = &mut entry.lifecycle else {
+                panic!("finalization requires a retired worker");
+            };
+            entry.lifecycle = Lifecycle::Finalizing(outcome.take());
+            Arc::clone(&state.wake_source)
         };
-        entry.lifecycle = Lifecycle::Finalizing(outcome.take());
+        wake_source.notify();
         true
     }
 
     pub(crate) fn finish_finalizing(&self) {
-        let mut state = self.0.state.lock();
-        let entry = &mut state.entries[self.0.index];
-        let Lifecycle::Finalizing(outcome) = &mut entry.lifecycle else {
-            panic!("finalization completion requires a finalizing worker");
+        let wake_source = {
+            let mut state = self.0.state.lock();
+            let entry = &mut state.entries[self.0.index];
+            let Lifecycle::Finalizing(outcome) = &mut entry.lifecycle else {
+                panic!("finalization completion requires a finalizing worker");
+            };
+            entry.lifecycle = Lifecycle::Retired(outcome.take());
+            Arc::clone(&state.wake_source)
         };
-        entry.lifecycle = Lifecycle::Retired(outcome.take());
+        wake_source.notify();
     }
 
     pub(crate) fn begin_shutdown(&self) {
-        let mut state = self.0.state.lock();
-        let entry = &mut state.entries[self.0.index];
-        let Lifecycle::Retired(outcome) = &mut entry.lifecycle else {
-            panic!("shutdown requires a retired worker");
+        let wake_source = {
+            let mut state = self.0.state.lock();
+            let entry = &mut state.entries[self.0.index];
+            let Lifecycle::Retired(outcome) = &mut entry.lifecycle else {
+                panic!("shutdown requires a retired worker");
+            };
+            entry.lifecycle = Lifecycle::ShuttingDown(outcome.take());
+            Arc::clone(&state.wake_source)
         };
-        entry.lifecycle = Lifecycle::ShuttingDown(outcome.take());
+        wake_source.notify();
     }
 
     pub(crate) fn finish_shutdown(self, drained: bool) {
-        let mut state = self.0.state.lock();
-        let entry = &mut state.entries[self.0.index];
-        let Lifecycle::ShuttingDown(outcome) = &mut entry.lifecycle else {
-            panic!("shutdown completion requires a shutting down worker");
+        let wake_source = {
+            let mut state = self.0.state.lock();
+            let entry = &mut state.entries[self.0.index];
+            let Lifecycle::ShuttingDown(outcome) = &mut entry.lifecycle else {
+                panic!("shutdown completion requires a shutting down worker");
+            };
+            entry.lifecycle = if drained {
+                Lifecycle::Drained(outcome.take())
+            } else {
+                Lifecycle::Leaked(outcome.take())
+            };
+            Arc::clone(&state.wake_source)
         };
-        entry.lifecycle = if drained {
-            Lifecycle::Drained(outcome.take())
-        } else {
-            Lifecycle::Leaked(outcome.take())
-        };
+        wake_source.notify();
     }
 }
 
@@ -633,16 +685,20 @@ impl ReleasingWorker {
     }
 
     fn publish(&self, drained: bool) {
-        let mut state = self.state.lock();
-        let entry = &mut state.entries[self.index];
-        let Lifecycle::Releasing(outcome) = &mut entry.lifecycle else {
-            panic!("release completion requires a releasing worker");
+        let wake_source = {
+            let mut state = self.state.lock();
+            let entry = &mut state.entries[self.index];
+            let Lifecycle::Releasing(outcome) = &mut entry.lifecycle else {
+                panic!("release completion requires a releasing worker");
+            };
+            entry.lifecycle = if drained {
+                Lifecycle::Released(outcome.take())
+            } else {
+                Lifecycle::Leaked(outcome.take())
+            };
+            Arc::clone(&state.wake_source)
         };
-        entry.lifecycle = if drained {
-            Lifecycle::Released(outcome.take())
-        } else {
-            Lifecycle::Leaked(outcome.take())
-        };
+        wake_source.notify();
     }
 }
 
@@ -671,9 +727,6 @@ impl WorkerCompletion {
     }
     pub(crate) fn take_outcome(&self) -> Option<Outcome> {
         None
-    }
-    pub(crate) fn wait(&self, duration: std::time::Duration) {
-        std::thread::sleep(duration);
     }
 }
 
@@ -748,27 +801,31 @@ mod tests {
 
     #[test]
     fn completion_wait_wakes_on_publication_and_after_publication() {
+        use crate::wake::WakeEndpoint;
+
         let registry = WorkerRegistry::default();
         let (release, held) = std::sync::mpsc::channel();
         let completion = registry.spawn(move || {
             held.recv().unwrap();
             ExecutorResult::Exited(0)
         });
-        let waiter = completion.clone();
-        let (ready, started) = std::sync::mpsc::channel();
-        let (done, finished) = std::sync::mpsc::channel();
-        let thread = std::thread::spawn(move || {
-            ready.send(()).unwrap();
-            waiter.wait(Duration::from_secs(5));
-            done.send(waiter.is_finished()).unwrap();
-        });
-        started.recv().unwrap();
+        let endpoint = Arc::new(WakeEndpoint::new());
+        let observed = endpoint.observe();
+        let notify_endpoint = endpoint.clone();
+        let _subscription = registry.subscribe_wake(Arc::new(move || notify_endpoint.notify()));
+        assert!(!completion.is_finished());
         release.send(()).unwrap();
-        assert!(finished.recv_timeout(Duration::from_secs(2)).unwrap());
-        thread.join().unwrap();
-        let start = Instant::now();
-        completion.wait(Duration::from_secs(5));
-        assert!(start.elapsed() < Duration::from_secs(2));
+        endpoint.wait(observed, Some(Instant::now() + Duration::from_secs(5)));
+        assert!(completion.is_finished());
+
+        // Subscribe after terminal publication, then recheck before deciding whether to park.
+        let late_endpoint = Arc::new(WakeEndpoint::new());
+        let late_observed = late_endpoint.observe();
+        let notify_late_endpoint = late_endpoint.clone();
+        let _late_subscription =
+            registry.subscribe_wake(Arc::new(move || notify_late_endpoint.notify()));
+        assert!(completion.is_finished());
+        assert_eq!(late_endpoint.observe(), late_observed);
         registry.shutdown(|| {});
     }
 
@@ -998,6 +1055,31 @@ mod tests {
         assert!(registry.foreground_quiescent(|| true, || canceled.set(true)));
         assert!(!canceled.get());
         assert!(!registry.is_quiescent(|| true));
+    }
+
+    #[test]
+    fn shutdown_waits_for_worker_quiescence_notification() {
+        use std::sync::mpsc;
+
+        let registry = Arc::new(WorkerRegistry::default());
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        registry.spawn_owner(move |running| {
+            let _ = entered_tx.send(());
+            release_rx.recv().unwrap();
+            let _ = running.complete(ExecutorResult::Exited(0)).retire();
+        });
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let (signal_tx, signal_rx) = mpsc::channel();
+        let shutdown_registry = Arc::clone(&registry);
+        let shutdown = std::thread::spawn(move || {
+            shutdown_registry.shutdown(|| signal_tx.send(()).unwrap());
+        });
+        assert!(signal_rx.recv_timeout(Duration::from_millis(20)).is_err());
+        release_tx.send(()).unwrap();
+        signal_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        shutdown.join().unwrap();
     }
 
     #[test]

@@ -53,6 +53,8 @@ mod tail_calls_tests;
 #[cfg(test)]
 mod test_utils;
 pub mod threading;
+#[doc(hidden)]
+pub mod wake;
 
 pub use dispatch::DriverOutcome;
 pub use dotnet_metrics::RuntimeMetricsSnapshot;

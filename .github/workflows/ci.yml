@@ -165,7 +165,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libffi-dev
 
-      - name: Run loom STW model
+      - name: Run Loom STW and executor wake endpoint models
         run: RUSTFLAGS="--cfg loom" cargo nextest run -p dotnet-vm --test loom_stw --no-default-features
 
       - name: Run loom production worker models
@@ -842,6 +842,8 @@ jobs:
           - { configuration: multithreading, group: vm-native, shard: monitor-home, job_timeout: 45, invocation_timeout: 1800, selector: executor::native_substring_tests::condition_wait_tests::monitor_byref_dispatch_writes_frame_home }
           - { configuration: multithreading, group: vm-native, shard: monitor-alias, job_timeout: 45, invocation_timeout: 1800, selector: executor::native_substring_tests::condition_wait_tests::monitor_timed_byref_alias_writes_once_for_timeout_and_acquisition }
           - { configuration: multithreading, group: vm-native, shard: finalizer-wait, job_timeout: 45, invocation_timeout: 1800, selector: executor::native_substring_tests::condition_wait_tests::condition_wait_executor_runs_pending_finalizer_before_resuming }
+          - { configuration: multithreading, group: vm-native, shard: monitor-wait-collection, job_timeout: 45, invocation_timeout: 1800, selector: executor::native_substring_tests::condition_wait_tests::monitor_wait_parks_outside_mutation_during_collection }
+          - { configuration: multithreading, group: vm-native, shard: event-wait-root, job_timeout: 45, invocation_timeout: 1800, selector: executor::native_substring_tests::condition_wait_tests::event_wait_notification_to_authoritative_reprobe_latency_samples }
           - { configuration: multithreading, group: vm-native, shard: finalizer-recheck, job_timeout: 45, invocation_timeout: 1800, selector: executor::native_substring_tests::condition_wait_tests::finalizer_wait_rechecks_after_another_owner_finishes }
           - { configuration: multithreading, group: vm-native, shard: retired-pending, job_timeout: 45, invocation_timeout: 1800, selector: executor::native_substring_tests::condition_wait_tests::retired_owner_remains_registered_while_other_arena_has_queued_finalizer }
           - { configuration: multithreading, group: vm-native, shard: finalizer-self-wait, job_timeout: 45, invocation_timeout: 1800, selector: executor::native_substring_tests::condition_wait_tests::finalizer_wait_from_finalizer_returns_immediately }

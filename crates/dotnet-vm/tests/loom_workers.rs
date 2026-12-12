@@ -3,6 +3,7 @@
 //! Bounded models using the production registry and Loom-scheduled threads/signals.
 
 use dotnet_vm::ExecutorResult;
+pub use dotnet_vm::wake;
 use loom::{
     sync::{
         Arc, Condvar, Mutex,
@@ -10,7 +11,6 @@ use loom::{
     },
     thread,
 };
-use std::time::Duration;
 
 #[allow(dead_code)]
 #[path = "../src/threading/workers.rs"]
@@ -41,7 +41,15 @@ fn completion_wait_publication_and_join() {
                 .retire();
         });
         assert_eq!(completion.index(), 0);
-        completion.wait(Duration::from_millis(1));
+        let endpoint = std::sync::Arc::new(dotnet_vm::wake::WakeEndpoint::new());
+        let observed = endpoint.observe();
+        let wake_endpoint = endpoint.clone();
+        let _subscription = registry.subscribe_wake(std::sync::Arc::new(move || {
+            wake_endpoint.notify();
+        }));
+        if !completion.is_finished() {
+            endpoint.wait(observed, None);
+        }
         assert!(completion.is_finished());
         assert!(cleaned.load(Ordering::Acquire));
         assert!(matches!(
@@ -52,6 +60,78 @@ fn completion_wait_publication_and_join() {
         registry.shutdown(|| {});
         registry.shutdown(|| {});
         assert_eq!(completion.phase(), "retired");
+    });
+}
+
+#[test]
+fn managed_join_subscription_covers_token_gap_and_terminal_completion() {
+    check(|| {
+        use dotnet_value::object::ObjectPtr;
+        use workers::ManagedThreadMetadata;
+
+        // SAFETY: F11.ObjectPointerThreadSafe — this aligned sentinel is used only as an inert
+        // registry key and is never dereferenced or interpreted as a live object.
+        let thread_key = unsafe {
+            ObjectPtr::from_raw(std::ptr::NonNull::dangling().as_ptr())
+                .expect("dangling key is non-null")
+        };
+        let registry = Arc::new(WorkerRegistry::default());
+        registry.register_managed_thread(
+            thread_key,
+            ManagedThreadMetadata {
+                id: 1,
+                delegate: None,
+                parameterized: false,
+                started: true,
+                background: false,
+                completion_index: None,
+                retained: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            },
+        );
+        let endpoint = std::sync::Arc::new(dotnet_vm::wake::WakeEndpoint::new());
+        let observed = endpoint.observe();
+        let wake_endpoint = endpoint.clone();
+        let _subscription = registry.subscribe_wake(std::sync::Arc::new(move || {
+            wake_endpoint.notify();
+        }));
+        assert!(registry.managed_completion(thread_key).is_none());
+
+        let release = Arc::new(AtomicBool::new(false));
+        let worker_release = release.clone();
+        let cleaned = Arc::new(AtomicBool::new(false));
+        let worker_cleaned = cleaned.clone();
+        let completion = registry.spawn_managed_owner(thread_key, move |running| {
+            while !worker_release.load(Ordering::Acquire) {
+                thread::yield_now();
+            }
+            running
+                .complete_with_cleanup(ExecutorResult::Exited(42), || {
+                    worker_cleaned.store(true, Ordering::Release);
+                })
+                .retire();
+        });
+        endpoint.wait(observed, None);
+        let token = registry
+            .managed_completion(thread_key)
+            .expect("token publication follows subscription");
+        assert!(
+            !token.is_finished(),
+            "the worker is still behind the test gate"
+        );
+
+        let terminal_observed = endpoint.observe();
+        release.store(true, Ordering::Release);
+        endpoint.wait(terminal_observed, None);
+        assert!(
+            token.is_finished(),
+            "owner cleanup precedes terminal notification"
+        );
+        assert!(cleaned.load(Ordering::Acquire));
+        assert!(matches!(
+            completion.take_outcome(),
+            Some(Ok(ExecutorResult::Exited(42)))
+        ));
+        registry.shutdown(|| {});
     });
 }
 
@@ -160,6 +240,47 @@ fn finalizing_blocks_quiescence_until_finished() {
 }
 
 #[test]
+fn finalizer_lifecycle_publication_wakes_quiescence_recheck() {
+    check(|| {
+        let registry = Arc::new(WorkerRegistry::default());
+        let endpoint = std::sync::Arc::new(dotnet_vm::wake::WakeEndpoint::new());
+        let wake_endpoint = std::sync::Arc::clone(&endpoint);
+        let _subscription = registry.subscribe_wake(std::sync::Arc::new(move || {
+            wake_endpoint.notify();
+        }));
+        let (entered_tx, entered_rx) = loom::sync::mpsc::channel();
+        let (finish_tx, finish_rx) = loom::sync::mpsc::channel();
+        let worker_registry = Arc::clone(&registry);
+        let completion = registry.spawn_owner(move |running| {
+            let retired = running.complete(ExecutorResult::Exited(1)).retire();
+            assert!(retired.begin_finalizing(|| false));
+            entered_tx.send(()).unwrap();
+            finish_rx.recv().unwrap();
+            retired.finish_finalizing();
+            retired.begin_shutdown();
+            retired.finish_shutdown(true);
+        });
+        entered_rx.recv().unwrap();
+        assert!(!worker_registry.is_quiescent(|| true));
+        assert_eq!(completion.phase(), "finalizing");
+
+        let observed = endpoint.observe();
+        finish_tx.send(()).unwrap();
+        endpoint.wait(observed, None);
+        assert!(worker_registry.is_quiescent(|| true));
+        loop {
+            let observed = endpoint.observe();
+            if completion.phase() == "drained" {
+                break;
+            }
+            endpoint.wait(observed, None);
+        }
+        assert_eq!(completion.phase(), "drained");
+        registry.shutdown(|| {});
+    });
+}
+
+#[test]
 fn stable_indices_and_handles_across_multiple_workers() {
     check(|| {
         let registry = WorkerRegistry::default();
@@ -253,7 +374,15 @@ fn panic_publishes_leaked_outcome_and_wakes_waiter() {
     check(|| {
         let registry = WorkerRegistry::default();
         let completion = registry.spawn_owner(|_| panic!("worker failed"));
-        completion.wait(Duration::from_millis(1));
+        let endpoint = std::sync::Arc::new(dotnet_vm::wake::WakeEndpoint::new());
+        let observed = endpoint.observe();
+        let wake_endpoint = endpoint.clone();
+        let _subscription = registry.subscribe_wake(std::sync::Arc::new(move || {
+            wake_endpoint.notify();
+        }));
+        if !completion.is_finished() {
+            endpoint.wait(observed, None);
+        }
         assert_eq!(completion.phase(), "leaked");
         assert!(matches!(completion.take_outcome(), Some(Err(_))));
         assert!(completion.take_outcome().is_none());

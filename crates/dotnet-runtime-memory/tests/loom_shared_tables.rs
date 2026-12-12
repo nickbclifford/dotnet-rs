@@ -34,6 +34,10 @@ use loom::{
 use std::collections::HashSet;
 
 #[allow(dead_code)]
+#[path = "../../dotnet-vm/src/wake.rs"]
+mod wake;
+
+#[allow(dead_code)]
 #[path = "../../dotnet-vm/src/finalizers.rs"]
 mod finalizers;
 

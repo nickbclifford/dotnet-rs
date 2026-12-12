@@ -1,5 +1,6 @@
 //! Cross-arena finalizer handoff. Entries remain rooted until execution finishes.
-use dotnet_utils::sync::{Mutex, get_current_thread_id};
+use crate::wake::{WakeEndpoint, WakeSource, WakeSubscription};
+use dotnet_utils::sync::{Arc, Mutex, get_current_thread_id};
 use dotnet_value::object::{ObjectPtr, ObjectRef};
 use gc_arena::{Collect, Gc, collect::Trace};
 use std::collections::VecDeque;
@@ -7,6 +8,7 @@ use std::collections::VecDeque;
 #[derive(Default)]
 pub(crate) struct Finalizers {
     state: Mutex<State>,
+    wake_source: Arc<WakeSource>,
 }
 
 #[derive(Default)]
@@ -19,15 +21,22 @@ struct State {
 }
 
 impl Finalizers {
+    pub(crate) fn subscribe_wake(&self, endpoint: &Arc<WakeEndpoint>) -> WakeSubscription {
+        self.wake_source.subscribe(endpoint)
+    }
+
     pub(crate) fn enqueue(&self, object: ObjectRef<'_>) {
-        let mut state = self.state.lock();
-        state.enqueued = state
-            .enqueued
-            .checked_add(1)
-            .expect("finalizer generation overflow");
-        state
-            .pending
-            .push_back(object.as_ptr().expect("finalizer object"));
+        {
+            let mut state = self.state.lock();
+            state.enqueued = state
+                .enqueued
+                .checked_add(1)
+                .expect("finalizer generation overflow");
+            state
+                .pending
+                .push_back(object.as_ptr().expect("finalizer object"));
+        }
+        self.wake_source.notify();
     }
 
     pub(crate) fn is_pending(&self) -> bool {
@@ -53,9 +62,17 @@ impl Finalizers {
     }
 
     pub(crate) fn complete(&self) {
-        let mut state = self.state.lock();
-        if state.active.take().is_some() {
-            state.completed += 1;
+        let completed = {
+            let mut state = self.state.lock();
+            if state.active.take().is_some() {
+                state.completed += 1;
+                true
+            } else {
+                false
+            }
+        };
+        if completed {
+            self.wake_source.notify();
         }
     }
 

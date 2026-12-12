@@ -31,6 +31,24 @@ fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 
+fn wait_for_registration(wait: &impl NativeInitWait) {
+    let endpoint = Arc::new(crate::wake::WakeEndpoint::new());
+    let notify_endpoint = endpoint.clone();
+    let _registration = wait.subscribe(Arc::new(move || notify_endpoint.notify()));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let observed = endpoint.observe();
+        if wait.ready() {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for registration"
+        );
+        endpoint.wait(observed, Some(deadline));
+    }
+}
+
 /// Every requester misses in its own arena, yet the object is allocated in the service arena.
 #[test]
 fn canonical_homing_owner_arena() {
@@ -59,13 +77,7 @@ fn canonical_homing_owner_arena() {
     // A request from a non-owner is served by the owner: the arena is not the requester's.
     let key = CanonicalKey::String(literal("canonical-homing literal"));
     let wait = state.canonical.request(&key).expect("admitted");
-    let sleeper = wait.sleeper();
-    wait_until("service completion", || {
-        if !wait.ready() {
-            sleeper.wait(Duration::from_millis(5));
-        }
-        wait.ready()
-    });
+    wait_for_registration(&wait);
     let homed = *state
         .interned_strings
         .get(literal("canonical-homing literal").as_slice())
@@ -91,6 +103,64 @@ fn canonical_homing_owner_arena() {
             .owner_id(),
         owner
     );
+}
+
+#[test]
+fn canonical_startup_wait_participates_in_collection() {
+    use std::{sync::mpsc, thread};
+
+    let state = shared();
+    let mut collector = Executor::new(state.clone());
+    let (parked_tx, parked_rx) = mpsc::channel();
+    let (done_tx, done_rx) = mpsc::channel();
+    let waiting_state = state.clone();
+    let waiter = thread::spawn(move || {
+        let executor = Executor::new(waiting_state.clone());
+        crate::wake::WAKE_WAIT_TEST_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                let _ = parked_tx.send(());
+            }));
+        });
+        executor.wait_for_canonical_startup();
+        done_tx.send(()).unwrap();
+        waiting_state.canonical.is_settled() && !waiting_state.is_abort_requested()
+    });
+    let watchdog = Duration::from_secs(10);
+    parked_rx.recv_timeout(watchdog).unwrap();
+    let abort = state.abort_signal();
+    let watchdog = thread::spawn(move || {
+        if done_rx.recv_timeout(watchdog).is_err() {
+            abort.request_abort();
+        }
+    });
+    collector.perform_full_gc().unwrap();
+    state.canonical.open(collector.thread_id);
+    assert!(waiter.join().unwrap(), "startup must survive the GC stop");
+    watchdog.join().unwrap();
+    state.canonical.close();
+}
+
+/// A bounded owner batch must leave the scheduler runnable while requests remain queued.
+#[test]
+fn canonical_owner_keeps_backlog_runnable_across_batches() {
+    let state = shared();
+    let mut owner = Executor::new(state.clone());
+    owner.open_canonical_service().unwrap();
+    let interests: Vec<_> = (0..65)
+        .map(|index| {
+            state
+                .canonical
+                .request(&CanonicalKey::String(literal(&format!("batch-{index}"))))
+                .expect("canonical request admitted")
+        })
+        .collect();
+
+    assert!(owner.service_canonical().unwrap());
+    assert!(state.canonical.has_work());
+    assert!(!owner.service_canonical().unwrap());
+    assert!(!state.canonical.has_work());
+    assert!(interests.iter().all(NativeInitWait::ready));
+    state.canonical.close();
 }
 
 /// Assembly wrappers and their reverse metadata mapping are published by the owner.
@@ -862,13 +932,7 @@ fn canonical_homing_nested_failure() {
         .canonical
         .request(&key)
         .expect("nested request admitted");
-    let sleeper = wait.sleeper();
-    wait_until("failed nested method materialization", || {
-        if !wait.ready() {
-            sleeper.wait(Duration::from_millis(5));
-        }
-        wait.ready()
-    });
+    wait_for_registration(&wait);
     assert!(matches!(
         state.canonical.request(&key),
         Err(crate::threading::canonical::CanonicalError::Materialization(_))

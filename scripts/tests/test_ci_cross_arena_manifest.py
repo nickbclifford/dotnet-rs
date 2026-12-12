@@ -115,6 +115,8 @@ NATIVE = {'executor::native_substring_tests::' + name for name in (
     'native_activation_poll_panic_unwinds_and_releases_roots')}
 FOREIGN = {'executor::native_substring_tests::' + name for name in (
     'condition_wait_tests::finalizer_wait_rechecks_after_another_owner_finishes',
+    'condition_wait_tests::monitor_wait_parks_outside_mutation_during_collection',
+    'condition_wait_tests::event_wait_notification_to_authoritative_reprobe_latency_samples',
     'condition_wait_tests::retired_owner_remains_registered_while_other_arena_has_queued_finalizer',
     'worker_teardown_cleans_native_before_retiring_caller',
     'foreign_source_survives_coordinated_collections_between_chunks',

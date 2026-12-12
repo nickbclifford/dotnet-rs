@@ -94,6 +94,7 @@ fn condition_wait_ready_monitor_and_finalizers_use_driver() {
                     ),
                     StepResult::Jump(1)
                 );
+                assert_eq!(block.wake_subscriber_count(), 0);
                 assert!(block.exit(thread));
                 assert!(block.exit(thread));
                 assert!(!block.exit(thread));
@@ -199,6 +200,96 @@ fn finalizer_wait_ready_uses_common_dispatch() {
 #[test]
 fn condition_wait_executor_runs_pending_finalizer_before_resuming() {
     finalizer_wait_executor(false, false);
+}
+
+#[cfg(feature = "multithreading")]
+#[test]
+fn finalizer_generation_completion_wakes_parked_waiter() {
+    use dotnet_utils::sync::Ordering;
+    use std::{sync::mpsc, thread, time::Duration};
+
+    let mut executor = executor();
+    let shared = executor.shared.clone();
+    shared.finalizer_started.store(true, Ordering::Release);
+    let method = condition_wait_method(&executor, false);
+    executor
+        .with_arena(|arena| {
+            arena.mutate_root(|gc, engine| {
+                // SAFETY: F1.GcHandleRooted — the engine is the live arena root for this mutation.
+                let gc = unsafe { test_gc_handle(gc, engine) };
+                let shared = engine.stack.shared.clone();
+                let layout = dotnet_value::layout::FieldLayoutManager {
+                    fields: Default::default(),
+                    total_size: 0,
+                    alignment: 1,
+                    gc_desc: Default::default(),
+                    has_ref_fields: false,
+                };
+                let object = ObjectRef::new(
+                    gc,
+                    HeapStorage::Obj(Box::new(dotnet_value::object::Object::new(
+                        method.parent.clone(),
+                        GenericLookup::default(),
+                        dotnet_value::storage::FieldStorage::new(Arc::new(layout), vec![]),
+                    ))),
+                );
+                shared.finalizers.enqueue(object);
+                let mut ctx = engine.ves_context(gc);
+                ctx.push(StackValue::Int32(0));
+                assert_eq!(
+                    finalizer_wait_dispatch(
+                        &mut ctx,
+                        method,
+                        dotnet_vm_ops::effects::NativeDispatchMode::Call,
+                    ),
+                    StepResult::Yield
+                );
+            })
+        })
+        .unwrap();
+
+    let (claimed_tx, claimed_rx) = mpsc::channel();
+    let (complete_tx, complete_rx) = mpsc::channel();
+    let (done_tx, done_rx) = mpsc::channel();
+    let worker_shared = shared.clone();
+    let worker = thread::spawn(move || {
+        assert!(worker_shared.finalizers.claim().is_some());
+        claimed_tx.send(()).unwrap();
+        let _ = complete_rx.recv_timeout(Duration::from_secs(5));
+        worker_shared.finalizers.complete();
+        done_tx.send(()).unwrap();
+    });
+    claimed_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("finalizer worker must claim the queued generation");
+
+    let host_waited = std::rc::Rc::new(std::cell::Cell::new(false));
+    let host_waited_by_hook = host_waited.clone();
+    let complete_from_hook = complete_tx.clone();
+    crate::wake::WAKE_WAIT_TEST_HOOK.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || {
+            host_waited_by_hook.set(true);
+            let _ = complete_from_hook.send(());
+        }));
+    });
+    let abort = shared.abort_signal();
+    let watchdog = thread::spawn(move || {
+        if done_rx.recv_timeout(Duration::from_secs(5)).is_err() {
+            abort.request_abort();
+        }
+    });
+    let result = executor.run_inner(false);
+    crate::wake::WAKE_WAIT_TEST_HOOK.with(|hook| drop(hook.borrow_mut().take()));
+    let _ = complete_tx.send(());
+    worker.join().unwrap();
+    watchdog.join().unwrap();
+
+    assert!(
+        host_waited.get(),
+        "finalizer completion must reach the host wait"
+    );
+    assert!(matches!(result, ExecutorResult::Exited(0)));
+    assert!(shared.finalizers.completed(1));
 }
 
 #[test]
@@ -452,6 +543,7 @@ fn parked_finalizer_interrupts_caller_after_its_wake_is_delivered() {
     core.push_method(object_index, finalizer);
     executor.shared.loader.register_owned_assembly(core);
     let method = condition_wait_method(&executor, false);
+    let caller_wake = executor.wake.observe();
     let started = executor
         .with_arena(|arena| {
             arena.mutate_root(|gc, engine| {
@@ -486,8 +578,9 @@ fn parked_finalizer_interrupts_caller_after_its_wake_is_delivered() {
         .unwrap();
 
     // The caller's deadline expires before finalizer admission gets a scheduling turn.
-    ticket.wait(Duration::from_millis(200));
+    ticket.wait(&executor.wake, caller_wake);
     super::enqueue_test_finalizer(&mut executor);
+    let finalizer_wake = executor.wake.observe();
 
     let mut finalizer_ticket = executor
         .with_arena(|arena| {
@@ -524,7 +617,7 @@ fn parked_finalizer_interrupts_caller_after_its_wake_is_delivered() {
         .unwrap();
 
     // The finalizer is still parked when its caller's already-delivered wake is observed.
-    finalizer_ticket.wait(Duration::from_millis(500));
+    finalizer_ticket.wait(&executor.wake, finalizer_wake);
     executor
         .with_arena(|arena| {
             arena.mutate_root(|gc, engine| {
@@ -679,6 +772,7 @@ fn condition_wait_executor_parks_outside_mutation_and_wakes_on_release() {
     let thread = executor.thread_id;
     let (result, block) = start_condition_monitor(&mut executor, |_| {}, condition_monitor_body);
     assert_eq!(result, StepResult::Yield);
+    assert_eq!(block.wake_subscriber_count(), 1);
     collect(&mut executor);
     let (parked_tx, parked_rx) = mpsc::channel();
     let released_block = block.clone();
@@ -690,14 +784,15 @@ fn condition_wait_executor_parks_outside_mutation_and_wakes_on_release() {
         }),
         (),
     );
-    crate::sync::WAIT_TEST_HOOK.with(|hook| {
+    crate::wake::WAKE_WAIT_TEST_HOOK.with(|hook| {
         *hook.borrow_mut() = Some(Box::new(move || {
             let _ = parked_tx.send(());
         }))
     });
     assert!(matches!(executor.run(), ExecutorResult::Exited(0)));
-    crate::sync::WAIT_TEST_HOOK.with(|hook| drop(hook.borrow_mut().take()));
+    crate::wake::WAKE_WAIT_TEST_HOOK.with(|hook| drop(hook.borrow_mut().take()));
     assert!(worker.finish().unwrap(), "executor did not park");
+    assert_eq!(block.wake_subscriber_count(), 0);
     assert!(block.exit(thread));
     assert!(!block.exit(thread));
 }
@@ -848,13 +943,13 @@ fn condition_wait_executor_participates_in_real_gc_stop() {
         (),
     );
     ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-    crate::sync::WAIT_TEST_HOOK.with(|hook| {
+    crate::wake::WAKE_WAIT_TEST_HOOK.with(|hook| {
         *hook.borrow_mut() = Some(Box::new(move || {
             let _ = start_tx.send(());
         }))
     });
     assert!(matches!(executor.run(), ExecutorResult::Exited(0)));
-    crate::sync::WAIT_TEST_HOOK.with(|hook| drop(hook.borrow_mut().take()));
+    crate::wake::WAKE_WAIT_TEST_HOOK.with(|hook| drop(hook.borrow_mut().take()));
     assert!(worker.finish().unwrap(), "real collection did not complete");
     assert!(block.exit(thread));
 }
@@ -884,13 +979,13 @@ fn condition_wait_spurious_and_duplicate_wakes_only_trigger_rechecks() {
         }),
         (),
     );
-    crate::sync::WAIT_TEST_HOOK.with(|hook| {
+    crate::wake::WAKE_WAIT_TEST_HOOK.with(|hook| {
         *hook.borrow_mut() = Some(Box::new(move || {
             let _ = parked_tx.send(());
         }))
     });
     assert!(matches!(executor.run(), ExecutorResult::Exited(0)));
-    crate::sync::WAIT_TEST_HOOK.with(|hook| drop(hook.borrow_mut().take()));
+    crate::wake::WAKE_WAIT_TEST_HOOK.with(|hook| drop(hook.borrow_mut().take()));
     assert!(
         worker.finish().unwrap(),
         "wait did not re-park after spurious notification"
@@ -916,6 +1011,7 @@ fn condition_wait_cancellation_releases_registration_without_releasing_monitor()
         })
         .unwrap();
     assert!(!block.exit(thread));
+    assert_eq!(block.wake_subscriber_count(), 0);
     assert!(block.exit(owner));
 }
 
@@ -1173,31 +1269,16 @@ fn condition_wait_foreign_monitor_owner_survives_collection() {
 
 #[cfg(feature = "multithreading")]
 #[test]
-fn condition_wait_unprobed_monitor_rechecks_before_parking() {
-    use crate::{stack::native_effects::PendingWait, sync::SyncBlockOps};
+fn condition_wait_monitor_detaches_on_collection_then_rechecks_before_parking() {
+    use crate::sync::SyncBlockOps;
     let owner = ArenaId::new(9999);
     let mut executor = executor();
     let thread = executor.thread_id;
     let (result, block) = start_condition_monitor(&mut executor, |_| {}, condition_monitor_body);
     assert_eq!(result, StepResult::Yield);
-    executor
-        .with_arena(|arena| {
-            arena.mutate_root(|_, engine| {
-                let Some(PendingWait::Monitor(wait)) = &mut engine
-                    .stack
-                    .execution
-                    .call_state
-                    .native
-                    .last_mut()
-                    .unwrap()
-                    .wait
-                else {
-                    panic!("missing monitor wait")
-                };
-                wait.epoch = None;
-            })
-        })
-        .unwrap();
+    assert_eq!(block.wake_subscriber_count(), 1);
+    collect(&mut executor);
+    assert_eq!(block.wake_subscriber_count(), 0);
     assert!(block.exit(owner));
     WAIT_TEST_HOOK.with(|hook| {
         *hook.borrow_mut() = Some(Box::new(|| panic!("unprobed monitor must not park")))
@@ -2750,6 +2831,121 @@ fn start_sleep(
         .unwrap()
 }
 
+#[cfg(feature = "multithreading")]
+#[test]
+fn canonical_backlog_is_serviced_before_active_finalizer_sleep_parks() {
+    use dotnet_vm_ops::effects::{CanonicalKey, NativeInitWait};
+
+    let mut executor = executor();
+    executor.open_canonical_service().unwrap();
+    assert_eq!(
+        start_sleep(&mut executor, infinite_sleep_test_body),
+        StepResult::Yield
+    );
+    executor
+        .with_arena(|arena| {
+            arena.mutate_root(|_, engine| {
+                engine.stack.local.heap.processing_finalizer.set(true);
+            })
+        })
+        .unwrap();
+    let requests: Vec<_> = (0..65)
+        .map(|index| {
+            let key = format!("sleep-canonical-{index}").encode_utf16().collect();
+            executor
+                .shared
+                .canonical
+                .request(&CanonicalKey::String(key))
+                .unwrap()
+        })
+        .collect();
+    let abort = executor.shared.abort_signal();
+    WAIT_TEST_HOOK.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || {
+            assert!(
+                requests.iter().all(NativeInitWait::ready),
+                "a finalizer Sleep ticket must not park over canonical backlog"
+            );
+            abort.request_abort();
+        }));
+    });
+
+    assert!(matches!(
+        executor.run_inner(false),
+        ExecutorResult::Error(_)
+    ));
+    WAIT_TEST_HOOK.with(|hook| drop(hook.borrow_mut().take()));
+    executor.shared.canonical.close();
+}
+
+#[cfg(feature = "multithreading")]
+#[test]
+fn canonical_request_wakes_owner_while_managed_finalizer_sleep_is_active() {
+    use dotnet_vm_ops::effects::{CanonicalKey, NativeInitWait};
+    use std::{sync::mpsc, thread, time::Duration};
+
+    let mut executor = executor();
+    executor.open_canonical_service().unwrap();
+    assert_eq!(
+        start_sleep(&mut executor, infinite_sleep_test_body),
+        StepResult::Yield
+    );
+    executor
+        .with_arena(|arena| {
+            arena.mutate_root(|_, engine| {
+                engine.stack.local.heap.processing_finalizer.set(true);
+            })
+        })
+        .unwrap();
+
+    let shared = executor.shared.clone();
+    let abort = shared.abort_signal();
+    let (parked_tx, parked_rx) = mpsc::channel();
+    let requester = thread::spawn(move || {
+        parked_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("canonical owner did not reach the host wait");
+        let wait = shared
+            .canonical
+            .request(&CanonicalKey::String("wake-owner".encode_utf16().collect()))
+            .expect("canonical request admitted");
+        let endpoint = StdArc::new(crate::wake::WakeEndpoint::new());
+        let notify_endpoint = endpoint.clone();
+        let _registration = wait.subscribe(StdArc::new(move || notify_endpoint.notify()));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let observed = endpoint.observe();
+            if wait.ready() {
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                abort.request_abort();
+                panic!("canonical owner did not service its queued request");
+            }
+            endpoint.wait(observed, Some(deadline));
+        }
+        abort.request_abort();
+        true
+    });
+    crate::wake::WAKE_WAIT_TEST_HOOK.with(|hook| {
+        let mut first_wait = true;
+        *hook.borrow_mut() = Some(Box::new(move || {
+            if first_wait {
+                first_wait = false;
+                parked_tx.send(()).unwrap();
+            }
+        }));
+    });
+
+    assert!(matches!(
+        executor.run_inner(false),
+        ExecutorResult::Error(_)
+    ));
+    crate::wake::WAKE_WAIT_TEST_HOOK.with(|hook| drop(hook.borrow_mut().take()));
+    assert!(requester.join().unwrap());
+    executor.shared.canonical.close();
+}
+
 fn next_parked_ticket(executor: &mut Executor) -> crate::stack::native_effects::ParkTicket {
     executor
         .with_arena(|arena| {
@@ -2979,11 +3175,75 @@ fn sleep_deadline_survives_collection_and_expires() {
     assert!(matches!(executor.run(), ExecutorResult::Exited(0)));
 }
 
-#[cfg(feature = "multithreading")]
 fn infinite_sleep_test_body(
     mut fx: dotnet_vm_ops::effects::VmEffects,
 ) -> dotnet_vm_ops::effects::NativeFuture {
     Box::pin(async move { fx.sleep_until(None).await })
+}
+
+#[test]
+fn executor_observes_sticky_abort_published_before_its_subscription() {
+    let prior = executor();
+    let shared = prior.shared.clone();
+    drop(prior);
+    shared.abort_signal().request_abort();
+
+    let mut executor = Executor::new(shared);
+    let result = executor.run_inner(false);
+    assert!(matches!(result, ExecutorResult::Error(_)));
+}
+
+#[test]
+fn sleep_observes_abort_published_before_its_scheduler_probe() {
+    let mut executor = executor();
+    assert_eq!(
+        start_sleep(&mut executor, infinite_sleep_test_body),
+        StepResult::Yield
+    );
+    executor.shared.abort_signal().request_abort();
+    let waited = std::rc::Rc::new(std::cell::Cell::new(false));
+    let waited_by_hook = waited.clone();
+    crate::wake::WAKE_WAIT_TEST_HOOK.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || waited_by_hook.set(true)));
+    });
+    assert!(matches!(
+        executor.run_inner(false),
+        ExecutorResult::Error(_)
+    ));
+    crate::wake::WAKE_WAIT_TEST_HOOK.with(|hook| drop(hook.borrow_mut().take()));
+    assert!(
+        !waited.get(),
+        "a sticky abort must be probed before host parking"
+    );
+}
+
+#[test]
+fn sleep_wait_handoff_is_woken_by_external_abort_without_polling() {
+    use std::{sync::mpsc, thread, time::Duration};
+
+    let mut executor = executor();
+    assert_eq!(
+        start_sleep(&mut executor, infinite_sleep_test_body),
+        StepResult::Yield
+    );
+    let abort = executor.shared.abort_signal();
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let requester = thread::spawn(move || {
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("sleep endpoint did not reach its host wait");
+        abort.request_abort();
+    });
+    crate::wake::WAKE_WAIT_TEST_HOOK.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || {
+            entered_tx.send(()).unwrap();
+        }));
+    });
+
+    let result = executor.run_inner(false);
+    crate::wake::WAKE_WAIT_TEST_HOOK.with(|hook| drop(hook.borrow_mut().take()));
+    requester.join().unwrap();
+    assert!(matches!(result, ExecutorResult::Error(_)));
 }
 
 #[cfg(feature = "multithreading")]
@@ -3009,12 +3269,17 @@ fn sleep_park_participates_in_gc_and_abort() {
         }),
         (),
     );
-    WAIT_TEST_HOOK.with(|hook| {
+    crate::wake::WAKE_WAIT_TEST_HOOK.with(|hook| {
+        let mut signaled = false;
         *hook.borrow_mut() = Some(Box::new(move || {
-            start_tx.send(()).unwrap();
+            if !signaled {
+                signaled = true;
+                let _ = start_tx.send(());
+            }
         }))
     });
     assert!(matches!(executor.run(), ExecutorResult::Error(_)));
+    crate::wake::WAKE_WAIT_TEST_HOOK.with(|hook| drop(hook.borrow_mut().take()));
     assert!(worker.finish().unwrap());
     executor
         .with_arena(|arena| {
@@ -3174,6 +3439,7 @@ fn monitor_wait_parks_outside_mutation_during_collection() {
     let thread = executor.thread_id;
     let (result, block) = start_pulse_wait(&mut executor, |_| {});
     assert_eq!(result, StepResult::Yield);
+    assert_eq!(block.wake_subscriber_count(), 1);
     let shared = executor.shared.clone();
     let pulse_block = block.clone();
     let (ready_tx, ready_rx) = mpsc::channel();
@@ -3193,17 +3459,18 @@ fn monitor_wait_parks_outside_mutation_during_collection() {
         (),
     );
     ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-    crate::sync::WAIT_TEST_HOOK.with(|hook| {
+    crate::wake::WAKE_WAIT_TEST_HOOK.with(|hook| {
         *hook.borrow_mut() = Some(Box::new(move || {
             let _ = parked_tx.send(());
         }))
     });
     assert!(matches!(executor.run(), ExecutorResult::Exited(0)));
-    crate::sync::WAIT_TEST_HOOK.with(|hook| drop(hook.borrow_mut().take()));
+    crate::wake::WAKE_WAIT_TEST_HOOK.with(|hook| drop(hook.borrow_mut().take()));
     assert!(
         worker.finish().unwrap(),
         "collection did not complete while waiting"
     );
+    assert_eq!(block.wake_subscriber_count(), 0);
     assert!(block.exit(thread));
     assert!(block.exit(thread));
 }
@@ -3865,7 +4132,11 @@ fn unmanaged_monitor_uses_common_dispatch() {
 #[cfg(feature = "multithreading")]
 #[test]
 fn pool_worker_parks_participates_in_gc_reuses_executor_and_shuts_down() {
-    use crate::stack::native_effects::{WAIT_TEST_HOOK, WaitTestPoint};
+    use crate::{
+        executor::POOL_DISPATCH_TEST_HOOK,
+        threading::pool::{POOL_WAIT_TEST_HOOK, PoolWaitTestPoint},
+        wake::WAKE_WAIT_TEST_HOOK,
+    };
     use std::{sync::mpsc, time::Duration};
 
     let mut executor = executor();
@@ -3918,48 +4189,90 @@ fn pool_worker_parks_participates_in_gc_reuses_executor_and_shuts_down() {
     assert!(shared.pool.request());
     let worker_shared = shared.clone();
     let (parked_tx, parked_rx) = mpsc::channel();
-    let request_when_registered = Arc::new(dotnet_utils::sync::AtomicBool::new(false));
-    let request_flag = request_when_registered.clone();
-    let hook_shared = shared.clone();
+    let (dispatch_complete_tx, dispatch_complete_rx) = mpsc::channel();
+    let collection_complete = Arc::new(dotnet_utils::sync::AtomicBool::new(false));
+    let block_next_handoff = Arc::new(dotnet_utils::sync::AtomicBool::new(false));
+    let collection_complete_by_worker = collection_complete.clone();
+    let block_next_handoff_by_worker = block_next_handoff.clone();
+    let (handoff_tx, handoff_rx) = mpsc::channel();
+    let (handoff_release_tx, handoff_release_rx) = mpsc::channel();
     let completion = shared.workers.spawn_pool_owner(move |running| {
-        let mut announced = false;
-        let mut requested = false;
-        WAIT_TEST_HOOK.with(|hook| {
-            *hook.borrow_mut() = Some(Box::new(move |point| {
-                if matches!(point, WaitTestPoint::Registered) {
-                    if request_flag.swap(false, dotnet_utils::sync::Ordering::SeqCst) {
-                        assert!(!hook_shared.pool.request());
-                        requested = true;
-                        let _ = parked_tx.send(true);
-                    } else if requested {
-                        requested = false;
-                        let _ = parked_tx.send(false);
-                    } else if !announced {
-                        announced = true;
-                        let _ = parked_tx.send(false);
+        POOL_DISPATCH_TEST_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                let _ = dispatch_complete_tx.send(());
+            }));
+        });
+        let in_pool_wait = std::rc::Rc::new(std::cell::Cell::new(false));
+        let in_pool_wait_before_endpoint = in_pool_wait.clone();
+        let collection_complete_by_hook = collection_complete_by_worker.clone();
+        POOL_WAIT_TEST_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |point| match point {
+                PoolWaitTestPoint::BeforeHostWait => {
+                    in_pool_wait_before_endpoint.set(true);
+                    if block_next_handoff_by_worker
+                        .swap(false, dotnet_utils::sync::Ordering::SeqCst)
+                    {
+                        let collected =
+                            collection_complete_by_hook.load(dotnet_utils::sync::Ordering::SeqCst);
+                        handoff_tx.send((collected, false)).unwrap();
+                        handoff_release_rx
+                            .recv_timeout(Duration::from_secs(10))
+                            .expect("pool handoff should be released");
                     }
                 }
-            }))
+                PoolWaitTestPoint::AfterHostWait => in_pool_wait_before_endpoint.set(false),
+            }));
+        });
+        WAKE_WAIT_TEST_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                if in_pool_wait.get() {
+                    let collected =
+                        collection_complete_by_worker.load(dotnet_utils::sync::Ordering::SeqCst);
+                    let _ = parked_tx.send((collected, false));
+                }
+            }));
         });
         Executor::run_pool_worker(worker_shared, dispatch, setter, running);
     });
-    assert!(
-        !parked_rx
-            .recv_timeout(Duration::from_secs(10))
-            .expect("worker should park after dispatch")
-    );
-    collect(&mut executor);
-    request_when_registered.store(true, dotnet_utils::sync::Ordering::SeqCst);
-    assert!(
+    assert_eq!(
         parked_rx
             .recv_timeout(Duration::from_secs(10))
-            .expect("worker should register again")
+            .expect("worker should park after dispatch"),
+        (false, false)
     );
-    assert!(
-        !parked_rx
+    for _ in 0..2 {
+        dispatch_complete_rx
             .recv_timeout(Duration::from_secs(10))
-            .expect("worker should dispatch and park again")
+            .expect("worker should complete its initial dispatch turns");
+    }
+    collect(&mut executor);
+    collection_complete.store(true, dotnet_utils::sync::Ordering::SeqCst);
+    assert_eq!(shared.pool.pending_requests_for_test(), 0);
+    block_next_handoff.store(true, dotnet_utils::sync::Ordering::SeqCst);
+    let notify_shared = shared.clone();
+    let notifier = std::thread::spawn(move || notify_shared.pool.notify_for_test());
+    assert_eq!(
+        handoff_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("worker should reach the pool condvar handoff after collection"),
+        (true, false)
     );
+    let request_shared = shared.clone();
+    let requester = std::thread::spawn(move || request_shared.pool.request());
+    let request_deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while shared.pool.pending_requests_for_test() == 0 {
+        assert!(
+            std::time::Instant::now() < request_deadline,
+            "pool request should publish while the worker retains its idle reservation"
+        );
+        std::thread::yield_now();
+    }
+    handoff_release_tx.send(()).unwrap();
+    assert!(!requester.join().unwrap());
+    notifier.join().unwrap();
+    dispatch_complete_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the idle worker should execute the claimed request on its existing executor");
     assert_eq!(shared.pool.pending_requests_for_test(), 0);
     assert_eq!(shared.pool.worker_count(), 1);
     shared.abort_signal().request_abort();
@@ -4085,6 +4398,7 @@ fn event_wait_signaled_before_registration() {
         StepResult::Jump(1)
     );
     assert_eq!(event.waiter_count(), 0);
+    assert_eq!(event.wake_subscriber_count(), 0);
 }
 
 #[cfg(feature = "multithreading")]
@@ -4134,7 +4448,31 @@ fn rooted_event_wait_body(
 }
 
 #[cfg(feature = "multithreading")]
+fn rooted_event_wait_latency_body(
+    mut fx: dotnet_vm_ops::effects::VmEffects,
+) -> dotnet_vm_ops::effects::NativeFuture {
+    Box::pin(async move {
+        let root = fx.vm().await?.pop_string()?;
+        for _ in 0..64 {
+            assert!(fx.event_wait(1, None).await?);
+        }
+        let mut chars = Vec::new();
+        fx.vm().await?.string(&root).copy_chunk(0, 7, &mut chars)?;
+        assert_eq!(chars, "witness".encode_utf16().collect::<Vec<_>>());
+        Ok(())
+    })
+}
+
+#[cfg(feature = "multithreading")]
 fn start_rooted_event_wait(executor: &mut Executor) -> StepResult {
+    start_rooted_event_wait_with_body(executor, rooted_event_wait_body)
+}
+
+#[cfg(feature = "multithreading")]
+fn start_rooted_event_wait_with_body(
+    executor: &mut Executor,
+    body: fn(dotnet_vm_ops::effects::VmEffects) -> dotnet_vm_ops::effects::NativeFuture,
+) -> StepResult {
     use dotnet_vm_ops::effects::{NativeDispatchMode, NativeIntrinsicHost};
     let method = condition_wait_method(executor, true);
     executor
@@ -4152,11 +4490,108 @@ fn start_rooted_event_wait(executor: &mut Executor) -> StepResult {
                     &Default::default(),
                     None,
                     Some(native_test_fallback),
-                    rooted_event_wait_body,
+                    body,
                 )
             })
         })
         .unwrap()
+}
+
+#[cfg(feature = "multithreading")]
+#[test]
+fn event_wait_notification_to_authoritative_reprobe_latency_samples() {
+    use crate::{
+        stack::native_effects::{WAIT_TEST_HOOK, WaitTestPoint},
+        threading::events::EVENT_SET_TEST_HOOK,
+        wake::{WAKE_WAIT_TEST_HOOK, reset_wait_return_counts, wait_return_counts},
+    };
+    use std::{
+        sync::{Mutex, atomic::Ordering},
+        thread,
+        time::Instant,
+    };
+
+    const SAMPLES: usize = 64;
+    let mut executor = executor();
+    // Only native event parks belong in these samples, not canonical startup wakes.
+    executor.start_finalizer_thread();
+    let id = executor.shared.events.create(false, false).unwrap();
+    assert_eq!(id, 1);
+    let event = executor.shared.events.get(id).unwrap();
+    let (permit_tx, permit_rx) = std::sync::mpsc::channel();
+    let (commit_tx, commit_rx) = std::sync::mpsc::channel();
+    let latency_ns = StdArc::new(Mutex::new(Vec::with_capacity(SAMPLES)));
+    let waiting = StdArc::new(AtomicBool::new(false));
+    let worker_event = event.clone();
+    let worker = thread::spawn(move || {
+        EVENT_SET_TEST_HOOK.with(|hook| {
+            let committed = commit_tx.clone();
+            *hook.borrow_mut() = Some(Box::new(move |at| committed.send(at).unwrap()));
+        });
+        for _ in 0..SAMPLES {
+            permit_rx
+                .recv_timeout(std::time::Duration::from_secs(60))
+                .unwrap();
+            worker_event.set();
+        }
+        EVENT_SET_TEST_HOOK.with(|hook| drop(hook.borrow_mut().take()));
+    });
+
+    let ready_latencies = StdArc::clone(&latency_ns);
+    let ready_waiting = StdArc::clone(&waiting);
+    WAIT_TEST_HOOK.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move |point| {
+            if matches!(point, WaitTestPoint::Ready) {
+                ready_waiting.store(false, Ordering::Release);
+                let committed = commit_rx
+                    .recv_timeout(std::time::Duration::from_secs(60))
+                    .unwrap();
+                ready_latencies
+                    .lock()
+                    .unwrap()
+                    .push(Instant::now().duration_since(committed).as_nanos());
+            }
+        }));
+    });
+    WAKE_WAIT_TEST_HOOK.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || {
+            if !waiting.swap(true, Ordering::AcqRel) {
+                permit_tx.send(()).unwrap();
+            }
+        }));
+    });
+
+    reset_wait_return_counts();
+    assert_eq!(
+        start_rooted_event_wait_with_body(&mut executor, rooted_event_wait_latency_body),
+        StepResult::Yield
+    );
+    assert_eq!(event.wake_subscriber_count(), 1);
+    assert!(matches!(executor.run(), ExecutorResult::Exited(0)));
+    WAIT_TEST_HOOK.with(|hook| drop(hook.borrow_mut().take()));
+    WAKE_WAIT_TEST_HOOK.with(|hook| drop(hook.borrow_mut().take()));
+    worker.join().unwrap();
+    assert_eq!(event.waiter_count(), 0);
+    assert_eq!(event.wake_subscriber_count(), 0);
+
+    let returns = wait_return_counts();
+    assert!(returns.notified >= SAMPLES);
+    assert_eq!(returns.deadline, 0);
+    assert_eq!(returns.closed, 0);
+    let mut samples = latency_ns.lock().unwrap().clone();
+    assert_eq!(samples.len(), SAMPLES);
+    samples.sort_unstable();
+    let p50 = samples[(SAMPLES - 1) * 50 / 100];
+    let p95 = samples[(SAMPLES - 1) * 95 / 100];
+    let p99 = samples[(SAMPLES - 1) * 99 / 100];
+    eprintln!(
+        "wake-latency cause=event_set_to_authoritative_reprobe count={} p50_ns={} p95_ns={} p99_ns={} max_ns={} host_wait_returns={returns:?} samples_ns={samples:?}",
+        samples.len(),
+        p50,
+        p95,
+        p99,
+        samples[SAMPLES - 1]
+    );
 }
 
 #[cfg(feature = "multithreading")]
@@ -4168,6 +4603,7 @@ fn event_wait_parked_gc_and_signal() {
     let id = executor.shared.events.create(false, false).unwrap();
     let event = executor.shared.events.get(id).unwrap();
     assert_eq!(start_rooted_event_wait(&mut executor), StepResult::Yield);
+    assert_eq!(event.wake_subscriber_count(), 1);
     let shared = executor.shared.clone();
     let signal = event.clone();
     let (ready_tx, ready_rx) = mpsc::channel();
@@ -4192,6 +4628,7 @@ fn event_wait_parked_gc_and_signal() {
     assert!(matches!(executor.run(), ExecutorResult::Exited(0)));
     assert!(worker.finish().unwrap());
     assert_eq!(event.waiter_count(), 0);
+    assert_eq!(event.wake_subscriber_count(), 0);
 }
 
 #[cfg(feature = "multithreading")]
@@ -4204,6 +4641,7 @@ fn event_wait_spurious_wakes_and_abort_remove_registration() {
         start_sleep(&mut executor, event_wait_body),
         StepResult::Yield
     );
+    assert_eq!(event.wake_subscriber_count(), 1);
     event.notify_spurious();
     event.notify_spurious();
     assert_eq!(resume(&mut executor), StepResult::Yield);
@@ -4211,6 +4649,7 @@ fn event_wait_spurious_wakes_and_abort_remove_registration() {
     WAIT_TEST_HOOK.with(|hook| *hook.borrow_mut() = Some(Box::new(move || abort.request_abort())));
     assert!(matches!(executor.run(), ExecutorResult::Error(_)));
     assert_eq!(event.waiter_count(), 0);
+    assert_eq!(event.wake_subscriber_count(), 0);
     event.set();
     assert_eq!(event.begin(None).poll(), Some(true));
 }
@@ -4276,13 +4715,13 @@ fn event_wait_parked_spurious_wakes_recheck_without_grant() {
         }),
         (),
     );
-    crate::sync::WAIT_TEST_HOOK.with(|hook| {
+    crate::wake::WAKE_WAIT_TEST_HOOK.with(|hook| {
         *hook.borrow_mut() = Some(Box::new(move || {
             let _ = parked_tx.send(());
         }))
     });
     assert!(matches!(executor.run(), ExecutorResult::Exited(0)));
-    crate::sync::WAIT_TEST_HOOK.with(|hook| drop(hook.borrow_mut().take()));
+    crate::wake::WAKE_WAIT_TEST_HOOK.with(|hook| drop(hook.borrow_mut().take()));
     assert!(worker.finish().unwrap());
     assert_eq!(event.waiter_count(), 0);
 }

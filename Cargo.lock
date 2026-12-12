@@ -700,6 +700,7 @@ dependencies = [
  "phf_codegen",
  "proc-macro2",
  "quote",
+ "smallvec",
  "static_assertions",
  "syn 3.0.9",
  "tracing",

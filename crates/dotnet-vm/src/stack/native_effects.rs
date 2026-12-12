@@ -171,6 +171,7 @@ impl PendingCall {
 pub(crate) enum WaitTestPoint {
     Probed,
     Registered,
+    Ready,
     #[cfg(feature = "multithreading")]
     FinalizersRegistered,
 }
@@ -204,9 +205,13 @@ pub(crate) enum PendingWait {
     Monitor(PendingMonitor),
     MonitorWait(PendingMonitorWait),
     Event(PendingEvent),
-    Finalizers(u64, u64),
+    Finalizers(u64, u64, Vec<crate::wake::WakeSubscription>),
     Sleep(u64, Option<std::time::Instant>),
-    Initializer(u64, Box<dyn dotnet_vm_ops::effects::NativeInitWait>),
+    Initializer(
+        u64,
+        Box<dyn dotnet_vm_ops::effects::NativeInitWait>,
+        Option<Box<dyn dotnet_vm_ops::effects::NativeInitRegistration>>,
+    ),
 }
 
 impl PendingWait {
@@ -215,76 +220,60 @@ impl PendingWait {
             Self::Monitor(wait) => ParkWaitIdentity::Monitor(wait.generation),
             Self::MonitorWait(wait) => ParkWaitIdentity::MonitorWait(wait.generation),
             Self::Event(wait) => ParkWaitIdentity::Event(wait.generation),
-            Self::Finalizers(generation, _) => ParkWaitIdentity::Finalizers(*generation),
+            Self::Finalizers(generation, ..) => ParkWaitIdentity::Finalizers(*generation),
             Self::Sleep(generation, _) => ParkWaitIdentity::Sleep(*generation),
-            Self::Initializer(generation, _) => ParkWaitIdentity::Initializer(*generation),
+            Self::Initializer(generation, _, _) => ParkWaitIdentity::Initializer(*generation),
         }
     }
 
-    fn park_action(&self, finalizers_active: impl FnOnce() -> bool) -> Option<ParkAction> {
+    pub(crate) fn detach_wake_subscriptions(&mut self) {
         match self {
-            Self::Monitor(wait) => wait
-                .epoch
-                .map(|epoch| ParkAction::Monitor(wait.block.clone(), epoch, wait.deadline)),
-            Self::MonitorWait(wait) => Some(ParkAction::Monitor(
-                wait.wait.block.clone(),
-                wait.epoch,
-                wait.wait.sleep_deadline(),
-            )),
-            Self::Event(wait) => Some(ParkAction::Event(
-                wait.wait.event.clone(),
-                wait.epoch,
-                wait.wait.deadline,
-            )),
-            Self::Finalizers(..) => finalizers_active().then_some(ParkAction::Finalizers),
-            Self::Sleep(_, deadline) => Some(ParkAction::Sleep(*deadline)),
-            Self::Initializer(_, wait) => {
-                (!wait.ready()).then(|| ParkAction::Initializer(wait.sleeper()))
+            Self::Monitor(wait) => wait.subscription = None,
+            Self::MonitorWait(wait) => wait.subscription = None,
+            Self::Event(wait) => wait.subscription = None,
+            Self::Finalizers(_, _, subscriptions) => subscriptions.clear(),
+            Self::Sleep(..) => {}
+            Self::Initializer(..) => {
+                unreachable!("initializer waits must also release the wait graph edge")
             }
         }
     }
+
+    fn park_plan(&self, finalizers_active: impl FnOnce() -> bool) -> Option<ParkPlan> {
+        let (deadline, requires_finalizers) = match self {
+            Self::Monitor(wait) => (wait.subscription.as_ref().map(|_| wait.deadline)?, false),
+            Self::MonitorWait(wait) => (wait.wait.sleep_deadline(), false),
+            Self::Event(wait) => (wait.wait.deadline, false),
+            Self::Finalizers(..) => {
+                if !finalizers_active() {
+                    return None;
+                }
+                (None, true)
+            }
+            Self::Sleep(_, deadline) => (*deadline, false),
+            Self::Initializer(_, wait, _) => {
+                if wait.ready() {
+                    return None;
+                }
+                (wait.deadline(), false)
+            }
+        };
+        Some(ParkPlan {
+            deadline,
+            requires_finalizers,
+        })
+    }
 }
 
-enum ParkAction {
-    Monitor(
-        crate::sync::Arc<crate::sync::SyncBlock>,
-        u64,
-        Option<std::time::Instant>,
-    ),
-    Event(
-        crate::threading::events::EventRef<crate::threading::events::Event>,
-        u64,
-        Option<std::time::Instant>,
-    ),
-    Finalizers,
-    Sleep(Option<std::time::Instant>),
-    Initializer(Box<dyn dotnet_vm_ops::effects::NativeInitSleeper>),
+#[derive(Clone, Copy)]
+struct ParkPlan {
+    deadline: Option<std::time::Instant>,
+    requires_finalizers: bool,
 }
 
-impl ParkAction {
-    fn wait(self, interval: std::time::Duration) {
-        match self {
-            Self::Monitor(block, epoch, deadline) => {
-                let duration = clipped_wait_duration(interval, deadline);
-                if !duration.is_zero() {
-                    block.wait_for_release(epoch, duration);
-                }
-            }
-            Self::Event(event, epoch, deadline) => {
-                let duration = clipped_wait_duration(interval, deadline);
-                if !duration.is_zero() {
-                    event.wait_for_change(epoch, duration);
-                }
-            }
-            Self::Finalizers => std::thread::sleep(interval),
-            Self::Sleep(deadline) => {
-                let duration = clipped_wait_duration(interval, deadline);
-                if !duration.is_zero() {
-                    std::thread::sleep(duration);
-                }
-            }
-            Self::Initializer(sleeper) => sleeper.wait(interval),
-        }
+impl ParkPlan {
+    fn wait(self, wake: &crate::wake::WakeEndpoint, observed: u64) {
+        crate::wake::WakeTicket::new(observed, self.deadline).wait(wake);
     }
 }
 
@@ -310,11 +299,11 @@ struct ParkIdentity {
 
 pub struct ParkTicket {
     identity: ParkIdentity,
-    action: Option<ParkAction>,
+    plan: Option<ParkPlan>,
 }
 
 impl ParkTicket {
-    fn new(work: &NativeActivation<'_>, wait: &PendingWait, action: ParkAction) -> Self {
+    fn new(work: &NativeActivation<'_>, wait: &PendingWait, plan: ParkPlan) -> Self {
         Self {
             identity: ParkIdentity {
                 caller: work.caller_frame,
@@ -324,18 +313,19 @@ impl ParkTicket {
                 activation: work.id,
                 wait: wait.identity(),
             },
-            action: Some(action),
+            plan: Some(plan),
         }
     }
 
-    pub(crate) fn wait(&mut self, interval: std::time::Duration) {
-        if let Some(action) = self.action.take() {
-            action.wait(interval);
+    pub(crate) fn wait(&mut self, wake: &crate::wake::WakeEndpoint, observed: u64) {
+        if let Some(plan) = self.plan.take() {
+            plan.wait(wake, observed);
         }
     }
 
-    pub(crate) fn finalizer_sleep_is_active(&self, active: bool) -> bool {
-        !matches!(&self.action, Some(ParkAction::Finalizers)) || active
+    pub(crate) fn finalizer_service_is_active(&self, active: bool) -> bool {
+        self.plan
+            .is_none_or(|plan| !plan.requires_finalizers || active)
     }
 
     pub(crate) fn matches_activation(&self, work: &NativeActivation<'_>) -> bool {
@@ -357,12 +347,12 @@ impl std::fmt::Debug for ParkTicket {
             .field("identity", &self.identity)
             .field(
                 "action",
-                &match &self.action {
-                    Some(ParkAction::Monitor(..)) => "monitor",
-                    Some(ParkAction::Event(..)) => "event",
-                    Some(ParkAction::Finalizers) => "finalizers",
-                    Some(ParkAction::Sleep(..)) => "sleep",
-                    Some(ParkAction::Initializer(..)) => "initializer",
+                &match &self.plan {
+                    Some(ParkPlan {
+                        requires_finalizers: true,
+                        ..
+                    }) => "finalizers",
+                    Some(_) => "deadline",
                     None => "consumed",
                 },
             )
@@ -378,36 +368,25 @@ impl PartialEq for ParkTicket {
 
 impl Eq for ParkTicket {}
 
-fn clipped_wait_duration(
-    interval: std::time::Duration,
-    deadline: Option<std::time::Instant>,
-) -> std::time::Duration {
-    deadline.map_or(interval, |deadline| {
-        deadline
-            .saturating_duration_since(std::time::Instant::now())
-            .min(interval)
-    })
-}
-
 pub(crate) struct PendingEvent {
     pub(crate) wait: crate::threading::events::EventWait,
-    pub(crate) epoch: u64,
     generation: u64,
+    subscription: Option<crate::wake::WakeSubscription>,
 }
 
 pub(crate) struct PendingMonitor {
     pub(crate) block: crate::sync::Arc<crate::sync::SyncBlock>,
-    pub(crate) epoch: Option<u64>,
     pub(crate) deadline: Option<std::time::Instant>,
     generation: u64,
+    subscription: Option<crate::wake::WakeSubscription>,
     // INVARIANT: F1.GcHandleRooted — the activation's traced root set retains this object while its monitor is pending.
     _object: dotnet_vm_ops::effects::RootedValue,
 }
 
 pub(crate) struct PendingMonitorWait {
     pub(crate) wait: crate::sync::MonitorWait,
-    pub(crate) epoch: u64,
     generation: u64,
+    subscription: Option<crate::wake::WakeSubscription>,
     _object: dotnet_vm_ops::effects::RootedValue,
 }
 
@@ -458,18 +437,21 @@ impl dotnet_vm_ops::effects::NativeThreadCompletion for ThreadCompletion {
             Some(Err(_)) => Err("Managed ThreadStart panicked.".into()),
         }
     }
-    fn sleeper(&self) -> Box<dyn dotnet_vm_ops::effects::NativeInitSleeper> {
-        Box::new(ThreadCompletionSleeper(self.completion().cloned()))
-    }
-}
-struct ThreadCompletionSleeper(Option<crate::threading::workers::WorkerCompletion>);
-impl dotnet_vm_ops::effects::NativeInitSleeper for ThreadCompletionSleeper {
-    fn wait(&self, duration: std::time::Duration) {
-        if let Some(completion) = &self.0 {
-            completion.wait(duration);
-        } else {
-            // Not yet published: poll briefly so the next readiness check resolves it.
-            std::thread::sleep(duration.min(std::time::Duration::from_millis(1)));
+    fn subscribe(
+        &self,
+        notify: std::sync::Arc<dyn Fn() + Send + Sync>,
+    ) -> Box<dyn dotnet_vm_ops::effects::NativeInitRegistration> {
+        #[cfg(feature = "multithreading")]
+        {
+            let registration = self.shared.workers.subscribe_wake(notify);
+            // Register before resolving the token to close the started-but-unpublished window.
+            let _ = self.completion();
+            Box::new(registration)
+        }
+        #[cfg(not(feature = "multithreading"))]
+        {
+            let _ = notify;
+            Box::new(())
         }
     }
 }
@@ -500,21 +482,12 @@ impl dotnet_vm_ops::effects::NativeInitWait for InitializerWait {
     fn ready(&self) -> bool {
         !self.storage.init_state().is_initializing()
     }
-    fn sleeper(&self) -> Box<dyn dotnet_vm_ops::effects::NativeInitSleeper> {
-        Box::new(InitializerSleeper(self.storage.clone()))
-    }
-}
 
-#[cfg(feature = "multithreading")]
-struct InitializerSleeper(crate::sync::Arc<crate::statics::StaticStorage>);
-
-#[cfg(feature = "multithreading")]
-impl dotnet_vm_ops::effects::NativeInitSleeper for InitializerSleeper {
-    fn wait(&self, duration: std::time::Duration) {
-        let mut lock = self.0.init_mutex.lock();
-        if self.0.init_state().is_initializing() {
-            let _ = self.0.init_cond.wait_for(lock.raw_mut(), duration);
-        }
+    fn subscribe(
+        &self,
+        notify: std::sync::Arc<dyn Fn() + Send + Sync>,
+    ) -> Box<dyn dotnet_vm_ops::effects::NativeInitRegistration> {
+        Box::new(self.storage.subscribe_wake(notify))
     }
 }
 
@@ -2271,7 +2244,7 @@ impl<'gc> VesContext<'_, 'gc> {
             && self.state().ip == work.caller_ip
             && self.top_of_stack() == work.stack_height
             && ticket.matches_activation(work)
-            && ticket.finalizer_sleep_is_active(
+            && ticket.finalizer_service_is_active(
                 self.local.heap.has_pending_finalizers()
                     || self.local.heap.processing_finalizer.get()
                     || self.shared.has_pending_finalizers(),
@@ -2284,8 +2257,8 @@ impl<'gc> VesContext<'_, 'gc> {
             || self.shared.has_pending_finalizers();
         let ticket = self.call_state.native.last().and_then(|work| {
             let wait = work.wait.as_ref()?;
-            let action = wait.park_action(|| finalizers_active)?;
-            Some(ParkTicket::new(work, wait, action))
+            let plan = wait.park_plan(|| finalizers_active)?;
+            Some(ParkTicket::new(work, wait, plan))
         });
         debug_assert!(self.call_state.park_ticket.is_none());
         self.call_state.park_ticket = ticket;
@@ -3530,9 +3503,9 @@ impl<'gc> VesContext<'_, 'gc> {
         if result.is_none() {
             #[cfg(test)]
             wait_test_hook(WaitTestPoint::Probed);
-            // Capture the release epoch before rechecking; a concurrent release either
-            // makes the probe succeed or changes the epoch observed by the sleeper.
-            wait.epoch = Some(wait.block.release_epoch());
+            if wait.subscription.is_none() {
+                wait.subscription = Some(wait.block.subscribe_wake(&self.local.wake));
+            }
             #[cfg(test)]
             wait_test_hook(WaitTestPoint::Registered);
             result = wait.block.try_enter(thread_id).then_some(true);
@@ -3593,7 +3566,9 @@ impl<'gc> VesContext<'_, 'gc> {
             }
             #[cfg(test)]
             wait_test_hook(WaitTestPoint::Probed);
-            pending.epoch = pending.wait.block.release_epoch();
+            if pending.subscription.is_none() {
+                pending.subscription = Some(pending.wait.block.subscribe_wake(&self.local.wake));
+            }
             #[cfg(test)]
             wait_test_hook(WaitTestPoint::Registered);
             if let Some(pulsed) = pending.wait.poll(self.thread_id()) {
@@ -3624,12 +3599,17 @@ impl<'gc> VesContext<'_, 'gc> {
             if result.is_none() {
                 #[cfg(test)]
                 wait_test_hook(WaitTestPoint::Probed);
-                pending.epoch = pending.wait.event.epoch();
+                if pending.subscription.is_none() {
+                    pending.subscription =
+                        Some(pending.wait.event.subscribe_wake(&self.local.wake));
+                }
                 #[cfg(test)]
                 wait_test_hook(WaitTestPoint::Registered);
                 result = pending.wait.poll();
             }
             if let Some(signaled) = result {
+                #[cfg(test)]
+                wait_test_hook(WaitTestPoint::Ready);
                 if let Err(error) = work.owner.control.reply_event(pending.generation, signaled) {
                     return StepResult::Error(error);
                 }
@@ -3656,6 +3636,7 @@ impl<'gc> VesContext<'_, 'gc> {
         mut work: NativeActivation<'gc>,
         generation: u64,
         target: u64,
+        mut subscriptions: Vec<crate::wake::WakeSubscription>,
     ) -> StepResult {
         let ready = || {
             #[cfg(feature = "multithreading")]
@@ -3672,7 +3653,12 @@ impl<'gc> VesContext<'_, 'gc> {
                 && self.local.heap.pending_finalization.borrow().is_empty()
         };
         if !ready() {
-            work.wait = Some(PendingWait::Finalizers(generation, target));
+            if subscriptions.is_empty() {
+                subscriptions.push(self.shared.subscribe_finalizer_work_wake(&self.local.wake));
+                #[cfg(feature = "multithreading")]
+                subscriptions.push(self.shared.finalizers.subscribe_wake(&self.local.wake));
+            }
+            work.wait = Some(PendingWait::Finalizers(generation, target, subscriptions));
             #[cfg(all(test, feature = "multithreading"))]
             wait_test_hook(WaitTestPoint::FinalizersRegistered);
             // Recheck after registration without moving a branded queue outside the mutation.
@@ -3720,17 +3706,31 @@ impl<'gc> VesContext<'_, 'gc> {
         mut work: NativeActivation<'gc>,
         generation: u64,
         wait: Box<dyn dotnet_vm_ops::effects::NativeInitWait>,
+        mut subscription: Option<Box<dyn dotnet_vm_ops::effects::NativeInitRegistration>>,
     ) -> StepResult {
         let stopped = self.native_collection_pressure();
         if !stopped && !wait.ready() {
-            work.wait = Some(PendingWait::Initializer(generation, wait));
-            self.call_state.native.push(work);
-            if !self.native_collection_pressure() {
-                self.publish_native_park();
+            #[cfg(test)]
+            wait_test_hook(WaitTestPoint::Probed);
+            if subscription.is_none() {
+                let endpoint = self.local.wake.clone();
+                subscription = Some(wait.subscribe(std::sync::Arc::new(move || {
+                    endpoint.notify();
+                })));
             }
-            return StepResult::Yield;
+            #[cfg(test)]
+            wait_test_hook(WaitTestPoint::Registered);
+            if !wait.ready() {
+                work.wait = Some(PendingWait::Initializer(generation, wait, subscription));
+                self.call_state.native.push(work);
+                if !self.native_collection_pressure() {
+                    self.publish_native_park();
+                }
+                return StepResult::Yield;
+            }
         }
         // Removing the edge before resuming forces the next probe to repeat the cycle check.
+        drop(subscription);
         drop(wait);
         if let Err(error) = work.owner.control.reply_initializer(generation) {
             return StepResult::Error(error);
@@ -3776,14 +3776,14 @@ impl<'gc> VesContext<'_, 'gc> {
                 PendingWait::Monitor(wait) => self.advance_monitor(work, wait),
                 PendingWait::MonitorWait(wait) => self.advance_monitor_wait(work, wait),
                 PendingWait::Event(wait) => self.advance_event_wait(work, wait),
-                PendingWait::Finalizers(generation, target) => {
-                    self.advance_finalizers(work, generation, target)
+                PendingWait::Finalizers(generation, target, subscriptions) => {
+                    self.advance_finalizers(work, generation, target, subscriptions)
                 }
                 PendingWait::Sleep(generation, deadline) => {
                     self.advance_sleep(work, generation, deadline)
                 }
-                PendingWait::Initializer(generation, wait) => {
-                    self.advance_initializer(work, generation, wait)
+                PendingWait::Initializer(generation, wait, subscription) => {
+                    self.advance_initializer(work, generation, wait, subscription)
                 }
             };
         }
@@ -3834,7 +3834,7 @@ impl<'gc> VesContext<'_, 'gc> {
                     let target = self.shared.finalizers.snapshot();
                     #[cfg(not(feature = "multithreading"))]
                     let target = 0;
-                    self.advance_finalizers(work, generation, target)
+                    self.advance_finalizers(work, generation, target, Vec::new())
                 }
                 Some(NativeEffect::Sleep(generation)) if work.operands.is_empty() => {
                     let deadline = match work.owner.control.take_sleep(generation) {
@@ -3848,7 +3848,7 @@ impl<'gc> VesContext<'_, 'gc> {
                         Ok(wait) => wait,
                         Err(error) => return StepResult::Error(error),
                     };
-                    self.advance_initializer(work, generation, wait)
+                    self.advance_initializer(work, generation, wait, None)
                 }
                 Some(NativeEffect::Event(generation)) if work.operands.is_empty() => {
                     let (id, deadline) = match work.owner.control.take_event(generation) {
@@ -3859,13 +3859,12 @@ impl<'gc> VesContext<'_, 'gc> {
                         return StepResult::internal_error("unsupported wait handle");
                     };
                     let wait = event.begin(deadline);
-                    let epoch = event.epoch();
                     self.advance_event_wait(
                         work,
                         PendingEvent {
                             wait,
-                            epoch,
                             generation,
+                            subscription: None,
                         },
                     )
                 }
@@ -3913,13 +3912,12 @@ impl<'gc> VesContext<'_, 'gc> {
                                 "monitor ownership changed before wait",
                             );
                         };
-                        let epoch = wait.block.release_epoch();
                         return self.advance_monitor_wait(
                             work,
                             PendingMonitorWait {
                                 wait,
-                                epoch,
                                 generation,
+                                subscription: None,
                                 _object: object,
                             },
                         );
@@ -3928,9 +3926,9 @@ impl<'gc> VesContext<'_, 'gc> {
                         work,
                         PendingMonitor {
                             block,
-                            epoch: None,
                             deadline,
                             generation,
+                            subscription: None,
                             _object: object,
                         },
                     )

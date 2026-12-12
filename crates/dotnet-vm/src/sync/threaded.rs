@@ -1,4 +1,7 @@
-use crate::sync::{Arc, Condvar, OrderedMutex, OrderedMutexGuard, SyncBlockOps, levels};
+use crate::{
+    sync::{Arc, Condvar, OrderedMutex, OrderedMutexGuard, SyncBlockOps, levels},
+    wake::{WakeEndpoint, WakeSource, WakeSubscription},
+};
 use dotnet_metrics::RuntimeMetrics;
 use dotnet_utils::ArenaId;
 use std::{collections::HashMap, num::NonZeroUsize, time::Instant};
@@ -9,7 +12,6 @@ struct SyncBlockState {
     owner_thread_id: ArenaId,
     /// Lock recursion count (for nested locks by the same thread)
     recursion_count: usize,
-    release_epoch: u64,
     next_waiter: u64,
     waiters: std::collections::VecDeque<Waiter>,
 }
@@ -26,11 +28,11 @@ struct Waiter {
 pub struct SyncBlock {
     state: OrderedMutex<levels::SyncState, SyncBlockState>,
     condvar: Condvar,
+    wake_source: Arc<WakeSource>,
 }
 
 #[cfg(test)]
 thread_local! {
-    pub(crate) static WAIT_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnMut()>>> = std::cell::RefCell::new(None);
     pub(crate) static ENTER_CONTENDED_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::new(None);
 }
 
@@ -45,35 +47,26 @@ impl SyncBlock {
             state: OrderedMutex::new(SyncBlockState {
                 owner_thread_id: ArenaId::INVALID,
                 recursion_count: 0,
-                release_epoch: 0,
                 next_waiter: 0,
                 waiters: std::collections::VecDeque::new(),
             }),
             condvar: Condvar::new(),
+            wake_source: Arc::new(WakeSource::default()),
         }
     }
 
-    pub(crate) fn release_epoch(&self) -> u64 {
-        self.state.lock().release_epoch
+    pub(crate) fn subscribe_wake(&self, endpoint: &Arc<WakeEndpoint>) -> WakeSubscription {
+        self.wake_source.subscribe(endpoint)
     }
 
-    pub(crate) fn wait_for_release(&self, epoch: u64, duration: std::time::Duration) {
-        let mut state = self.state.lock();
-        if state.release_epoch == epoch {
-            #[cfg(test)]
-            WAIT_TEST_HOOK.with(|hook| {
-                if let Some(callback) = hook.borrow_mut().as_mut() {
-                    callback();
-                }
-            });
-            self.condvar.wait_for(state.raw_mut(), duration);
-        }
+    #[cfg(test)]
+    pub(crate) fn wake_subscriber_count(&self) -> usize {
+        self.wake_source.subscriber_count()
     }
 
     #[cfg(test)]
     pub(crate) fn notify_spurious(&self) {
-        let _state = self.state.lock();
-        self.condvar.notify_all();
+        self.wake_source.notify();
     }
 
     fn mark_entered(
@@ -194,13 +187,14 @@ impl SyncBlockOps for SyncBlock {
 
         state.recursion_count -= 1;
 
-        if state.recursion_count == 0 {
+        let released = state.recursion_count == 0;
+        if released {
             state.owner_thread_id = ArenaId::INVALID;
-            state.release_epoch = state
-                .release_epoch
-                .checked_add(1)
-                .expect("monitor release epoch exhausted");
             self.condvar.notify_all();
+        }
+        drop(state);
+        if released {
+            self.wake_source.notify();
         }
 
         true
@@ -228,11 +222,9 @@ impl SyncBlockOps for SyncBlock {
         });
         state.owner_thread_id = ArenaId::INVALID;
         state.recursion_count = 0;
-        state.release_epoch = state
-            .release_epoch
-            .checked_add(1)
-            .expect("monitor release epoch exhausted");
         self.condvar.notify_all();
+        drop(state);
+        self.wake_source.notify();
         Some((id, recursion))
     }
 
@@ -283,11 +275,11 @@ impl SyncBlockOps for SyncBlock {
             }
         }
         if changed {
-            state.release_epoch = state
-                .release_epoch
-                .checked_add(1)
-                .expect("monitor release epoch exhausted");
             self.condvar.notify_all();
+        }
+        drop(state);
+        if changed {
+            self.wake_source.notify();
         }
         true
     }

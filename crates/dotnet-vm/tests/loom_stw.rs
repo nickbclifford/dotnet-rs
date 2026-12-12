@@ -943,3 +943,179 @@ fn registration_is_serialized_with_stopped_world_publication() {
         assert!(registered.load(Ordering::Acquire));
     });
 }
+
+#[test]
+fn production_wake_subscription_recheck_and_condvar_handoff_do_not_lose_publication() {
+    use dotnet_vm::wake::{WakeEndpoint, WakeSource};
+    use std::sync::Arc as HostArc;
+
+    let mut builder = loom::model::Builder::new();
+    builder.max_threads = 2;
+    builder.preemption_bound = Some(3);
+    builder.check(|| {
+        let endpoint = HostArc::new(WakeEndpoint::new());
+        let source = HostArc::new(WakeSource::default());
+        let published = Arc::new(AtomicBool::new(false));
+        let observed = endpoint.observe();
+        let publisher_source = HostArc::clone(&source);
+        let publisher_state = Arc::clone(&published);
+        let publisher = thread::spawn(move || {
+            publisher_state.store(true, Ordering::Release);
+            publisher_source.notify();
+        });
+
+        let subscription = source.subscribe(&endpoint);
+        if !published.load(Ordering::Acquire) {
+            endpoint.wait(observed, None);
+        }
+        assert!(published.load(Ordering::Acquire));
+        publisher.join().unwrap();
+
+        // A removed registration cannot retain or signal the endpoint in later publications.
+        drop(subscription);
+        let after_removal = endpoint.observe();
+        source.notify();
+        assert_eq!(endpoint.observe(), after_removal);
+    });
+}
+
+#[test]
+fn production_wake_cancellation_racing_publication_has_only_a_stale_wake() {
+    use dotnet_vm::wake::{WakeEndpoint, WakeSource};
+    use std::sync::Arc as HostArc;
+
+    let mut builder = loom::model::Builder::new();
+    builder.max_threads = 3;
+    builder.preemption_bound = Some(3);
+    builder.check(|| {
+        let endpoint = HostArc::new(WakeEndpoint::new());
+        let source = HostArc::new(WakeSource::default());
+        let observed = endpoint.observe();
+        let subscription = source.subscribe(&endpoint);
+        let cancel = thread::spawn(move || drop(subscription));
+        let publish_source = HostArc::clone(&source);
+        let publish = thread::spawn(move || publish_source.notify());
+        cancel.join().unwrap();
+        publish.join().unwrap();
+
+        let after_race = endpoint.observe();
+        assert!(after_race == observed || after_race == observed + 1);
+        source.notify();
+        assert_eq!(endpoint.observe(), after_race);
+    });
+}
+
+#[test]
+fn production_wake_cancellation_race_is_stale_and_control_notifications_are_sticky() {
+    use dotnet_vm::wake::{WakeEndpoint, WakeSource};
+    use std::sync::Arc as HostArc;
+
+    let mut builder = loom::model::Builder::new();
+    builder.max_threads = 2;
+    builder.preemption_bound = Some(3);
+    builder.check(|| {
+        let stop_endpoint = HostArc::new(WakeEndpoint::new());
+        let abort_endpoint = HostArc::new(WakeEndpoint::new());
+        let stop_source = HostArc::new(WakeSource::default());
+        let abort_source = HostArc::new(WakeSource::default());
+        let _stop_subscription = stop_source.subscribe(&stop_endpoint);
+        let _abort_subscription = abort_source.subscribe(&abort_endpoint);
+        let stop_requested = Arc::new(AtomicBool::new(false));
+        let abort_requested = Arc::new(AtomicBool::new(false));
+        let stop_observed = stop_endpoint.observe();
+        let abort_observed = abort_endpoint.observe();
+
+        let stop_signal = Arc::clone(&stop_requested);
+        let abort_signal = Arc::clone(&abort_requested);
+        let stop_source_signal = HostArc::clone(&stop_source);
+        let abort_source_signal = HostArc::clone(&abort_source);
+        let publisher = thread::spawn(move || {
+            stop_signal.store(true, Ordering::Release);
+            stop_source_signal.notify();
+            abort_signal.store(true, Ordering::Release);
+            abort_source_signal.notify();
+        });
+
+        stop_endpoint.wait(stop_observed, None);
+        abort_endpoint.wait(abort_observed, None);
+        publisher.join().unwrap();
+        assert!(stop_requested.load(Ordering::Acquire));
+        assert!(abort_requested.load(Ordering::Acquire));
+        assert_ne!(stop_endpoint.observe(), stop_observed);
+        assert_ne!(abort_endpoint.observe(), abort_observed);
+
+        // An old endpoint reference may notify after closure, but it cannot turn closure into a
+        // reusable wake identity.
+        let stale = HostArc::clone(&stop_endpoint);
+        stop_endpoint.close();
+        let closed_sequence = stop_endpoint.observe();
+        stale.notify();
+        assert_eq!(stop_endpoint.observe(), closed_sequence);
+    });
+}
+
+#[test]
+fn retired_wait_rechecks_shutdown_lifecycle_and_exclusion_release() {
+    use dotnet_vm::wake::{WakeEndpoint, WakeSource, WakeTicket};
+    use std::sync::Arc as HostArc;
+
+    let mut builder = loom::model::Builder::new();
+    builder.max_threads = 2;
+    builder.preemption_bound = Some(4);
+    builder.max_branches = 20_000;
+    builder.check(|| {
+        let endpoint = HostArc::new(WakeEndpoint::new());
+        let lifecycle = HostArc::new(WakeSource::default());
+        let exclusion = HostArc::new(WakeSource::default());
+        let control = HostArc::new(WakeSource::default());
+        let _lifecycle_subscription = lifecycle.subscribe(&endpoint);
+        let _exclusion_subscription = exclusion.subscribe(&endpoint);
+        let _control_subscription = control.subscribe(&endpoint);
+        let stop_requested = Arc::new(AtomicBool::new(false));
+        let abort_requested = Arc::new(AtomicBool::new(false));
+        let quiescent = Arc::new(AtomicBool::new(false));
+        let collection_lock = Arc::new(loom::sync::Mutex::new(()));
+        let collection_guard = collection_lock.lock().unwrap();
+        let (failed_probe_tx, failed_probe_rx) = channel();
+
+        let waiter_endpoint = HostArc::clone(&endpoint);
+        let waiter_collection = Arc::clone(&collection_lock);
+        let waiter_stop = Arc::clone(&stop_requested);
+        let waiter_abort = Arc::clone(&abort_requested);
+        let waiter_quiescent = Arc::clone(&quiescent);
+        let waiter = thread::spawn(move || {
+            let mut failed = false;
+            loop {
+                let ticket = WakeTicket::observe(&waiter_endpoint, None);
+                let ready = (waiter_stop.load(Ordering::Acquire)
+                    || waiter_abort.load(Ordering::Acquire))
+                    && waiter_quiescent.load(Ordering::Acquire);
+                if ready && let Ok(guard) = waiter_collection.try_lock() {
+                    drop(guard);
+                    break;
+                }
+                if !failed {
+                    failed = true;
+                    failed_probe_tx.send(()).unwrap();
+                }
+                ticket.wait(&waiter_endpoint);
+            }
+            assert!(waiter_stop.load(Ordering::Acquire));
+            assert!(waiter_abort.load(Ordering::Acquire));
+            assert!(waiter_quiescent.load(Ordering::Acquire));
+        });
+
+        failed_probe_rx.recv().unwrap();
+        // Publish controls and lifecycle state while authoritative collection exclusion is held.
+        stop_requested.store(true, Ordering::Release);
+        control.notify();
+        abort_requested.store(true, Ordering::Release);
+        control.notify();
+        quiescent.store(true, Ordering::Release);
+        lifecycle.notify();
+        drop(collection_guard);
+        exclusion.notify();
+
+        waiter.join().unwrap();
+    });
+}

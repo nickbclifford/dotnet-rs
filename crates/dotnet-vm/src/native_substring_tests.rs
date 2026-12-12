@@ -10441,20 +10441,34 @@ fn managed_join_resolves_completion_published_after_start() {
         StepResult::Yield,
         "Join completed before the thread was published"
     );
-    let completion = shared.workers.spawn_owner(|running| {
+    assert!(
+        shared.workers.wake_subscriber_count() > 0,
+        "Join registers before parking"
+    );
+    let wake = executor.test_wake_endpoint();
+    let token_gap_sequence = wake.observe();
+    let (release, held) = std::sync::mpsc::channel();
+    let completion = shared.workers.spawn_managed_owner(ptr, move |running| {
+        held.recv().unwrap();
         running.complete(ExecutorResult::Exited(0)).retire();
     });
-    shared
-        .workers
-        .register_managed_thread(ptr, metadata(Some(completion.index())));
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while !completion.is_finished() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "worker did not finish"
-        );
-        std::thread::yield_now();
-    }
+    wake.wait(token_gap_sequence, Some(deadline));
+    let published = shared
+        .workers
+        .managed_completion(ptr)
+        .expect("worker token is published after Join subscribed");
+    assert!(
+        !published.is_finished(),
+        "worker remains behind the completion gate"
+    );
+    let terminal_sequence = wake.observe();
+    release.send(()).unwrap();
+    wake.wait(terminal_sequence, Some(deadline));
+    assert!(
+        completion.is_finished(),
+        "terminal completion wakes the Joiner"
+    );
     assert_eq!(resume(&mut executor), StepResult::Continue);
     drop(executor);
     shared.shutdown_workers();

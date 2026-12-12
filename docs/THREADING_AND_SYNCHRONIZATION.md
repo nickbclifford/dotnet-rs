@@ -144,11 +144,11 @@ With `multithreading`, CoreLib retains its own work queues and `ThreadPoolWorkQu
 Pool management forwards reserve requests under a shared lock and create registered background
 executor owners up to `max(2, available_parallelism)`. A worker claims one request, invokes
 `Dispatch` once, and reuses its executor and stable managed `Thread` identity. CoreLib's internal
-setter marks it as a pool thread. Workers remain live between requests; idle workers register,
-recheck and wait on a condition variable outside arena mutations, periodically participating in GC
-and observing abort. Process exit cancels them rather than waiting for background work. Unhandled
-callback exceptions follow the same fatal publication path as other managed workers; exceptions
-caught by `Task` remain task faults.
+setter marks it as a pool thread. Workers remain live between requests; idle workers sample their
+executor wake sequence, recheck pool/finalizer, GC and abort state, then wait outside arena mutations
+until a source publishes or the endpoint closes. There is no periodic idle poll. Process exit cancels
+them rather than waiting for background work. Unhandled callback exceptions follow the same fatal
+publication path as other managed workers; exceptions caught by `Task` remain task faults.
 
 CoreLib's queue-assignment `LowLevelLock` uses its object monitor through the VM monitor path.
 Initialization does not create a native `LowLevelMonitor`, and lock acquisition, try-acquisition
@@ -282,10 +282,20 @@ pending request:
 - **Waits.** Admitted native-effect calls use driver-owned condition waits: `monitor_enter` for
   supported `Monitor` calls, `monitor_wait` for `Monitor.Wait`, `sleep_until` for `Thread.Sleep`,
   `wait_finalizers` for `GC.WaitForPendingFinalizers`, and the initializer registration created by
-  `ensure_initialized`. The executor sleeps outside a mutation (`NativeWaitSleep`) for at most
-  `DOTNET_SAFE_POINT_YIELD_MS` (clamped to 1–10 ms) and rechecks readiness after waking; in MT
-  these waits participate in GC-stop handling, and finalizer waits use the captured enqueue
-  generation. A `Monitor` `lockTaken` byref with a `Transient` origin is rejected with
+  `ensure_initialized`. The executor sleeps outside a mutation. `sleep_until` parks on the
+  executor's sequenced host wake endpoint until its original absolute deadline (or indefinitely);
+  abort, GC stop, canonical service changes and shared finalizer publication wake it for a fresh
+  scheduler probe. Initializer, `Thread.Join` and canonical completion waits subscribe through
+  removable host-only registrations before rechecking readiness; their endpoint notification is
+  never itself completion. Join keeps its absolute deadline, while canonical requests retry the
+  authoritative table after success, failure or shutdown. Before a GC safe point, active and saved
+  native waits detach their host subscriptions without abandoning guest wait state or roots.
+  Initializer waits also release their graph edges, so the resumed effect repeats cycle detection. Finalizer-generation waits own removable source subscriptions and
+  wake on completion; scheduler-idle finalizer, pool, foreground and retired-owner services use
+  sequenced wake tickets without parking under an arena mutation, collection exclusion or lease. Pool
+  request and idle accounting remains under its shared lock, and retired release still requires the
+  authoritative exclusion probe. All wait replies still require the driver-side readiness probe, and
+  finalizer waits use the captured enqueue generation. A `Monitor` `lockTaken` byref with a `Transient` origin is rejected with
   `InvalidProgramException`; other origins, including unmanaged addresses, take the same wait path.
   Every static-initializer trigger (field access, `newobj`, eligible calls, `RunClassConstructor`)
   waits through `ensure_initialized`. See the
@@ -295,6 +305,49 @@ pending request:
 There are two `check_gc_safe_point` methods. `CallStack::check_gc_safe_point` is a bare
 `is_gc_stop_requested()` load. `VesContext`'s `RawMemoryOps::check_gc_safe_point`
 (`stack/raw_memory_ops_impl/mod.rs`) also consults the `GcScopeGuard` counter.
+
+### Executor wake protocol and bounded fallback audit
+
+<a id="executor-wake-protocol-and-bounded-fallback-audit"></a>
+Every executor owns one host-only, sequenced wake endpoint. A scheduler turn samples its sequence
+before inspecting source predicates; producers publish their source state before notifying subscribed
+endpoints. The ticket carries that earlier sequence through ticket publication and validation into the
+condition-variable handoff, so a publication in any intervening window forces another authoritative
+probe. A wake is never readiness or a grant. The endpoint mutex closes the final probe-to-block race,
+and no source/service lock is held while blocking. The source's zero-subscriber fast path publishes
+through the subscriber counter itself: a racing subscriber either receives that publication before
+rechecking even an atomic predicate, or is included in the fanout unless it has unsubscribed.
+
+Native-effect park reasons use this protocol without a polling interval: monitor entry rechecks
+ownership; `Monitor.Wait` observes pulse, timeout and monitor reacquisition; events observe grants
+and their original deadlines; `Thread.Sleep` uses its original absolute deadline; initializer, Join,
+canonical and finalizer waits observe their registered completion sources. GC stop, abort and service
+publication request a scheduler turn by notification. The entry executor also participates in GC
+while waiting for canonical startup. Idle finalizer, pool, foreground teardown and retired-owner
+services likewise park on the same endpoint, with lifecycle and collection-exclusion
+state re-probed before any transition. A retired owner subscribes to exclusion releases only on
+contention; an exclusion probe that successfully took the lock but found no work does not wake
+itself by unlocking. All semantic registrations and roots remain owned by the pending wait, not the
+unbranded ticket.
+
+The only retained bounded timed recheck in the MT park audit is the 10 ms
+`ThreadManager::request_stop_the_world` wait for `all_threads_stopped`. It runs only while a collector
+is waiting for stop-the-world participants. Its predicate uses the thread registry and safepoint
+counter, which are updated outside `gc_coordination`: `safe_point` increments the counter and
+notifies, and `unregister_thread` removes the registry entry and notifies. A racing notification can
+therefore precede the condition-variable handoff; the 10 ms recheck bounds missed-notification
+detection to 10 ms (plus host scheduling delay). With no active stop-the-world request the wait site
+is not entered, so idle invocation overhead is zero by construction. Quiet-window captures did not
+exercise an active collector and do not measure its active-wait CPU cost; see the
+[scheduling exit evidence](plans/evidence/33-scheduling-exit.md).
+
+Other timed waits are separate from executor/native park fallbacks: synchronous `SyncBlock` entry
+uses its monitor condition variable and original deadline, while the `deadlock-diagnostics`-gated
+reporter periodically samples deadlock state (`DOTNET_DEADLOCK_DIAGNOSTICS_INTERVAL_MS`, default
+10 s) and is explicitly diagnostic, not a readiness or liveness mechanism. The reporter is stopped
+by setting its shutdown flag and unparking it. The 10 ms sleeps and 50 µs delay in GC coordinator
+helpers are test-only. Lock-registration and coordinator-lock contention loops use scheduler
+`yield_now`, not timed host sleeps.
 
 ### Unnamed events and single-handle waits
 
@@ -313,9 +366,10 @@ handing off a canceled auto-reset grant, `State::expire_waiters` marks eligible 
 signal delivery. For an auto-reset Set or grant handoff, `State::deliver_auto_reset_signal` grants
 the first live waiter or retains the signal; manual-reset Set grants all live waiters. Each wait
 keeps its absolute deadline across stops. The native effect driver probes, records an epoch and
-rechecks; the executor parks outside mutation with no branded reference or arena lease, bounded by
-the deadline and the GC/abort polling interval. Wakeups merely cause another probe. In single-threaded mode a signaled
-wait succeeds, a finite wait can time out, and an unsignaled infinite wait reports a host deadlock.
+rechecks; the executor parks outside mutation with no branded reference or arena lease until a
+notification or the unchanged deadline. Wakeups merely cause another probe. In single-threaded mode
+a signaled wait succeeds, a finite wait can time out, and an unsignaled infinite wait reports a host
+deadlock.
 
 ### Managed timers
 
@@ -383,8 +437,8 @@ Implements .NET's `Monitor.Enter`/`Monitor.Exit` semantics (the `lock` keyword) 
     select waiting threads for `Monitor.Wait`, `Pulse`, and `PulseAll`.
 
 GC-aware monitor waiting is not a `SyncBlockOps` method: a contended native-effect `Monitor` call
-returns `NativeWaitSleep::Monitor`, and the executor waits outside a mutation (see
-[Safe Points](#safe-points)).
+publishes a monitor `ParkTicket`, and the executor waits outside a mutation on its sequenced endpoint
+until a monitor release or another scheduler notification (see [Safe Points](#safe-points)).
 
 ### Threaded Implementation (`sync/threaded.rs`)
 
@@ -415,7 +469,6 @@ published index always resolves.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `DOTNET_SAFE_POINT_YIELD_MS` | `10` | The longest single sleep (in milliseconds, clamped to 1–10) of an executor-driven native-effect wait (monitor, event, sleep, finalizer and initializer waits) before it rechecks for a GC stop, abort or readiness. Lower values reduce GC pause latency but increase CPU overhead while waiting. |
 
 ### Single-Threaded Implementation (`sync/single_threaded.rs`)
 
@@ -442,8 +495,8 @@ checking and insertion are atomic under the graph lock.
 
 `VmEffects::ensure_initialized` runs a claimed constructor through a capturing call. Its claim
 publishes success or failure and wakes waiters; abandoning it publishes failure without running
-managed code. Wait registrations are held by the activation and block outside mutations in
-bounded intervals. `Executor` releases them before a GC stop or collection so the resumed effect
+managed code. Wait registrations are held by the activation and block outside mutations on the
+executor wake endpoint. `Executor` releases them before a GC stop or collection so the resumed effect
 probes and checks for a cycle again. Notifications make the waiter eligible to re-probe.
 `VesContext::initialize_static_storage` and `initialize_type_then` use the same path. A committed
 workflow (managed `newobj`, retained invocation, reflection call) hands its retained invocation to

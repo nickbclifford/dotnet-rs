@@ -1,3 +1,6 @@
+use crate::wake::WakeSource;
+#[cfg(feature = "multithreading")]
+use crate::wake::WakeSubscription;
 use crate::{context::ResolutionContext, layout::static_fields};
 use dotnet_assemblies::AssemblyLoader;
 use dotnet_types::{
@@ -9,7 +12,7 @@ use dotnet_types::{
 };
 use dotnet_utils::{
     DebugStr,
-    sync::{Arc, AtomicU64, Condvar, Mutex, OrderedMutex, Ordering, RwLock, levels},
+    sync::{Arc, AtomicU64, Mutex, OrderedMutex, Ordering, RwLock, levels},
 };
 use dotnet_value::{
     layout::{FieldKey, FieldLayout, FieldLayoutManager, GcDesc, HasLayout, LayoutManager, Scalar},
@@ -91,8 +94,8 @@ impl InitState {
 #[derive(Debug)]
 struct Initialization {
     word: AtomicU64,
-    cond: Arc<Condvar>,
-    mutex: Arc<OrderedMutex<levels::StaticInitMutex, ()>>,
+    mutex: OrderedMutex<levels::StaticInitMutex, ()>,
+    wake_source: Arc<WakeSource>,
 }
 
 impl Initialization {
@@ -115,15 +118,21 @@ impl Initialization {
     }
 
     fn finish(&self, owner: u64, success: bool) {
-        let _lock = self.mutex.lock();
+        let lock = self.mutex.lock();
         let event = if success {
             InitEvent::Publish(owner)
         } else {
             InitEvent::Fail(owner)
         };
-        if self.transition(InitState::Initializing(owner), event) {
-            self.cond.notify_all();
+        let published = self.transition(InitState::Initializing(owner), event);
+        drop(lock);
+        if published {
+            self.wake_source.notify();
         }
+    }
+
+    fn notify_waiters(&self) {
+        self.wake_source.notify();
     }
 }
 
@@ -165,15 +174,16 @@ pub struct StaticStorage {
     pub storage: FieldStorage,
     /// Traced exception retained when initialization fails.
     failure: RwLock<Option<FieldStorage>>,
-    /// Condition variable to wait for initialization completion.
-    pub(crate) init_cond: Arc<Condvar>,
-    /// Mutex for use with init_cond.
-    pub(crate) init_mutex: Arc<OrderedMutex<levels::StaticInitMutex, ()>>,
 }
 
 impl StaticStorage {
     pub fn init_state(&self) -> InitState {
         self.initialization.state()
+    }
+
+    #[cfg(feature = "multithreading")]
+    pub(crate) fn subscribe_wake(&self, notify: Arc<dyn Fn() + Send + Sync>) -> WakeSubscription {
+        self.initialization.wake_source.subscribe_notify(notify)
     }
 
     pub fn layout(&self) -> Arc<FieldLayoutManager> {
@@ -747,8 +757,6 @@ impl StaticStorageManager {
                         vec![0; layout.size().as_usize()],
                     ),
                     failure: RwLock::new(None),
-                    init_cond: shared.init_cond.clone(),
-                    init_mutex: shared.init_mutex.clone(),
                 })
             })
             .clone())
@@ -801,16 +809,17 @@ impl StaticStorageManager {
     /// Mark a type as failed after its .cctor throws an exception.
     pub fn mark_failed(&self, description: TypeDescription, generics: &GenericLookup) {
         if let Some(storage) = self.lookup_in_shard(description.clone(), generics) {
-            let _lock = storage.init_mutex.lock();
-            if let InitState::Initializing(owner) = storage.init_state() {
-                assert!(
-                    storage
-                        .initialization
-                        .transition(InitState::Initializing(owner), InitEvent::Fail(owner))
-                );
+            {
+                let _lock = storage.initialization.mutex.lock();
+                if let InitState::Initializing(owner) = storage.init_state() {
+                    assert!(
+                        storage
+                            .initialization
+                            .transition(InitState::Initializing(owner), InitEvent::Fail(owner))
+                    );
+                }
             }
-            // Notify any threads waiting for initialization
-            storage.init_cond.notify_all();
+            storage.initialization.notify_waiters();
         }
     }
 
@@ -869,16 +878,18 @@ impl StaticStorageManager {
             .field_at_offset::<ObjectRef>(0)
             .expect("exception carrier layout")
             .write(exception);
-        let _lock = storage.init_mutex.lock();
-        *storage.failure.write() = Some(carrier);
-        if let InitState::Initializing(owner) = storage.init_state() {
-            assert!(
-                storage
-                    .initialization
-                    .transition(InitState::Initializing(owner), InitEvent::Fail(owner))
-            );
+        {
+            let _lock = storage.initialization.mutex.lock();
+            *storage.failure.write() = Some(carrier);
+            if let InitState::Initializing(owner) = storage.init_state() {
+                assert!(
+                    storage
+                        .initialization
+                        .transition(InitState::Initializing(owner), InitEvent::Fail(owner))
+                );
+            }
         }
-        storage.init_cond.notify_all();
+        storage.initialization.notify_waiters();
     }
 
     /// Initialize static storage for a type and determine if a .cctor needs to run.
@@ -939,25 +950,16 @@ impl StaticStorageManager {
             shard.entry(key.clone()).or_insert_with(|| {
                 #[allow(
                     clippy::arc_with_non_send_sync,
-                    reason = "no-MT initialization state is executor-confined; Arc preserves feature-neutral ownership"
+                    reason = "single-threaded static storage is executor-confined"
                 )]
-                let init_mutex = Arc::new(OrderedMutex::new(()));
-                #[allow(
-                    clippy::arc_with_non_send_sync,
-                    reason = "no-MT static storage is executor-confined; Arc preserves feature-neutral ownership"
-                )]
-                let init_cond = Arc::new(Condvar::new());
-                #[allow(clippy::arc_with_non_send_sync, reason = "single-threaded static storage is executor-confined")]
                 let storage = Arc::new(StaticStorage {
                     initialization: Arc::new(Initialization {
                         word: AtomicU64::new(InitState::Uninitialized.encode()),
-                        cond: init_cond.clone(),
-                        mutex: init_mutex.clone(),
+                        mutex: OrderedMutex::new(()),
+                        wake_source: Arc::new(WakeSource::default()),
                     }),
                     storage: FieldStorage::new_aligned(layout, data),
                     failure: RwLock::new(None),
-                    init_cond: init_cond.clone(),
-                    init_mutex,
                 });
                 storage
             });
@@ -991,7 +993,7 @@ impl StaticStorageManager {
 
         let cctor = cctor.expect("checked is_none() above and returned early");
 
-        let _init_lock = storage.init_mutex.lock();
+        let _init_lock = storage.initialization.mutex.lock();
         match storage.init_state() {
             InitState::Uninitialized => {
                 assert!(storage.initialization.transition(
@@ -1037,16 +1039,17 @@ impl StaticStorageManager {
     #[cfg(test)]
     pub fn mark_initialized(&self, description: TypeDescription, generics: &GenericLookup) {
         if let Some(storage) = self.lookup_in_shard(description, generics) {
-            let _lock = storage.init_mutex.lock();
-            if let InitState::Initializing(owner) = storage.init_state() {
-                assert!(
-                    storage
-                        .initialization
-                        .transition(InitState::Initializing(owner), InitEvent::Publish(owner))
-                );
+            {
+                let _lock = storage.initialization.mutex.lock();
+                if let InitState::Initializing(owner) = storage.init_state() {
+                    assert!(
+                        storage
+                            .initialization
+                            .transition(InitState::Initializing(owner), InitEvent::Publish(owner))
+                    );
+                }
             }
-            // Notify any threads waiting for initialization
-            storage.init_cond.notify_all();
+            storage.initialization.notify_waiters();
         }
     }
 }
@@ -1187,8 +1190,8 @@ mod initialization_tests {
                 )]
                 let initialization = Arc::new(Initialization {
                     word: AtomicU64::new(state.encode()),
-                    cond: Arc::new(Condvar::new()),
-                    mutex: Arc::new(OrderedMutex::new(())),
+                    mutex: OrderedMutex::new(()),
+                    wake_source: Arc::new(WakeSource::default()),
                 });
                 assert_eq!(
                     initialization.transition(state, event),
@@ -1222,8 +1225,8 @@ mod initialization_tests {
             )]
             let initialization = Arc::new(Initialization {
                 word: AtomicU64::new(InitState::Initializing(1).encode()),
-                cond: Arc::new(Condvar::new()),
-                mutex: Arc::new(OrderedMutex::new(())),
+                mutex: OrderedMutex::new(()),
+                wake_source: Arc::new(WakeSource::default()),
             });
             let mut claim = InitializerClaim {
                 initialization: initialization.clone(),

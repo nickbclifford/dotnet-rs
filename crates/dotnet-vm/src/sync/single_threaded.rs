@@ -1,4 +1,7 @@
-use crate::sync::{Arc, Mutex, SyncBlockOps};
+use crate::{
+    sync::{Arc, Mutex, SyncBlockOps},
+    wake::{WakeEndpoint, WakeSource, WakeSubscription},
+};
 use dotnet_metrics::RuntimeMetrics;
 use dotnet_utils::ArenaId;
 use std::{
@@ -15,6 +18,7 @@ thread_local! {
 #[derive(Debug)]
 pub struct SyncBlock {
     state: Mutex<MonitorState>,
+    wake_source: Arc<WakeSource>,
 }
 
 #[derive(Debug)]
@@ -34,15 +38,17 @@ impl SyncBlock {
                 next_waiter: 0,
                 waiters: VecDeque::new(),
             }),
+            wake_source: Arc::new(WakeSource::default()),
         }
     }
 
-    pub(crate) fn release_epoch(&self) -> u64 {
-        0
+    pub(crate) fn subscribe_wake(&self, endpoint: &Arc<WakeEndpoint>) -> WakeSubscription {
+        self.wake_source.subscribe(endpoint)
     }
 
-    pub(crate) fn wait_for_release(&self, _epoch: u64, duration: std::time::Duration) {
-        std::thread::sleep(duration);
+    #[cfg(test)]
+    pub(crate) fn wake_subscriber_count(&self) -> usize {
+        self.wake_source.subscriber_count()
     }
 }
 
@@ -85,8 +91,13 @@ impl super::SyncBlockOps for SyncBlock {
             return false;
         }
         state.recursion -= 1;
-        if state.recursion == 0 {
+        let released = state.recursion == 0;
+        if released {
             state.owner = ArenaId::INVALID;
+        }
+        drop(state);
+        if released {
+            self.wake_source.notify();
         }
         true
     }
@@ -112,6 +123,8 @@ impl super::SyncBlockOps for SyncBlock {
         let recursion = state.recursion;
         state.owner = ArenaId::INVALID;
         state.recursion = 0;
+        drop(state);
+        self.wake_source.notify();
         Some((id, recursion))
     }
     fn poll_wait(&self, id: u64, deadline: Option<std::time::Instant>) -> Option<bool> {
@@ -147,13 +160,19 @@ impl super::SyncBlockOps for SyncBlock {
             return false;
         }
         let now = std::time::Instant::now();
+        let mut changed = false;
         for waiter in &mut state.waiters {
             if !waiter.2 && waiter.1.is_none_or(|d| now < d) {
                 waiter.2 = true;
+                changed = true;
                 if !all {
                     break;
                 }
             }
+        }
+        drop(state);
+        if changed {
+            self.wake_source.notify();
         }
         true
     }

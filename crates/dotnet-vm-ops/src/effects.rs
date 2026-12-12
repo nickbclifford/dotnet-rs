@@ -255,23 +255,34 @@ pub trait NativeInitClaim {
     fn fail(&mut self, exception: ObjectRef<'_>);
 }
 
+/// An owned host registration retained for as long as its native wait is pending.
+pub trait NativeInitRegistration {}
+
+impl<T: 'static> NativeInitRegistration for T {}
+
 /// A wait registration. Initializer registrations own their wait-graph edge until dropped;
 /// thread joins reuse this stop-aware protocol and recheck completion after every wake.
 pub trait NativeInitWait {
     fn ready(&self) -> bool;
-    fn sleeper(&self) -> Box<dyn NativeInitSleeper>;
-}
-
-/// A condition wait that can run outside an arena mutation.
-pub trait NativeInitSleeper {
-    fn wait(&self, duration: std::time::Duration);
+    /// Subscribe a host-only notifier before rechecking `ready`. The returned registration is
+    /// retained by the VM while parked; it contains no guest or arena-branded references.
+    fn subscribe(
+        &self,
+        notify: dotnet_utils::sync::Arc<dyn Fn() + Send + Sync>,
+    ) -> Box<dyn NativeInitRegistration>;
+    fn deadline(&self) -> Option<std::time::Instant> {
+        None
+    }
 }
 
 /// A thread completion token contains no arena-branded references.
 pub trait NativeThreadCompletion {
     fn finished(&self) -> bool;
     fn outcome(&self) -> Result<(), String>;
-    fn sleeper(&self) -> Box<dyn NativeInitSleeper>;
+    fn subscribe(
+        &self,
+        notify: dotnet_utils::sync::Arc<dyn Fn() + Send + Sync>,
+    ) -> Box<dyn NativeInitRegistration>;
 }
 
 pub enum NativeThreadJoin {
@@ -290,23 +301,15 @@ impl NativeInitWait for ThreadJoinWait {
                 .deadline
                 .is_some_and(|d| std::time::Instant::now() >= d)
     }
-    fn sleeper(&self) -> Box<dyn NativeInitSleeper> {
-        Box::new(ThreadJoinSleeper {
-            sleeper: self.completion.sleeper(),
-            deadline: self.deadline,
-        })
+    fn subscribe(
+        &self,
+        notify: dotnet_utils::sync::Arc<dyn Fn() + Send + Sync>,
+    ) -> Box<dyn NativeInitRegistration> {
+        self.completion.subscribe(notify)
     }
-}
-struct ThreadJoinSleeper {
-    sleeper: Box<dyn NativeInitSleeper>,
-    deadline: Option<std::time::Instant>,
-}
-impl NativeInitSleeper for ThreadJoinSleeper {
-    fn wait(&self, duration: std::time::Duration) {
-        let duration = self.deadline.map_or(duration, |d| {
-            duration.min(d.saturating_duration_since(std::time::Instant::now()))
-        });
-        self.sleeper.wait(duration);
+
+    fn deadline(&self) -> Option<std::time::Instant> {
+        self.deadline
     }
 }
 
@@ -2693,7 +2696,10 @@ mod tests {
             fn ready(&self) -> bool {
                 false
             }
-            fn sleeper(&self) -> Box<dyn NativeInitSleeper> {
+            fn subscribe(
+                &self,
+                _: dotnet_utils::sync::Arc<dyn Fn() + Send + Sync>,
+            ) -> Box<dyn NativeInitRegistration> {
                 unreachable!()
             }
         }
@@ -3026,13 +3032,12 @@ mod tests {
             fn ready(&self) -> bool {
                 false
             }
-            fn sleeper(&self) -> Box<dyn NativeInitSleeper> {
-                Box::new(Sleeper)
+            fn subscribe(
+                &self,
+                _: dotnet_utils::sync::Arc<dyn Fn() + Send + Sync>,
+            ) -> Box<dyn NativeInitRegistration> {
+                Box::new(())
             }
-        }
-        struct Sleeper;
-        impl NativeInitSleeper for Sleeper {
-            fn wait(&self, _: std::time::Duration) {}
         }
         let arena = arena();
         arena.mutate(|mc, roots| {

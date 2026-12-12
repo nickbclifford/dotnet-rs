@@ -7,6 +7,7 @@ use crate::{
     stack::{CallStack, GCArena, native_effects::ParkTicket, ops::VmCallOps},
     state::{ArenaLocalState, SharedGlobalState},
     threading::ThreadManagerOps,
+    wake::{WakeEndpoint, WakeSubscription, WakeTicket},
 };
 use dotnet_metrics::{CacheStats, RuntimeMetricsSnapshot};
 use dotnet_tracer::Tracer;
@@ -43,13 +44,25 @@ thread_local! {
 #[cfg(all(test, feature = "multithreading"))]
 type WorkerStartTestHook = Box<dyn FnOnce(&mut Executor) -> ExecutorResult>;
 #[cfg(all(test, feature = "multithreading"))]
+type PoolDispatchTestHook = Box<dyn FnMut()>;
+#[cfg(all(test, feature = "multithreading"))]
 type RetiredQuiescenceTestHook = Box<dyn FnMut(bool)>;
 
 // Inject an early worker failure with live state before the common teardown.
 #[cfg(all(test, feature = "multithreading"))]
 thread_local! {
     static WORKER_START_TEST_HOOK: std::cell::RefCell<Option<WorkerStartTestHook>> = std::cell::RefCell::new(None);
+    pub(crate) static POOL_DISPATCH_TEST_HOOK: std::cell::RefCell<Option<PoolDispatchTestHook>> = std::cell::RefCell::new(None);
     static RETIRED_QUIESCENCE_TEST_HOOK: std::cell::RefCell<Option<RetiredQuiescenceTestHook>> = std::cell::RefCell::new(None);
+}
+
+#[cfg(all(test, feature = "multithreading"))]
+fn pool_dispatch_test_hook() {
+    POOL_DISPATCH_TEST_HOOK.with(|hook| {
+        if let Some(callback) = hook.borrow_mut().as_mut() {
+            callback();
+        }
+    });
 }
 
 // Declared after the executor, so unwinding closes its managed owner before the
@@ -69,7 +82,7 @@ impl Drop for ManagedThreadStaticsGuard {
 
 enum SchedulerTurn {
     Drive(DriverOutcome),
-    Sleep(ParkTicket),
+    Sleep(ParkTicket, u64),
     FinalizersComplete,
 }
 
@@ -83,6 +96,8 @@ pub struct Executor {
     /// Thread ID for this executor
     thread_id: ArenaId,
     registered: bool,
+    wake: Arc<WakeEndpoint>,
+    wake_subscriptions: Vec<WakeSubscription>,
     /// Set on the finalizer executor, which owns the canonical allocation service.
     #[cfg(feature = "multithreading")]
     canonical_owner: bool,
@@ -237,12 +252,38 @@ impl Executor {
             ownership_checkpoint("reservation");
             owner
         };
+        let wake = Arc::new(WakeEndpoint::new());
         let shared_clone = Arc::clone(&shared);
+        let arena_wake = Arc::clone(&wake);
         let arena = Box::new(GCArena::new(|_| {
-            let local = ArenaLocalState::new();
+            let local = ArenaLocalState::with_wake(arena_wake);
             ExecutionEngine::new(CallStack::new(shared_clone, local))
         }));
 
+        let wake_subscriptions = {
+            let subscriptions = vec![
+                shared.subscribe_abort_wake(&wake),
+                shared.subscribe_finalizer_work_wake(&wake),
+                shared.thread_manager.subscribe_wake(&wake),
+            ];
+            #[cfg(feature = "multithreading")]
+            let subscriptions = {
+                let mut subscriptions = subscriptions;
+                subscriptions.push(shared.canonical.subscribe_wake(&wake));
+                subscriptions.push(shared.finalizers.subscribe_wake(&wake));
+                subscriptions.push(shared.pool.subscribe_wake(&wake));
+                let worker_wake = Arc::clone(&wake);
+                subscriptions.push(shared.workers.subscribe_wake(Arc::new(move || {
+                    worker_wake.notify();
+                })));
+                subscriptions
+            };
+            subscriptions
+        };
+
+        // Install every always-relevant control subscription before publication in the mutator
+        // registry. The first scheduler probe can therefore pair an already-current predicate
+        // with its endpoint sequence without a registration gap.
         let thread_id = shared.thread_manager.register_thread();
 
         #[cfg(feature = "multithreading")]
@@ -253,6 +294,8 @@ impl Executor {
             shared,
             thread_id,
             registered: true,
+            wake,
+            wake_subscriptions,
             #[cfg(feature = "multithreading")]
             canonical_owner: false,
             #[cfg(feature = "multithreading")]
@@ -555,10 +598,16 @@ impl Executor {
             })
             .and_then(|result| result);
         let mut result = match setup {
-            Ok(()) => executor.run_inner(false),
+            Ok(()) => {
+                let result = executor.run_inner(false);
+                #[cfg(test)]
+                pool_dispatch_test_hook();
+                result
+            }
             Err(error) => ExecutorResult::Error(error),
         };
         loop {
+            let pool_ticket = WakeTicket::observe(&executor.wake, None);
             match result {
                 ExecutorResult::Threw(exception) => {
                     executor.shared.report_fatal_exception(exception);
@@ -597,7 +646,11 @@ impl Executor {
             if !matches!(result, ExecutorResult::Exited(_)) {
                 continue;
             }
-            if !executor.shared.pool.claim_or_wait() {
+            if !executor
+                .shared
+                .pool
+                .claim_or_wait(&executor.wake, pool_ticket)
+            {
                 continue;
             }
             result = match executor.install_thread_start_with_args(
@@ -605,7 +658,12 @@ impl Executor {
                 Default::default(),
                 None,
             ) {
-                Ok(()) => executor.run_inner(false),
+                Ok(()) => {
+                    let result = executor.run_inner(false);
+                    #[cfg(test)]
+                    pool_dispatch_test_hook();
+                    result
+                }
                 Err(error) => ExecutorResult::Error(error),
             };
         }
@@ -634,9 +692,11 @@ impl Executor {
     fn serve_retired(mut self, completed: crate::threading::workers::CompletedWorker) {
         let retired = completed.retire();
         let shared = self.shared.clone();
+        let wake = Arc::clone(&self.wake);
         self.clear_retired_roots();
         let mut settled_after = crate::threading::completed_sweeps();
         loop {
+            let wake_ticket = WakeTicket::observe(&wake, None);
             if shared.thread_manager.is_gc_stop_requested() {
                 shared
                     .thread_manager
@@ -667,72 +727,83 @@ impl Executor {
                 // INVARIANT: F1.RetiredCollectionExclusion — a completed sweep cleared weak
                 // references and traced all external roots. Recheck emptiness and lifecycle
                 // under exclusion before removing this owner from future collection snapshots.
-                let releasing = shared.gc_coordinator.try_exclude_collection(|| {
-                    if !self.retired_arena_is_empty() {
-                        return None;
+                let releasing =
+                    shared
+                        .gc_coordinator
+                        .try_exclude_collection_or_subscribe(&wake, || {
+                            if !self.retired_arena_is_empty() {
+                                return None;
+                            }
+                            let releasing = retired.begin_release()?;
+                            self.publish_pending_finalizers();
+                            // Arm storage retention before unregistering or any fallible drain.
+                            let retained = self.owner.take().map(RetainedArena::new);
+                            let registration = self.registration.get_mut().take();
+                            self.unregister();
+                            Some((releasing, retained, registration))
+                        });
+                let releasing = match releasing {
+                    Ok(releasing) => releasing,
+                    Err(_subscription) => {
+                        wake_ticket.wait(&wake);
+                        continue;
                     }
-                    let releasing = retired.begin_release()?;
-                    self.publish_pending_finalizers();
-                    // Arm storage retention before unregistering or any fallible drain.
-                    let retained = self.owner.take().map(RetainedArena::new);
-                    let registration = self.registration.get_mut().take();
-                    self.unregister();
-                    Some((releasing, retained, registration))
-                });
-                if let Some(Some((releasing, retained, registration))) = releasing {
+                };
+                if let Some((releasing, retained, registration)) = releasing {
                     // Lease holders can need coordinator/registry locks to release a lease.
                     let drained = retained.is_some_and(|arena| arena.drain(registration));
                     drop(self);
                     releasing.finish(drained);
                     return;
                 }
-                if releasing.is_none() {
-                    // The collector may still be dropping its session after our safepoint.
-                    // Retry without depending on another collection to wake this empty owner.
-                    std::thread::sleep(std::time::Duration::from_millis(1));
-                    continue;
-                }
             }
-            if shared.thread_manager.wait_retired() {
+            if shared.thread_manager.retired_shutdown_requested() {
                 // INVARIANT: F1.RetiredCollectionExclusion — a collection may have
                 // queued work after the last probe, so recheck while excluding it.
-                let done = shared.gc_coordinator.try_exclude_collection(|| {
-                    let pending = self
-                        .with_arena_ref(|arena| {
-                            arena.mutate(|_, c| c.stack.local.heap.has_pending_finalizers())
-                        })
-                        .expect("retired owner must retain its arena");
-                    if pending && !shared.is_abort_requested() {
-                        return false;
-                    }
-                    // INVARIANT: F1.RetiredCollectionExclusion — freeing this arena is only
-                    // safe for a retained nonempty arena once no managed code can collect: a trace
-                    // reads owner identity through references into every arena. Another owner's
-                    // finalizer, a still-running worker or a pending queue keeps this one
-                    // serving. Abort abandons pending finalizers, as in the entry-arena wait.
-                    let quiescent = shared.workers.is_quiescent(|| {
-                        shared.is_abort_requested() || !shared.has_pending_finalizers()
-                    });
-                    #[cfg(test)]
-                    RETIRED_QUIESCENCE_TEST_HOOK.with(|hook| {
-                        if let Some(callback) = hook.borrow_mut().as_mut() {
-                            callback(quiescent);
+                let done = shared
+                    .gc_coordinator
+                    .try_exclude_collection_or_subscribe(&wake, || {
+                        let pending = self
+                            .with_arena_ref(|arena| {
+                                arena.mutate(|_, c| c.stack.local.heap.has_pending_finalizers())
+                            })
+                            .expect("retired owner must retain its arena");
+                        if pending && !shared.is_abort_requested() {
+                            return false;
                         }
+                        // INVARIANT: F1.RetiredCollectionExclusion — freeing this arena is only
+                        // safe for a retained nonempty arena once no managed code can collect: a trace
+                        // reads owner identity through references into every arena. Another owner's
+                        // finalizer, a still-running worker or a pending queue keeps this one
+                        // serving. Abort abandons pending finalizers, as in the entry-arena wait.
+                        let quiescent = shared.workers.is_quiescent(|| {
+                            shared.is_abort_requested() || !shared.has_pending_finalizers()
+                        });
+                        #[cfg(test)]
+                        RETIRED_QUIESCENCE_TEST_HOOK.with(|hook| {
+                            if let Some(callback) = hook.borrow_mut().as_mut() {
+                                callback(quiescent);
+                            }
+                        });
+                        if !quiescent {
+                            return false;
+                        }
+                        retired.begin_shutdown();
+                        self.unregister();
+                        true
                     });
-                    if !quiescent {
-                        return false;
+                match done {
+                    Ok(true) => break,
+                    Ok(false) => {}
+                    Err(_subscription) => {
+                        wake_ticket.wait(&wake);
+                        continue;
                     }
-                    retired.begin_shutdown();
-                    self.unregister();
-                    true
-                });
-                if done == Some(true) {
-                    break;
                 }
-                // The shutdown signal makes `wait_retired` return immediately, so back off
-                // rather than spin while another owner finishes its finalizers.
-                std::thread::sleep(std::time::Duration::from_millis(1));
             }
+            // Recheck after every source publication, including lifecycle and exclusion releases.
+            // No arena lease or collection exclusion is held while this endpoint parks.
+            wake_ticket.wait(&wake);
         }
         // Lease holders can need coordinator locks before releasing their leases.
         let retained = self.owner.take().map(RetainedArena::new);
@@ -844,6 +915,7 @@ impl Executor {
     pub fn wait_for_foreground_workers(&mut self) {
         let mut stopping_background = false;
         loop {
+            let wake_ticket = WakeTicket::observe(&self.wake, None);
             #[cfg(feature = "multithreading")]
             self.shared.workers.reap_released();
             let idle = || true;
@@ -881,7 +953,7 @@ impl Executor {
                     self.shared.abort_signal().request_abort();
                 }
             }
-            std::thread::sleep(std::time::Duration::from_millis(1));
+            wake_ticket.wait(&self.wake);
         }
     }
 
@@ -907,16 +979,30 @@ impl Executor {
         if self.shared.finalizer_started.swap(true, Ordering::AcqRel) {
             return;
         }
+        self.shared.notify_finalizer_service_started();
         let shared = self.shared.clone();
         self.shared.workers.spawn_finalizer_owner(move |worker| {
             Self::run_finalizer_thread(shared, worker);
         });
+        self.wait_for_canonical_startup();
+    }
+
+    #[cfg(feature = "multithreading")]
+    fn wait_for_canonical_startup(&self) {
         // Guest code must not run before the service accepts requests: until then a miss would
-        // be homed in the requester's arena. The owner opens or closes the service promptly.
-        while !self.shared.is_abort_requested() && !self.shared.canonical.is_settled() {
-            self.shared
-                .canonical
-                .wait_settled(std::time::Duration::from_millis(10));
+        // be homed in the requester's arena. Stay a GC participant while the owner registers.
+        loop {
+            let ticket = WakeTicket::observe(&self.wake, None);
+            if self.shared.is_abort_requested() || self.shared.canonical.is_settled() {
+                break;
+            }
+            if self.shared.thread_manager.is_gc_stop_requested() {
+                self.shared
+                    .thread_manager
+                    .safe_point(self.thread_id, &self.shared.gc_coordinator);
+                continue;
+            }
+            ticket.wait(&self.wake);
         }
     }
 
@@ -966,7 +1052,9 @@ impl Executor {
                 c.ves_context(gc).service_canonical_batch(BATCH);
             })
         })?;
-        Ok(true)
+        // A bounded batch is not proof that the queue is drained. Leave another scheduler turn
+        // immediately runnable rather than allowing an activation to park over canonical work.
+        Ok(self.shared.canonical.has_work())
     }
 
     #[cfg(feature = "multithreading")]
@@ -977,6 +1065,7 @@ impl Executor {
         let mut executor = Self::new(shared.clone());
         let mut service = executor.open_canonical_service().map(|()| false);
         let result = loop {
+            let wake_ticket = WakeTicket::observe(&executor.wake, None);
             if let Err(error) = service {
                 shared.report_worker_error(error.clone());
                 break ExecutorResult::Error(error);
@@ -1050,10 +1139,9 @@ impl Executor {
                 }
                 Ok(false) => {
                     shared.finalizers.complete();
-                    // Wake as soon as a canonical request arrives instead of polling.
-                    shared
-                        .canonical
-                        .wait_for_work(std::time::Duration::from_millis(1));
+                    if matches!(&service, Ok(false)) && !shared.canonical.has_work() {
+                        wake_ticket.wait(&executor.wake);
+                    }
                 }
                 Err(error) => {
                     shared.finalizers.complete();
@@ -1091,8 +1179,11 @@ impl Executor {
         let metrics = self.shared.metrics.clone();
         #[cfg(feature = "bench-instrumentation")]
         let _metrics_scope = dotnet_metrics::ActiveRuntimeMetricsGuard::enter(&metrics);
-        let mut parked: Option<(ParkTicket, bool)> = None;
+        let mut parked: Option<(ParkTicket, bool, u64)> = None;
         let result = loop {
+            // Sample before scheduler and wait-condition probes. A publication after this point
+            // changes the endpoint sequence; a publication before it is visible to those probes.
+            let observed_wake = self.wake.observe();
             #[cfg(feature = "multithreading")]
             {
                 self.reap_tick_counter = self.reap_tick_counter.wrapping_add(1);
@@ -1173,7 +1264,7 @@ impl Executor {
             #[cfg(feature = "multithreading")]
             if self.shared.thread_manager.is_gc_stop_requested() {
                 parked = None;
-                if let Err(error) = self.release_initializer_waits() {
+                if let Err(error) = self.prepare_native_waits_for_gc() {
                     break ExecutorResult::Error(error);
                 }
                 self.shared
@@ -1186,7 +1277,7 @@ impl Executor {
             // through the allocation service cannot form.
             #[cfg(feature = "multithreading")]
             match self.service_canonical() {
-                Ok(true) => parked = None,
+                Ok(true) => continue,
                 Ok(false) => {}
                 Err(error) => break ExecutorResult::Error(error),
             }
@@ -1222,13 +1313,15 @@ impl Executor {
                         | FinalizerAdmission::Idle => {}
                     }
                     match parked.take() {
-                        Some((ticket, true)) => {
+                        Some((ticket, true, _)) => {
                             if let Some(outcome) = engine.run_after_park(gc, ticket) {
                                 return Ok(SchedulerTurn::Drive(outcome));
                             }
                         }
-                        Some((ticket, false)) if engine.park_ticket_is_current(gc, &ticket) => {
-                            return Ok(SchedulerTurn::Sleep(ticket));
+                        Some((ticket, false, observed))
+                            if engine.park_ticket_is_current(gc, &ticket) =>
+                        {
+                            return Ok(SchedulerTurn::Sleep(ticket, observed));
                         }
                         _ => {}
                     }
@@ -1243,22 +1336,18 @@ impl Executor {
             let outcome = match turn {
                 SchedulerTurn::FinalizersComplete => break ExecutorResult::Exited(0),
                 SchedulerTurn::Drive(outcome) => outcome,
-                SchedulerTurn::Sleep(mut ticket) => {
+                SchedulerTurn::Sleep(mut ticket, observed) => {
                     #[cfg(test)]
                     if let Some(callback) = WAIT_TEST_HOOK.with(|hook| hook.borrow_mut().take()) {
                         callback();
-                        parked = Some((ticket, false));
+                        parked = Some((ticket, false, observed));
                         continue;
                     }
                     if self.shared.is_abort_requested() {
                         continue;
                     }
-                    let interval = crate::sync::get_safe_point_yield_duration().clamp(
-                        std::time::Duration::from_millis(1),
-                        std::time::Duration::from_millis(10),
-                    );
-                    ticket.wait(interval);
-                    parked = Some((ticket, true));
+                    ticket.wait(&self.wake, observed);
+                    parked = Some((ticket, true, observed));
                     continue;
                 }
             };
@@ -1279,7 +1368,7 @@ impl Executor {
                 }
                 DriverOutcome::Runnable | DriverOutcome::SafepointRequested => {}
                 DriverOutcome::Parked(ticket) => {
-                    parked = Some((ticket, false));
+                    parked = Some((ticket, false, observed_wake));
                 }
                 DriverOutcome::UnhandledManagedException(exception) => {
                     break ExecutorResult::Threw(exception);
@@ -1303,16 +1392,21 @@ impl Executor {
         result
     }
 
-    fn release_initializer_waits(&mut self) -> Result<(), VmError> {
+    #[cfg(all(test, feature = "multithreading"))]
+    pub(crate) fn test_wake_endpoint(&self) -> Arc<WakeEndpoint> {
+        Arc::clone(&self.wake)
+    }
+
+    fn prepare_native_waits_for_gc(&mut self) -> Result<(), VmError> {
         self.with_arena(|arena| {
             arena.mutate_root(|_, engine| {
                 engine
                     .stack
                     .execution
                     .call_state
-                    .release_initializer_waits()?;
+                    .prepare_native_waits_for_gc()?;
                 if let Some(parked) = engine.stack.parked_finalizer_caller.as_mut() {
-                    parked.call_state.release_initializer_waits()?;
+                    parked.call_state.prepare_native_waits_for_gc()?;
                 }
                 Ok(())
             })
@@ -1321,7 +1415,7 @@ impl Executor {
 
     /// Perform a full GC collection with stop-the-world coordination.
     fn perform_full_gc(&mut self) -> Result<(), VmError> {
-        self.release_initializer_waits()?;
+        self.prepare_native_waits_for_gc()?;
         #[cfg(feature = "multithreading")]
         {
             use std::time::Instant;
@@ -1522,6 +1616,8 @@ impl Drop for Executor {
         if let Some(retained) = retained {
             let _ = retained.drain(self.registration.get_mut().take());
         }
+        self.wake_subscriptions.clear();
+        self.wake.close();
     }
 }
 

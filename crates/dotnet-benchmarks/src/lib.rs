@@ -265,7 +265,43 @@ pub const RESOURCE_WARM_LOOKUP_BENCHMARK: BenchmarkCase = BenchmarkCase {
     expected_exit_code: 0,
 };
 
-pub const BENCHMARK_CASES: [BenchmarkCase; 26] = [
+/// Repeated ready-path auto-reset event Set/WaitOne operations.
+pub const EVENT_READY_BENCHMARK: BenchmarkCase = BenchmarkCase {
+    name: "event_ready",
+    fixture: BenchmarkFixture::SingleFile {
+        source: "fixtures/threading/EventReady_0.cs",
+    },
+    expected_exit_code: 0,
+};
+
+/// Fixed-work event notification handoffs between managed workers, available only in MT.
+pub const EVENT_HANDOFF_BENCHMARK: BenchmarkCase = BenchmarkCase {
+    name: "event_handoff",
+    fixture: BenchmarkFixture::SingleFile {
+        source: "fixtures/threading/EventHandoff_0.cs",
+    },
+    expected_exit_code: 0,
+};
+
+/// Fixed-work managed worker dispatch and Join, available only in the MT benchmark lane.
+pub const WORKER_JOIN_BENCHMARK: BenchmarkCase = BenchmarkCase {
+    name: "worker_join",
+    fixture: BenchmarkFixture::SingleFile {
+        source: "fixtures/threading/WorkerJoin_0.cs",
+    },
+    expected_exit_code: 0,
+};
+
+/// Repeated reflection type/member access through canonical metadata objects.
+pub const CANONICAL_OBJECTS_BENCHMARK: BenchmarkCase = BenchmarkCase {
+    name: "canonical_objects",
+    fixture: BenchmarkFixture::SingleFile {
+        source: "fixtures/threading/CanonicalObjects_0.cs",
+    },
+    expected_exit_code: 0,
+};
+
+pub const BENCHMARK_CASES: [BenchmarkCase; 30] = [
     JSON_BENCHMARK,
     ARITHMETIC_BENCHMARK,
     GC_BENCHMARK,
@@ -292,6 +328,10 @@ pub const BENCHMARK_CASES: [BenchmarkCase; 26] = [
     EXCEPTION_MESSAGES_BENCHMARK,
     RESOURCE_COLD_LOAD_BENCHMARK,
     RESOURCE_WARM_LOOKUP_BENCHMARK,
+    EVENT_READY_BENCHMARK,
+    EVENT_HANDOFF_BENCHMARK,
+    WORKER_JOIN_BENCHMARK,
+    CANONICAL_OBJECTS_BENCHMARK,
 ];
 
 pub struct BenchHarness {

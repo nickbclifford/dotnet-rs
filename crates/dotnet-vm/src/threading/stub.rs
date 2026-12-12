@@ -1,6 +1,7 @@
 use crate::{
     gc::coordinator::{GCCommand, GCCoordinator},
     threading::STWGuardOps,
+    wake::{WakeEndpoint, WakeSource, WakeSubscription},
 };
 use dotnet_tracer::Tracer;
 use dotnet_utils::ArenaId;
@@ -11,14 +12,22 @@ pub(crate) const fn managed_thread_workers_supported() -> bool {
     false
 }
 
-pub struct ThreadManager;
+pub struct ThreadManager {
+    wake_source: Arc<WakeSource>,
+}
 
 impl ThreadManager {
     pub fn new(_stw_in_progress: Arc<dotnet_utils::sync::AtomicBool>) -> Arc<Self> {
-        Arc::new(Self)
+        Arc::new(Self {
+            wake_source: Arc::new(WakeSource::default()),
+        })
     }
 
     pub fn set_coordinator(&self, _coordinator: std::sync::Weak<GCCoordinator>) {}
+
+    pub(crate) fn subscribe_wake(&self, endpoint: &Arc<WakeEndpoint>) -> WakeSubscription {
+        self.wake_source.subscribe(endpoint)
+    }
 }
 
 impl super::ThreadManagerBackend for ThreadManager {
