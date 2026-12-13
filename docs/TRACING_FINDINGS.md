@@ -6,6 +6,10 @@ The canonical source is commit `eaafc193a3e49817223a111df667afe9850a40f6` (C), c
 
 Default captures use `profiling`, `RAYON_NUM_THREADS=4`, `RUSTFLAGS=-Cforce-frame-pointers=yes`, encoded rustflags unset, and auto→perf `cycles:u` at 3,997 Hz with frame-pointer callchains. ST and counters are separate feature lanes. The command pattern, exact executable identities, host settings and per-case effective sample sizes/durations are in [Protocol M](../REVIEW.md#protocol-m-used-verbatim-by-all-capture-steps) and the [manifest](plans/evidence/28a-capture-manifest.md#host-commit-and-settings). Cold/metadata groups override requested 30 samples to 20. Captures retained raw data, resolved inline stacks, logs, estimates and symbol-bearing binaries under ignored `target/perf-traces/`; they are needed for review and 28b, not committed evidence.
 
+## Post-33 scheduling and operation costs
+
+The frozen post-33 baseline and conditional operation-performance dispositions are recorded in [Plan 34 evidence](plans/evidence/34-vm-operation-performance.md). The MT `substring_large` time fell by 49.26% in the latest paired recheck versus Plan 32. Faster GC-stop/service rendezvous explains the gap; copy work and GC-stop and fixed-point cycle counts are unchanged. The repeatable single-core synchronized contention slowdown (+5.67% in the latest recheck) reverses on four physical cores (-12.13%); its particular fanout/scheduling cause is not isolated. The maintainer accepted that affinity-dependent tradeoff when closing the Plan 33 gate. The older profiles and rankings below remain historical observations, not post-33 proof of removable work or a forecast of speedup.
+
 ## How to read the profiles
 
 - **Self/leaf** shares assign each sample to its final inline frame; disjoint categories can be added. **Inclusive** shares count a matching frame anywhere and overlap; never add them or subtract them from time to predict a speedup. Inline attribution may assign work to a wrapper rather than its inlined operation. Inspect the source and test causality with an A/B.

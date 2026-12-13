@@ -1,6 +1,8 @@
 # Consolidate VM wait registration and notification
 
-**Status:** Not started
+**Status:** Complete; the measured affinity-dependent performance tradeoff is accepted.
+
+The wait handoff and correctness implementation is validated. The maintainer accepted the repeatable one-core contended synchronization slowdown in light of the measured four-core improvement and notification/progress benefits; its root cause remains unresolved. No safe, isolated optimization has been shown to remove its cost without weakening notification ordering or scheduler progress. The measurements, limits and decision are recorded in [the Plan 33 scheduling exit evidence](evidence/33-scheduling-exit.md).
 
 **Outcome:** A parked executor wakes when its registered condition, deadline or scheduler
 service needs attention, without relying on periodic polling for ordinary progress; only

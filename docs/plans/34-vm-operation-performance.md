@@ -1,9 +1,15 @@
 # Measured costs of VM operations and the scheduler
 
-**Status:** Not started
+**Status:** Complete without runtime changes.
 **Outcome:** Retain only demonstrated, correctness-preserving improvements to the common
 operation/invocation path or scheduler, with matched evidence of their benefit and regression
 checks. Close without runtime changes if the measurements do not justify one.
+
+The maintainer accepted Plan 33's measured affinity-dependent contention tradeoff; the
+one-core slowdown was neither repaired nor fully explained. The frozen post-33 ST and MT
+baselines and the disposition of all six conditional slices are recorded in
+[the performance evidence](evidence/34-vm-operation-performance.md); no candidate had enough
+mechanism evidence to justify a production experiment.
 
 ## Scope and prerequisites
 

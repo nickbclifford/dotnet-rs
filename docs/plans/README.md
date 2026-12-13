@@ -10,8 +10,8 @@ Newest first. Each plan's own `Status:` line is the only record of its status.
 
 | ID | Plan | Note |
 |---|---|---|
-| 34 | [Optimize VM operation execution](34-vm-operation-performance.md) | Conditional on measurement after 33; not a prerequisite for accepting 29–33 |
-| 33 | [Unify async wait registration and notification](33-async-wait-notification.md) | Common parking and wakeup integration for existing wait conditions |
+| 34 | [Optimize VM operation execution](34-vm-operation-performance.md) | Complete without runtime changes; [post-33 baseline and admission evidence](evidence/34-vm-operation-performance.md) |
+| 33 | [Unify async wait registration and notification](33-async-wait-notification.md) | Complete; [maintainer accepted the unresolved one-core contention slowdown](evidence/33-scheduling-exit.md#maintainer-disposition) |
 | 32 | [Separate engine execution from scheduling](32-engine-scheduling-boundary.md) | Explicit engine outcomes, segment eligibility and owned park tickets |
 | 31 | [Move suspending VM workflows into async operations](31-async-vm-workflows.md) | Complete; construction, synchronized entry, canonical resolution and reflection; [exit evidence](evidence/31-exit.md) |
 | 30 | [Unify invocation, return destinations and the call trampoline](30-unified-invocation.md) | Common call ownership and completion protocol; [final matrix and performance evidence](evidence/30-step20-final-performance.md) |
