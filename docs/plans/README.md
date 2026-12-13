@@ -10,6 +10,7 @@ Newest first. Each plan's own `Status:` line is the only record of its status.
 
 | ID | Plan | Note |
 |---|---|---|
+| 35 | [Reduce runtime bookkeeping through ownership](35-runtime-bookkeeping.md) | Explicit invocation ownership, a single effect request handoff, and typed park transitions |
 | 34 | [Optimize VM operation execution](34-vm-operation-performance.md) | Complete without runtime changes; [post-33 baseline and admission evidence](evidence/34-vm-operation-performance.md) |
 | 33 | [Unify async wait registration and notification](33-async-wait-notification.md) | Complete; [maintainer accepted the unresolved one-core contention slowdown](evidence/33-scheduling-exit.md#maintainer-disposition) |
 | 32 | [Separate engine execution from scheduling](32-engine-scheduling-boundary.md) | Explicit engine outcomes, segment eligibility and owned park tickets |
