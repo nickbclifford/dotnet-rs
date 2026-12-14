@@ -1,8 +1,9 @@
 use super::{
     VesContext,
     context::{
-        InitializerResumeTarget, InvocationInitialization, NativeActivation, NativeFutureOwner,
-        NativeOutput, PendingInvocation, PendingSyncInvocation, SelectedSyncBackend,
+        InitializerResumeTarget, InvocationInitialization, InvocationResultShape, NativeActivation,
+        NativeFutureOwner, NativeOutput, PendingInvocation, PendingSyncInvocation,
+        SelectedSyncBackend,
     },
     exception_ops_impl::ExceptionStringField,
     ops::*,
@@ -21,6 +22,7 @@ use dotnet_value::{
     layout::HasLayout,
     object::{HeapStorage, ObjectRef},
 };
+use dotnet_vm_data::FrameReturnDestination;
 use dotnet_vm_ops::SupportSlotOps;
 use dotnet_vm_ops::effects::{
     NativeBackend, NativeCall, NativeControl, NativeDispatchMode, NativeFailure,
@@ -143,28 +145,22 @@ enum PendingCallStage {
     // A cycle break can permit entry while another thread still owns initialization.
     Permitted(NativeCall),
     Ready(CommittedNativeCall),
-    AwaitingChild {
-        method: MethodDescription,
-        argument_count: usize,
-    },
+    AwaitingChild(InvocationResultShape),
 }
 
 /// The resolved target and rooted operands after ownership leaves the request packet.
 pub(crate) struct CommittedNativeCall {
     method: MethodDescription,
     generics: GenericLookup,
-    argument_count: usize,
+    result: InvocationResultShape,
     arguments: Vec<RootedValue>,
 }
 
 impl PendingCall {
-    fn return_contract(&self) -> Option<(&MethodDescription, usize)> {
+    fn result_shape(&self) -> Option<InvocationResultShape> {
         match &self.stage {
-            PendingCallStage::Ready(call) => Some((&call.method, call.argument_count)),
-            PendingCallStage::AwaitingChild {
-                method,
-                argument_count,
-            } => Some((method, *argument_count)),
+            PendingCallStage::Ready(call) => Some(call.result),
+            PendingCallStage::AwaitingChild(result) => Some(*result),
             PendingCallStage::Request(_)
             | PendingCallStage::Initializing(_)
             | PendingCallStage::InitializerFailed
@@ -230,10 +226,7 @@ impl PendingCall {
             PendingCallStage::Ready(call) => Ok(Self {
                 capture,
                 destination,
-                stage: PendingCallStage::AwaitingChild {
-                    method: call.method,
-                    argument_count: call.argument_count,
-                },
+                stage: PendingCallStage::AwaitingChild(call.result),
             }),
             stage => Err(Self {
                 capture,
@@ -2777,17 +2770,9 @@ impl<'gc> VesContext<'_, 'gc> {
         self.set_current_intrinsic(None);
         match result {
             StepResult::Continue => {
-                let expected = backend.stack_base.as_usize() + usize::from(backend.has_return);
-                if self.top_of_stack().as_usize() != expected {
-                    return StepResult::internal_error(
-                        "synchronous invocation result shape mismatch",
-                    );
-                }
-                let has_constructor_result = backend.constructor_result.is_some();
-                let has_result = backend.has_return || has_constructor_result;
-                let destination = backend.destination;
-                match destination {
-                    Some(dotnet_vm_data::FrameReturnDestination::Caller {
+                let has_result = backend.has_return || backend.constructor_result.is_some();
+                match backend.destination {
+                    Some(FrameReturnDestination::Caller {
                         address,
                         instruction,
                         stack_height,
@@ -2806,7 +2791,7 @@ impl<'gc> VesContext<'_, 'gc> {
                             );
                         }
                     }
-                    Some(dotnet_vm_data::FrameReturnDestination::Native(native_destination)) => {
+                    Some(FrameReturnDestination::Native(native_destination)) => {
                         let Some((expected_return, base)) =
                             self.native_return_contract(native_destination)
                         else {
@@ -2820,37 +2805,21 @@ impl<'gc> VesContext<'_, 'gc> {
                             );
                         }
                     }
-                    Some(dotnet_vm_data::FrameReturnDestination::SegmentRoot(segment))
+                    Some(FrameReturnDestination::SegmentRoot(segment))
                         if segment != self.frame_stack.segment_id() =>
                     {
                         return StepResult::internal_error(
                             "synchronous invocation segment destination changed",
                         );
                     }
-                    Some(dotnet_vm_data::FrameReturnDestination::SegmentRoot(_)) | None => {}
+                    Some(FrameReturnDestination::SegmentRoot(_)) | None => {}
                 }
-                if let Some(home) = backend.constructor_result {
-                    match self.extract_constructor_home(home) {
-                        Ok(value) => self.push(value),
-                        Err(error) => return StepResult::Error(error.into()),
-                    }
-                }
-                match destination {
-                    Some(dotnet_vm_data::FrameReturnDestination::Caller {
-                        instruction, ..
-                    }) => StepResult::Jump(instruction + 1),
-                    Some(dotnet_vm_data::FrameReturnDestination::Native(native_destination)) => {
-                        let value = has_result.then(|| self.pop());
-                        match self.deliver_native_return(native_destination, value) {
-                            Ok(()) => StepResult::NativeSuspended(native_destination.id),
-                            Err(error) => StepResult::Error(error),
-                        }
-                    }
-                    Some(dotnet_vm_data::FrameReturnDestination::SegmentRoot(_)) => {
-                        StepResult::Return
-                    }
-                    None => StepResult::Continue,
-                }
+                self.complete_retained_invocation(
+                    backend.destination,
+                    backend.stack_base,
+                    backend.has_return,
+                    backend.constructor_result,
+                )
             }
             StepResult::Yield => {
                 if self.top_of_stack().as_usize()
@@ -2874,6 +2843,36 @@ impl<'gc> VesContext<'_, 'gc> {
                 StepResult::Yield
             }
             other => other,
+        }
+    }
+
+    fn complete_retained_invocation(
+        &mut self,
+        destination: Option<FrameReturnDestination>,
+        stack_base: crate::StackSlotIndex,
+        has_return: bool,
+        constructor_result: Option<dotnet_vm_data::frame_homes::ConstructorResult>,
+    ) -> StepResult {
+        if self.top_of_stack() != stack_base + usize::from(has_return) {
+            return StepResult::internal_error("retained invocation result shape mismatch");
+        }
+        let has_result = has_return || constructor_result.is_some();
+        if let Some(home) = constructor_result {
+            let value = dotnet_vm_ops::vm_try!(self.extract_constructor_home(home));
+            self.push(value);
+        }
+
+        match destination {
+            Some(FrameReturnDestination::Caller { instruction, .. }) => {
+                StepResult::Jump(instruction + 1)
+            }
+            Some(FrameReturnDestination::Native(destination)) => {
+                let value = has_result.then(|| self.pop());
+                dotnet_vm_ops::vm_try!(self.deliver_native_return(destination, value));
+                StepResult::NativeSuspended(destination.id)
+            }
+            Some(FrameReturnDestination::SegmentRoot(_)) => StepResult::Return,
+            None => StepResult::Continue,
         }
     }
 
@@ -3247,20 +3246,13 @@ impl<'gc> VesContext<'_, 'gc> {
     ) -> Option<(bool, crate::StackSlotIndex)> {
         let work = self.call_state.native.last()?;
         let pending = work.pending.as_ref()?;
-        let (method, argument_count) = pending.return_contract()?;
         if destination != pending.destination
             || destination.segment != self.frame_stack.segment_id()
             || work.id != destination.id
         {
             return None;
         }
-        let string_constructor = method.method().name == ".ctor"
-            && method.parent.type_name() == "System.String"
-            && argument_count == method.signature().parameters.len();
-        Some((
-            string_constructor || method.signature().return_type.1.is_some(),
-            work.stack_height,
-        ))
+        Some((pending.result_shape()?.has_result(), work.stack_height))
     }
 
     pub(crate) fn try_start_multicast(
@@ -3492,17 +3484,18 @@ impl<'gc> VesContext<'_, 'gc> {
             return StepResult::internal_error("queued invocation return destination changed");
         }
         let method = &invocation.method.0;
+        let signature = method.signature();
         let string_constructor =
             method.method().name == ".ctor" && method.parent.type_name() == "System.String";
-        let argument_count = method.signature().parameters.len()
-            + usize::from(method.signature().instance && !string_constructor);
+        let has_return = signature.return_type.1.is_some();
+        let argument_count =
+            signature.parameters.len() + usize::from(signature.instance && !string_constructor);
         if invocation.arguments.len() != argument_count {
             return StepResult::internal_error("queued invocation operand count changed");
         }
         if let Some(contract) = invocation.return_contract {
-            let has_return = method.signature().return_type.1.is_some()
-                || (contract.has_result() && string_constructor);
-            if contract.has_result() != has_return {
+            let matches_target = has_return || (contract.has_result() && string_constructor);
+            if contract.has_result() != matches_target {
                 return StepResult::internal_error(
                     "callee return shape differs from invocation contract",
                 );
@@ -3549,8 +3542,7 @@ impl<'gc> VesContext<'_, 'gc> {
             && !metadata.uses_native_entry
             && metadata.handler != crate::intrinsics::MethodIntrinsicId::Missing
         {
-            let has_return = return_contract.has_result();
-            if has_return != method.signature().return_type.1.is_some() {
+            if return_contract.has_result() != has_return {
                 return StepResult::internal_error("redirected call result contract changed");
             }
             #[cfg(test)]
@@ -3577,7 +3569,6 @@ impl<'gc> VesContext<'_, 'gc> {
             });
         }
 
-        let method = method.clone();
         for value in invocation.arguments.iter().cloned() {
             self.push(value);
         }
@@ -3608,29 +3599,12 @@ impl<'gc> VesContext<'_, 'gc> {
             StepResult::NativeSuspended(_) => {
                 StepResult::internal_error("redirected native activation lost its caller")
             }
-            StepResult::Continue => {
-                let is_string_constructor = method.method().name == ".ctor"
-                    && method.parent.type_name() == "System.String"
-                    && argument_count == method.signature().parameters.len();
-                let has_return =
-                    is_string_constructor || method.signature().return_type.1.is_some();
-                if self.top_of_stack() != invocation.stack_height + usize::from(has_return) {
-                    return StepResult::internal_error("redirected call result shape mismatch");
-                }
-                match invocation.destination {
-                    dotnet_vm_data::FrameReturnDestination::Native(destination) => {
-                        let value = has_return.then(|| self.pop());
-                        match self.deliver_native_return(destination, value) {
-                            Ok(()) => StepResult::NativeSuspended(destination.id),
-                            Err(error) => StepResult::Error(error),
-                        }
-                    }
-                    dotnet_vm_data::FrameReturnDestination::Caller { instruction, .. } => {
-                        StepResult::Jump(instruction + 1)
-                    }
-                    dotnet_vm_data::FrameReturnDestination::SegmentRoot(_) => StepResult::Return,
-                }
-            }
+            StepResult::Continue => self.complete_retained_invocation(
+                Some(invocation.destination),
+                invocation.stack_height,
+                has_return || string_constructor,
+                None,
+            ),
             StepResult::Yield
                 if self.frame_stack.len() == invocation.caller_depth
                     && self.call_state.native.len() == native_depth =>
@@ -4462,7 +4436,7 @@ impl<'gc> VesContext<'_, 'gc> {
                 PendingCallStage::Ready(call) => (
                     call.method.clone(),
                     call.generics.clone(),
-                    call.argument_count,
+                    call.arguments.len(),
                     pending.destination,
                     false,
                     false,
@@ -4475,7 +4449,7 @@ impl<'gc> VesContext<'_, 'gc> {
                 PendingCallStage::InitializerFailed => {
                     return StepResult::internal_error("failed initialization resumed its call");
                 }
-                PendingCallStage::AwaitingChild { .. } => {
+                PendingCallStage::AwaitingChild(_) => {
                     return StepResult::internal_error(
                         "native call dispatched while awaiting its child",
                     );
@@ -4610,7 +4584,9 @@ impl<'gc> VesContext<'_, 'gc> {
                 stage: PendingCallStage::Ready(CommittedNativeCall {
                     method,
                     generics,
-                    argument_count,
+                    result: InvocationResultShape::from_has_result(
+                        string_constructor || signature.return_type.1.is_some(),
+                    ),
                     arguments,
                 }),
             });
@@ -4684,14 +4660,12 @@ impl<'gc> VesContext<'_, 'gc> {
                 let Some((has_return, base)) = self.native_return_contract(destination) else {
                     return StepResult::internal_error("stale native call destination");
                 };
-                if self.top_of_stack() != base + usize::from(has_return) {
-                    return StepResult::internal_error("native call result shape mismatch");
-                }
-                let value = has_return.then(|| self.pop());
-                match self.deliver_native_return(destination, value) {
-                    Ok(()) => StepResult::NativeSuspended(id),
-                    Err(error) => StepResult::Error(error),
-                }
+                self.complete_retained_invocation(
+                    Some(FrameReturnDestination::Native(destination)),
+                    base,
+                    has_return,
+                    None,
+                )
             }
             StepResult::NativeSuspended(_) | StepResult::InvocationQueued => {
                 if let Some(parent) = self
@@ -4728,11 +4702,8 @@ impl<'gc> VesContext<'_, 'gc> {
                         != Some(dotnet_vm_data::FrameReturnDestination::Native(
                             pending.destination,
                         ))
-                        || backend.argument_count
-                            != pending
-                                .return_contract()
-                                .map(|(_, count)| count)
-                                .unwrap_or(usize::MAX)
+                        || !matches!(&pending.stage, PendingCallStage::Ready(call)
+                            if call.arguments.len() == backend.argument_count)
                         || backend.stack_base != activation.stack_height
                         || self.top_of_stack() != activation.stack_height
                     {
