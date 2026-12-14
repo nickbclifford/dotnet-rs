@@ -122,6 +122,8 @@ FOREIGN = {'executor::native_substring_tests::' + name for name in (
     'foreign_source_survives_coordinated_collections_between_chunks',
     'native_initializer_failure_survives_owner_retirement_and_collection',
     'native_initializer_wait_rechecks_cycle_after_real_collection',
+    'native_call_enters_target_after_initializer_cycle_break',
+    'queued_call_enters_target_after_initializer_cycle_break',
     'native_initializer_wait_replies_before_collection_when_owner_is_busy',
     'condition_wait_tests::monitor_heap_byref_survives_collection_and_writes_owner',
     'condition_wait_tests::monitor_byref_contended_dispatch_survives_collection',
