@@ -337,10 +337,17 @@ impl<'a, 'gc> dotnet_intrinsics_delegates::DelegateInvokeHost<'gc> for VesContex
         &mut self,
         method: MethodDescription,
         lookup: GenericLookup,
+        destination: dotnet_vm_data::FrameReturnDestination,
+        returns_value: bool,
     ) -> StepResult {
         #[cfg(test)]
         crate::dispatch::DELEGATE_REDIRECTS.with(|count| count.set(count.get() + 1));
-        self.queue_redirect(method, lookup)
+        self.queue_redirect_with_contract(
+            method,
+            lookup,
+            Some(crate::stack::context::InvocationResultShape::from_has_result(returns_value)),
+            Some(destination),
+        )
     }
 }
 
@@ -1071,8 +1078,7 @@ impl<'a, 'gc> VesInternals<'gc> for VesContext<'a, 'gc> {
             let pending = work.pending.as_ref()?;
             (pending.capture
                 && pending.destination.segment == caller.segment
-                && pending.destination.id == work.id
-                && pending.destination.generation == pending.generation)
+                && pending.destination.id == work.id)
                 .then_some(pending.destination)
         })
     }

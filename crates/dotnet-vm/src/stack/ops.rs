@@ -127,6 +127,7 @@ pub trait IntrinsicDispatchOps<'gc> {
         method: MethodDescription,
         lookup: &GenericLookup,
         kind: dotnet_vm_ops::effects::NativeConstructorKind,
+        constructor_result: Option<dotnet_vm_data::frame_homes::ConstructorResult>,
     ) -> StepResult;
 }
 
@@ -223,6 +224,11 @@ pub trait VmCallOps<'gc>: CallArgumentBufferOps<'gc> {
         lookup: &GenericLookup,
     ) -> StepResult;
 
+    fn publish_constructor_home(
+        &mut self,
+        home: dotnet_vm_data::frame_homes::ConstructorResult,
+    ) -> Result<(), TypeResolutionError>;
+
     fn construct_managed(
         &mut self,
         object_type: TypeDescription,
@@ -242,6 +248,16 @@ pub trait VmCallOps<'gc>: CallArgumentBufferOps<'gc> {
         method: MethodInfo<'static>,
         generic_inst: GenericLookup,
     ) -> Result<(), TypeResolutionError>;
+
+    fn invocation_destination_for_count(
+        &self,
+        argument_count: usize,
+    ) -> Result<dotnet_vm_data::FrameReturnDestination, crate::error::VmError>;
+
+    fn redirect_destination_for_count(
+        &self,
+        argument_count: usize,
+    ) -> Result<dotnet_vm_data::FrameReturnDestination, crate::error::VmError>;
 
     fn entrypoint_frame(
         &mut self,

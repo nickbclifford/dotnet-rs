@@ -564,7 +564,7 @@ fn parked_finalizer_interrupts_caller_after_its_wake_is_delivered() {
         .unwrap();
     assert_eq!(started, StepResult::Yield);
 
-    let mut ticket = executor
+    let ticket = executor
         .with_arena(|arena| {
             arena.mutate_root(|gc, engine| {
                 // SAFETY: F1.GcHandleRooted — the engine remains rooted for this mutation.
@@ -578,16 +578,16 @@ fn parked_finalizer_interrupts_caller_after_its_wake_is_delivered() {
         .unwrap();
 
     // The caller's deadline expires before finalizer admission gets a scheduling turn.
-    ticket.wait(&executor.wake, caller_wake);
+    let ticket = ticket.wait(&executor.wake, caller_wake);
     super::enqueue_test_finalizer(&mut executor);
     let finalizer_wake = executor.wake.observe();
 
-    let mut finalizer_ticket = executor
+    let finalizer_ticket = executor
         .with_arena(|arena| {
             arena.mutate_root(|gc, engine| {
                 // SAFETY: F1.GcHandleRooted — finalizer admission and execution remain in the arena.
                 let gc = unsafe { test_gc_handle(gc, engine) };
-                assert!(engine.park_ticket_is_current(gc, &ticket));
+                assert!(engine.ves_context(gc).park_recheck_is_current(&ticket));
                 assert_eq!(
                     engine.admit_pending_finalizer(gc, false).unwrap(),
                     crate::dispatch::FinalizerAdmission::Installed
@@ -617,13 +617,17 @@ fn parked_finalizer_interrupts_caller_after_its_wake_is_delivered() {
         .unwrap();
 
     // The finalizer is still parked when its caller's already-delivered wake is observed.
-    finalizer_ticket.wait(&executor.wake, finalizer_wake);
+    let finalizer_ticket = finalizer_ticket.wait(&executor.wake, finalizer_wake);
     executor
         .with_arena(|arena| {
             arena.mutate_root(|gc, engine| {
                 // SAFETY: F1.GcHandleRooted — wake reentry restores the caller in this arena.
                 let gc = unsafe { test_gc_handle(gc, engine) };
-                assert!(engine.park_ticket_is_current(gc, &finalizer_ticket));
+                assert!(
+                    engine
+                        .ves_context(gc)
+                        .park_recheck_is_current(&finalizer_ticket)
+                );
                 let mut outcome = engine
                     .run_after_park(gc, finalizer_ticket)
                     .expect("the finalizer's wait remains current until its deadline");
@@ -2965,12 +2969,15 @@ fn reenter_parked_ticket(
     executor: &mut Executor,
     ticket: crate::stack::native_effects::ParkTicket,
 ) -> Option<crate::dispatch::DriverOutcome> {
+    let observed = executor.wake.observe();
+    executor.wake.notify();
+    let recheck = ticket.wait(&executor.wake, observed);
     executor
         .with_arena(|arena| {
             arena.mutate_root(|gc, engine| {
                 // SAFETY: F1.GcHandleRooted — the engine is the live arena root.
                 let gc = unsafe { test_gc_handle(gc, engine) };
-                engine.run_after_park(gc, ticket)
+                engine.run_after_park(gc, recheck)
             })
         })
         .unwrap()

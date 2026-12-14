@@ -67,5 +67,7 @@ pub trait DelegateInvokeHost<'gc> {
         &mut self,
         method: MethodDescription,
         lookup: GenericLookup,
+        destination: dotnet_vm_data::FrameReturnDestination,
+        returns_value: bool,
     ) -> StepResult;
 }

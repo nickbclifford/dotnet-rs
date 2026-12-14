@@ -14,6 +14,7 @@ pub(super) fn invoke_delegate<'gc, T: DelegateIntrinsicHost<'gc> + DelegateInvok
     ctx: &mut T,
     invoke_method: MethodDescription,
     _lookup: &GenericLookup,
+    destination: dotnet_vm_data::FrameReturnDestination,
 ) -> StepResult {
     let num_invoke_args = invoke_method.signature().parameters.len();
 
@@ -49,5 +50,10 @@ pub(super) fn invoke_delegate<'gc, T: DelegateIntrinsicHost<'gc> + DelegateInvok
     }
     *ctx.call_args_buffer_mut() = args;
 
-    ctx.delegate_dispatch_method(target_method, target_lookup)
+    ctx.delegate_dispatch_method(
+        target_method,
+        target_lookup,
+        destination,
+        invoke_method.signature().return_type.1.is_some(),
+    )
 }

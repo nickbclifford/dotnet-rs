@@ -405,6 +405,7 @@ pub fn intrinsic_constructor_call<'gc, T: VesOps<'gc>>(
     method: MethodDescription,
     generics: &GenericLookup,
     kind: dotnet_vm_ops::effects::NativeConstructorKind,
+    constructor_result: Option<dotnet_vm_data::frame_homes::ConstructorResult>,
 ) -> StepResult {
     let _res_ctx = ResolutionContext::for_method(
         method.clone(),
@@ -444,15 +445,42 @@ pub fn intrinsic_constructor_call<'gc, T: VesOps<'gc>>(
     if vm_likely!(metadata.is_some()) {
         let metadata = metadata.expect("metadata.is_some() checked above");
         ctx.set_current_intrinsic(Some(method.clone()));
-        let res = dispatch_method_intrinsic(
-            metadata.handler,
-            ctx,
-            method,
-            generics,
-            dotnet_vm_ops::effects::NativeDispatchMode::Constructor(kind),
-        );
+        let argument_count = method.signature().parameters.len()
+            + usize::from(
+                method.signature().instance
+                    && !matches!(
+                        kind,
+                        dotnet_vm_ops::effects::NativeConstructorKind::String
+                            | dotnet_vm_ops::effects::NativeConstructorKind::Object
+                    ),
+            );
+        let destination = match ctx.redirect_destination_for_count(argument_count) {
+            Ok(destination) => destination,
+            Err(error) => {
+                ctx.set_current_intrinsic(None);
+                return StepResult::Error(error);
+            }
+        };
+        let mut constructor_result = constructor_result;
+        let mode = if metadata.uses_native_entry {
+            dotnet_vm_ops::effects::NativeDispatchMode::ConstructorWithInvocation {
+                kind,
+                destination,
+                constructor_result: constructor_result.take(),
+            }
+        } else {
+            dotnet_vm_ops::effects::NativeDispatchMode::Constructor(kind)
+        };
+        let mut result = dispatch_method_intrinsic(metadata.handler, ctx, method, generics, mode);
         ctx.set_current_intrinsic(None);
-        return res;
+        if !metadata.uses_native_entry
+            && matches!(result, StepResult::Continue)
+            && let Some(home) = constructor_result
+            && let Err(error) = ctx.publish_constructor_home(home)
+        {
+            result = StepResult::Error(error.into());
+        }
+        return result;
     }
 
     unsupported_intrinsic_step_result(&method)

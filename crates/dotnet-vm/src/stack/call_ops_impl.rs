@@ -160,35 +160,6 @@ fn allocate_frame_homes(
 }
 
 impl<'a, 'gc> VesContext<'a, 'gc> {
-    pub(crate) fn invoke_value_constructor(
-        &mut self,
-        home: dotnet_vm_data::frame_homes::ConstructorResult,
-        invoke: impl FnOnce(&mut Self) -> StepResult,
-    ) -> StepResult {
-        assert!(
-            self.call_state
-                .installing_constructor
-                .replace(home)
-                .is_none()
-        );
-        let result = invoke(self);
-        if let Some(home) = self.call_state.installing_constructor.take() {
-            match result {
-                StepResult::Continue => {
-                    let value = dotnet_vm_ops::vm_try!(self.extract_constructor_home(home));
-                    self.push(value);
-                }
-                StepResult::Yield => {
-                    return StepResult::internal_error(
-                        "value constructor suspended without taking its receiver home",
-                    );
-                }
-                _ => {}
-            }
-        }
-        result
-    }
-
     pub(crate) fn allocate_constructor_home(
         &mut self,
         instance: ObjectInstance<'gc>,
@@ -289,13 +260,21 @@ impl<'a, 'gc> VmCallOps<'gc> for VesContext<'a, 'gc> {
         for arg in args {
             self.push(arg);
         }
-        self.invoke_value_constructor(home, |ctx| {
-            ctx.dispatch_intrinsic_constructor(
-                method,
-                lookup,
-                dotnet_vm_ops::effects::NativeConstructorKind::ValueType,
-            )
-        })
+        self.dispatch_intrinsic_constructor(
+            method,
+            lookup,
+            dotnet_vm_ops::effects::NativeConstructorKind::ValueType,
+            Some(home),
+        )
+    }
+
+    fn publish_constructor_home(
+        &mut self,
+        home: dotnet_vm_data::frame_homes::ConstructorResult,
+    ) -> Result<(), TypeResolutionError> {
+        let value = self.extract_constructor_home(home)?;
+        self.push(value);
+        Ok(())
     }
 
     fn construct_managed(
@@ -334,9 +313,16 @@ impl<'a, 'gc> VmCallOps<'gc> for VesContext<'a, 'gc> {
             self.push(arg);
         }
         self.call_state.arguments = args;
-        self.call_frame(method, generic_inst)?;
-        self.frame_stack.current_frame_mut().constructor_result = Some(completion);
-        Ok(())
+        let num_args = method.signature.instance as usize + method.signature.parameters.len();
+        let destination = self
+            .invocation_destination_for_count(num_args)
+            .map_err(|_| TypeResolutionError::InvalidHandle)?;
+        self.call_frame_with_invocation(
+            method,
+            generic_inst,
+            super::context::CallInvocation::call(destination),
+            Some(completion),
+        )
     }
 
     #[inline]
@@ -346,52 +332,33 @@ impl<'a, 'gc> VmCallOps<'gc> for VesContext<'a, 'gc> {
         generic_inst: GenericLookup,
     ) -> Result<(), TypeResolutionError> {
         let num_args = method.signature.instance as usize + method.signature.parameters.len();
-        let Some(argument_base) = self.evaluation_stack.top_of_stack().checked_sub(num_args) else {
-            panic_not_enough_values_for_call(&method, num_args);
-        };
-        let caller_destination = self.frame_stack.frames.last().map(|caller| {
-            let stack_height = caller
-                .stack_height
-                .checked_sub(num_args)
-                .expect("call arguments exceed the caller evaluation-stack window");
-            dotnet_vm_data::FrameReturnDestination::Caller {
-                address: dotnet_vm_data::FrameAddress {
-                    segment: caller.segment,
-                    frame: caller.identity,
-                },
-                instruction: caller.state.ip,
-                stack_height,
-                stack_base: argument_base,
-            }
-        });
-        let operation_destination = self
-            .take_native_frame_destination()
-            .map(dotnet_vm_data::FrameReturnDestination::Native);
-        let return_destination = self
-            .call_state
-            .replacement_destination
-            .take()
-            .or(operation_destination)
-            .or(caller_destination)
-            .unwrap_or_else(|| {
-                dotnet_vm_data::FrameReturnDestination::SegmentRoot(self.frame_stack.segment_id())
-            });
-        self.install_invocation_frame(
+        let destination = self
+            .invocation_destination_for_count(num_args)
+            .map_err(|_| TypeResolutionError::InvalidHandle)?;
+        self.call_frame_with_invocation(
             method,
             generic_inst,
-            argument_base,
-            return_destination,
-            true,
-        )?;
-        if let Some(home) = self.call_state.installing_constructor.take() {
-            self.frame_stack.current_frame_mut().constructor_result = Some(
-                dotnet_vm_data::stack::FrameConstruction::Value(Box::new(home)),
-            );
-        }
-        Ok(())
+            super::context::CallInvocation::call(destination),
+            None,
+        )
     }
 
     #[inline]
+    fn invocation_destination_for_count(
+        &self,
+        argument_count: usize,
+    ) -> Result<dotnet_vm_data::FrameReturnDestination, crate::error::VmError> {
+        VesContext::invocation_destination_for_count(self, argument_count)
+    }
+
+    #[inline]
+    fn redirect_destination_for_count(
+        &self,
+        argument_count: usize,
+    ) -> Result<dotnet_vm_data::FrameReturnDestination, crate::error::VmError> {
+        VesContext::redirect_destination_for_count(self, argument_count)
+    }
+
     fn entrypoint_frame(
         &mut self,
         method: MethodInfo<'static>,
@@ -585,6 +552,30 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
         self.install_frame_homes(homes)
     }
 
+    fn call_frame_with_invocation(
+        &mut self,
+        method: MethodInfo<'static>,
+        generic_inst: GenericLookup,
+        invocation: super::context::CallInvocation,
+        constructor_result: Option<dotnet_vm_data::stack::FrameConstruction<'gc>>,
+    ) -> Result<(), TypeResolutionError> {
+        let num_args = method.signature.instance as usize + method.signature.parameters.len();
+        let Some(argument_base) = self.evaluation_stack.top_of_stack().checked_sub(num_args) else {
+            panic_not_enough_values_for_call(&method, num_args);
+        };
+        self.install_invocation_frame(
+            method,
+            generic_inst,
+            argument_base,
+            invocation.destination,
+            true,
+        )?;
+        if let Some(completion) = constructor_result {
+            self.frame_stack.current_frame_mut().constructor_result = Some(completion);
+        }
+        Ok(())
+    }
+
     pub(crate) fn dispatch_method(
         &mut self,
         method: MethodDescription,
@@ -601,23 +592,24 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
         known_argument_count: Option<usize>,
     ) -> StepResult {
         let _gc = self.gc;
-        debug_assert!(known_argument_count.is_none_or(|count| {
-            let signature = method.signature();
-            count == signature.parameters.len() + usize::from(signature.instance)
-        }));
-        let destination = match self.invocation_destination(&method, known_argument_count) {
+        let signature = method.signature();
+        let argument_count = known_argument_count
+            .unwrap_or_else(|| signature.parameters.len() + usize::from(signature.instance));
+        debug_assert_eq!(
+            argument_count,
+            signature.parameters.len() + usize::from(signature.instance)
+        );
+        let destination = match self.invocation_destination_for_count(argument_count) {
             Ok(destination) => destination,
             Err(error) => return StepResult::Error(error),
         };
-        let previous = self.call_state.dispatch_destination.replace(destination);
-        let initialized = self.prepare_method_initialization(&method, &lookup);
-        let result = if initialized == StepResult::Continue {
-            self.dispatch_resolved_method(method, lookup)
+        let invocation = super::context::CallInvocation::call(destination);
+        let initialized = self.prepare_method_initialization(&method, &lookup, &invocation);
+        if initialized == StepResult::Continue {
+            self.dispatch_resolved_method(method, lookup, invocation)
         } else {
             initialized
-        };
-        self.call_state.dispatch_destination = previous;
-        result
+        }
     }
 
     fn dispatch_method_with_arguments_known(
@@ -629,31 +621,39 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
         self.dispatch_method_with_arguments(method, lookup, Some(argument_count))
     }
 
-    fn invocation_destination(
+    pub(crate) fn invocation_destination_for_count(
         &self,
-        method: &MethodDescription,
-        known_argument_count: Option<usize>,
+        argument_count: usize,
     ) -> Result<dotnet_vm_data::FrameReturnDestination, crate::error::VmError> {
-        if let Some(destination) = self.call_state.replacement_destination {
-            return Ok(destination);
-        }
-        if let Some(destination) = self
-            .call_state
-            .installing_native_destination
-            .or(self.call_state.installing_native_child_destination)
-        {
+        self.caller_destination_for_count(argument_count)
+    }
+
+    pub(crate) fn redirect_destination_for_count(
+        &self,
+        argument_count: usize,
+    ) -> Result<dotnet_vm_data::FrameReturnDestination, crate::error::VmError> {
+        if let Some(destination) = self.call_state.native.last().and_then(|work| {
+            let caller = self.frame_stack.frames.last()?;
+            let pending = work.pending.as_ref()?;
+            (work.caller_depth == self.frame_stack.len()
+                && work.caller_frame.segment == caller.segment
+                && work.caller_frame.frame == caller.identity)
+                .then_some(pending.destination)
+        }) {
             return Ok(dotnet_vm_data::FrameReturnDestination::Native(destination));
         }
+        self.caller_destination_for_count(argument_count)
+    }
 
+    fn caller_destination_for_count(
+        &self,
+        argument_count: usize,
+    ) -> Result<dotnet_vm_data::FrameReturnDestination, crate::error::VmError> {
         let Some(caller) = self.frame_stack.frames.last() else {
             return Ok(dotnet_vm_data::FrameReturnDestination::SegmentRoot(
                 self.frame_stack.segment_id(),
             ));
         };
-        let argument_count = known_argument_count.unwrap_or_else(|| {
-            let signature = method.signature();
-            signature.parameters.len() + usize::from(signature.instance)
-        });
         let stack_base = self
             .top_of_stack()
             .checked_sub(argument_count)
@@ -692,17 +692,31 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
         method: MethodDescription,
         generics: GenericLookup,
     ) -> StepResult {
+        self.queue_redirect_with_contract(method, generics, None, None)
+    }
+
+    pub(crate) fn queue_redirect_with_contract(
+        &mut self,
+        method: MethodDescription,
+        generics: GenericLookup,
+        return_contract: Option<super::context::InvocationResultShape>,
+        destination: Option<dotnet_vm_data::FrameReturnDestination>,
+    ) -> StepResult {
         if self.call_state.pending_invocation.is_some() {
             return StepResult::internal_error("redirect transition already queued");
         }
-        let Some(destination) = self.call_state.dispatch_destination else {
-            return StepResult::internal_error("redirect has no installed return destination");
-        };
         let string_constructor =
             method.method().name == ".ctor" && method.parent.type_name() == "System.String";
         let count = method.signature().parameters.len()
             + usize::from(method.signature().instance && !string_constructor);
-        match self.retain_invocation(method, generics, destination, count) {
+        let destination = match destination {
+            Some(destination) => destination,
+            None => match self.redirect_destination_for_count(count) {
+                Ok(destination) => destination,
+                Err(error) => return StepResult::Error(error),
+            },
+        };
+        match self.retain_invocation(method, generics, destination, count, return_contract) {
             Ok(invocation) => self.enqueue_invocation(invocation),
             Err(result) => result,
         }
@@ -714,6 +728,7 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
         generics: GenericLookup,
         destination: dotnet_vm_data::FrameReturnDestination,
         argument_count: usize,
+        return_contract: Option<super::context::InvocationResultShape>,
     ) -> Result<super::context::PendingInvocation<'gc>, StepResult> {
         let Some(caller) = self.frame_stack.frames.last() else {
             return Err(StepResult::internal_error(
@@ -758,6 +773,8 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
             generics,
             arguments,
             destination,
+            return_contract,
+            initialization: super::context::InvocationInitialization::Unchecked,
             caller: caller_address,
             caller_depth,
             instruction,
@@ -780,6 +797,7 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
         &mut self,
         method: &MethodDescription,
         lookup: &GenericLookup,
+        invocation: &super::context::CallInvocation,
     ) -> StepResult {
         let target = match self.method_initialization_target(method, lookup) {
             Ok(target) => target,
@@ -794,23 +812,23 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
             method.method().name == ".ctor" && method.parent.type_name() == "System.String";
         let argument_count =
             signature.parameters.len() + usize::from(signature.instance && !string_constructor);
-        let destination = match self.call_state.dispatch_destination {
-            Some(destination) => destination,
-            None => match self.invocation_destination(method, Some(argument_count)) {
-                Ok(destination) => destination,
-                Err(error) => return StepResult::Error(error),
-            },
-        };
-        let invocation = match self.retain_invocation(
+        let pending = match self.retain_invocation(
             method.clone(),
             lookup.clone(),
-            destination,
+            invocation.destination,
             argument_count,
+            Some(super::context::InvocationResultShape::from_has_result(
+                string_constructor || signature.return_type.1.is_some(),
+            )),
         ) {
             Ok(invocation) => invocation,
             Err(result) => return result,
         };
-        self.initialize_type_then(target, lookup, Some(invocation), None)
+        self.initialize_type_then(
+            target,
+            lookup,
+            Some(super::context::InitializerResumeTarget::Invocation(pending)),
+        )
     }
 
     pub(crate) fn method_initialization_target(
@@ -889,9 +907,10 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
         &mut self,
         method: MethodDescription,
         lookup: GenericLookup,
+        invocation: super::context::CallInvocation,
     ) -> StepResult {
         let info = dotnet_vm_ops::vm_try!(self.method_info_for_dispatch(method, &lookup));
-        dotnet_vm_ops::vm_try!(self.call_frame(info, lookup));
+        dotnet_vm_ops::vm_try!(self.call_frame_with_invocation(info, lookup, invocation, None,));
         StepResult::FramePushed
     }
 
@@ -957,14 +976,15 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
         &mut self,
         method: MethodDescription,
         lookup: GenericLookup,
+        invocation: super::context::CallInvocation,
     ) -> StepResult {
+        let signature = method.signature();
         // Preflight already ran. An owned, bodied .cctor with no possible interceptor
         // can go straight to the managed frame path.
         if self.is_owned_managed_initializer(&method, &lookup) {
-            return self.dispatch_managed_method_frame(method, lookup);
+            return self.dispatch_managed_method_frame(method, lookup, invocation);
         }
 
-        let signature = method.signature();
         let intrinsic_metadata = crate::intrinsics::classify_intrinsic_with_signature(
             &method,
             self.loader(),
@@ -980,7 +1000,7 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
             };
             let stack_base = base;
             let has_return = signature.return_type.1.is_some();
-            let destination = self.call_state.dispatch_destination;
+            let destination = Some(invocation.destination);
             #[cfg(test)]
             if crate::intrinsics::method_intrinsic_has_sync_retry(metadata.handler) {
                 crate::stack::native_effects::SYNC_INVOCATION_SELECTIONS
@@ -994,7 +1014,9 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
                     self,
                     method,
                     &lookup,
-                    dotnet_vm_ops::effects::NativeDispatchMode::Call,
+                    dotnet_vm_ops::effects::NativeDispatchMode::CallWithDestination(
+                        invocation.destination,
+                    ),
                 )
             } else {
                 let native_depth = self.call_state.native.len();
@@ -1003,25 +1025,25 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
                     self,
                     method.clone(),
                     &lookup,
-                    dotnet_vm_ops::effects::NativeDispatchMode::Call,
+                    dotnet_vm_ops::effects::NativeDispatchMode::CallWithDestination(
+                        invocation.destination,
+                    ),
                 );
                 if matches!(result, StepResult::Yield)
                     && self.call_state.native.len() == native_depth
-                    && self.call_state.selected_sync_candidate.is_none()
+                    && self.call_state.pending_sync_invocation.is_none()
                 {
-                    if self.top_of_stack().as_usize() != base.as_usize() + argument_count {
-                        return StepResult::internal_error(
-                            "yielded synchronous intrinsic changed its operand window",
-                        );
-                    }
-                    self.call_state.selected_sync_candidate = Some(self.selected_sync_backend(
+                    let backend = self.selected_sync_backend(
                         method,
                         &lookup,
                         metadata.handler,
                         argument_count,
                         has_return,
                         stack_base,
-                    ));
+                        destination,
+                        None,
+                    );
+                    return self.retain_yielded_sync_invocation(backend);
                 }
                 result
             };
@@ -1039,7 +1061,7 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
                 return StepResult::internal_error("P/Invoke operand underflow");
             };
             let stack_base = base;
-            let destination = self.call_state.dispatch_destination;
+            let destination = Some(invocation.destination);
             let has_return = signature.return_type.1.is_some();
             let shared = self.shared.clone();
             let result = dotnet_pinvoke::external_call(self, method, &shared.pinvoke);
@@ -1052,11 +1074,17 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
         }
 
         if method.body().is_none() {
-            if let Some(result) = self.try_start_multicast(method.clone(), &lookup) {
+            if let Some(result) =
+                self.try_start_multicast(method.clone(), &lookup, invocation.destination)
+            {
                 return result;
             }
-            let delegate_result =
-                dotnet_intrinsics_delegates::try_delegate_dispatch(self, method.clone(), &lookup);
+            let delegate_result = dotnet_intrinsics_delegates::try_delegate_dispatch(
+                self,
+                method.clone(),
+                &lookup,
+                invocation.destination,
+            );
             if let Some(result) = delegate_result {
                 return result;
             }
@@ -1064,22 +1092,25 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
             // Some interface implementation bodies use `call` to reach an abstract
             // virtual/interface slot. Resolve those like a last-chance callvirt
             // instead of executing the declaration itself.
-            if let Some(result) =
-                self.try_dispatch_no_body_abstract_virtual(method.clone(), lookup.clone())
-            {
+            if let Some(result) = self.try_dispatch_no_body_abstract_virtual(
+                method.clone(),
+                lookup.clone(),
+                invocation.destination,
+            ) {
                 return result;
             }
 
             return no_body_in_executing_method_step_result(&method);
         }
 
-        self.dispatch_managed_method_frame(method, lookup)
+        self.dispatch_managed_method_frame(method, lookup, invocation)
     }
 
     fn try_dispatch_no_body_abstract_virtual(
         &mut self,
         method: MethodDescription,
         lookup: GenericLookup,
+        destination: dotnet_vm_data::FrameReturnDestination,
     ) -> Option<StepResult> {
         if !method.signature().instance
             || !method.method().virtual_member
@@ -1143,7 +1174,15 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
         self.rebind_lookup_to_resolved_method(&mut dispatch_lookup, &resolved);
         #[cfg(test)]
         crate::dispatch::ABSTRACT_REDIRECTS.with(|count| count.set(count.get() + 1));
-        Some(self.queue_redirect(resolved, dispatch_lookup))
+        let has_return = method.signature().return_type.1.is_some();
+        Some(self.queue_redirect_with_contract(
+            resolved,
+            dispatch_lookup,
+            Some(super::context::InvocationResultShape::from_has_result(
+                has_return,
+            )),
+            Some(destination),
+        ))
     }
 
     fn try_interface_method_not_found_invalid_cast(
@@ -1465,10 +1504,15 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
         }
         self.call_state.arguments = args;
 
-        self.call_state.replacement_destination = inherited_destination;
-        let installed = self.call_frame(info, lookup);
-        self.call_state.replacement_destination = None;
-        dotnet_vm_ops::vm_try!(installed);
+        let destination = inherited_destination.unwrap_or_else(|| {
+            dotnet_vm_data::FrameReturnDestination::SegmentRoot(self.frame_stack.segment_id())
+        });
+        dotnet_vm_ops::vm_try!(self.call_frame_with_invocation(
+            info,
+            lookup,
+            super::context::CallInvocation::call(destination),
+            None,
+        ));
         StepResult::FramePushed
     }
 
@@ -1580,11 +1624,15 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
         // Push new frame
         let info = dotnet_vm_ops::vm_try!(self.method_info_for_dispatch(method, &lookup));
 
-        self.call_state.replacement_destination = return_destination;
-        let installed = self.call_frame(info, lookup);
-        self.call_state.replacement_destination = None;
-        dotnet_vm_ops::vm_try!(installed);
-        self.frame_stack.current_frame_mut().constructor_result = constructor_result;
+        let destination = return_destination.unwrap_or_else(|| {
+            dotnet_vm_data::FrameReturnDestination::SegmentRoot(self.frame_stack.segment_id())
+        });
+        dotnet_vm_ops::vm_try!(self.call_frame_with_invocation(
+            info,
+            lookup,
+            super::context::CallInvocation::call(destination),
+            constructor_result,
+        ));
         StepResult::FramePushed
     }
 }

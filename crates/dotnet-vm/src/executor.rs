@@ -4,7 +4,11 @@ use crate::{
     dispatch::{DriverOutcome, ExecutionEngine, FinalizerAdmission},
     error::{ExecutionError, VmError},
     gc::coordinator::*,
-    stack::{CallStack, GCArena, native_effects::ParkTicket, ops::VmCallOps},
+    stack::{
+        CallStack, GCArena,
+        native_effects::{ParkRecheck, ParkTicket},
+        ops::VmCallOps,
+    },
     state::{ArenaLocalState, SharedGlobalState},
     threading::ThreadManagerOps,
     wake::{WakeEndpoint, WakeSubscription, WakeTicket},
@@ -78,6 +82,11 @@ impl Drop for ManagedThreadStaticsGuard {
     fn drop(&mut self) {
         self.shared.statics.close_thread(self.owner);
     }
+}
+
+enum ParkState {
+    BeforeSleep { ticket: ParkTicket, observed: u64 },
+    Recheck(ParkRecheck),
 }
 
 enum SchedulerTurn {
@@ -1179,7 +1188,7 @@ impl Executor {
         let metrics = self.shared.metrics.clone();
         #[cfg(feature = "bench-instrumentation")]
         let _metrics_scope = dotnet_metrics::ActiveRuntimeMetricsGuard::enter(&metrics);
-        let mut parked: Option<(ParkTicket, bool, u64)> = None;
+        let mut parked: Option<ParkState> = None;
         let result = loop {
             // Sample before scheduler and wait-condition probes. A publication after this point
             // changes the endpoint sequence; a publication before it is visible to those probes.
@@ -1313,12 +1322,12 @@ impl Executor {
                         | FinalizerAdmission::Idle => {}
                     }
                     match parked.take() {
-                        Some((ticket, true, _)) => {
-                            if let Some(outcome) = engine.run_after_park(gc, ticket) {
+                        Some(ParkState::Recheck(recheck)) => {
+                            if let Some(outcome) = engine.run_after_park(gc, recheck) {
                                 return Ok(SchedulerTurn::Drive(outcome));
                             }
                         }
-                        Some((ticket, false, observed))
+                        Some(ParkState::BeforeSleep { ticket, observed })
                             if engine.park_ticket_is_current(gc, &ticket) =>
                         {
                             return Ok(SchedulerTurn::Sleep(ticket, observed));
@@ -1336,18 +1345,17 @@ impl Executor {
             let outcome = match turn {
                 SchedulerTurn::FinalizersComplete => break ExecutorResult::Exited(0),
                 SchedulerTurn::Drive(outcome) => outcome,
-                SchedulerTurn::Sleep(mut ticket, observed) => {
+                SchedulerTurn::Sleep(ticket, observed) => {
                     #[cfg(test)]
                     if let Some(callback) = WAIT_TEST_HOOK.with(|hook| hook.borrow_mut().take()) {
                         callback();
-                        parked = Some((ticket, false, observed));
+                        parked = Some(ParkState::BeforeSleep { ticket, observed });
                         continue;
                     }
                     if self.shared.is_abort_requested() {
                         continue;
                     }
-                    ticket.wait(&self.wake, observed);
-                    parked = Some((ticket, true, observed));
+                    parked = Some(ParkState::Recheck(ticket.wait(&self.wake, observed)));
                     continue;
                 }
             };
@@ -1368,7 +1376,10 @@ impl Executor {
                 }
                 DriverOutcome::Runnable | DriverOutcome::SafepointRequested => {}
                 DriverOutcome::Parked(ticket) => {
-                    parked = Some((ticket, false, observed_wake));
+                    parked = Some(ParkState::BeforeSleep {
+                        ticket,
+                        observed: observed_wake,
+                    });
                 }
                 DriverOutcome::UnhandledManagedException(exception) => {
                     break ExecutorResult::Threw(exception);

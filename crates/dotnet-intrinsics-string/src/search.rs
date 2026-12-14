@@ -291,10 +291,10 @@ mod substring_chunk_tests {
         string::CLRString,
     };
     use dotnet_vm_ops::effects::{
-        NativeBackend, NativeControl, NativeEffect, NativeInvocation, NativeRegion, poll_native,
+        NativeBackend, NativeControl, NativeInvocation, NativePoll, NativeRegion, NativeRequest,
+        poll_native,
     };
     use gc_arena::{Arena, Collect, DynamicRootSet, Gc, GcWeak, Rootable};
-    use std::task::Poll;
 
     #[derive(Collect)]
     #[collect(no_drop)]
@@ -369,10 +369,10 @@ mod substring_chunk_tests {
                 let mut region = NativeRegion::new(mc, roots.roots, &mut backend);
                 assert!(matches!(
                     poll_native(&control, future.as_mut(), &mut region),
-                    Ok(Poll::Pending)
+                    Ok(NativePoll::Pending(NativeRequest::Yield))
                 ));
             });
-            assert_eq!(control.take_effect(), Some(NativeEffect::Yield));
+
             arena.finish_cycle();
             arena.mutate(|mc, roots| {
                 assert!(roots.weak.upgrade(mc).is_some());
@@ -380,17 +380,17 @@ mod substring_chunk_tests {
                 let mut region = NativeRegion::new(mc, roots.roots, &mut backend);
                 assert!(matches!(
                     poll_native(&control, future.as_mut(), &mut region),
-                    Ok(Poll::Pending)
+                    Ok(NativePoll::Pending(NativeRequest::Yield))
                 ));
             });
-            assert_eq!(control.take_effect(), Some(NativeEffect::Yield));
+
             arena.finish_cycle();
             arena.mutate(|mc, roots| {
                 let mut backend = Mock::default();
                 let mut region = NativeRegion::new(mc, roots.roots, &mut backend);
                 assert!(matches!(
                     poll_native(&control, future.as_mut(), &mut region),
-                    Ok(Poll::Ready(Ok(())))
+                    Ok(NativePoll::Ready(Ok(())))
                 ));
                 assert_eq!(backend.boolean, Some(i32::from(!nonwhite)));
             });
@@ -423,29 +423,29 @@ mod substring_chunk_tests {
             let mut region = NativeRegion::new(mc, *roots, &mut backend);
             assert!(matches!(
                 poll_native(&control, future.as_mut(), &mut region),
-                Ok(Poll::Pending)
+                Ok(NativePoll::Pending(NativeRequest::Yield))
             ));
             assert!(backend.outputs.is_empty());
         });
-        assert_eq!(control.take_effect(), Some(NativeEffect::Yield));
+
         arena.finish_cycle();
         arena.mutate(|mc, roots| {
             let mut backend = Mock::default();
             let mut region = NativeRegion::new(mc, *roots, &mut backend);
             assert!(matches!(
                 poll_native(&control, future.as_mut(), &mut region),
-                Ok(Poll::Pending)
+                Ok(NativePoll::Pending(NativeRequest::Yield))
             ));
             assert!(backend.outputs.is_empty());
         });
-        assert_eq!(control.take_effect(), Some(NativeEffect::Yield));
+
         arena.finish_cycle();
         arena.mutate(|mc, roots| {
             let mut backend = Mock::default();
             let mut region = NativeRegion::new(mc, *roots, &mut backend);
             assert!(matches!(
                 poll_native(&control, future.as_mut(), &mut region),
-                Ok(Poll::Ready(Ok(())))
+                Ok(NativePoll::Ready(Ok(())))
             ));
             assert_eq!(backend.outputs, vec![vec![0xd800; length]]);
         });
@@ -492,12 +492,12 @@ mod substring_chunk_tests {
                 let mut region = NativeRegion::new(mc, roots.roots, &mut backend);
                 assert!(matches!(
                     poll_native(&control, future.as_mut(), &mut region),
-                    Ok(Poll::Pending)
+                    Ok(NativePoll::Pending(NativeRequest::Yield))
                 ));
                 assert!(backend.operands.is_empty());
                 assert!(backend.outputs.is_empty());
             });
-            assert_eq!(control.take_effect(), Some(NativeEffect::Yield));
+
             #[cfg(feature = "bench-instrumentation")]
             assert_eq!(
                 super::substring_metrics::snapshot().copied_units,
@@ -513,11 +513,11 @@ mod substring_chunk_tests {
                 let mut region = NativeRegion::new(mc, roots.roots, &mut backend);
                 assert!(matches!(
                     poll_native(&control, future.as_mut(), &mut region),
-                    Ok(Poll::Pending)
+                    Ok(NativePoll::Pending(NativeRequest::Yield))
                 ));
                 assert!(backend.outputs.is_empty());
             });
-            assert_eq!(control.take_effect(), Some(NativeEffect::Yield));
+
             #[cfg(feature = "bench-instrumentation")]
             assert_eq!(
                 super::substring_metrics::snapshot().copied_units,
@@ -528,11 +528,11 @@ mod substring_chunk_tests {
                 let mut region = NativeRegion::new(mc, roots.roots, &mut backend);
                 assert!(matches!(
                     poll_native(&control, future.as_mut(), &mut region),
-                    Ok(Poll::Pending)
+                    Ok(NativePoll::Pending(NativeRequest::Yield))
                 ));
                 assert!(backend.outputs.is_empty());
             });
-            assert_eq!(control.take_effect(), Some(NativeEffect::Yield));
+
             #[cfg(feature = "bench-instrumentation")]
             assert_eq!(
                 super::substring_metrics::snapshot().copied_units,
@@ -545,7 +545,7 @@ mod substring_chunk_tests {
                 let mut region = NativeRegion::new(mc, roots.roots, &mut backend);
                 assert!(matches!(
                     poll_native(&control, future.as_mut(), &mut region),
-                    Ok(Poll::Ready(Ok(())))
+                    Ok(NativePoll::Ready(Ok(())))
                 ));
                 assert_eq!(backend.outputs, vec![chars[2..2 + length].to_vec()]);
             });

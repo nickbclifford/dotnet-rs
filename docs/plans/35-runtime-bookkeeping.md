@@ -1,9 +1,11 @@
 # Reduce runtime bookkeeping through ownership
 
-**Status:** Not started
+**Status:** Implemented. The [matched initializer-cycle correction rerun](evidence/35-retained-stages.md#recorded-matched-stmt-call-boundary-measurements) is deferred at the maintainer's request. The [ST](evidence/35-queued-sync-handoff.md) and [MT](evidence/35-callee-installation-handoff.md) string regressions were accepted.
 
 **Outcome:** Each retained invocation transfers its operands and completion obligation by
 ownership, and the driver hands off each effect request and park ticket in one transition.
+
+Evidence: [retained stages](evidence/35-retained-stages.md), [native request handoff](evidence/35-effect-request-handoff.md), and [park handoff](evidence/35-park-handoff.md).
 
 ## Problem and scope
 

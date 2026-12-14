@@ -357,8 +357,6 @@ fn batch_and_step_match_for_nested_eh_and_immediately_ready_native_work() {
 
 fn queue_test_redirect(executor: &mut Executor) -> StepResult {
     use crate::stack::ops::EvalStackOps;
-    use dotnet_vm_data::{FrameAddress, FrameReturnDestination};
-
     executor
         .with_arena(|arena| {
             arena.mutate_root(|gc, engine| {
@@ -372,16 +370,6 @@ fn queue_test_redirect(executor: &mut Executor) -> StepResult {
                     Instruction::Return,
                 ];
                 let source = root.state.info_handle.source.clone();
-                let caller = FrameAddress {
-                    segment: root.segment,
-                    frame: root.identity,
-                };
-                let destination = FrameReturnDestination::Caller {
-                    address: caller,
-                    instruction: root.state.ip,
-                    stack_height: crate::StackSlotIndex::new(0),
-                    stack_base: crate::StackSlotIndex::new(0),
-                };
                 let method = MethodDescription::new(
                     source.parent.clone(),
                     GenericLookup::default(),
@@ -392,10 +380,7 @@ fn queue_test_redirect(executor: &mut Executor) -> StepResult {
                     ObjectRef::new(gc, HeapStorage::Str(CLRString::from("redirect packet")));
                 let mut ctx = engine.ves_context(gc);
                 ctx.push(StackValue::ObjectRef(string));
-                ctx.call_state.dispatch_destination = Some(destination);
-                let result = ctx.queue_redirect(method, GenericLookup::default());
-                ctx.call_state.dispatch_destination = None;
-                result
+                ctx.queue_redirect(method, GenericLookup::default())
             })
         })
         .unwrap()
@@ -4393,7 +4378,6 @@ fn native_committed_redirect_body(
 
 #[test]
 fn queued_redirect_keeps_changed_operand_rooted_through_initializer() {
-    use dotnet_vm_data::FrameReturnDestination;
     use dotnetdll::resolved::types::TypeDefinition;
 
     let mut executor = executor();
@@ -4497,16 +4481,6 @@ fn queued_redirect_keeps_changed_operand_rooted_through_initializer() {
                 let caller = engine.stack.execution.frame_stack.current_frame_mut();
                 caller.state.info_handle.instructions =
                     &[Instruction::LoadConstantInt32(9), Instruction::Return];
-                let address = dotnet_vm_data::FrameAddress {
-                    segment: caller.segment,
-                    frame: caller.identity,
-                };
-                let destination = FrameReturnDestination::Caller {
-                    address,
-                    instruction: caller.state.ip,
-                    stack_height: crate::StackSlotIndex::new(1),
-                    stack_base: crate::StackSlotIndex::new(1),
-                };
                 let original =
                     ObjectRef::new(gc, HeapStorage::Str(CLRString::from("source operand")));
                 let redirected =
@@ -4519,10 +4493,7 @@ fn queued_redirect_keeps_changed_operand_rooted_through_initializer() {
                 let mut ctx = engine.ves_context(gc);
                 ctx.push(StackValue::ObjectRef(original));
                 ctx.push(StackValue::ObjectRef(redirected));
-                ctx.call_state.dispatch_destination = Some(destination);
-                let result = ctx.queue_redirect(target.clone(), GenericLookup::default());
-                ctx.call_state.dispatch_destination = None;
-                result
+                ctx.queue_redirect(target.clone(), GenericLookup::default())
             })
         })
         .unwrap();
@@ -4547,8 +4518,14 @@ fn queued_redirect_keeps_changed_operand_rooted_through_initializer() {
                     .native
                     .first()
                     .unwrap()
-                    .resume_invocation
+                    .resume_target
                     .as_ref()
+                    .and_then(|target| match target {
+                        crate::stack::context::InitializerResumeTarget::Invocation(invocation) => {
+                            Some(invocation)
+                        }
+                        crate::stack::context::InitializerResumeTarget::NativeParent(_) => None,
+                    })
                     .expect("initializer must own the waiting redirect");
                 assert!(execution.call_state.pending_invocation.is_none());
                 assert_eq!(execution.evaluation_stack.stack.len(), 1);
@@ -4583,11 +4560,14 @@ fn queued_redirect_keeps_changed_operand_rooted_through_initializer() {
                         .is_some(),
                     "the transformed redirect operand remains rooted through full collection"
                 );
-                assert!(
+                assert!(matches!(
                     engine.stack.execution.call_state.native[0]
-                        .resume_invocation
-                        .is_some()
-                );
+                        .resume_target
+                        .as_ref(),
+                    Some(crate::stack::context::InitializerResumeTarget::Invocation(
+                        _
+                    ))
+                ));
             })
         })
         .unwrap();
@@ -4602,18 +4582,7 @@ fn queued_redirect_keeps_changed_operand_rooted_through_initializer() {
                 let mut ctx = engine.ves_context(gc);
                 let initializer = ctx.frame_stack.current_frame();
                 assert_eq!(initializer.state.info_handle.source.method().name, ".cctor");
-                ctx.call_state.dispatch_destination = Some(FrameReturnDestination::Caller {
-                    address: dotnet_vm_data::FrameAddress {
-                        segment: initializer.segment,
-                        frame: initializer.identity,
-                    },
-                    instruction: initializer.state.ip,
-                    stack_height: initializer.stack_height,
-                    stack_base: ctx.evaluation_stack.top_of_stack(),
-                });
-                let result = ctx.queue_redirect(nested, GenericLookup::default());
-                ctx.call_state.dispatch_destination = None;
-                result
+                ctx.queue_redirect(nested, GenericLookup::default())
             })
         })
         .unwrap();
@@ -4699,68 +4668,96 @@ fn queued_redirect_keeps_changed_operand_rooted_through_initializer() {
     );
 }
 
-#[test]
-fn queued_redirect_resumes_real_sync_target_after_safepoint_yield() {
-    use crate::stack::ops::ReflectionLookupOps;
+fn start_queued_real_sync_redirect(prime_arguments: bool) -> Executor {
+    use crate::stack::native_effects::{SYNC_INVOCATION_IP_ADVANCES, SYNC_INVOCATION_SELECTIONS};
+    use crate::stack::ops::{ReflectionLookupOps, VmCallOps};
+    use dotnet_runtime_resolver::VmtCacheAdapter;
 
     let mut executor = executor();
     let (method, generic_type) = committed_type_get_generic_arguments_fixture(&executor);
+    // The minimal CoreLib omits unrelated MethodImpl declarations on the support type.
+    // This slot uses implicit signature matching, so it needs no explicit overrides.
+    let runtime_type = executor
+        .shared
+        .loader
+        .corlib_wkt(dotnet_types::WellKnown::RuntimeType)
+        .unwrap();
+    crate::resolver::VmResolverService::from_parts(
+        executor.shared.loader.clone(),
+        executor.shared.caches.clone(),
+    )
+    .caches
+    .set_overrides_cached(
+        (runtime_type, GenericLookup::default()),
+        crate::sync::Arc::new(Default::default()),
+    );
+    let caller_index = method
+        .parent
+        .definition()
+        .methods
+        .iter()
+        .position(|method| method.name == "RedirectCaller")
+        .unwrap();
+    let caller = MethodDescription::new(
+        method.parent.clone(),
+        GenericLookup::default(),
+        method.method_resolution.clone(),
+        MethodMemberIndex::Method(caller_index),
+    );
+    let info = executor
+        .shared
+        .caches
+        .get_method_info(caller, &GenericLookup::default(), executor.shared.clone())
+        .unwrap();
     crate::stack::native_effects::SYNC_TARGET_SAFEPOINT_CHECKS.set(0);
+    crate::stack::native_effects::QUEUED_SYNC_TRANSFERS.set(0);
+    SYNC_INVOCATION_SELECTIONS.set(0);
+    SYNC_INVOCATION_IP_ADVANCES.set(0);
+    crate::dispatch::ABSTRACT_REDIRECTS.set(0);
     crate::stack::native_effects::SYNC_TARGET_STOP_AT_SAFEPOINT.set(true);
     let queued = executor
         .with_arena(|arena| {
             arena.mutate_root(|gc, engine| {
                 // SAFETY: F1.GcHandleRooted — the engine remains rooted throughout this mutation.
                 let gc = unsafe { test_gc_handle(gc, engine) };
-                let caller = engine.stack.execution.frame_stack.current_frame_mut();
-                caller.state.info_handle.instructions =
-                    &[Instruction::LoadConstantInt32(9), Instruction::Return];
-                let address = dotnet_vm_data::FrameAddress {
-                    segment: caller.segment,
-                    frame: caller.identity,
-                };
-                let destination = dotnet_vm_data::FrameReturnDestination::Caller {
-                    address,
-                    instruction: caller.state.ip,
-                    stack_height: crate::StackSlotIndex::new(1),
-                    stack_base: crate::StackSlotIndex::new(1),
-                };
-                let source = ObjectRef::new(gc, HeapStorage::Str(CLRString::from("source")));
-                let receiver = {
-                    let mut ctx = engine.ves_context(gc);
-                    ctx.get_runtime_type(generic_type.clone())
-                };
-                engine
-                    .stack
-                    .shared
-                    .gc_handles
-                    .alloc(receiver, GCHandleType::Weak);
                 let mut ctx = engine.ves_context(gc);
+                ctx.entrypoint_frame(info, GenericLookup::default(), vec![])
+                    .unwrap();
+                let source = ObjectRef::new(gc, HeapStorage::Str(CLRString::from("source")));
+                let receiver = ctx.get_runtime_type(generic_type.clone());
+                if prime_arguments
+                    && let dotnet_types::runtime::RuntimeType::Generic(_, arguments) = &generic_type
+                {
+                    for argument in arguments {
+                        ctx.get_runtime_type(argument.clone());
+                    }
+                }
+                ctx.shared.gc_handles.alloc(receiver, GCHandleType::Weak);
                 ctx.push(StackValue::ObjectRef(source));
                 ctx.push(StackValue::ObjectRef(receiver));
-                ctx.call_state.dispatch_destination = Some(destination);
-                let result = ctx.queue_redirect(method.clone(), GenericLookup::default());
-                ctx.call_state.dispatch_destination = None;
-                result
+                engine.step(gc)
             })
         })
         .unwrap();
-    assert_eq!(queued, StepResult::InvocationQueued);
+    assert_eq!(queued, StepResult::Yield);
+    assert_eq!(crate::dispatch::ABSTRACT_REDIRECTS.get(), 1);
 
-    let yielded = executor
-        .with_arena(|arena| {
-            arena.mutate_root(|gc, engine| {
-                // SAFETY: F1.GcHandleRooted — the engine remains rooted throughout this mutation.
-                let gc = unsafe { test_gc_handle(gc, engine) };
-                engine.run(gc)
-            })
-        })
-        .unwrap();
-    assert_eq!(yielded, StepResult::Yield);
+    executor
+}
+
+#[test]
+fn queued_redirect_resumes_real_sync_target_after_safepoint_yield() {
+    use crate::stack::native_effects::{
+        QUEUED_SYNC_TRANSFERS, SYNC_INVOCATION_IP_ADVANCES, SYNC_INVOCATION_SELECTIONS,
+    };
+
+    let mut executor = start_queued_real_sync_redirect(true);
+    assert_eq!(QUEUED_SYNC_TRANSFERS.get(), 1);
     assert_eq!(
         crate::stack::native_effects::SYNC_TARGET_SAFEPOINT_CHECKS.get(),
         1
     );
+    assert_eq!(SYNC_INVOCATION_SELECTIONS.get(), 1);
     executor
         .with_arena(|arena| {
             arena.mutate(|_, engine| {
@@ -4772,6 +4769,11 @@ fn queued_redirect_resumes_real_sync_target_after_safepoint_yield() {
                     .as_ref()
                     .expect("the selected synchronous target owns the redirect across yield");
                 assert_eq!(pending.arguments.len(), 1);
+                assert_eq!(
+                    pending.backend.method.0.method().name,
+                    "GetGenericArguments"
+                );
+                assert!(pending.backend.has_return);
                 assert_eq!(execution.evaluation_stack.stack.len(), 1);
                 assert_eq!(execution.frame_stack.current_frame().state.ip, 0);
                 assert!(execution.call_state.native.is_empty());
@@ -4821,7 +4823,77 @@ fn queued_redirect_resumes_real_sync_target_after_safepoint_yield() {
         2,
         "the target completed after one interrupted and one successful entry check"
     );
+    assert_eq!(SYNC_INVOCATION_SELECTIONS.get(), 1);
+    assert_eq!(QUEUED_SYNC_TRANSFERS.get(), 1);
+    assert_eq!(SYNC_INVOCATION_IP_ADVANCES.get(), 1);
     crate::stack::native_effects::SYNC_TARGET_STOP_AT_SAFEPOINT.set(false);
+}
+
+#[test]
+fn queued_sync_redirect_abort_consumes_without_reply() {
+    use crate::stack::native_effects::{
+        QUEUED_SYNC_TRANSFERS, SYNC_INVOCATION_IP_ADVANCES, SYNC_INVOCATION_SELECTIONS,
+        SYNC_TARGET_SAFEPOINT_CHECKS,
+    };
+    let mut executor = start_queued_real_sync_redirect(true);
+    collect(&mut executor);
+    executor.shared.abort_signal().request_abort();
+    let result = executor
+        .with_arena(|arena| {
+            arena.mutate_root(|gc, engine| {
+                // SAFETY: F1.GcHandleRooted — the engine remains rooted throughout this mutation.
+                let gc = unsafe { test_gc_handle(gc, engine) };
+                let outcome = engine.run_outcome(gc);
+                assert!(
+                    engine
+                        .stack
+                        .execution
+                        .call_state
+                        .pending_sync_invocation
+                        .is_some()
+                );
+                // The executor retires all retained work after a terminal driver outcome.
+                engine.abandon_execution();
+                let execution = &engine.stack.execution;
+                assert!(execution.call_state.pending_sync_invocation.is_none());
+                assert!(execution.call_state.pending_invocation.is_none());
+                assert_eq!(execution.frame_stack.current_frame().state.ip, 0);
+                assert_eq!(execution.evaluation_stack.stack.len(), 1);
+                assert_eq!(execution.call_state.driver_work_used, 0);
+                outcome
+            })
+        })
+        .unwrap();
+    assert!(matches!(
+        result,
+        crate::dispatch::DriverOutcome::HostFailure(VmError::Execution(ExecutionError::Aborted(_)))
+    ));
+    assert_eq!(SYNC_TARGET_SAFEPOINT_CHECKS.get(), 1);
+    assert_eq!(SYNC_INVOCATION_SELECTIONS.get(), 1);
+    assert_eq!(QUEUED_SYNC_TRANSFERS.get(), 1);
+    assert_eq!(SYNC_INVOCATION_IP_ADVANCES.get(), 0);
+}
+
+#[cfg(feature = "multithreading")]
+#[test]
+fn queued_sync_redirect_with_uncanonical_arguments_uses_legacy_dispatch() {
+    use crate::stack::native_effects::{QUEUED_SYNC_TRANSFERS, SYNC_INVOCATION_SELECTIONS};
+    let mut executor = start_queued_real_sync_redirect(false);
+    assert_eq!(QUEUED_SYNC_TRANSFERS.get(), 0);
+    assert_eq!(SYNC_INVOCATION_SELECTIONS.get(), 1);
+    collect(&mut executor);
+    assert_eq!(resume(&mut executor), StepResult::Continue);
+    assert_eq!(SYNC_INVOCATION_SELECTIONS.get(), 1);
+    executor
+        .with_arena(|arena| {
+            arena.mutate(|_, engine| {
+                let execution = &engine.stack.execution;
+                assert!(execution.call_state.pending_sync_invocation.is_none());
+                assert_eq!(execution.frame_stack.current_frame().state.ip, 1);
+                assert_eq!(execution.evaluation_stack.stack.len(), 2);
+            })
+        })
+        .unwrap();
 }
 
 #[test]
@@ -4991,8 +5063,12 @@ fn committed_redirect_initializer_resumes_without_replay() {
                         .native
                         .last()
                         .unwrap()
-                        .resume_native_parent
-                        .is_some()
+                        .resume_target
+                        .as_ref()
+                        .is_some_and(|target| matches!(
+                            target,
+                            crate::stack::context::InitializerResumeTarget::NativeParent(_)
+                        ))
                 );
                 assert!(
                     engine
@@ -5142,9 +5218,12 @@ fn committed_type_get_generic_arguments_fixture(
     enum_type.namespace = Some("System".into());
     enum_type.extends = Some(value_type_index.into());
     core.push_type_definition(enum_type);
+    let mut redirect_base = TypeDefinition::new(None, "RedirectTypeBase");
+    redirect_base.extends = Some(object_index.into());
+    let redirect_base_index = core.push_type_definition(redirect_base);
     let mut system_type = TypeDefinition::new(None, "Type");
     system_type.namespace = Some("System".into());
-    system_type.extends = Some(object_index.into());
+    system_type.extends = Some(redirect_base_index.into());
     let type_index = core.push_type_definition(system_type);
     let mut runtime_type = TypeDefinition::new(None, "RuntimeType");
     runtime_type.namespace = Some("System".into());
@@ -5170,6 +5249,23 @@ fn committed_type_get_generic_arguments_fixture(
             BaseType::vector(type_element.clone()),
         )))),
     );
+    let mut abstract_slot = Method::new(
+        Accessibility::Public,
+        signature.clone(),
+        "GetGenericArguments",
+        None,
+    );
+    abstract_slot.virtual_member = true;
+    abstract_slot.abstract_member = true;
+    let redirect_slot = core.push_method(redirect_base_index, abstract_slot);
+    let mut implementation = Method::new(
+        Accessibility::Public,
+        signature.clone(),
+        "GetGenericArguments",
+        None,
+    );
+    implementation.virtual_member = true;
+    core.push_method(runtime_type_index, implementation);
     let get_arguments = core.push_method(
         type_index,
         Method::new(
@@ -5189,6 +5285,23 @@ fn committed_type_get_generic_arguments_fixture(
                 Instruction::Call {
                     tail_call: false,
                     param0: MethodSource::User(UserMethod::Definition(get_arguments)),
+                },
+                Instruction::Pop,
+                Instruction::LoadConstantInt32(0),
+                Instruction::Return,
+            ])),
+        ),
+    );
+    core.push_method(
+        type_index,
+        Method::new(
+            Accessibility::Public,
+            parameterless_i32_signature(),
+            "RedirectCaller",
+            Some(make_test_method!(max_stack: 2, instructions: vec![
+                Instruction::Call {
+                    tail_call: false,
+                    param0: MethodSource::User(UserMethod::Definition(redirect_slot)),
                 },
                 Instruction::Pop,
                 Instruction::LoadConstantInt32(0),
@@ -5360,7 +5473,6 @@ fn direct_sync_invocation_resumes_selected_backend() {
             arena.mutate(|_, engine| {
                 let execution = &engine.stack.execution;
                 assert!(execution.evaluation_stack.stack.is_empty());
-                assert!(execution.call_state.selected_sync_candidate.is_none());
                 let packet = execution
                     .call_state
                     .pending_sync_invocation
@@ -5473,7 +5585,6 @@ fn direct_make_generic_type_resumes_across_gc() {
             arena.mutate(|_, engine| {
                 let execution = &engine.stack.execution;
                 assert!(execution.evaluation_stack.stack.is_empty());
-                assert!(execution.call_state.selected_sync_candidate.is_none());
                 let packet = execution
                     .call_state
                     .pending_sync_invocation
@@ -7079,6 +7190,13 @@ fn initializer_test_subject(executor: &Executor, name: &str) -> TypeDescription 
 }
 
 fn start_initializer_test(executor: &mut Executor) -> StepResult {
+    start_initializer_test_with(executor, native_ensure_initialized_body)
+}
+
+fn start_initializer_test_with(
+    executor: &mut Executor,
+    entry: fn(dotnet_vm_ops::effects::VmEffects) -> dotnet_vm_ops::effects::NativeFuture,
+) -> StepResult {
     use dotnet_vm_ops::effects::{NativeDispatchMode, NativeIntrinsicHost};
     let method = substring_method(executor, true);
     executor
@@ -7097,7 +7215,7 @@ fn start_initializer_test(executor: &mut Executor) -> StepResult {
                     &GenericLookup::default(),
                     None,
                     Some(native_test_fallback),
-                    native_ensure_initialized_body,
+                    entry,
                 )
             })
         })
@@ -7822,7 +7940,7 @@ fn finalizer_cannot_reenter_parked_initializer_fast_paths() {
                             kind: StaticFieldKind::Load { volatile: false },
                         })
                     } else {
-                        ctx.initialize_type_then(subject, &GenericLookup::default(), None, None)
+                        ctx.initialize_type_then(subject, &GenericLookup::default(), None)
                     }
                 })
             })
@@ -7883,13 +8001,35 @@ fn native_initializer_host_error_publishes_failure() {
 
 #[test]
 fn native_initializer_child_cleanup_precedes_outer_filter() {
+    initializer_child_cleanup_precedes_outer_filter(false);
+    initializer_child_cleanup_precedes_outer_filter(true);
+}
+
+fn initializer_child_cleanup_precedes_outer_filter(native_parent: bool) {
     use crate::stack::ops::ExceptionOps;
     let (mut executor, exception_type) = boundary_executor_with_initializer(false, true);
     let subject = initializer_test_subject(&executor, "FilterSubject");
-    assert!(matches!(
-        start_initializer_test(&mut executor),
-        StepResult::NativeSuspended(_)
-    ));
+    if native_parent {
+        let result = start_initializer_test_with(&mut executor, native_initializer_call_body);
+        assert!(!matches!(result, StepResult::Error(_)), "{result:?}");
+        for _ in 0..8 {
+            if executor
+                .with_arena(|arena| {
+                    arena.mutate(|_, engine| engine.stack.execution.frame_stack.len() == 2)
+                })
+                .unwrap()
+            {
+                break;
+            }
+            let result = resume(&mut executor);
+            assert!(!matches!(result, StepResult::Error(_)), "{result:?}");
+        }
+    } else {
+        assert!(matches!(
+            start_initializer_test(&mut executor),
+            StepResult::NativeSuspended(_)
+        ));
+    }
     let child = vec![boundary_section(HandlerKind::Finally, 0..1, 1..2)];
     let outer = vec![boundary_section(
         HandlerKind::Filter { clause_offset: 1 },
@@ -7931,6 +8071,19 @@ fn native_initializer_child_cleanup_precedes_outer_filter() {
                     engine.stack.execution.exception_mode,
                     ExceptionState::Filtering(_)
                 ));
+                if native_parent {
+                    let state = &engine.stack.execution.call_state;
+                    assert!(
+                        state.suspended_native.iter().any(|(_, segment)| {
+                            segment.iter().any(|work| {
+                                work.pending
+                                    .as_ref()
+                                    .is_some_and(|call| call.initializer_failed())
+                            })
+                        }),
+                        "the native parent must abandon the call before the outer filter runs"
+                    );
+                }
                 let exception = *engine
                     .stack
                     .execution
@@ -7970,6 +8123,210 @@ fn claim_initializer_for(
             })
         })
         .unwrap()
+}
+
+fn native_initializer_call_body(
+    mut fx: dotnet_vm_ops::effects::VmEffects,
+) -> dotnet_vm_ops::effects::NativeFuture {
+    let target = CALL_TARGET.with(|slot| slot.borrow().as_ref().unwrap().clone());
+    Box::pin(async move {
+        let source = {
+            let mut vm = fx.vm().await?;
+            vm.discard_scalars(2)?;
+            vm.pop_string()?
+        };
+        fx.call(dotnet_vm_ops::effects::NativeCall {
+            method: target,
+            generics: GenericLookup::default(),
+            arguments: Vec::new(),
+        })
+        .await?;
+        let mut vm = fx.vm().await?;
+        let mut chars = Vec::new();
+        vm.string(&source).copy_chunk(0, 3, &mut chars)?;
+        vm.push_new_string(chars)?;
+        Ok(())
+    })
+}
+
+#[cfg(feature = "multithreading")]
+#[test]
+fn native_call_enters_target_after_initializer_cycle_break() {
+    use dotnet_vm_ops::effects::{NativeDispatchMode, NativeIntrinsicHost};
+    let (mut executor, _) = boundary_executor_with_initializer(false, true);
+    let first = initializer_test_subject(&executor, "CycleTarget");
+    let second = initializer_test_subject(&executor, "CycleOwner");
+    let owner = ArenaId::new(9999);
+    let thread = executor.thread_id;
+    let claim_first = claim_initializer_for(&mut executor, first.clone(), owner);
+    let claim_second = claim_initializer_for(&mut executor, second.clone(), thread);
+    assert!(matches!(
+        claim_first,
+        crate::statics::StaticInitResult::Execute(..)
+    ));
+    assert!(matches!(
+        claim_second,
+        crate::statics::StaticInitResult::Execute(..)
+    ));
+    let reverse = claim_initializer_for(&mut executor, second.clone(), owner);
+    assert!(matches!(
+        reverse,
+        crate::statics::StaticInitResult::Waiting(_)
+    ));
+    CALL_TARGET.with(|slot| *slot.borrow_mut() = first.static_initializer());
+    let method = substring_method(&executor, true);
+    let result = executor
+        .with_arena(|arena| {
+            arena.mutate_root(|gc, engine| {
+                // SAFETY: F1.GcHandleRooted — the engine remains the live arena root during this mutation.
+                let gc = unsafe { test_gc_handle(gc, engine) };
+                let source = ObjectRef::new(gc, HeapStorage::Str(CLRString::from("abc")));
+                let mut ctx = engine.ves_context(gc);
+                ctx.push(StackValue::ObjectRef(source));
+                ctx.push(StackValue::Int32(0));
+                ctx.push(StackValue::Int32(3));
+                ctx.start_native(
+                    method,
+                    NativeDispatchMode::Call,
+                    &GenericLookup::default(),
+                    None,
+                    Some(native_test_fallback),
+                    native_initializer_call_body,
+                )
+            })
+        })
+        .unwrap();
+    assert!(!matches!(result, StepResult::Error(_)), "{result:?}");
+    for _ in 0..32 {
+        if executor
+            .with_arena(|arena| {
+                arena.mutate(|_, engine| engine.stack.execution.call_state.native.is_empty())
+            })
+            .unwrap()
+        {
+            break;
+        }
+        let result = resume(&mut executor);
+        assert!(!matches!(result, StepResult::Error(_)), "{result:?}");
+    }
+    executor
+        .with_arena(|arena| {
+            arena.mutate(|_, engine| {
+                assert!(
+                    engine.stack.execution.call_state.native.is_empty(),
+                    "initializer cycle was replayed"
+                );
+                assert_eq!(
+                    engine.stack.execution.frame_stack.current_frame().state.ip,
+                    1
+                );
+            })
+        })
+        .unwrap();
+    assert!(matches!(
+        executor
+            .shared
+            .statics
+            .get_init_state(first.clone(), &GenericLookup::default()),
+        crate::statics::InitState::Initializing(_)
+    ));
+    drop(reverse);
+    executor
+        .shared
+        .statics
+        .mark_initialized(first, &GenericLookup::default());
+    executor
+        .shared
+        .statics
+        .mark_initialized(second, &GenericLookup::default());
+    CALL_TARGET.with(|slot| *slot.borrow_mut() = None);
+}
+
+#[cfg(feature = "multithreading")]
+#[test]
+fn queued_call_enters_target_after_initializer_cycle_break() {
+    let (mut executor, _) = boundary_executor_with_initializer(false, true);
+    let first = initializer_test_subject(&executor, "QueuedCycleTarget");
+    let second = initializer_test_subject(&executor, "QueuedCycleOwner");
+    let owner = ArenaId::new(9999);
+    let thread = executor.thread_id;
+    let claim_first = claim_initializer_for(&mut executor, first.clone(), owner);
+    let claim_second = claim_initializer_for(&mut executor, second.clone(), thread);
+    assert!(matches!(
+        claim_first,
+        crate::statics::StaticInitResult::Execute(..)
+    ));
+    assert!(matches!(
+        claim_second,
+        crate::statics::StaticInitResult::Execute(..)
+    ));
+    let reverse = claim_initializer_for(&mut executor, second.clone(), owner);
+    assert!(matches!(
+        reverse,
+        crate::statics::StaticInitResult::Waiting(_)
+    ));
+    let target = first.static_initializer().unwrap();
+    let result = executor
+        .with_arena(|arena| {
+            arena.mutate_root(|gc, engine| {
+                // SAFETY: F1.GcHandleRooted — the engine remains the live arena root during this mutation.
+                let gc = unsafe { test_gc_handle(gc, engine) };
+                engine
+                    .ves_context(gc)
+                    .queue_redirect(target, GenericLookup::default())
+            })
+        })
+        .unwrap();
+    assert_eq!(result, StepResult::InvocationQueued);
+    for _ in 0..32 {
+        let result = resume(&mut executor);
+        assert!(!matches!(result, StepResult::Error(_)), "{result:?}");
+        if executor
+            .with_arena(|arena| {
+                arena.mutate(|_, engine| {
+                    let execution = &engine.stack.execution;
+                    execution.call_state.pending_invocation.is_none()
+                        && execution.call_state.native.is_empty()
+                        && execution.frame_stack.len() == 1
+                        && execution.frame_stack.current_frame().state.ip == 1
+                })
+            })
+            .unwrap()
+        {
+            break;
+        }
+    }
+    executor
+        .with_arena(|arena| {
+            arena.mutate(|_, engine| {
+                let execution = &engine.stack.execution;
+                assert!(
+                    execution.call_state.native.is_empty(),
+                    "initializer cycle was replayed"
+                );
+                assert!(execution.call_state.pending_invocation.is_none());
+                assert_eq!(execution.frame_stack.len(), 1);
+                assert_eq!(execution.frame_stack.current_frame().state.ip, 1);
+            })
+        })
+        .unwrap();
+    assert!(matches!(
+        executor
+            .shared
+            .statics
+            .get_init_state(first.clone(), &GenericLookup::default()),
+        crate::statics::InitState::Initializing(_)
+    ));
+    drop(reverse);
+    executor
+        .shared
+        .statics
+        .mark_initialized(first, &GenericLookup::default());
+    executor
+        .shared
+        .statics
+        .mark_initialized(second, &GenericLookup::default());
+    CALL_TARGET.with(|slot| *slot.borrow_mut() = None);
 }
 
 #[cfg(feature = "multithreading")]
@@ -9311,8 +9668,8 @@ fn native_replacement_check(tail: bool) {
             })
         })
         .unwrap();
-    let mut observed_replacement_destination = false;
-    let mut expected_replacement_destination = None;
+    let mut observed_handoff_destination = false;
+    let mut expected_handoff_destination = None;
     for _ in 0..24 {
         let result = executor
             .with_arena(|arena| {
@@ -9324,7 +9681,7 @@ fn native_replacement_check(tail: bool) {
                         && let Some(dotnet_vm_data::FrameReturnDestination::Native(destination)) =
                             current.return_destination
                     {
-                        expected_replacement_destination = Some(destination);
+                        expected_handoff_destination = Some(destination);
                     }
                     let result = engine.step(gc);
                     if engine
@@ -9356,7 +9713,7 @@ fn native_replacement_check(tail: bool) {
                             else {
                                 panic!("declined tail caller lost its live operation destination")
                             };
-                            let expected = expected_replacement_destination
+                            let expected = expected_handoff_destination
                                 .expect("replacement must inherit the live operation destination");
                             assert_eq!(destination, expected);
                             assert_eq!(destination.segment, operation_destination.segment);
@@ -9367,13 +9724,13 @@ fn native_replacement_check(tail: bool) {
                             else {
                                 panic!("jmp replacement lost its live operation destination")
                             };
-                            let expected = expected_replacement_destination
+                            let expected = expected_handoff_destination
                                 .expect("replacement must inherit the live operation destination");
                             assert_eq!(destination, expected);
                             assert_eq!(destination.segment, operation_destination.segment);
                             assert_eq!(destination.id, operation_destination.id);
                         }
-                        observed_replacement_destination = true;
+                        observed_handoff_destination = true;
                     }
                     result
                 })
@@ -9390,7 +9747,7 @@ fn native_replacement_check(tail: bool) {
         }
     }
     assert!(
-        observed_replacement_destination,
+        observed_handoff_destination,
         "the replacement target must exercise its operation return destination"
     );
     executor
@@ -10899,7 +11256,6 @@ fn trigger_initializer_host_error_releases_waiter() {
                                 subject.clone(),
                                 &GenericLookup::default(),
                                 None,
-                                None,
                             );
                             assert!(!matches!(
                                 result,
@@ -12140,21 +12496,29 @@ fn native_newobj_completes_string_and_value_receiver_after_gc() {
                     } else {
                         test_string_constructor
                     };
-                    let invoke = |ctx: &mut crate::stack::VesContext<'_, '_>| {
-                        ctx.start_native(
-                            method.clone(),
-                            NativeDispatchMode::Constructor(kind),
-                            &GenericLookup::default(),
-                            None,
-                            None,
-                            entry,
-                        )
-                    };
-                    let step = if let Some(home) = completion {
-                        ctx.invoke_value_constructor(home, invoke)
-                    } else {
-                        invoke(&mut ctx)
-                    };
+                    let argument_count = method.signature().parameters.len()
+                        + usize::from(
+                            method.signature().instance
+                                && !matches!(
+                                    kind,
+                                    NativeConstructorKind::String | NativeConstructorKind::Object
+                                ),
+                        );
+                    let destination = ctx
+                        .invocation_destination_for_count(argument_count)
+                        .unwrap();
+                    let step = ctx.start_native(
+                        method.clone(),
+                        NativeDispatchMode::ConstructorWithInvocation {
+                            kind,
+                            destination,
+                            constructor_result: completion,
+                        },
+                        &GenericLookup::default(),
+                        None,
+                        None,
+                        entry,
+                    );
                     assert_eq!(step, StepResult::Yield);
                     assert_eq!(ctx.advance_native_effect(), StepResult::Yield);
                 })

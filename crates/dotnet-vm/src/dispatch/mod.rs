@@ -499,7 +499,6 @@ impl<'gc> ExecutionEngine<'gc> {
                 ctx.branch(target);
                 StepResult::Continue
             }
-            StepResult::Yield => ctx.park_yielded_sync_invocation(),
             StepResult::Exception => StepResult::Exception,
             StepResult::Return => {
                 let res = ctx.handle_return();
@@ -554,9 +553,10 @@ impl<'gc> ExecutionEngine<'gc> {
     pub(crate) fn run_after_park(
         &mut self,
         gc: GCHandle<'gc>,
-        ticket: crate::stack::native_effects::ParkTicket,
+        recheck: crate::stack::native_effects::ParkRecheck,
     ) -> Option<DriverOutcome> {
-        self.park_ticket_is_current(gc, &ticket)
+        self.ves_context(gc)
+            .park_recheck_is_current(&recheck)
             .then(|| self.run_outcome(gc))
     }
 
@@ -623,6 +623,11 @@ pub(crate) enum DriverStop {
     Safepoint,
 }
 
+pub(crate) enum DriverTransition {
+    Step(StepResult),
+    Parked(crate::stack::native_effects::ParkTicket),
+}
+
 pub(crate) trait DriverHost<'gc> {
     fn call_state(&mut self) -> &mut CallState<'gc>;
     fn driver_stop_reason(&self) -> Option<DriverStop>;
@@ -633,6 +638,7 @@ pub(crate) trait DriverHost<'gc> {
         gc: GCHandle<'gc>,
         action: DriverAction,
     ) -> StepResult;
+    fn driver_native_action(&mut self, gc: GCHandle<'gc>) -> DriverTransition;
     fn driver_normalize_result(&mut self, gc: GCHandle<'gc>, result: StepResult) -> StepResult;
     fn driver_outcome<const STOP_AFTER_INSTRUCTION: bool>(
         &mut self,
@@ -646,7 +652,6 @@ pub(crate) fn drive_segment<'gc, const STOP_AFTER_INSTRUCTION: bool, T: DriverHo
     host: &mut T,
     gc: GCHandle<'gc>,
 ) -> DriverOutcome {
-    host.call_state().park_ticket = None;
     if !host.call_state().begin_driver_quantum(DRIVER_WORK_QUANTUM) {
         host.record_driver_stop();
         return DriverOutcome::HostFailure(crate::error::VmError::Execution(
@@ -681,11 +686,21 @@ pub(crate) fn drive_segment<'gc, const STOP_AFTER_INSTRUCTION: bool, T: DriverHo
         }
 
         let action = host.driver_next_action();
-        let mut transition = host.driver_action::<STOP_AFTER_INSTRUCTION>(gc, action);
-        if action == DriverAction::Instruction {
-            instruction_executed = true;
-        }
-        transition = host.driver_normalize_result(gc, transition);
+        let transition = if action == DriverAction::Native {
+            match host.driver_native_action(gc) {
+                DriverTransition::Step(step) => step,
+                DriverTransition::Parked(ticket) => {
+                    snapshot = true;
+                    break DriverOutcome::Parked(ticket);
+                }
+            }
+        } else {
+            if action == DriverAction::Instruction {
+                instruction_executed = true;
+            }
+            host.driver_action::<STOP_AFTER_INSTRUCTION>(gc, action)
+        };
+        let transition = host.driver_normalize_result(gc, transition);
         match transition {
             StepResult::Continue
             | StepResult::Exception
@@ -695,11 +710,7 @@ pub(crate) fn drive_segment<'gc, const STOP_AFTER_INSTRUCTION: bool, T: DriverHo
             StepResult::Jump(target) => host.driver_branch(target),
             StepResult::Yield => {
                 snapshot = true;
-                break host
-                    .call_state()
-                    .park_ticket
-                    .take()
-                    .map_or(DriverOutcome::Runnable, DriverOutcome::Parked);
+                break DriverOutcome::Runnable;
             }
             terminal @ (StepResult::Return | StepResult::MethodThrew(_) | StepResult::Error(_)) => {
                 snapshot = true;
@@ -755,6 +766,10 @@ impl<'gc> DriverHost<'gc> for ExecutionEngine<'gc> {
         } else {
             self.ves_context(gc).execute_driver_action(action)
         }
+    }
+
+    fn driver_native_action(&mut self, gc: GCHandle<'gc>) -> DriverTransition {
+        self.ves_context(gc).execute_native_action()
     }
 
     fn driver_normalize_result(&mut self, gc: GCHandle<'gc>, result: StepResult) -> StepResult {
@@ -837,6 +852,10 @@ impl<'gc> DriverHost<'gc> for crate::stack::VesContext<'_, 'gc> {
         action: DriverAction,
     ) -> StepResult {
         self.execute_driver_action(action)
+    }
+
+    fn driver_native_action(&mut self, _gc: GCHandle<'gc>) -> DriverTransition {
+        self.execute_native_action()
     }
 
     fn driver_normalize_result(&mut self, _gc: GCHandle<'gc>, result: StepResult) -> StepResult {

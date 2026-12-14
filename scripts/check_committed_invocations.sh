@@ -46,6 +46,7 @@ wait_batch() {
 for name in \
     queued_redirect_keeps_changed_operand_rooted_through_initializer \
     queued_redirect_resumes_real_sync_target_after_safepoint_yield \
+    queued_sync_redirect_abort_consumes_without_reply \
     committed_call_gc_stop_precedes_sync_child_completion \
     committed_sync_invocation_selects_and_completes_once \
     direct_sync_invocation_resumes_selected_backend \

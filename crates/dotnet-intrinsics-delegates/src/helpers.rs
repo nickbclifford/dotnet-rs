@@ -83,6 +83,7 @@ pub fn try_delegate_dispatch<'gc, T: DelegateIntrinsicHost<'gc> + DelegateInvoke
     ctx: &mut T,
     method: MethodDescription,
     lookup: &GenericLookup,
+    destination: dotnet_vm_data::FrameReturnDestination,
 ) -> Option<StepResult> {
     // Quick check: only handle methods without bodies
     if method.body().is_some() {
@@ -90,7 +91,7 @@ pub fn try_delegate_dispatch<'gc, T: DelegateIntrinsicHost<'gc> + DelegateInvoke
     }
 
     match cached_delegate_dispatch_kind(ctx, &method) {
-        DelegateDispatchKind::Invoke => Some(invoke_delegate(ctx, method, lookup)),
+        DelegateDispatchKind::Invoke => Some(invoke_delegate(ctx, method, lookup, destination)),
         DelegateDispatchKind::Constructor => None, // Constructor is handled by support library stub
         DelegateDispatchKind::BeginOrEndInvoke => Some(ctx.throw_by_name_with_message(
             "System.NotSupportedException",

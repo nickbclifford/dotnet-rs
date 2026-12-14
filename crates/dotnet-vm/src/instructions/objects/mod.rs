@@ -238,6 +238,7 @@ pub fn new_object<'gc, T: VesOps<'gc>>(ctx: &mut T, ctor: &UserMethod) -> StepRe
                 } else {
                     dotnet_vm_ops::effects::NativeConstructorKind::Object
                 },
+                None,
             );
         }
 

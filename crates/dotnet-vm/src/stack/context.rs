@@ -54,6 +54,14 @@ impl Drop for NativeFutureOwner {
     }
 }
 
+#[allow(clippy::large_enum_variant)]
+#[derive(Collect)]
+#[collect(no_drop, gc_lifetime = 'gc)]
+pub(crate) enum InitializerResumeTarget<'gc> {
+    Invocation(PendingInvocation<'gc>),
+    NativeParent(dotnet_vm_data::NativeReturnDestination),
+}
+
 #[derive(Collect)]
 #[collect(no_drop, gc_lifetime = 'gc)]
 pub(crate) struct NativeActivation<'gc> {
@@ -68,11 +76,8 @@ pub(crate) struct NativeActivation<'gc> {
     pub roots: gc_arena::DynamicRootSet<'gc>,
     pub operands: Vec<StackValue<'gc>>,
     pub outputs: Vec<StackValue<'gc>>,
-    /// A selected target retained while its declaring type initializes.
-    pub resume_invocation: Option<PendingInvocation<'gc>>,
-    /// A parent native call to resume after its target initializer succeeds.
-    #[collect(require_static)]
-    pub resume_native_parent: Option<dotnet_vm_data::NativeReturnDestination>,
+    /// The single continuation owned by a type initializer, if any.
+    pub resume_target: Option<InitializerResumeTarget<'gc>>,
     pub id: dotnet_vm_data::NativeId,
     /// Driver turn of the most recent actual future poll.
     #[collect(require_static)]
@@ -92,7 +97,7 @@ pub(crate) struct NativeActivation<'gc> {
     pub synchronized_entry: bool,
 }
 
-#[derive(Clone, Collect)]
+#[derive(Collect)]
 #[collect(require_static)]
 pub(crate) struct SelectedSyncBackend {
     pub intrinsic: crate::intrinsics::MethodIntrinsicId,
@@ -101,6 +106,8 @@ pub(crate) struct SelectedSyncBackend {
     pub generics: GenericLookup,
     #[collect(require_static)]
     pub destination: Option<dotnet_vm_data::FrameReturnDestination>,
+    #[collect(require_static)]
+    pub constructor_result: Option<dotnet_vm_data::frame_homes::ConstructorResult>,
     pub argument_count: usize,
     pub has_return: bool,
     pub caller: dotnet_vm_data::FrameAddress,
@@ -116,6 +123,31 @@ pub(crate) struct PendingSyncInvocation<'gc> {
     pub arguments: Vec<StackValue<'gc>>,
 }
 
+#[derive(Clone, Copy, Collect, PartialEq, Eq)]
+#[collect(require_static)]
+pub(crate) enum InvocationResultShape {
+    Void,
+    Value,
+}
+
+impl InvocationResultShape {
+    pub(crate) fn from_has_result(has_result: bool) -> Self {
+        if has_result { Self::Value } else { Self::Void }
+    }
+
+    pub(crate) fn has_result(self) -> bool {
+        self == Self::Value
+    }
+}
+
+#[derive(Clone, Copy, Collect, PartialEq, Eq)]
+#[collect(require_static)]
+pub(crate) enum InvocationInitialization {
+    Unchecked,
+    // Initializer completion can permit entry without publishing initialized state.
+    Permitted,
+}
+
 #[derive(Collect)]
 #[collect(no_drop, gc_lifetime = 'gc)]
 pub(crate) struct PendingInvocation<'gc> {
@@ -125,11 +157,25 @@ pub(crate) struct PendingInvocation<'gc> {
     pub arguments: Vec<StackValue<'gc>>,
     #[collect(require_static)]
     pub destination: dotnet_vm_data::FrameReturnDestination,
+    /// Result shape of the original call site, when supplied by its dispatcher.
+    pub return_contract: Option<InvocationResultShape>,
+    pub initialization: InvocationInitialization,
     pub caller: dotnet_vm_data::FrameAddress,
     pub caller_depth: usize,
     pub instruction: usize,
     /// Evaluation-stack top after the transformed arguments were moved into this packet.
     pub stack_height: crate::StackSlotIndex,
+}
+
+/// The obligation to complete at this destination, transferred to one callee.
+pub(crate) struct CallInvocation {
+    pub destination: dotnet_vm_data::FrameReturnDestination,
+}
+
+impl CallInvocation {
+    pub(crate) fn call(destination: dotnet_vm_data::FrameReturnDestination) -> Self {
+        Self { destination }
+    }
 }
 
 #[derive(Collect, Default)]
@@ -139,26 +185,9 @@ pub struct CallState<'gc> {
     pub(crate) native: Vec<NativeActivation<'gc>>,
     pub(crate) suspended_native: Vec<(usize, Vec<NativeActivation<'gc>>)>,
     pub(crate) pending_invocation: Option<PendingInvocation<'gc>>,
-    /// The synchronous backend selected by an interrupted dispatch, before its operands move.
-    pub(crate) selected_sync_candidate: Option<SelectedSyncBackend>,
     /// The selected synchronous invocation and its sole traced operand ownership across a yield.
     pub(crate) pending_sync_invocation: Option<PendingSyncInvocation<'gc>>,
-    /// Receiver home offered to the first callee installed by intrinsic construction.
-    #[collect(require_static)]
-    pub(crate) installing_constructor: Option<dotnet_vm_data::frame_homes::ConstructorResult>,
     pub(crate) last_native_id: u64,
-    /// Destination inherited by a dispatch redirect until its target frame is installed.
-    #[collect(require_static)]
-    pub(crate) dispatch_destination: Option<dotnet_vm_data::FrameReturnDestination>,
-    /// Destination inherited by a tail-call or `jmp` replacement frame.
-    #[collect(require_static)]
-    pub(crate) replacement_destination: Option<dotnet_vm_data::FrameReturnDestination>,
-    /// Destination offered to the first frame installed while dispatching one native call.
-    #[collect(require_static)]
-    pub(crate) installing_native_destination: Option<dotnet_vm_data::NativeReturnDestination>,
-    /// Destination offered to a native activation installed while dispatching one native call.
-    #[collect(require_static)]
-    pub(crate) installing_native_child_destination: Option<dotnet_vm_data::NativeReturnDestination>,
     /// Active bounded engine quantum, shared by dispatch, return and native resumption work.
     #[collect(require_static)]
     pub(crate) driver_budget: Option<usize>,
@@ -171,9 +200,6 @@ pub struct CallState<'gc> {
     /// Native poll/dispatch is already owned by the active driver; nested entries only enqueue.
     #[collect(require_static)]
     pub(crate) native_driver_active: bool,
-    /// A blocked native transition published one owned, identity-checked sleep action.
-    #[collect(require_static)]
-    pub(crate) park_ticket: Option<super::native_effects::ParkTicket>,
     /// The caller frame ended as a return destination; the driver will pop it iteratively.
     #[collect(require_static)]
     pub(crate) return_pending: bool,
@@ -264,15 +290,10 @@ impl<'gc> CallState<'gc> {
         shared: &SharedGlobalState,
         owner: dotnet_utils::ArenaId,
     ) {
-        self.installing_native_destination = None;
-        self.installing_native_child_destination = None;
-        self.dispatch_destination = None;
         self.pending_invocation = None;
-        self.selected_sync_candidate = None;
         self.pending_sync_invocation = None;
         self.driver_budget = None;
         self.native_driver_active = false;
-        self.park_ticket = None;
         self.return_pending = false;
         let suspended = std::mem::take(&mut self.suspended_native);
         let had_suspended = !suspended.is_empty();
@@ -459,6 +480,20 @@ impl VesContext<'_, '_> {
         DriverAction::select(self.call_state, self.frame_stack, self.exception_mode)
     }
 
+    pub(crate) fn execute_native_action(&mut self) -> crate::dispatch::DriverTransition {
+        use crate::dispatch::DriverTransition;
+        match self.advance_native_effect_transition() {
+            DriverTransition::Step(StepResult::Jump(target)) => {
+                self.branch(target);
+                #[cfg(test)]
+                crate::stack::native_effects::SYNC_INVOCATION_IP_ADVANCES
+                    .with(|advances| advances.set(advances.get() + 1));
+                DriverTransition::Step(StepResult::Continue)
+            }
+            other => other,
+        }
+    }
+
     pub(crate) fn execute_driver_action(&mut self, action: DriverAction) -> StepResult {
         match action {
             DriverAction::SynchronizedEntry => self.start_synchronized_frame_entry(),
@@ -483,16 +518,7 @@ impl VesContext<'_, '_> {
                 self.call_state.return_pending = false;
                 self.handle_return()
             }
-            DriverAction::Native => match self.advance_native_effect() {
-                StepResult::Jump(target) => {
-                    self.branch(target);
-                    #[cfg(test)]
-                    crate::stack::native_effects::SYNC_INVOCATION_IP_ADVANCES
-                        .with(|advances| advances.set(advances.get() + 1));
-                    StepResult::Continue
-                }
-                other => other,
-            },
+            DriverAction::Native => unreachable!(),
             DriverAction::Instruction => self.dispatch_current_instruction(),
             DriverAction::Exception => match self.handle_exception() {
                 StepResult::Jump(target) => {
@@ -516,9 +542,6 @@ impl VesContext<'_, '_> {
         *self.original_ip = ip;
         *self.original_stack_height = self.evaluation_stack.top_of_stack();
         let result = crate::dispatch::InstructionRegistry::dispatch(self, instruction);
-        if matches!(result, StepResult::Yield) {
-            return self.park_yielded_sync_invocation();
-        }
         self.complete_driver_instruction(result)
     }
 
@@ -1194,7 +1217,12 @@ mod host_adapter_trait_tests {
             T: vm_ops::DelegateIntrinsicHost<'gc>
                 + dotnet_intrinsics_delegates::DelegateInvokeHost<'gc>,
         >() {
-            let _handler: fn(&mut T, MethodDescription, &GenericLookup) -> Option<StepResult> =
+            let _handler: fn(
+                &mut T,
+                MethodDescription,
+                &GenericLookup,
+                dotnet_vm_data::FrameReturnDestination,
+            ) -> Option<StepResult> =
                 dotnet_intrinsics_delegates::helpers::try_delegate_dispatch::<T>;
         }
 

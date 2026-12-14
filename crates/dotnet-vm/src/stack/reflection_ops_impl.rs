@@ -202,8 +202,15 @@ impl<'a, 'gc> IntrinsicDispatchOps<'gc> for VesContext<'a, 'gc> {
         method: MethodDescription,
         lookup: &GenericLookup,
         kind: dotnet_vm_ops::effects::NativeConstructorKind,
+        constructor_result: Option<dotnet_vm_data::frame_homes::ConstructorResult>,
     ) -> StepResult {
-        crate::intrinsics::intrinsic_constructor_call(self, method, lookup, kind)
+        crate::intrinsics::intrinsic_constructor_call(
+            self,
+            method,
+            lookup,
+            kind,
+            constructor_result,
+        )
     }
 }
 

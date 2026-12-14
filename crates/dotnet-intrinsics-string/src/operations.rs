@@ -608,10 +608,9 @@ mod tests {
     use dotnet_value::object::ObjectInner;
     use dotnet_value::string::CLRString;
     use dotnet_vm_ops::effects::{
-        NativeBackend, NativeControl, NativeEffect, NativeRegion, poll_native,
+        NativeBackend, NativeControl, NativePoll, NativeRegion, NativeRequest, poll_native,
     };
     use gc_arena::{Arena, Collect, DynamicRootSet, Gc, GcWeak, Rootable};
-    use std::task::Poll;
 
     #[derive(Collect)]
     #[collect(no_drop)]
@@ -696,11 +695,11 @@ mod tests {
                 let mut region = NativeRegion::new(mc, roots.roots, &mut backend);
                 assert!(matches!(
                     poll_native(&control, future.as_mut(), &mut region),
-                    Ok(Poll::Pending)
+                    Ok(NativePoll::Pending(NativeRequest::Yield))
                 ));
                 assert!(backend.operands.is_empty());
             });
-            assert_eq!(control.take_effect(), Some(NativeEffect::Yield));
+
             arena.finish_cycle();
             arena.mutate(|mc, roots| {
                 assert!(roots.a.upgrade(mc).is_some() && roots.b.upgrade(mc).is_some());
@@ -711,26 +710,26 @@ mod tests {
                 let mut region = NativeRegion::new(mc, roots.roots, &mut backend);
                 assert!(matches!(
                     poll_native(&control, future.as_mut(), &mut region),
-                    Ok(Poll::Pending)
+                    Ok(NativePoll::Pending(NativeRequest::Yield))
                 ));
             });
-            assert_eq!(control.take_effect(), Some(NativeEffect::Yield));
+
             arena.mutate(|mc, roots| {
                 let mut backend = EqualityBackend::default();
                 let mut region = NativeRegion::new(mc, roots.roots, &mut backend);
                 assert!(matches!(
                     poll_native(&control, future.as_mut(), &mut region),
-                    Ok(Poll::Pending)
+                    Ok(NativePoll::Pending(NativeRequest::Yield))
                 ));
             });
-            assert_eq!(control.take_effect(), Some(NativeEffect::Yield));
+
             arena.finish_cycle();
             arena.mutate(|mc, roots| {
                 let mut backend = EqualityBackend::default();
                 let mut region = NativeRegion::new(mc, roots.roots, &mut backend);
                 assert!(matches!(
                     poll_native(&control, future.as_mut(), &mut region),
-                    Ok(Poll::Ready(Ok(())))
+                    Ok(NativePoll::Ready(Ok(())))
                 ));
                 assert_eq!(backend.result, Some(i32::from(!different)));
             });
