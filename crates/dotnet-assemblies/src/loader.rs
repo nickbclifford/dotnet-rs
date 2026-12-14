@@ -412,6 +412,10 @@ impl AssemblyLoader {
         name: &str,
         check_exists: bool,
     ) -> Result<ResolutionS, AssemblyLoadError> {
+        let _profile = dotnet_profiler::activity(
+            dotnet_profiler::Activity::AssemblyLoad,
+            dotnet_profiler::text(|| name.to_owned()),
+        );
         let probing_path = self
             .probing_paths
             .get(name)

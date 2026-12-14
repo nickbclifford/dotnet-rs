@@ -83,6 +83,9 @@ impl Drop for CanonicalWait {
 }
 
 impl NativeInitWait for CanonicalWait {
+    fn kind(&self) -> &'static str {
+        "canonical request"
+    }
     fn ready(&self) -> bool {
         self.completion.outcome().is_some()
     }

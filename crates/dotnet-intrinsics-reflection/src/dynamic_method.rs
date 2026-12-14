@@ -1221,6 +1221,10 @@ fn build<'gc, T: ReflectionIntrinsicHost<'gc>>(
     ]: [ObjectRef<'gc>; 10],
     max_stack: i32,
 ) -> R<MethodDescription> {
+    let _profile = dotnet_profiler::activity(
+        dotnet_profiler::Activity::DynamicMethodCompile,
+        dotnet_profiler::Detail::NONE,
+    );
     let gc = ctx.gc_with_token(&ctx.no_active_borrows_token());
     let object_refs = |obj: ObjectRef<'gc>| -> R<Vec<ObjectRef<'gc>>> {
         obj.try_as_vector(|v| v.object_ref_elements(&gc).collect::<Vec<_>>())

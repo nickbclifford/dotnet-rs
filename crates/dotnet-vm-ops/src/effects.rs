@@ -273,6 +273,10 @@ pub trait NativeInitWait {
     fn deadline(&self) -> Option<std::time::Instant> {
         None
     }
+    /// What the wait is for, in a few words, for diagnostics such as profiler wait names.
+    fn kind(&self) -> &'static str {
+        "native wait"
+    }
 }
 
 /// A thread completion token contains no arena-branded references.
@@ -295,6 +299,9 @@ struct ThreadJoinWait {
     deadline: Option<std::time::Instant>,
 }
 impl NativeInitWait for ThreadJoinWait {
+    fn kind(&self) -> &'static str {
+        "thread join"
+    }
     fn ready(&self) -> bool {
         self.completion.finished()
             || self

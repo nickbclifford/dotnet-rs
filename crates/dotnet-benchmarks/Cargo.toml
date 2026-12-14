@@ -27,9 +27,12 @@ bench-instrumentation = ["dotnet-vm/bench-instrumentation"]
 heap-diagnostics = ["dotnet-vm/heap-diagnostics"]
 # Enables lock-order/deadlock diagnostics for benchmark stress/debug sessions.
 deadlock-diagnostics = ["multithreading", "dotnet-vm/deadlock-diagnostics"]
+# Records a VM profile when `DOTNET_RS_PROFILE` is set (plan 36).
+profiler = ["dotnet-vm/profiler"]
 
 [dependencies]
 dotnet-assemblies = { workspace = true }
+dotnet-profiler = { workspace = true }
 dotnet-types = { workspace = true }
 dotnet-vm = { workspace = true, default-features = false }
 dotnetdll = { workspace = true }

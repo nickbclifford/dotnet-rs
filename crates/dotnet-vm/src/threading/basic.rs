@@ -476,14 +476,26 @@ impl super::ThreadManagerBackend for ThreadManager {
             self.threads_at_safepoint.fetch_add(1, Ordering::AcqRel);
             self.all_threads_stopped.notify_all();
 
-            while let Some(command) =
-                coordinator.wait_for_command_or_resume(managed_id, &self.gc_stop_requested)
-            {
+            loop {
+                let command = {
+                    let _profile = dotnet_profiler::activity(
+                        dotnet_profiler::Activity::GcSafepoint,
+                        dotnet_profiler::Detail::NONE,
+                    );
+                    coordinator.wait_for_command_or_resume(managed_id, &self.gc_stop_requested)
+                };
+                let Some(command) = command else {
+                    break;
+                };
                 // Arm the guard before executing so that a panic inside
                 // `execute_gc_command` still delivers the finish signal to the
                 // GC initiator, preventing it from blocking in
                 // `wait_on_other_arenas` forever.
                 let completion_guard = CommandCompletionGuard::new(managed_id, coordinator);
+                let _profile = dotnet_profiler::activity(
+                    dotnet_profiler::Activity::GcPhase,
+                    crate::gc::coordinator::gc_phase_detail(&command),
+                );
                 self.execute_gc_command(command, coordinator);
                 let _disarmed_guard = completion_guard.disarm();
                 coordinator.command_finished(managed_id);
@@ -517,6 +529,10 @@ impl super::ThreadManagerBackend for ThreadManager {
             "cannot initiate stop-the-world collection while holding a ThreadSafeLock write guard",
         );
 
+        let _profile = dotnet_profiler::activity(
+            dotnet_profiler::Activity::GcWait,
+            dotnet_profiler::static_text("stop the world"),
+        );
         let start_time = Instant::now();
         const WARN_TIMEOUT: Duration = Duration::from_secs(1);
         #[cfg(feature = "multithreading")]

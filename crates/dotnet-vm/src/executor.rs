@@ -105,6 +105,9 @@ pub struct Executor {
     /// Thread ID for this executor
     thread_id: ArenaId,
     registered: bool,
+    /// Keeps this OS thread sampled by the VM profiler while any executor on it lives.
+    /// Zero-sized unless `dotnet-profiler` records.
+    _profiling: dotnet_profiler::ThreadRegistration,
     wake: Arc<WakeEndpoint>,
     wake_subscriptions: Vec<WakeSubscription>,
     /// Set on the finalizer executor, which owns the canonical allocation service.
@@ -303,6 +306,7 @@ impl Executor {
             shared,
             thread_id,
             registered: true,
+            _profiling: dotnet_profiler::register_thread(),
             wake,
             wake_subscriptions,
             #[cfg(feature = "multithreading")]
@@ -1355,7 +1359,18 @@ impl Executor {
                     if self.shared.is_abort_requested() {
                         continue;
                     }
-                    parked = Some(ParkState::Recheck(ticket.wait(&self.wake, observed)));
+                    // No guest code has run since the driver parked, so the published guest stack
+                    // is the waiting one.
+                    dotnet_profiler::guest::park();
+                    let recheck = {
+                        let _profile = dotnet_profiler::activity(
+                            dotnet_profiler::Activity::Park,
+                            ticket.wait_detail(),
+                        );
+                        ticket.wait(&self.wake, observed)
+                    };
+                    dotnet_profiler::guest::leave_driver();
+                    parked = Some(ParkState::Recheck(recheck));
                     continue;
                 }
             };
@@ -1426,6 +1441,10 @@ impl Executor {
 
     /// Perform a full GC collection with stop-the-world coordination.
     fn perform_full_gc(&mut self) -> Result<(), VmError> {
+        let _profile = dotnet_profiler::activity(
+            dotnet_profiler::Activity::GcCollect,
+            dotnet_profiler::Detail::NONE,
+        );
         self.prepare_native_waits_for_gc()?;
         #[cfg(feature = "multithreading")]
         {

@@ -249,7 +249,14 @@ impl WorkerRegistry {
                 metadata.background
             });
         let published = Arc::clone(&self.state);
-        let handle = thread::spawn(move || {
+        // Names show in debuggers, panic messages and profiler captures.
+        let name = match (finalizer, thread.is_some(), pool_background) {
+            (true, _, _) => "dotnet finalizer",
+            (false, true, _) => "dotnet thread",
+            (false, false, true) => "dotnet pool worker",
+            (false, false, false) => "dotnet worker",
+        };
+        let spawned = thread::Builder::new().name(name.to_owned()).spawn(move || {
             let token = RunningWorker {
                 state: Arc::clone(&published),
                 index,
@@ -279,6 +286,8 @@ impl WorkerRegistry {
                 state.reap_ready.push(index);
             }
         });
+        // `thread::spawn` panics on failure too.
+        let handle = spawned.expect("failed to spawn thread");
         state.entries.push(Entry {
             lifecycle: Lifecycle::Running,
             handle: Some(handle),

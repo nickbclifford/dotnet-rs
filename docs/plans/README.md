@@ -10,6 +10,7 @@ Newest first. Each plan's own `Status:` line is the only record of its status.
 
 | ID | Plan | Note |
 |---|---|---|
+| 36 | [VM-semantic profiler](36-vm-profiler.md) | Guest stacks with sampled Rust frames in a separate profiler lane, exported to Firefox Profiler by `dnprof` |
 | 35 | [Reduce runtime bookkeeping through ownership](35-runtime-bookkeeping.md) | Explicit invocation ownership, a single effect request handoff, and typed park transitions |
 | 34 | [Optimize VM operation execution](34-vm-operation-performance.md) | Complete without runtime changes; [post-33 baseline and admission evidence](evidence/34-vm-operation-performance.md) |
 | 33 | [Unify async wait registration and notification](33-async-wait-notification.md) | Complete; [maintainer accepted the unresolved one-core contention slowdown](evidence/33-scheduling-exit.md#maintainer-disposition) |
@@ -204,6 +205,16 @@ Evidence and IDs (p01…, R01…) are defined in the
   ([plan 11](11-exception-control-flow.md#remaining-limit)).
 - **No Loom model for the intern or canonical tables:** the shared-table models avoid strings
   because the interner is global ([plan 22](22-string-interning.md)).
+- **Per-call resolution contexts and type names:** `VesContext::current_context` clones the
+  resolution state, source resolution, owner type and method on every call (5.7% of
+  `linq_pipeline` and 4.1% of `ef_inmemory` CPU, inclusive; the largest source of 28a's Arc/Weak
+  self time). `TypeDescription::type_name()` formats a `String` on hot paths (6.3% and 6.8%):
+  `IntrinsicRegistry::build_method_key` on every resolved call, and the `ldfld`/`stfld` type-name
+  comparisons. Profiler evidence and callers are in
+  [plan 36's slice 2 results](36-vm-profiler.md#slice-2-results-2026-12-14).
+- **Canonical-request parks in reflection:** one `ef_inmemory` run parks 8,463 times (about 3 µs
+  each) for canonical requests under reflection operations in EF static constructors, each a full
+  scheduler park and wake ([plan 36](36-vm-profiler.md#slice-2-results-2026-12-14)).
 
 ## Writing a plan
 

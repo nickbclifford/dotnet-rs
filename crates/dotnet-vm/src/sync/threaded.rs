@@ -118,8 +118,14 @@ impl SyncBlockOps for SyncBlock {
         };
 
         let start_wait = Instant::now();
-        while state.owner_thread_id != ArenaId::INVALID {
-            self.condvar.wait(state.raw_mut());
+        {
+            let _profile = dotnet_profiler::activity(
+                dotnet_profiler::Activity::MonitorContention,
+                dotnet_profiler::Detail::NONE,
+            );
+            while state.owner_thread_id != ArenaId::INVALID {
+                self.condvar.wait(state.raw_mut());
+            }
         }
         metrics.record_lock_contention(start_wait.elapsed());
 
@@ -152,6 +158,10 @@ impl SyncBlockOps for SyncBlock {
 
         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
         let start_wait = Instant::now();
+        let _profile = dotnet_profiler::activity(
+            dotnet_profiler::Activity::MonitorContention,
+            dotnet_profiler::Detail::NONE,
+        );
         while state.owner_thread_id != ArenaId::INVALID {
             let now = Instant::now();
             if now >= deadline {

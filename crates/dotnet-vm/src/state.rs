@@ -459,14 +459,54 @@ impl GlobalCaches {
     }
 }
 
+/// Reports this runtime's cumulative metrics to the profiler until the runtime is dropped.
+///
+/// Multithreaded builds only: the profiler's drain thread reads the counters, and single-threaded
+/// builds share `RuntimeMetrics` through executor-confined handles.
+#[cfg(feature = "multithreading")]
+fn register_profiler_counters(metrics: &Arc<RuntimeMetrics>) {
+    use std::sync::atomic::Ordering::Relaxed;
+    dotnet_profiler::register_counters(|| {
+        let metrics = Arc::downgrade(metrics);
+        move |report: &mut dyn FnMut(&'static str, &'static str, u64)| {
+            let Some(metrics) = metrics.upgrade() else {
+                return false;
+            };
+            report("GC collections", "", metrics.gc_pause_count.load(Relaxed));
+            report("GC pause µs", "", metrics.gc_pause_total_us.load(Relaxed));
+            report(
+                "Monitor contentions",
+                "",
+                metrics.lock_contention_count.load(Relaxed),
+            );
+            report(
+                "Monitor contention µs",
+                "",
+                metrics.lock_contention_total_us.load(Relaxed),
+            );
+            for kind in dotnet_metrics::CacheKind::ALL {
+                let (hits, misses) = metrics.cache_event_counts(kind);
+                report("Cache hits", kind.as_key(), hits);
+                report("Cache misses", kind.as_key(), misses);
+            }
+            true
+        }
+    });
+}
+
 impl SharedGlobalState {
     pub fn new(loader: Arc<AssemblyLoader>) -> Self {
+        // The first runtime in the process starts the profiler capture, if one is configured,
+        // before any executor registers its thread.
+        dotnet_profiler::start_from_env();
         let tracer = Tracer::new();
         #[allow(
             clippy::arc_with_non_send_sync,
             reason = "no-MT global state is executor-confined; Arc preserves feature-neutral metrics ownership"
         )]
         let metrics = Arc::new(RuntimeMetrics::new());
+        #[cfg(feature = "multithreading")]
+        register_profiler_counters(&metrics);
         #[allow(
             clippy::arc_with_non_send_sync,
             reason = "no-MT global caches are executor-confined; Arc preserves feature-neutral ownership"

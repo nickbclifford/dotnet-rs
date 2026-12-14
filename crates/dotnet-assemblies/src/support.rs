@@ -157,8 +157,13 @@ impl AssemblyLoader {
         // however, so support-library method signatures must be decoded eagerly. Preserve the
         // loader's body/attribute choices while enforcing that signature requirement.
         let support_options = self.read_options.with_lazy_method_signatures(false);
-        let support_res_raw =
-            Resolution::parse(byte_slice, support_options).map_err(AssemblyLoadError::from)?;
+        let support_res_raw = {
+            let _profile = dotnet_profiler::activity(
+                dotnet_profiler::Activity::MetadataParse,
+                dotnet_profiler::static_text("support library"),
+            );
+            Resolution::parse(byte_slice, support_options).map_err(AssemblyLoadError::from)?
+        };
         let support_res_box = Box::new(support_res_raw);
         let support_res_ptr = Box::into_raw(support_res_box);
         // SAFETY: F9.MetadataArenaOutlivesDescriptors; F10.RawAllocationOwnership. `support_res_ptr` came from `Box::into_raw` immediately above. MetadataArena

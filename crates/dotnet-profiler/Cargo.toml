@@ -1,0 +1,22 @@
+[package]
+name = "dotnet-profiler"
+version = "0.1.0"
+edition = "2024"
+description = "VM-semantic sampling profiler: guest stacks, opcode leaves and spliced Rust frames (plan 36)"
+
+[features]
+default = []
+# Enables the sampling recorder. Linux x86_64 only. Without it every entry point is an empty
+# inline function and `MethodId` is zero-sized.
+profiler = ["dep:libc", "dep:serde_json"]
+
+[dependencies]
+libc = { version = "0.2", optional = true }
+serde = { workspace = true }
+serde_json = { workspace = true, optional = true }
+
+[dev-dependencies]
+static_assertions = "1"
+
+[lints]
+workspace = true

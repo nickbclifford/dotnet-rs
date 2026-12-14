@@ -23,10 +23,13 @@ fuzzing = ["dotnet-vm/fuzzing"]
 heap-diagnostics = ["dotnet-vm/heap-diagnostics"]
 # Forwards deadlock detection diagnostics from vm multithreading runtime.
 deadlock-diagnostics = ["multithreading", "dotnet-vm/deadlock-diagnostics"]
+# Records a VM profile when DOTNET_RS_PROFILE is set (plan 36). Linux x86_64 only.
+profiler = ["dotnet-vm/profiler"]
 
 [dependencies]
 clap = { version = "4.5", features = ["derive"] }
 dotnet-assemblies = { workspace = true }
+dotnet-profiler = { workspace = true }
 dotnet-types = { workspace = true }
 dotnet-vm = { workspace = true, default-features = false }
 dotnetdll = { workspace = true }

@@ -95,6 +95,9 @@ pub(crate) struct NativeActivation<'gc> {
     #[collect(require_static)]
     pub constructor_result: Option<dotnet_vm_data::frame_homes::ConstructorResult>,
     pub synchronized_entry: bool,
+    /// Kind and method name for the profiler; zero-sized unless it records.
+    #[collect(require_static)]
+    pub profile: dotnet_profiler::ActivationProfile,
 }
 
 #[derive(Collect)]

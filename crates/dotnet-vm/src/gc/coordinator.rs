@@ -525,6 +525,10 @@ impl CollectionSession<'_> {
     }
 
     fn wait_on_other_arenas(&self, initiating_thread_id: dotnet_utils::ArenaId) {
+        let _profile = dotnet_profiler::activity(
+            dotnet_profiler::Activity::GcWait,
+            dotnet_profiler::Detail::NONE,
+        );
         let handles = self.snapshot_other_arenas(initiating_thread_id);
         for handle in handles.iter() {
             let mut cmd = handle.current_command().lock();
@@ -564,7 +568,13 @@ impl CollectionSession<'_> {
         command: GCCommand,
     ) {
         self.send_command_to_other_arenas_collecting(initiating_thread_id, command.clone());
-        execute_gc_command_for_current_thread(command, self.coordinator);
+        {
+            let _profile = dotnet_profiler::activity(
+                dotnet_profiler::Activity::GcPhase,
+                gc_phase_detail(&command),
+            );
+            execute_gc_command_for_current_thread(command, self.coordinator);
+        }
         self.wait_on_other_arenas(initiating_thread_id);
     }
 
@@ -1661,4 +1671,21 @@ mod tests {
             "coordinator must be Idle after unwind cleanup"
         );
     }
+}
+
+/// The profiler's detail for one GC phase command: the phase name.
+#[cfg(feature = "multithreading")]
+pub(crate) fn gc_phase_detail(command: &GCCommand) -> dotnet_profiler::Detail {
+    use dotnet_utils::gc::{MarkPhaseCommand, SweepPhaseCommand};
+    let name = match command {
+        GCCommand::Mark(MarkPhaseCommand::All) => "mark",
+        GCCommand::Mark(MarkPhaseCommand::Dependents) => "mark dependents",
+        GCCommand::Mark(MarkPhaseCommand::TraceDependents) => "trace dependents",
+        GCCommand::Mark(MarkPhaseCommand::Objects(_)) => "mark objects",
+        GCCommand::Sweep(SweepPhaseCommand::ClearWeak) => "clear weak",
+        GCCommand::Sweep(SweepPhaseCommand::Finalize) => "finalize",
+        GCCommand::Sweep(SweepPhaseCommand::ClearLongWeak) => "clear long weak",
+        GCCommand::Sweep(SweepPhaseCommand::Sweep) => "sweep",
+    };
+    dotnet_profiler::static_text(name)
 }

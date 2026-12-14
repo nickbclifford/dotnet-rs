@@ -535,7 +535,13 @@ where
             return Ok(cached);
         }
 
-        let result = Arc::new(self.type_layout_internal(t.clone(), resolution, generics)?);
+        let result = {
+            let _profile = dotnet_profiler::activity(
+                dotnet_profiler::Activity::Layout,
+                dotnet_profiler::text(|| format!("{t:?}")),
+            );
+            Arc::new(self.type_layout_internal(t.clone(), resolution, generics)?)
+        };
         self.layout.set_layout_cached(t, Arc::clone(&result));
         Ok(result)
     }

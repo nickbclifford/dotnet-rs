@@ -917,6 +917,10 @@ impl StaticStorageManager {
         };
 
         if !storage_exists {
+            let _profile = dotnet_profiler::activity(
+                dotnet_profiler::Activity::StaticInit,
+                dotnet_profiler::text(|| description.type_name()),
+            );
             // Use the cached layout if available, or create and cache it.
             // DO NOT hold the shard lock while doing layout computation,
             // as it might be expensive or trigger recursive resolutions.

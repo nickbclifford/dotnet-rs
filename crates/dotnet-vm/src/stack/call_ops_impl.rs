@@ -1006,6 +1006,10 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
                 crate::stack::native_effects::SYNC_INVOCATION_SELECTIONS
                     .with(|selections| selections.set(selections.get() + 1));
             }
+            let _profile = dotnet_profiler::activity(
+                dotnet_profiler::Activity::Intrinsic,
+                dotnet_profiler::Detail::method(crate::profiler_native_method(&method, &lookup)),
+            );
             // Native entry selects and parks its own synchronous fallback. Only a direct
             // synchronous handler needs the dispatcher to retain a descriptor for retry.
             let result = if metadata.uses_native_entry {
@@ -1064,6 +1068,10 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
             let destination = Some(invocation.destination);
             let has_return = signature.return_type.1.is_some();
             let shared = self.shared.clone();
+            let _profile = dotnet_profiler::activity(
+                dotnet_profiler::Activity::PInvoke,
+                dotnet_profiler::Detail::method(crate::profiler_native_method(&method, &lookup)),
+            );
             let result = dotnet_pinvoke::external_call(self, method, &shared.pinvoke);
             return match result {
                 StepResult::Continue => {

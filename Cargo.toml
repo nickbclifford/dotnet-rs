@@ -18,6 +18,8 @@ members = [
     "crates/dotnet-simd",
     "crates/dotnet-metrics",
     "crates/dotnet-tracer",
+    "crates/dotnet-profiler",
+    "crates/dotnet-profiler-cli",
     "crates/dotnet-vm-data",
     "crates/dotnet-vm-ops",
     "crates/dotnet-vm",
@@ -49,6 +51,7 @@ dotnet-simd = { path = "crates/dotnet-simd", default-features = false }
 dotnet-macros = { path = "crates/dotnet-macros" }
 dotnet-macros-core = { path = "crates/dotnet-macros-core" }
 dotnet-metrics = { path = "crates/dotnet-metrics" }
+dotnet-profiler = { path = "crates/dotnet-profiler" }
 dotnet-tracer = { path = "crates/dotnet-tracer", default-features = false }
 dotnet-vm-data = { path = "crates/dotnet-vm-data", default-features = false }
 dotnet-vm-ops = { path = "crates/dotnet-vm-ops", default-features = false }

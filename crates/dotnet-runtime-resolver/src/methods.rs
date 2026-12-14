@@ -382,6 +382,10 @@ where
         {
             return Ok(cached);
         }
+        let _profile = dotnet_profiler::activity(
+            dotnet_profiler::Activity::VmtResolve,
+            dotnet_profiler::Detail::NONE,
+        );
 
         let is_interface = matches!(base_method.parent.definition().flags.kind, Kind::Interface);
 
@@ -681,6 +685,10 @@ where
         &self,
         key: &StaticConstrainedCacheKey,
     ) -> Result<MethodDescription, TypeResolutionError> {
+        let _profile = dotnet_profiler::activity(
+            dotnet_profiler::Activity::StaticConstrainedResolve,
+            dotnet_profiler::Detail::NONE,
+        );
         let constraint = self.loader.find_concrete_type(key.constraint.clone())?;
         let mut constraint_lookup = key.constraint.make_lookup();
         constraint_lookup.set_method_generics(key.source_lookup.method_generics.clone());

@@ -109,6 +109,9 @@ pub struct MethodInfo<'a> {
     /// Home block layout for the locals and arguments this method addresses with `ldloca`
     /// and `ldarga`, if any.
     pub homes: Option<Arc<frame_homes::FrameHomeLayout>>,
+    /// The method's identity in the VM profiler's capture; zero-sized unless the `profiler`
+    /// feature of `dotnet-profiler` is enabled.
+    pub profile_id: dotnet_profiler::MethodId,
 }
 
 // SAFETY: F5.TracesEveryGcRef — MethodInfo<'static> contains only 'static metadata borrows, ordinary

@@ -20,6 +20,7 @@ dotnet-intrinsics-reflection = { workspace = true, default-features = false }
 dotnet-intrinsics-unsafe = { workspace = true, default-features = false }
 dotnet-metrics = { workspace = true }
 dotnet-pinvoke = { path = "../dotnet-pinvoke", default-features = false }
+dotnet-profiler = { workspace = true }
 dotnet-vm-data = { workspace = true, default-features = false }
 dotnet-vm-ops = { workspace = true, default-features = false }
 dotnet-tracer = { workspace = true }
@@ -92,6 +93,8 @@ bench-instrumentation = [
     "dotnet-value/bench-instrumentation",
     "dotnet-vm-ops/bench-instrumentation",
 ]
+# Records guest stacks with sampled native frames for `dnprof` (plan 36). Linux x86_64 only.
+profiler = ["dotnet-profiler/profiler"]
 # Enables heap object-registry diagnostics path in runtime-memory.
 heap-diagnostics = ["dotnet-runtime-memory/heap-diagnostics"]
 # Enables runtime parking_lot deadlock detection and background reporting.

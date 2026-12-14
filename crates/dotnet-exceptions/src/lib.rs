@@ -176,19 +176,37 @@ impl ExceptionHandlingSystem {
             // which can lead to corruption after stack or state transitions.
             ExceptionState::None => StepResult::Exception,
             ExceptionState::Throwing(exception, preserve) => {
+                let detail = dotnet_profiler::text(|| {
+                    ctx.get_heap_description(exception)
+                        .map(|description| description.type_name())
+                        .unwrap_or_default()
+                });
+                dotnet_profiler::exception_thrown(detail);
+                let _profile =
+                    dotnet_profiler::activity(dotnet_profiler::Activity::ExceptionThrow, detail);
                 self.begin_throwing(ctx, exception, gc, preserve)
             }
             ExceptionState::Searching(state) => {
+                let _profile = dotnet_profiler::activity(
+                    dotnet_profiler::Activity::ExceptionSearch,
+                    dotnet_profiler::Detail::NONE,
+                );
                 self.search_for_handler(ctx, gc, state.exception, state.cursor)
             }
-            ExceptionState::Unwinding(state) => self.unwind(
-                ctx,
-                gc,
-                state.exception,
-                state.target,
-                state.cursor,
-                state.nested_filter,
-            ),
+            ExceptionState::Unwinding(state) => {
+                let _profile = dotnet_profiler::activity(
+                    dotnet_profiler::Activity::ExceptionUnwind,
+                    dotnet_profiler::Detail::NONE,
+                );
+                self.unwind(
+                    ctx,
+                    gc,
+                    state.exception,
+                    state.target,
+                    state.cursor,
+                    state.nested_filter,
+                )
+            }
             ExceptionState::Filtering(_) | ExceptionState::ExecutingHandler(_) => {
                 StepResult::Exception
             }

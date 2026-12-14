@@ -395,6 +395,7 @@ mod tests {
             is_cctor: false,
             synchronized: false,
             homes: None,
+            profile_id: dotnet_profiler::MethodId::UNKNOWN,
         };
         let baseline = live_blocks();
         let baseline_bytes = bytes();

@@ -515,6 +515,9 @@ impl BenchHarness {
     /// Prepare a reusable VM. When calling repeatedly, the fixture must have a void entry point
     /// so return values do not accumulate on the evaluation stack. The caller warms it up.
     pub fn prepare_repeated(&self, prepared: &PreparedBenchmark) -> RepeatedBenchmark {
+        // Registered first so that setup is sampled; released after teardown.
+        let profiling = dotnet_profiler::register_thread();
+        let _setup = dotnet_profiler::phase(dotnet_profiler::HostPhase::Setup);
         let resolution = prepared
             .loader
             .load_resolution_from_file(&prepared.dll_path)
@@ -528,6 +531,7 @@ impl BenchHarness {
         let executor = BenchmarkExecutor {
             executor: Some(vm::Executor::new(Arc::clone(&shared))),
             shared,
+            _profiling: profiling,
         };
 
         let entry_method = match resolution.entry_point {
@@ -570,6 +574,7 @@ pub struct RepeatedBenchmark {
 
 impl RepeatedBenchmark {
     pub fn run(&mut self) -> u8 {
+        let _iteration = dotnet_profiler::iteration();
         let executor = self
             .executor
             .executor
@@ -592,10 +597,13 @@ impl RepeatedBenchmark {
 struct BenchmarkExecutor {
     executor: Option<vm::Executor>,
     shared: Arc<state::SharedGlobalState>,
+    /// Keeps the thread registered through teardown; fields drop after `Drop::drop` runs.
+    _profiling: dotnet_profiler::ThreadRegistration,
 }
 
 impl Drop for BenchmarkExecutor {
     fn drop(&mut self) {
+        let _teardown = dotnet_profiler::phase(dotnet_profiler::HostPhase::Teardown);
         if let Some(executor) = self.executor.take() {
             #[cfg(feature = "multithreading")]
             let arena = executor.extract_arena();
@@ -636,6 +644,8 @@ fn cold_run_observed(
         &dotnet_types::resolution::ResolutionS,
     ),
 ) -> u8 {
+    let profiling = dotnet_profiler::register_thread();
+    let setup = dotnet_profiler::phase(dotnet_profiler::HostPhase::Setup);
     let loader = dotnet_assemblies::AssemblyLoader::new_with_read_options(
         assemblies_path.to_string(),
         options,
@@ -652,6 +662,7 @@ fn cold_run_observed(
     let mut run = BenchmarkExecutor {
         executor: Some(vm::Executor::new(Arc::clone(&shared))),
         shared,
+        _profiling: profiling,
     };
     let executor = run
         .executor
@@ -684,7 +695,9 @@ fn cold_run_observed(
     executor
         .entrypoint(entrypoint)
         .expect("failed to initialize benchmark entrypoint");
+    setup.end();
 
+    let _run = dotnet_profiler::phase(dotnet_profiler::HostPhase::Run);
     match executor.run() {
         ExecutorResult::Exited(code) => code,
         ExecutorResult::Threw(exc) => panic!("benchmark fixture threw managed exception: {exc}"),

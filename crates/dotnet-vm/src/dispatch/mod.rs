@@ -7,12 +7,13 @@ use crate::{
     StepResult,
     stack::{
         CallStack,
-        context::{CallState, DriverAction},
+        context::{CallState, DriverAction, NativeActivation},
         ops::*,
     },
     threading::ThreadManagerOps,
 };
 use dotnet_utils::gc::GCHandle;
+use dotnet_vm_data::stack::StackFrame;
 use dotnetdll::prelude::*;
 use gc_arena::{Collect, collect::Trace};
 
@@ -27,6 +28,7 @@ thread_local! {
 #[cfg(feature = "bench-instrumentation")]
 use dotnet_metrics::OpcodeCategory;
 
+mod profile;
 pub mod registry;
 pub mod ring_buffer;
 
@@ -430,6 +432,11 @@ impl<'gc> ExecutionEngine<'gc> {
             return invalid_ip_step_result(ip);
         }
         let i = &instructions[ip];
+        profile::instruction(
+            &self.stack.execution.frame_stack.frames,
+            &self.stack.execution.call_state.native,
+            dotnet_profiler::frame_address(),
+        );
 
         #[cfg(all(test, feature = "fuzzing"))]
         {
@@ -645,6 +652,9 @@ pub(crate) trait DriverHost<'gc> {
         result: StepResult,
     ) -> DriverOutcome;
     fn driver_branch(&mut self, target: usize);
+    /// The active segment's frames and native activations, bottom first, for profiler
+    /// publication.
+    fn driver_stack(&self) -> (&[StackFrame<'gc>], &[NativeActivation<'gc>]);
 }
 
 #[inline(always)]
@@ -684,6 +694,8 @@ pub(crate) fn drive_segment<'gc, const STOP_AFTER_INSTRUCTION: bool, T: DriverHo
             snapshot = true;
             break DriverOutcome::Runnable;
         }
+        let (frames, natives) = host.driver_stack();
+        profile::transition(frames, natives, dotnet_profiler::frame_address());
 
         let action = host.driver_next_action();
         let transition = if action == DriverAction::Native {
@@ -718,6 +730,7 @@ pub(crate) fn drive_segment<'gc, const STOP_AFTER_INSTRUCTION: bool, T: DriverHo
             }
         }
     };
+    profile::leave_driver();
     if snapshot || !matches!(&result, DriverOutcome::Runnable) {
         host.record_driver_stop();
     }
@@ -729,6 +742,12 @@ impl<'gc> DriverHost<'gc> for ExecutionEngine<'gc> {
     #[inline(always)]
     fn call_state(&mut self) -> &mut CallState<'gc> {
         &mut self.stack.execution.call_state
+    }
+
+    #[inline(always)]
+    fn driver_stack(&self) -> (&[StackFrame<'gc>], &[NativeActivation<'gc>]) {
+        let execution = &self.stack.execution;
+        (&execution.frame_stack.frames, &execution.call_state.native)
     }
 
     #[inline(always)]
@@ -827,6 +846,11 @@ impl<'gc> DriverHost<'gc> for crate::stack::VesContext<'_, 'gc> {
     #[inline(always)]
     fn call_state(&mut self) -> &mut CallState<'gc> {
         self.call_state
+    }
+
+    #[inline(always)]
+    fn driver_stack(&self) -> (&[StackFrame<'gc>], &[NativeActivation<'gc>]) {
+        (&self.frame_stack.frames, &self.call_state.native)
     }
 
     #[inline(always)]

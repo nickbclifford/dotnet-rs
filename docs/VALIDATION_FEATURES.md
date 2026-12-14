@@ -25,8 +25,9 @@ Other features that are not validation modes:
 | `heap-diagnostics` | `HeapManager` keeps an address-ordered map of every object (`_all_objs`) instead of its compact registry, for heap inspection. |
 | `deadlock-diagnostics` | Enables `parking_lot`'s deadlock detection; implies `multithreading`. |
 | `bench-instrumentation` | Benchmark counters (allocation pressure, cache key clones, GC pauses) used by `dotnet-benchmarks`. |
+| `profiler` | The VM profiler ([plan 36](plans/36-vm-profiler.md)): records guest stacks with sampled Rust frames when `DOTNET_RS_PROFILE` is set; `dnprof` exports the capture. x86_64 Linux only. |
 
-`./check.sh --full` runs the tests with each of the last three ([CI.md](CI.md#checksh)).
+`./check.sh --full` runs the tests with each of the last four ([CI.md](CI.md#checksh)).
 
 ## Atomic Alignment
 

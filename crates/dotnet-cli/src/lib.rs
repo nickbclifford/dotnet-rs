@@ -32,14 +32,19 @@ pub struct Args {
 /// entry arena. Statics and other arenas can still reference its objects until every retired
 /// owner has drained, so its storage must outlive them (as in the integration harness).
 fn finish_executor(executor: vm::Executor, shared: &Arc<state::SharedGlobalState>) {
-    #[cfg(feature = "multithreading")]
-    let arena = executor.extract_arena();
-    drop(executor);
-    shared.shutdown_workers();
-    #[cfg(feature = "multithreading")]
-    drop(arena);
-    // Worker traces may have been emitted after the entry executor's flush.
-    shared.tracer.flush();
+    {
+        let _teardown = dotnet_profiler::phase(dotnet_profiler::HostPhase::Teardown);
+        #[cfg(feature = "multithreading")]
+        let arena = executor.extract_arena();
+        drop(executor);
+        shared.shutdown_workers();
+        #[cfg(feature = "multithreading")]
+        drop(arena);
+        // Worker traces may have been emitted after the entry executor's flush.
+        shared.tracer.flush();
+    }
+    // Every VM thread has stopped, so the capture is complete.
+    dotnet_profiler::finish();
 }
 
 // A test-only environment switch exercises the ordinary CLI VM-error branch after guest output.
@@ -73,9 +78,16 @@ fn init_rayon_pool() {
                 .map(|n| n.get().min(4))
                 .unwrap_or(1)
         });
+    thread_local! {
+        /// Keeps a metadata worker registered with the profiler until the worker exits.
+        static PROFILING: std::cell::Cell<Option<dotnet_profiler::ThreadRegistration>> =
+            const { std::cell::Cell::new(None) };
+    }
     // build_global() errors if already initialized; first-call-wins is fine.
     let _ = rayon::ThreadPoolBuilder::new()
         .num_threads(n)
+        .thread_name(|index| format!("dotnet metadata {index}"))
+        .start_handler(|_| PROFILING.set(Some(dotnet_profiler::register_thread())))
         .build_global();
 }
 
@@ -83,6 +95,10 @@ pub fn run_cli() -> ExitCode {
     init_rayon_pool();
     let args = Args::parse();
     let entrypoint_path = PathBuf::from(&args.entrypoint);
+    // Registered before loading so that setup on this thread is sampled too; the process exits
+    // without dropping it, after `finish_executor` has written the capture.
+    let _profiling = dotnet_profiler::register_thread();
+    let setup = dotnet_profiler::phase(dotnet_profiler::HostPhase::Setup);
 
     // Fail loudly on inputs that carry no usable IL, rather than surfacing a
     // confusing downstream parse error. ReadyToRun images keep a CLI header and
@@ -200,7 +216,10 @@ pub fn run_cli() -> ExitCode {
         return ExitCode::from(1);
     }
 
+    setup.end();
+    let run = dotnet_profiler::phase(dotnet_profiler::HostPhase::Run);
     let result = executor.run();
+    run.end();
     #[cfg(debug_assertions)]
     let result = inject_post_execution_error(result);
     finish_executor(executor, &shared);

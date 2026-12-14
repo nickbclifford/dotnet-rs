@@ -133,7 +133,9 @@ configuration.
 
 - `--fast`: three configurations (no features, `multithreading`, `multithreading,validation-all`).
 - `--full`: the whole shared feature matrix, plus the build-script probes and the
-  `bench-instrumentation`, `heap-diagnostics` and `deadlock-diagnostics` guards.
+  `bench-instrumentation`, `heap-diagnostics`, `deadlock-diagnostics` and `profiler` guards. The
+  `profiler` guard compiles the recorder and runs its unit tests; it does not record, because
+  `DOTNET_RS_PROFILE` is unset.
 
 Neither mode runs Miri, Loom, doc lint or fuzz replay, and neither selects by changed paths.
 Run feature configurations sequentially, or give concurrent runs separate `CARGO_TARGET_DIR`

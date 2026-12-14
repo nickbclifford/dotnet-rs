@@ -286,6 +286,18 @@ pub(crate) enum PendingWait {
 }
 
 impl PendingWait {
+    /// What the wait is for, in a few words, for the profiler.
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Monitor(_) => "monitor enter",
+            Self::MonitorWait(_) => "monitor wait",
+            Self::Event(_) => "event",
+            Self::Finalizers(..) => "finalizers",
+            Self::Sleep(..) => "sleep",
+            Self::Initializer(_, wait, _) => wait.kind(),
+        }
+    }
+
     fn identity(&self) -> ParkWaitIdentity {
         match self {
             Self::Monitor(wait) => ParkWaitIdentity::Monitor(wait.generation),
@@ -370,11 +382,19 @@ struct ParkIdentity {
 pub struct ParkTicket {
     identity: ParkIdentity,
     plan: ParkPlan,
+    /// The profiler's name for what the parked guest code waits for; zero-sized, and never
+    /// computed, without the profiler.
+    wait_detail: dotnet_profiler::Detail,
 }
 
 impl ParkTicket {
     fn new(work: &NativeActivation<'_>, wait: &PendingWait, plan: ParkPlan) -> Self {
         Self {
+            wait_detail: if dotnet_profiler::ENABLED {
+                dotnet_profiler::static_text(wait.name())
+            } else {
+                dotnet_profiler::Detail::NONE
+            },
             identity: ParkIdentity {
                 caller: work.caller_frame,
                 caller_depth: work.caller_depth,
@@ -392,6 +412,11 @@ impl ParkTicket {
         ParkRecheck {
             identity: self.identity,
         }
+    }
+
+    /// The profiler's name for what the parked guest code waits for.
+    pub(crate) fn wait_detail(&self) -> dotnet_profiler::Detail {
+        self.wait_detail
     }
 
     fn finalizer_service_is_active(&self, active: bool) -> bool {
@@ -552,6 +577,10 @@ struct InitializerWait {
 
 #[cfg(feature = "multithreading")]
 impl dotnet_vm_ops::effects::NativeInitWait for InitializerWait {
+    fn kind(&self) -> &'static str {
+        "type initializer"
+    }
+
     fn ready(&self) -> bool {
         !self.storage.init_state().is_initializing()
     }
@@ -3137,6 +3166,17 @@ impl<'gc> VesContext<'_, 'gc> {
                 }
             }
         }
+        let profile = dotnet_profiler::ActivationProfile::new(
+            match &entry {
+                NativeEntry::Intrinsic(_) => dotnet_profiler::ActivationKind::Intrinsic,
+                NativeEntry::Operation { .. } => dotnet_profiler::ActivationKind::Operation,
+                NativeEntry::SynchronizedEntry { .. } => {
+                    dotnet_profiler::ActivationKind::SynchronizedEntry
+                }
+                NativeEntry::Initializer(..) => dotnet_profiler::ActivationKind::Initializer,
+            },
+            crate::profiler_native_method(&method, generics),
+        );
         let (future, resume_target) = match entry {
             NativeEntry::Initializer(description, generics, resume_target) => {
                 let future: NativeFuture = Box::pin(async move {
@@ -3185,6 +3225,7 @@ impl<'gc> VesContext<'_, 'gc> {
             output,
             constructor_result,
             synchronized_entry,
+            profile,
         });
         let child_id = dotnet_vm_data::NativeId(
             std::num::NonZeroU64::new(next_id).expect("native identity is nonzero"),
