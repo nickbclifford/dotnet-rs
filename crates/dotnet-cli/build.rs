@@ -283,6 +283,7 @@ fn main() {
                         | "generics_non_generic_callee_paths_in_generic_method_42"
                         | "pointers_static_pointer_fields_42"
                         | "memory_unmanaged_memory_stream_read_42"
+                        | "threading_interlocked_native_memory_42"
                 ))
         {
             // Fuzzing mode hardens native interop paths by denying P/Invoke, so
