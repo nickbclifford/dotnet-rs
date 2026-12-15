@@ -307,6 +307,10 @@ jobs:
         with:
           components: clippy
 
+      # The async dispatch probe runs under nextest and parses its summary line.
+      - name: Setup cargo-nextest
+        uses: taiki-e/install-action@nextest
+
       - name: Setup .NET SDK
         uses: actions/setup-dotnet@v4
         with:
