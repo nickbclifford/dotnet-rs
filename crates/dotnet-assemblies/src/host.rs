@@ -460,6 +460,34 @@ fn resolve_framework_from_runtimeconfig_with_dotnet_root(
         .find_map(|base_dir| select_framework_version(&base_dir, framework, policy))
 }
 
+/// The shared-framework version the VM implements: `support/support.csproj` and the test
+/// fixtures target net10.0, and the VM's intrinsics and shims follow that class library.
+const TARGET_FRAMEWORK_VERSION: &str = "10.0.0";
+
+/// Finds the installed `Microsoft.NETCore.App` that a net10.0 app runs on, for callers with no
+/// runtimeconfig to read, such as test harnesses and benchmarks.
+///
+/// It resolves [`TARGET_FRAMEWORK_VERSION`] under the CLR's default `Minor` roll-forward, as
+/// [`resolve_framework_from_runtimeconfig`] does for an app: the newest patch of the lowest
+/// installed 10.x minor. A newer major installed alongside, such as the .NET 11 on CI's runner
+/// image, is never chosen, because the VM does not implement its class library.
+pub fn find_dotnet_app_path() -> Option<PathBuf> {
+    let dotnet_root = std::env::var_os("DOTNET_ROOT").map(PathBuf::from);
+    find_dotnet_app_path_with_dotnet_root(dotnet_root.as_deref())
+}
+
+fn find_dotnet_app_path_with_dotnet_root(dotnet_root: Option<&Path>) -> Option<PathBuf> {
+    let requested = FrameworkRef {
+        name: "Microsoft.NETCore.App".to_string(),
+        version: TARGET_FRAMEWORK_VERSION.to_string(),
+    };
+    framework_base_candidates(&requested.name, dotnet_root)
+        .into_iter()
+        .find_map(|base_dir| {
+            select_framework_version(&base_dir, &requested, RollForwardPolicy::Minor)
+        })
+}
+
 /// Classification of an entry file passed to the runner.
 ///
 /// Only `Managed` images (a PE/PE32+ carrying a CLI/COR header — this includes
@@ -589,8 +617,9 @@ fn pe_has_cli_header(bytes: &[u8]) -> Option<bool> {
 mod tests {
     use super::{
         EntryKind, FrameworkRef, RollForwardPolicy, SINGLE_FILE_BUNDLE_SIGNATURE,
-        classify_entry_bytes, derive_managed_probing_paths, derive_native_search_dirs,
-        parse_deps_json, parse_runtimeconfig, resolve_framework_from_runtimeconfig,
+        TARGET_FRAMEWORK_VERSION, classify_entry_bytes, derive_managed_probing_paths,
+        derive_native_search_dirs, find_dotnet_app_path_with_dotnet_root, parse_deps_json,
+        parse_runtimeconfig, resolve_framework_from_runtimeconfig,
         resolve_framework_from_runtimeconfig_with_dotnet_root, select_framework_version,
     };
     #[cfg(not(miri))]
@@ -818,6 +847,36 @@ mod tests {
         }
 
         fs::remove_dir_all(&base_dir).expect("test runtime base should be removed");
+    }
+
+    #[test]
+    fn app_path_takes_the_newest_target_patch_and_skips_newer_majors() {
+        let dotnet_root = create_runtime_base(&[]);
+        let framework_base = dotnet_root.join("shared").join("Microsoft.NETCore.App");
+        for version in ["8.0.28", "10.0.9", "10.0.16", "11.0.0"] {
+            fs::create_dir_all(framework_base.join(version))
+                .expect("framework version subdirectory should be created");
+        }
+
+        assert_eq!(
+            find_dotnet_app_path_with_dotnet_root(Some(&dotnet_root)),
+            Some(framework_base.join("10.0.16"))
+        );
+
+        fs::remove_dir_all(&dotnet_root).expect("test runtime base should be removed");
+    }
+
+    #[test]
+    fn target_framework_matches_the_support_project() {
+        let (major, rest) = TARGET_FRAMEWORK_VERSION
+            .split_once('.')
+            .expect("major.minor.patch");
+        let minor = rest.split('.').next().expect("minor");
+        let target = format!("<TargetFramework>net{major}.{minor}</TargetFramework>");
+        assert!(
+            include_str!("support/support.csproj").contains(&target),
+            "support.csproj must declare {target}"
+        );
     }
 
     #[test]

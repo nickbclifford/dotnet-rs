@@ -262,6 +262,17 @@ Evidence and IDs (p01…, R01…) are defined in the
 - **`event_handoff` regression lead:** MT `event_handoff` is 4.7% slower than at plan 34
   (6.11 against 5.83 ms) while every other row is within ±2.4%. Unbisected; the A/B of b3891846
   against HEAD needs a quiet host ([lead 11](evidence/36-closeout-review.md#11-event_handoff-is-47-slower-than-at-plan-34)).
+- **.NET 11 class library:** the VM implements net10.0's (`support.csproj`'s `TargetFramework`), and
+  `find_dotnet_app_path` (`crates/dotnet-assemblies/src/host.rs`), which the test and benchmark
+  harnesses use, resolves `Microsoft.NETCore.App` 10.x with the CLR's default roll-forward. It used
+  to take the newest installed major, so from 2026-11-13 CI ran on the .NET 11 that its ubuntu-26.04
+  image ships and failed in `Unsafe.BitCast` on a 32-byte struct. With struct casts implemented, a
+  sweep on 2026-12-15 ran the 427 fixtures that pass on 10.0.14 against 11.0.0 with the CLI's `-a`
+  option: 27 failed. 14 hit a QCall in `System.Threading.Lock`'s static initialization
+  (`DllNotFoundException` for 'QCall'), 5 threw `SynchronizationLockException`, 2 reached an
+  abstract member in the JSON serializer (`NotSupportedException`), 5 crashed the process with
+  SIGSEGV (`monitor_is_entered_42` among them) and 1 timed out. The crashes need a look regardless
+  of when .NET 11 support is planned, since no class library should be able to crash the VM.
 
 ## Writing a plan
 
