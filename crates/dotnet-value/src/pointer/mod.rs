@@ -37,7 +37,9 @@ use crate::{
     ptr_common::PointerLike,
 };
 use dashmap::DashMap;
-use dotnet_types::{TypeDescription, error::MemoryAccessError, generics::GenericLookup};
+use dotnet_types::{
+    TypeDescription, error::MemoryAccessError, generics::GenericLookup, resolution::MetadataArena,
+};
 use dotnet_utils::ManagedByteOffset;
 use gc_arena::{Collect, collect::Trace, static_collect};
 use std::{
@@ -103,6 +105,20 @@ pub fn reset_static_registry() {
     static_registry().clear();
     static_dedup_map().clear();
     NEXT_STATIC_ID.store(1, AtomicOrdering::SeqCst);
+}
+
+/// Forgets the serialized-pointer ids of statics declared in `arena`'s assemblies.
+///
+/// A serialized static pointer stores an id into this process-wide registry, and each entry's
+/// `TypeDescription` keeps its whole metadata arena alive. The assembly loader that owns `arena`
+/// calls this when it drops. Every VM holds its loader, so no VM that could still decode one of
+/// these ids remains; keeping the entries would only pin that loader's metadata until the process
+/// exits. A stale id fails to decode as `InvalidStaticId`.
+pub fn release_static_ids(arena: &Arc<MetadataArena>) {
+    let declared_in_arena =
+        |metadata: &StaticMetadata| metadata.type_desc.resolution.is_owned_by(arena);
+    static_dedup_map().retain(|metadata, _| !declared_in_arena(metadata));
+    static_registry().retain(|_, metadata| !declared_in_arena(metadata));
 }
 
 pub(crate) static NEXT_STATIC_ID: AtomicU32 = AtomicU32::new(1);

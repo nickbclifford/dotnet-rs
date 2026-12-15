@@ -324,3 +324,48 @@ fn test_memory_extensions_slow_path_signature_uses_read_only_span() {
         "Expected ReadOnlySpan parameters, got ({p0}, {p1})"
     );
 }
+
+#[test]
+fn dropping_the_loader_releases_its_static_pointer_ids() {
+    use dotnet_types::{
+        TypeDescription, error::PointerDeserializationError, generics::GenericLookup,
+    };
+    use dotnet_utils::ByteOffset;
+    use dotnet_value::ManagedPtr;
+    use std::ptr::NonNull;
+
+    let loader =
+        AssemblyLoader::new_bare("test_root".to_string()).expect("failed to create loader");
+    let weak_arena = Arc::downgrade(&loader.metadata);
+    let declaring_type = loader
+        .stubs
+        .get(WellKnown::Delegate.name())
+        .expect("support library should provide the delegate stub")
+        .clone();
+    let mut encoded = ManagedPtr::serialization_buffer();
+    ManagedPtr::new_static(
+        NonNull::new(std::ptr::without_provenance_mut(0x1000)),
+        TypeDescription::NULL,
+        declaring_type,
+        GenericLookup::default(),
+        false,
+        ByteOffset::new(0),
+    )
+    .write(&mut encoded);
+
+    drop(loader);
+    assert!(
+        weak_arena.upgrade().is_none(),
+        "the static-pointer registry must not keep a dropped loader's metadata alive"
+    );
+    // SAFETY: F10.RawMemoryAccessValid — the bytes are the exact pointer encoding produced by
+    // ManagedPtr::write, and a static origin carries no heap or cross-arena reference.
+    let decoded = unsafe { ManagedPtr::read_metadata_unchecked(&encoded) };
+    assert!(
+        matches!(
+            decoded,
+            Err(PointerDeserializationError::InvalidStaticId(_))
+        ),
+        "a released id must fail to decode"
+    );
+}

@@ -132,6 +132,13 @@ impl ResolutionS {
         self.0.as_ref().map(|(arena, _)| Arc::downgrade(arena))
     }
 
+    /// Whether `arena` owns this resolution's metadata.
+    pub fn is_owned_by(&self, arena: &Arc<MetadataArena>) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|(owner, _)| Arc::ptr_eq(owner, arena))
+    }
+
     /// Whether this resolution contains a synthetic DynamicMethod body.
     pub fn is_dynamic_method(&self) -> bool {
         self.0

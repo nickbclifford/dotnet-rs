@@ -627,6 +627,14 @@ impl AssemblyLoader {
     }
 }
 
+impl Drop for AssemblyLoader {
+    fn drop(&mut self) {
+        // Every assembly this loader parses lives in `metadata`; the synthetic DynamicMethod
+        // assemblies in their own arenas declare no fields, so they have no static-pointer ids.
+        dotnet_value::pointer::release_static_ids(&self.metadata);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{AssemblyLoader, default_read_options};
