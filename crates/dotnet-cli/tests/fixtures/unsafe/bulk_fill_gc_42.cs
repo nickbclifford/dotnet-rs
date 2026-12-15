@@ -6,9 +6,13 @@ public class Program {
     static int ready;
     static int done;
 
+    // The VM makes about a thousand collections per run. The CLR collects this heap in
+    // microseconds, and an unbounded loop of them starved its main thread for minutes on CI.
+    const int MaxCollections = 50_000;
+
     static void Collect() {
         Volatile.Write(ref ready, 1);
-        while (Volatile.Read(ref done) == 0) GC.Collect();
+        for (int i = 0; i < MaxCollections && Volatile.Read(ref done) == 0; i++) GC.Collect();
     }
 
     static bool Check(byte[] data, byte expected) {
