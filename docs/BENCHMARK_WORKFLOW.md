@@ -539,6 +539,7 @@ Each file is handled by the first rule that matches it:
 | `raw-perf-recording` | `perf.data` | unchanged (replay hashes it; `-z` already compressed it) |
 | `index` | `recording.json`, `processed.json`, `command.txt`, `artifacts.json`, `*.tsv` | unchanged |
 | `browser` | `*.svg`, `*.html` | unchanged |
+| `report` | `quality.txt`, `summary.txt`, `*.summary.txt` | unchanged |
 | `compressed` | already compressed files (`*.gz`, `*.zst`, `*.xz`, `*.png` and similar) | unchanged |
 | `firefox-profiler` | `perf.script`, `*.firefox.json`, 64 KiB or more | `.gz`, which Firefox Profiler opens; it does not read zstd |
 | `criterion-home` | directories `criterion`, `criterion.*`, `criterion-*` | one `.tar.zst` |

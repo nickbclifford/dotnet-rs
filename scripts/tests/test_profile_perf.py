@@ -599,6 +599,8 @@ sys.exit(1)
                 self.assertTrue((output / name).is_file(), name)
         self.assertFalse((output / 'capture.json').exists())
         self.assertEqual((output / 'quality.txt').read_text().count('backend=vm'), 2)
+        self.assertIn(f'[profile] Firefox Profiler: 2 profiles, one per process, in {output};',
+                      result.stdout)
 
     def test_vm_backend_skips_flamegraphs_without_samples(self):
         self.fake_dnprof()

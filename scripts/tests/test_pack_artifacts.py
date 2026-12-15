@@ -51,7 +51,9 @@ class PackTests(unittest.TestCase):
         (run / 'flamegraph.svg').write_text(text(BIG, 'svg'))
         (run / 'profile.json.gz').write_bytes(gzip.compress(b'samply'))
         (run / 'runs.tsv').write_text(text(BIG, 'tsv'))
-        (run / 'quality.txt').write_text('[quality] OK\n')
+        # Above the size floor, but a report people read with `cat`.
+        (run / 'quality.txt').write_text(text(BIG, 'quality'))
+        (run / 'record.log').write_text('[vm] recorded\n')
         (run / 'symbols').mkdir()
         symbol = run / 'symbols' / 'abc123'
         symbol.write_text(text(BIG, 'symbol'))
@@ -95,7 +97,8 @@ class PackTests(unittest.TestCase):
         self.assertEqual(gzip.decompress((self.run_dir / 'perf.script.gz').read_bytes()).decode(),
                          text(BIG, 'script'))
         for kept in ('perf.data', 'recording.json', 'command.txt', 'flamegraph.svg',
-                     'profile.json.gz', 'runs.tsv', 'quality.txt', 'nested/big.log'):
+                     'profile.json.gz', 'runs.tsv', 'quality.txt', 'record.log',
+                     'nested/big.log'):
             self.assertTrue((self.run_dir / kept).is_file(), kept)
         for gone in ('perf.script', 'capture.json', 'criterion', 'symbols/abc123'):
             self.assertFalse((self.run_dir / gone).exists(), gone)
@@ -141,8 +144,9 @@ class PackTests(unittest.TestCase):
         self.cli('pack', '--codec', 'gzip', '--min-size', str(10 * BIG), self.run_dir)
         self.assertEqual(sorted(self.manifest()), ['criterion'])
         self.cli('pack', '--codec', 'gzip', '--min-size', '0', self.run_dir)
-        self.assertIn('quality.txt', self.manifest())
+        self.assertIn('record.log', self.manifest())
         self.assertNotIn('command.txt', self.manifest())
+        self.assertNotIn('quality.txt', self.manifest())
 
     def test_unpack_selected_names(self):
         self.cli('pack', '--codec', 'gzip', self.run_dir)

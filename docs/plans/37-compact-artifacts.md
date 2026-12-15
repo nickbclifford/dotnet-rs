@@ -91,6 +91,7 @@ gzip.
   | `raw-perf-recording` | `perf.data` | unchanged |
   | `index` | `recording.json`, `processed.json`, `command.txt`, `artifacts.json`, `*.tsv` | unchanged |
   | `browser` | `*.svg`, `*.html` | unchanged |
+  | `report` | `quality.txt`, `summary.txt`, `*.summary.txt` | unchanged |
   | `compressed` | `*.gz`, `*.zst`, `*.xz` and other compressed formats | unchanged |
   | `firefox-profiler` | `perf.script`, `*.firefox.json` (at least 64 KiB) | gzip |
   | `criterion-home` | directories named `criterion`, `criterion.*` or `criterion-*` | one tar, zstd |

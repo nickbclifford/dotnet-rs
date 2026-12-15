@@ -888,7 +888,15 @@ run_vm() {
   fi
   postprocess_vm_captures
   pack_outputs
-  report_firefox_artifact capture.firefox.json
+  # One capture.firefox.json, or one capture-<pid>.firefox.json per recording process; packed
+  # or not.
+  local profiles=()
+  mapfile -t profiles < <(compgen -G "$OUTPUT_DIR/capture*.firefox.json*" | sort)
+  if (( ${#profiles[@]} == 1 )); then
+    echo "[profile] Firefox Profiler: load ${profiles[0]} at https://profiler.firefox.com (Load a profile from file)"
+  elif (( ${#profiles[@]} > 1 )); then
+    echo "[profile] Firefox Profiler: ${#profiles[@]} profiles, one per process, in $OUTPUT_DIR; load one at https://profiler.firefox.com (Load a profile from file)"
+  fi
 }
 
 # Dispatch to the selected capture backend.  Every implementation takes (exe, target_name, args…).

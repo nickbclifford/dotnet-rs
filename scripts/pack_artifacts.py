@@ -210,6 +210,8 @@ RULES = (
     Rule("index", Action.KEEP,
          files=("recording.json", "processed.json", "command.txt", MANIFEST, "*.tsv")),
     Rule("browser", Action.KEEP, files=("*.svg", "*.html")),
+    # Text reports people read with `cat`; a cold-start run's quality.txt lists every process.
+    Rule("report", Action.KEEP, files=("quality.txt", "summary.txt", "*.summary.txt")),
     Rule("compressed", Action.KEEP, files=COMPRESSED),
     # Firefox Profiler loads gzip directly ("Load a profile from file") but not zstd.
     Rule("firefox-profiler", Action.GZIP, files=("perf.script", "*.firefox.json"), floor=True),
