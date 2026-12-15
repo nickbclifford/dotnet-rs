@@ -10,6 +10,8 @@ Newest first. Each plan's own `Status:` line is the only record of its status.
 
 | ID | Plan | Note |
 |---|---|---|
+| 39 | [Reflection objects shaped like the runtimes' own](39-reflection-object-model.md) | Not started; `RuntimeType : TypeInfo`, events, custom attribute data and method bodies, overrides instead of base-virtual intercepts |
+| 38 | [Check the intrinsic registry against the class library](38-intrinsic-registry-boundary.md) | Not started; contract test over registrations, support externs and `[Intrinsic]` methods, the gaps it finds, `Enum` through `GetEnumInfo`; from the [boundary survey](evidence/bcl-boundary-survey.md) |
 | 37 | [Compact benchmark and profiling artifacts](37-compact-artifacts.md) | Complete; streamed and compressed perf post-processing, run directories packed by rule with an integrity manifest; build-tree options left to the maintainer |
 | 36 | [VM-semantic profiler](36-vm-profiler.md) | Complete; guest stacks with sampled Rust frames in a separate profiler lane, exported to Firefox Profiler by `dnprof`; [closeout review](evidence/36-closeout-review.md) ranks optimization leads |
 | 35 | [Reduce runtime bookkeeping through ownership](35-runtime-bookkeeping.md) | Explicit invocation ownership, a single effect request handoff, and typed park transitions |
