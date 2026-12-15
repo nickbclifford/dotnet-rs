@@ -10,7 +10,12 @@ use dotnet_vm_ops::effects::{
 use std::time::{Duration, Instant};
 
 /// System.Threading.Monitor::Exit(object) - Releases the lock on an object.
+///
+/// From .NET 11, CoreLib's `Monitor` keeps a thin lock in the CLR object header, which it reaches
+/// by pointer arithmetic before the method-table slot (`ObjectHeader`). VM objects have no such
+/// header, so the `ObjectHeader` operations are routed to the VM's sync blocks as well.
 #[dotnet_intrinsic("static void System.Threading.Monitor::Exit(object)")]
+#[dotnet_intrinsic("static void System.Threading.ObjectHeader::Release(object)")]
 pub fn intrinsic_monitor_exit<'gc, T: ThreadingIntrinsicHost<'gc>>(
     ctx: &mut T,
     _method: MethodDescription,
@@ -243,6 +248,7 @@ pub(crate) async fn enter_effect(
 }
 
 #[dotnet_intrinsic("static void System.Threading.Monitor::Enter(object)")]
+#[dotnet_intrinsic("static void System.Threading.ObjectHeader::AcquireThinLock(object)")]
 pub async fn monitor_enter(fx: VmEffects) -> NativeResult {
     enter_effect(fx, false, false, false).await
 }
@@ -261,6 +267,7 @@ pub async fn monitor_try_enter_ref(fx: VmEffects) -> NativeResult {
 }
 #[dotnet_intrinsic("static bool System.Threading.Monitor::TryEnter(object, int)", select = try_enter_select)]
 #[dotnet_intrinsic("static bool System.Threading.Monitor::TryEnter_FastPath_WithTimeout(object, int)", select = try_enter_select)]
+#[dotnet_intrinsic("static bool System.Threading.ObjectHeader::TryAcquireThinLock(object, int)", select = try_enter_select)]
 pub async fn monitor_try_enter(fx: VmEffects) -> NativeResult {
     enter_effect(fx, true, false, true).await
 }
@@ -353,8 +360,10 @@ pub fn intrinsic_monitor_pulse_all<'gc, T: ThreadingIntrinsicHost<'gc>>(
 }
 
 /// `Monitor.IsEntered` reports whether the current thread holds the object's monitor. The managed
-/// `IsEntered(object)` validates its argument and calls this native helper.
+/// `IsEntered(object)` validates its argument and calls this native helper (.NET 10) or reads the
+/// object header (.NET 11).
 #[dotnet_intrinsic("static bool System.Threading.Monitor::IsEnteredNative(object)")]
+#[dotnet_intrinsic("static bool System.Threading.ObjectHeader::IsAcquired(object)")]
 pub fn intrinsic_monitor_is_entered_native<'gc, T: ThreadingIntrinsicHost<'gc>>(
     ctx: &mut T,
     _: MethodDescription,

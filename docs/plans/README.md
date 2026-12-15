@@ -266,13 +266,25 @@ Evidence and IDs (p01…, R01…) are defined in the
   `find_dotnet_app_path` (`crates/dotnet-assemblies/src/host.rs`), which the test and benchmark
   harnesses use, resolves `Microsoft.NETCore.App` 10.x with the CLR's default roll-forward. It used
   to take the newest installed major, so from 2026-11-13 CI ran on the .NET 11 that its ubuntu-26.04
-  image ships and failed in `Unsafe.BitCast` on a 32-byte struct. With struct casts implemented, a
-  sweep on 2026-12-15 ran the 427 fixtures that pass on 10.0.14 against 11.0.0 with the CLI's `-a`
-  option: 27 failed. 14 hit a QCall in `System.Threading.Lock`'s static initialization
-  (`DllNotFoundException` for 'QCall'), 5 threw `SynchronizationLockException`, 2 reached an
-  abstract member in the JSON serializer (`NotSupportedException`), 5 crashed the process with
-  SIGSEGV (`monitor_is_entered_42` among them) and 1 timed out. The crashes need a look regardless
-  of when .NET 11 support is planned, since no class library should be able to crash the VM.
+  image ships and failed in `Unsafe.BitCast` on a 32-byte struct. A sweep on 2026-12-15 ran the 427
+  fixtures that pass on 10.0.14 against 11.0.0 with the CLI's `-a` option; 27 failed, from runtime
+  boundaries that .NET 11 moved. Each now has an intercept next to the .NET 10 name: `Monitor`
+  became managed code over `System.Threading.ObjectHeader`, a thin lock in the CLR object header 4
+  bytes before the method-table pointer, which VM objects do not have (`Monitor.IsEntered` on `new
+  object()` segfaulted); `Lock` calls the `Environment.GetProcessorCount()` QCall and reads
+  `ManagedThreadId`'s `[ThreadStatic]`, which CoreLib expects the runtime to fill; the thread pool's
+  boundary was renamed (`EnsureWorkerRequested`, a `ThreadLocalNode` completion token, a
+  `DispatchResult` return, `YieldFromDispatchLoop`), so the managed `PortableThreadPool` ran and
+  hung; and `Nullable.GetUnderlyingType` calls the new virtual `Type.GetNullableUnderlyingType()`.
+  One failure was a VM bug on both majors: `Interlocked` and `Volatile` panicked when IL passed an
+  unmanaged address for the byref (`ref *p`, here in `LowLevelThreadBlocker`), now covered by
+  `threading/interlocked_native_memory_42`. After these, the same 428 fixtures pass on 10.0.14 and
+  11.0.0. What remains for .NET 11 support: `DotnetRs.RuntimeType` still compiles against net10.0,
+  so .NET 11 virtuals are answered at the `System.Type` base; .NET 11 also replaced QCalls these
+  fixtures did not reach (`SpanHelpers` `memmove`/`memset` behind `Buffer.Memmove`, `Array_Ctor`,
+  `Delegate_Construct` and the other delegate-binding QCalls, the managed wait subsystem's
+  `SystemNative_LowLevelFutex_*`); and no CI job runs the fixtures on a second major, so the next
+  boundary change shows up only in a manual sweep.
 
 ## Writing a plan
 

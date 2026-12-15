@@ -1199,6 +1199,30 @@ pub fn handle_get_generic_arguments<'gc, T: ReflectionIntrinsicHost<'gc>>(
     StepResult::Continue
 }
 
+/// `Type.GetNullableUnderlyingType`, added in .NET 11 and called by `Nullable.GetUnderlyingType`.
+/// The base method throws for types that do not override it, and CoreLib's `RuntimeType` override
+/// reads the CLR method table, so both are answered here for the VM's runtime types.
+pub fn handle_get_nullable_underlying_type<'gc, T: ReflectionIntrinsicHost<'gc>>(
+    ctx: &mut T,
+    _generics: &GenericLookup,
+) -> StepResult {
+    let obj = ctx.pop_obj();
+    let Ok(target_type) = crate::common::resolve_runtime_type(ctx, obj) else {
+        return ctx.throw_by_name_with_message(
+            "System.NotSupportedException",
+            "Derived classes must provide an implementation.",
+        );
+    };
+    match target_type {
+        RuntimeType::Generic(td, mut args) if crate::invoke_args::is_nullable(&td) => {
+            let underlying = crate::common::get_runtime_type(ctx, args.swap_remove(0));
+            ctx.push_obj(underlying);
+        }
+        _ => ctx.push(StackValue::null()),
+    }
+    StepResult::Continue
+}
+
 pub fn handle_get_type_handle<'gc, T: TypedStackOps<'gc> + LoaderOps + MemoryOps<'gc>>(
     ctx: &mut T,
     _generics: &GenericLookup,

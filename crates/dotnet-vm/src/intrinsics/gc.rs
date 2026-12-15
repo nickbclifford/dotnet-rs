@@ -72,8 +72,10 @@ pub fn intrinsic_environment_cctor<'gc, T: TypedStackOps<'gc>>(
     StepResult::Continue
 }
 
-/// System.Environment::get_ProcessorCount()
+/// System.Environment::get_ProcessorCount(), and the QCall-backed helper behind it, which .NET 11's
+/// `Lock` calls directly.
 #[dotnet_intrinsic("static int System.Environment::get_ProcessorCount()")]
+#[dotnet_intrinsic("static int System.Environment::GetProcessorCount()")]
 pub fn intrinsic_environment_processor_count<'gc, T: TypedStackOps<'gc>>(
     ctx: &mut T,
     _method: MethodDescription,
@@ -85,8 +87,14 @@ pub fn intrinsic_environment_processor_count<'gc, T: TypedStackOps<'gc>>(
     StepResult::Continue
 }
 
-/// System.Environment::get_CurrentManagedThreadId()
+/// System.Environment::get_CurrentManagedThreadId(), and .NET 11's `ManagedThreadId` accessors.
+/// The latter read a `[ThreadStatic]` that CoreCLR fills in when it sets up a thread; nothing in
+/// the VM writes it, so they would report 0 on every thread.
 #[dotnet_intrinsic("static int System.Environment::get_CurrentManagedThreadId()")]
+#[dotnet_intrinsic("static int System.Threading.ManagedThreadId::get_Current()")]
+#[dotnet_intrinsic(
+    "static int System.Threading.ManagedThreadId::get_CurrentManagedThreadIdUnchecked()"
+)]
 pub fn intrinsic_environment_current_managed_thread_id<'gc, T: TypedStackOps<'gc> + ThreadOps>(
     ctx: &mut T,
     _method: MethodDescription,

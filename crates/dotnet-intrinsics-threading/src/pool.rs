@@ -5,11 +5,15 @@ use dotnet_types::{generics::GenericLookup, members::MethodDescription};
 use dotnet_value::{
     StackValue,
     layout::{LayoutManager, Scalar},
+    object::ObjectRef,
 };
 use dotnet_vm_data::StepResult;
 use dotnet_vm_ops::ops::RawMemoryOps;
 
+// .NET 11 renamed `RequestWorkerThread` and changed the completion-count token's type; each
+// intercept below names both boundaries so neither version reaches `PortableThreadPool`.
 #[dotnet_intrinsic("static void System.Threading.ThreadPool::RequestWorkerThread()")]
+#[dotnet_intrinsic("static void System.Threading.ThreadPool::EnsureWorkerRequested()")]
 pub fn request<'gc, T: ThreadingIntrinsicHost<'gc>>(
     ctx: &mut T,
     _: MethodDescription,
@@ -29,7 +33,25 @@ pub fn placeholder<'gc, T: ThreadingIntrinsicHost<'gc>>(
     ctx.pool_placeholder()
 }
 
+/// .NET 11 types the completion-count token as `ThreadLocalNode`, which only
+/// `PortableThreadPool` can construct. The dispatcher hands the token back to the
+/// `NotifyWorkItemComplete` intercept below, which ignores it, so null stands in.
+#[dotnet_intrinsic(
+    "static System.Threading.ThreadInt64PersistentCounter/ThreadLocalNode System.Threading.ThreadPool::GetOrCreateThreadLocalCompletionCountNode()"
+)]
+pub fn completion_node<'gc, T: ThreadingIntrinsicHost<'gc>>(
+    ctx: &mut T,
+    _: MethodDescription,
+    _: &GenericLookup,
+) -> StepResult {
+    ctx.push_obj(ObjectRef(None));
+    StepResult::Continue
+}
+
 #[dotnet_intrinsic("static bool System.Threading.ThreadPool::NotifyWorkItemComplete(object, int)")]
+#[dotnet_intrinsic(
+    "static bool System.Threading.ThreadPool::NotifyWorkItemComplete(System.Threading.ThreadInt64PersistentCounter/ThreadLocalNode, int)"
+)]
 pub fn complete<'gc, T: ThreadingIntrinsicHost<'gc>>(
     ctx: &mut T,
     _: MethodDescription,
@@ -39,6 +61,19 @@ pub fn complete<'gc, T: ThreadingIntrinsicHost<'gc>>(
     let _ = ctx.pop_obj();
     ctx.pool_complete();
     ctx.push_i32(1);
+    StepResult::Continue
+}
+
+/// .NET 11's dispatcher asks every 30 ms whether to give up its thread. The portable pool only
+/// records progress there and answers no, and the VM's pool keeps no such progress.
+#[dotnet_intrinsic("static bool System.Threading.ThreadPool::YieldFromDispatchLoop(int)")]
+pub fn yield_from_dispatch<'gc, T: ThreadingIntrinsicHost<'gc>>(
+    ctx: &mut T,
+    _: MethodDescription,
+    _: &GenericLookup,
+) -> StepResult {
+    let _ = ctx.pop_i32();
+    ctx.push_i32(0);
     StepResult::Continue
 }
 

@@ -237,7 +237,7 @@ pub(crate) fn throw_byref_like_value<'gc, T: ReflectionIntrinsicHost<'gc>>(
     )
 }
 
-fn is_nullable(td: &TypeDescription) -> bool {
+pub(crate) fn is_nullable(td: &TypeDescription) -> bool {
     let definition = td.definition();
     definition.name == "Nullable`1" && definition.namespace.as_deref() == Some("System")
 }

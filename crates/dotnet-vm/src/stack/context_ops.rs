@@ -819,13 +819,22 @@ impl<'a, 'gc> dotnet_intrinsics_threading::PoolHost<'gc> for VesContext<'a, 'gc>
                         .into(),
                 );
             };
+            // The worker discards the result: `bool` through .NET 10, the `DispatchResult` enum
+            // from .NET 11.
             let signature = dispatch.signature();
             if signature.instance
                 || !signature.parameters.is_empty()
                 || !matches!(
                     &signature.return_type.1,
                     Some(dotnetdll::prelude::ParameterType::Value(MethodType::Base(base)))
-                        if matches!(base.as_ref(), dotnetdll::prelude::BaseType::Boolean)
+                        if matches!(
+                            base.as_ref(),
+                            dotnetdll::prelude::BaseType::Boolean
+                                | dotnetdll::prelude::BaseType::Type {
+                                    value_kind: Some(dotnetdll::prelude::ValueKind::ValueType),
+                                    ..
+                                }
+                        )
                 )
             {
                 return StepResult::Error(

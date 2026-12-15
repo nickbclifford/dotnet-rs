@@ -82,6 +82,8 @@ pub fn intrinsic_type_get_type<'gc, T: ReflectionIntrinsicHost<'gc>>(
 #[dotnet_intrinsic("bool System.Type::get_IsConstructedGenericType()")]
 #[dotnet_intrinsic("System.Type System.Type::GetGenericTypeDefinition()")]
 #[dotnet_intrinsic("System.Type[] System.Type::GetGenericArguments()")]
+#[dotnet_intrinsic("System.Type System.Type::GetNullableUnderlyingType()")]
+#[dotnet_intrinsic("System.Type System.RuntimeType::GetNullableUnderlyingType()")]
 #[dotnet_intrinsic("System.RuntimeTypeHandle System.Type::get_TypeHandle()")]
 #[dotnet_intrinsic("System.Type System.Type::MakeGenericType(System.Type[])")]
 #[dotnet_intrinsic("System.Type System.Type::MakeByRefType()")]
@@ -231,6 +233,7 @@ pub fn runtime_type_intrinsic_call<'gc, T: ReflectionIntrinsicHost<'gc>>(
         ("GetGenericArguments" | "get_GenericArguments", 0) => {
             handle_get_generic_arguments(ctx, generics)
         }
+        ("GetNullableUnderlyingType", 0) => handle_get_nullable_underlying_type(ctx, generics),
         ("GetTypeHandle" | "get_TypeHandle", 0) => handle_get_type_handle(ctx, generics),
         ("MakeGenericType", 1) => handle_make_generic_type(ctx, generics),
         ("MakeByRefType", 0) => handle_make_by_ref_type(ctx, generics),
