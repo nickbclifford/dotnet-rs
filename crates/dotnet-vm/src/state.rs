@@ -407,6 +407,9 @@ pub struct SharedGlobalState {
     pub(crate) canonical: crate::threading::canonical::CanonicalService,
     #[cfg(all(test, feature = "multithreading"))]
     pub(crate) collect_between_canonical_lookups: Arc<std::sync::atomic::AtomicBool>,
+    /// Test fault: the finalizer thread panics before it opens the canonical service.
+    #[cfg(all(test, feature = "multithreading"))]
+    pub(crate) panic_finalizer_startup: AtomicBool,
     #[cfg(feature = "multithreading")]
     pub(crate) finalizer_shutdown: AtomicBool,
     pub metrics: Arc<RuntimeMetrics>,
@@ -572,6 +575,8 @@ impl SharedGlobalState {
             canonical: Default::default(),
             #[cfg(all(test, feature = "multithreading"))]
             collect_between_canonical_lookups: Default::default(),
+            #[cfg(all(test, feature = "multithreading"))]
+            panic_finalizer_startup: AtomicBool::new(false),
             #[cfg(feature = "multithreading")]
             reflection_registry: SharedReflectionRegistry::new(),
             resolution_shared_cache: OnceLock::new(),

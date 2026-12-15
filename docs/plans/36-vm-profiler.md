@@ -1084,7 +1084,8 @@ matched A/B before a change is kept. In brief:
 - Building a VM calls `available_parallelism` and allocates DashMap shards each time; on MT each
   VM also starts its own finalizer thread, which is most of what MT `static_fields_cold`
   `cold_first_use_*` measures.
-- A finalizer thread that panics during startup leaves the main thread waiting forever.
+- A finalizer thread that panicked during startup left the main thread waiting forever; fixed
+  since, so the panic now aborts the VM with an error.
 
 The review fixed four problems in the profiler and its tooling: the timer's first expiry (short
 registrations went unsampled), drop glue folding into `_start`, the unbounded thread table, and
@@ -1130,11 +1131,11 @@ Anchors are at the slice 3 tree (uncommitted on 9c95a1f3).
 | `StaticInit` | `StaticStorageManager::init` — `crates/dotnet-vm/src/statics.rs:921` |
 | `Intrinsic`, `PInvoke` | `dispatch_resolved_method` — `crates/dotnet-vm/src/stack/call_ops_impl.rs:1010`, `:1072`; `intrinsic_constructor_call` — `crates/dotnet-vm/src/intrinsics/mod.rs:475` |
 | `ExceptionThrown`, `ExceptionThrow`, `ExceptionSearch`, `ExceptionUnwind` | `ExceptionHandlingSystem::handle_exception` — `crates/dotnet-exceptions/src/lib.rs:184`–`198` |
-| `GcCollect` | `Executor::perform_full_gc` — `executor.rs:1445` |
+| `GcCollect` | `Executor::perform_full_gc` — `executor.rs:1460` |
 | `GcPhase` | `collect_all_arenas` phase steps — `crates/dotnet-vm/src/gc/coordinator.rs:573`; commands executed at a safepoint — `crates/dotnet-vm/src/threading/basic.rs:496` |
 | `GcSafepoint` (off-CPU) | `ThreadManager::safe_point` — `threading/basic.rs:482` |
 | `GcWait` (off-CPU) | `wait_on_other_arenas` — `coordinator.rs:529`; `request_stop_the_world` (`stop the world`) — `threading/basic.rs:533` |
-| `Park` (off-CPU) | scheduler `ticket.wait` in `Executor::run_inner`, with `guest::park()` before it — `executor.rs:1364`–`1372` |
+| `Park` (off-CPU) | scheduler `ticket.wait` in `Executor::run_inner`, with `guest::park()` before it — `executor.rs:1379`–`1387` |
 | `MonitorContention` (off-CPU) | `enter`, `enter_with_timeout` — `crates/dotnet-vm/src/sync/threaded.rs:123`, `:162` |
 | `DynamicMethodCompile` | `build` — `crates/dotnet-intrinsics-reflection/src/dynamic_method.rs:1225` |
 | Allocation samples | `ObjectRef::new` — `crates/dotnet-value/src/object/mod.rs:503`; type name from `HeapStorage::profiler_type_name` — `crates/dotnet-value/src/object/heap_storage.rs:171` |

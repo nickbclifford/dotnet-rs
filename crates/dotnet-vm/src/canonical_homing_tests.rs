@@ -945,3 +945,37 @@ fn canonical_homing_nested_failure() {
         "a failing nested method must not publish the parent property"
     );
 }
+
+/// A finalizer thread that panics before opening the service must not strand the thread that
+/// started it: the service closes, the panic becomes the VM's fatal error, and startup returns.
+#[test]
+fn finalizer_startup_panic_closes_the_service() {
+    let state = shared();
+    let _shutdown = ShutdownOnDrop(state.clone());
+    state.panic_finalizer_startup.store(true, Ordering::Release);
+
+    // Start on a helper thread so a regression fails this test instead of hanging it.
+    let (started, returned) = std::sync::mpsc::channel();
+    let starter = state.clone();
+    std::thread::spawn(move || {
+        let main = Executor::new(starter);
+        main.start_finalizer_thread();
+        started.send(()).expect("the test is waiting");
+    });
+    returned
+        .recv_timeout(Duration::from_secs(20))
+        .expect("start_finalizer_thread returns after the finalizer thread panics");
+
+    assert!(state.canonical.is_settled(), "the service is closed");
+    assert!(!state.canonical.is_active());
+    assert!(state.is_abort_requested());
+    let error = state
+        .fatal_worker_error()
+        .expect("the panic is the fatal error");
+    assert!(
+        error
+            .to_string()
+            .contains("the finalizer thread panicked: injected finalizer startup panic"),
+        "unexpected error: {error}"
+    );
+}

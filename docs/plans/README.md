@@ -262,11 +262,6 @@ Evidence and IDs (p01…, R01…) are defined in the
 - **`event_handoff` regression lead:** MT `event_handoff` is 4.7% slower than at plan 34
   (6.11 against 5.83 ms) while every other row is within ±2.4%. Unbisected; the A/B of b3891846
   against HEAD needs a quiet host ([lead 11](evidence/36-closeout-review.md#11-event_handoff-is-47-slower-than-at-plan-34)).
-- **Finalizer startup failure hangs the main thread:** if the finalizer thread panics before the
-  canonical service opens, `wait_for_canonical_startup` (`crates/dotnet-vm/src/executor.rs`)
-  never returns, because it checks only for an abort request or a settled service, not for the
-  worker's `Lifecycle::Leaked`. Observed when managed thread IDs ran out
-  ([closeout](evidence/36-closeout-review.md#finalizer-startup-failure-hangs-the-main-thread)).
 
 ## Writing a plan
 

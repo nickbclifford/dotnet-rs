@@ -995,7 +995,18 @@ impl Executor {
         self.shared.notify_finalizer_service_started();
         let shared = self.shared.clone();
         self.shared.workers.spawn_finalizer_owner(move |worker| {
-            Self::run_finalizer_thread(shared, worker);
+            let service = Arc::clone(&shared);
+            let run = std::panic::AssertUnwindSafe(|| Self::run_finalizer_thread(shared, worker));
+            // A panic skips the close at the end of `run_finalizer_thread`, and an unclosed
+            // service never settles: this thread would wait in `wait_for_canonical_startup`
+            // forever and requesters would queue for an owner that is gone. Abort the VM with the
+            // panic as its error and close the service; the registry then records the worker as
+            // leaked.
+            if let Err(panic) = std::panic::catch_unwind(run) {
+                service.report_worker_error(finalizer_panic_error(panic.as_ref()));
+                service.canonical.close();
+                std::panic::resume_unwind(panic);
+            }
         });
         self.wait_for_canonical_startup();
     }
@@ -1075,6 +1086,10 @@ impl Executor {
         shared: Arc<SharedGlobalState>,
         worker: crate::threading::workers::RunningWorker,
     ) {
+        #[cfg(test)]
+        if shared.panic_finalizer_startup.load(Ordering::Acquire) {
+            panic!("injected finalizer startup panic");
+        }
         let mut executor = Self::new(shared.clone());
         let mut service = executor.open_canonical_service().map(|()| false);
         let result = loop {
@@ -1603,6 +1618,17 @@ impl Drop for ArenaGuard {
             let _ = retained.drain(self.registration.take());
         }
     }
+}
+
+/// The VM error that a panic on the finalizer thread becomes, keeping the panic's message.
+#[cfg(feature = "multithreading")]
+fn finalizer_panic_error(panic: &(dyn std::any::Any + Send)) -> VmError {
+    let message = panic
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("non-string panic payload");
+    ExecutionError::InternalError(format!("the finalizer thread panicked: {message}").into()).into()
 }
 
 impl Executor {

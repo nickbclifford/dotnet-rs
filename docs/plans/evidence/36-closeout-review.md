@@ -246,7 +246,7 @@ This matters for cold starts and for any benchmark that builds a VM per iteratio
 ### 9. A finalizer thread per VM
 
 On MT, `Executor::run` spawns an OS finalizer thread for every VM and waits until it has opened
-the canonical service (`crates/dotnet-vm/src/executor.rs:991–1019`). In `static_fields_cold`
+the canonical service (`crates/dotnet-vm/src/executor.rs:991–1031`). In `static_fields_cold`
 `cold_first_use_*`, whose timed region is one `run()` on a fresh VM, the baseline measures
 8.5–10.5 µs on ST and 21.0–24.6 µs on MT. Matched pinned captures account for the difference, in
 CPU per iteration:
@@ -293,18 +293,27 @@ quiet host.
 
 ## Finalizer startup failure hangs the main thread
 
-A correctness bug, not a performance finding, but this review hit it. Managed thread IDs are never
-reused and are capped at 65,535 per process (`allocate_managed_thread_id`,
-`crates/dotnet-vm/src/threading/basic.rs:198`; R08). `static_fields_cold` builds a VM, and so a
-finalizer thread, per iteration, and Criterion's 10 s profile mode ran out of IDs. In
-`cold_setup_load` the main thread panicked ("managed thread ID exhaustion: compact ObjectRef
-supports IDs 1..=65535: 65536") and the process exited. In `cold_first_use_load` the finalizer
-thread panicked with the same message and the main thread waited forever. `spawn_owner_inner`
-catches the panic, marks the worker `Lifecycle::Leaked` and notifies
+A correctness bug, not a performance finding, but this review hit it; it is now fixed, as the end of
+this section describes. Managed thread IDs are never reused and are capped at 65,535 per process
+(`allocate_managed_thread_id`, `crates/dotnet-vm/src/threading/basic.rs:198`; R08).
+`static_fields_cold` builds a VM, and so a finalizer thread, per iteration, and Criterion's 10 s
+profile mode ran out of IDs. In `cold_setup_load` the main thread panicked ("managed thread ID
+exhaustion: compact ObjectRef supports IDs 1..=65535: 65536") and the process exited. In
+`cold_first_use_load` the finalizer thread panicked with the same message and the main thread waited
+forever. `spawn_owner_inner` catches the panic, marks the worker `Lifecycle::Leaked` and notifies
 (`crates/dotnet-vm/src/threading/workers.rs:264–279`), but `wait_for_canonical_startup`
-(`executor.rs:1004`) leaves its loop only on an abort request or a settled canonical service,
+(`executor.rs:1015`) leaves its loop only on an abort request or a settled canonical service,
 neither of which a dead finalizer thread produces. The process hung for 18 minutes before it was
 killed. The evidence is in `target/perf-traces/36/vm/run1/run1-static_fields_cold-failures.md`.
+
+**Fixed after the review.** A panic on the finalizer thread skipped the `canonical.close()` at the
+end of `run_finalizer_thread`. The thread's closure in `start_finalizer_thread` now catches the
+panic, reports it as the VM's fatal error ("the finalizer thread panicked: …"), which requests an
+abort, closes the canonical service and resumes unwinding, so the registry still records the
+worker as leaked. The waiting thread wakes and `Executor::run` returns the error. A panic after the
+service opened is handled the same way, so requesters no longer queue for an owner that is gone.
+`finalizer_startup_panic_closes_the_service` injects a startup panic; without the fix it times
+out. The ID cap itself remains (R08 in the plans README).
 
 ## Not covered
 
