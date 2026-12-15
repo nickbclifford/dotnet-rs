@@ -488,11 +488,10 @@ jobs:
             integration_tests_impl::diff_harness::live_finalizer_wait_matches_dotnet \
             integration_tests_impl::diff_harness::foreground_finalizer_wait_matches_dotnet \
             integration_tests_impl::diff_harness::thread_finalization_matches_dotnet \
-            integration_tests_impl::fixtures::shutdown_waits_for_active_retired_finalizer \
-            integration_tests_impl::fixtures::harness_timeout_aborts_and_reaps_retired_finalizer \
-            integration_tests_impl::fixtures::retired_finalizer_observes_abort \
-            integration_tests_impl::fixtures::retired_finalizer_shutdown_observes_abort \
-            integration_tests_impl::fixtures::retired_finalizer_keeps_entry_arena_until_completion; do
+            integration_tests_impl::fixtures::shutdown_interrupts_active_finalizer \
+            integration_tests_impl::fixtures::harness_timeout_aborts_and_reaps_finalizer_thread \
+            integration_tests_impl::fixtures::finalizer_thread_observes_abort \
+            integration_tests_impl::fixtures::finalizer_thread_keeps_entry_arena_until_completion; do
             python3 scripts/ci_diagnostics.py run --dir "$RUNNER_TEMP/finalizer-diag" --phase execute --case "$(echo "$test" | tr : _)" --features multithreading --timeout 30 \
               --require "test result: ok. 1 passed; 0 failed; 0 ignored;" -- \
               cargo test -p dotnet-cli --test integration_tests --no-default-features --features multithreading \
