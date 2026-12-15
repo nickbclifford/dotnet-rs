@@ -145,6 +145,16 @@ fn stdout_is_preserved_on_internal_error_exit_with_pipe_and_file_capture() {
     const EXPECTED_STDERR: &[u8] =
         b"Internal VM error: Intrinsic error: Intrinsic error: debug test requested a post-execution failure\n";
 
+    // Stderr is compared exactly, so the child must not inherit the GC trace that some CI lanes
+    // enable through DOTNET_TRACE_GC_PTR_READ.
+    fn internal_error_command(harness: &TestHarness, dll_path: &Path) -> std::process::Command {
+        let mut command = harness.cli_command(dll_path);
+        command
+            .env("DOTNET_RS_DEBUG_TEST_POST_EXECUTION_ERROR", "1")
+            .env_remove("DOTNET_TRACE_GC_PTR_READ");
+        command
+    }
+
     fn assert_internal_error_output(output: Output) {
         assert_eq!(output.status.code(), Some(1));
         assert_eq!(output.stdout, EXPECTED_STDOUT);
@@ -163,8 +173,7 @@ fn stdout_is_preserved_on_internal_error_exit_with_pipe_and_file_capture() {
         "tests/fixtures/basic/stdout_before_internal_error_42.cs",
     ));
 
-    let mut pipe_command = harness.cli_command(&dll_path);
-    pipe_command.env("DOTNET_RS_DEBUG_TEST_POST_EXECUTION_ERROR", "1");
+    let mut pipe_command = internal_error_command(&harness, &dll_path);
     assert_internal_error_output(fixture_output(&mut pipe_command, "VM pipe capture"));
 
     let nonce = SystemTime::now()
@@ -176,8 +185,7 @@ fn stdout_is_preserved_on_internal_error_exit_with_pipe_and_file_capture() {
         std::process::id()
     ));
     let _remove_stdout_file = RemoveFileOnDrop(stdout_path.clone());
-    let mut file_command = harness.cli_command(&dll_path);
-    file_command.env("DOTNET_RS_DEBUG_TEST_POST_EXECUTION_ERROR", "1");
+    let mut file_command = internal_error_command(&harness, &dll_path);
     let (file_output, timed_out) = output_with_file_stdout_deadline(
         &mut file_command,
         &stdout_path,
