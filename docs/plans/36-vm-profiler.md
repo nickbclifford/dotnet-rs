@@ -3,7 +3,8 @@
 **Status:** Slices 1 to 3 complete. The recorder (`crates/dotnet-profiler`), the VM hooks and
 `dnprof` (`crates/dotnet-profiler-cli`) exist. The [slice 1 results](#slice-1-results-2026-12-14),
 the [slice 2 walkthrough](#slice-2-results-2026-12-14) and the
-[slice 3 results](#slice-3-results-2026-12-14) meet their exit criteria. Slice 4 is scoped only
+[slice 3 results](#slice-3-results-2026-12-14) meet their exit criteria.
+`scripts/profile_perf.sh --backend vm` builds the lane, records and exports. Slice 4 is scoped only
 from a question the existing views cannot answer. Decisions are recorded in
 [Decisions](#decisions).
 
@@ -414,7 +415,8 @@ stop, and an `atexit` hook calls it in any other process. The file is a self-des
 `serde_json` document (`dotnet_profiler::format`):
 
 - header: command line, pid, interval, start and duration, and whether `debug_assertions` was on
-  (slice 1; commit, features and Cargo profile are not recorded yet)
+  (slice 1; commit, features and Cargo profile are not recorded, but `profile_perf.sh`'s
+  `command.txt` records them)
 - string, method and activity tables
 - per-thread samples as prefix-table stack indices with timestamps and CPU deltas; native frames
   stored as addresses
@@ -575,11 +577,15 @@ A custom viewer would read the same capture file.
   `teardown` when `BenchmarkExecutor` drops, plus an iteration marker per
   `RepeatedBenchmark::run`. The cold-run path (`cold_run_observed`) marks `setup` and `run`. The `atexit` hook
   finishes the capture when the bench process exits.
-- **`profile_perf.sh --backend vm` (not built).** It would reuse the script's target selection,
-  untraced prewarm, frame-pointer `RUSTFLAGS` and `command.txt` manifest, and write
-  `capture.json`, the Firefox export, `summary.txt` and the quality report. Until then, build the
-  lane and set `DOTNET_RS_PROFILE` by hand ([slice 2 results](#slice-2-results-2026-12-14) has
-  the commands).
+- **`profile_perf.sh --backend vm`.** It reuses the script's target selection, untraced prewarm,
+  frame-pointer `RUSTFLAGS`, `profiling` profile and `command.txt` manifest. It adds the
+  `profiler` feature, builds in `target/vm-profiler` with `CRITERION_HOME` under it, builds `dnprof`
+  there, and records with `DOTNET_RS_PROFILE=<output>/capture-{pid}.json`. Bench mode defaults to
+  Criterion's `--profile-time 10` loop, so no profiler-lane timing is stored. A run writes
+  `capture.json`, `capture.firefox.json`, `summary.txt` and `quality.txt` (the summary's header
+  lines). It also writes folded stacks and flamegraphs twice, VM-only and mixed. The manifest
+  records the workspace commit, which the capture header does not. Usage is in
+  [BENCHMARK_WORKFLOW.md](../BENCHMARK_WORKFLOW.md#backend-vm).
 - **No changes** to the tracer, `InstructionRingBuffer` or `bench-instrumentation`. The tracer
   allocates a `String` per event and serves logs; the profiler is a separate mechanism.
 

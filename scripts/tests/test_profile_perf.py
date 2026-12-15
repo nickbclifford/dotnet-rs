@@ -143,6 +143,8 @@ with (root / 'calls.jsonl').open('a') as f:
 args = sys.argv[1:]
 if args[0] == 'test':
     print(json.dumps({'executable': str(root / 'integration_tests-fake')}, separators=(',', ':')))
+elif args[0] == 'build':
+    print(json.dumps({'executable': str(root / 'tools' / 'dnprof')}, separators=(',', ':')))
 else:
     target = args[args.index('--bench') + 1]
     def artifact(name, package, kind, exe):
@@ -172,13 +174,49 @@ from pathlib import Path
 root = Path(os.environ['PROFILE_TEST_ROOT'])
 with (root / 'calls.jsonl').open('a') as f:
     f.write(json.dumps([Path(sys.argv[0]).name, *sys.argv[1:]]) + '\n')
+with (root / 'env.jsonl').open('a') as f:
+    f.write(json.dumps({k: v for k, v in os.environ.items()
+                        if k.startswith(('DOTNET_RS_PROFILE', 'CARGO_TARGET_DIR', 'CRITERION_HOME'))}) + '\n')
 if '--list' in sys.argv:
     print('fixture_match: test')
+# Stand in for the recorder: one capture per recording process (FAKE_CAPTURES of them).
+if 'DOTNET_RS_PROFILE' in os.environ:
+    for pid in range(os.getpid(), os.getpid() + int(os.environ.get('FAKE_CAPTURES', '1'))):
+        Path(os.environ['DOTNET_RS_PROFILE'].replace('{pid}', str(pid))).write_text('{}')
 """
         for name in ('selected', 'decoy', 'integration_tests-fake'):
             path = self.root / name
             path.write_text(executable)
             path.chmod(0o755)
+
+    def fake_dnprof(self):
+        tools = self.root / 'tools'
+        tools.mkdir()
+        path = tools / 'dnprof'
+        path.write_text(r"""#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+root = Path(os.environ['PROFILE_TEST_ROOT'])
+with (root / 'calls.jsonl').open('a') as f:
+    f.write(json.dumps(['dnprof', *sys.argv[1:]]) + '\n')
+command = sys.argv[1]
+capture = Path(next(a for a in sys.argv[2:] if not a.startswith('-')))
+if command == 'summary':
+    print(f'capture {capture.name}')
+    print('quality 10 samples')
+    print('         uncut-roots=0 dropped-markers=0')
+    print()
+    print('table row')
+elif command == 'firefox':
+    capture.with_name(capture.stem + '.firefox.json').write_text('{}')
+elif command == 'folded':
+    Path(sys.argv[sys.argv.index('-o') + 1]).write_text('main;f 1\n')
+""")
+        path.chmod(0o755)
+        self._program('inferno-flamegraph', '#!/bin/sh\necho "<svg/>"\n')
+
+    def environments(self):
+        return [json.loads(line) for line in (self.root / 'env.jsonl').read_text().splitlines()]
 
     def _program(self, name, content):
         path = self.bin / name
@@ -343,6 +381,114 @@ sys.exit(1)
         self.assertEqual(exe_calls[1:], [
             ['integration_tests-fake', 'fixture_match', '--exact', '--nocapture', '--test-threads=1', '--ignored'],
             ['integration_tests-fake', 'fixture_match', '--exact', '--nocapture', '--test-threads=1', '--ignored']])
+
+    def test_vm_backend_bench_lane_and_exports(self):
+        self.fake_dnprof()
+        # A caller's own DOTNET_RS_PROFILE must not reach the prewarm.
+        self.env['DOTNET_RS_PROFILE'] = str(self.root / 'stray.json')
+        output = self.root / 'vm'
+        result = self.run_cli('bench', '--backend', 'vm', '--name', 'json', '--output-dir',
+                              str(output), '--', '--exact')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = self.calls()
+        self.assertEqual(calls[0], ['cargo', 'build', '--release', '-p', 'dotnet-profiler-cli',
+                                    '--message-format=json'])
+        cargo = calls[1]
+        self.assertEqual(cargo[:2], ['cargo', 'bench'])
+        self.assertEqual(cargo[cargo.index('--features') + 1], 'profiler')
+        self.assertEqual([c for c in calls if c[0] == 'selected'], [
+            ['selected', 'json', '--warm-up-time', '0.3', '--measurement-time', '0.3',
+             '--sample-size', '10'],
+            ['selected', '--bench', 'json', '--profile-time', '10', '--exact']])
+        self.assertEqual([c[1:] for c in calls if c[0] == 'dnprof'], [
+            ['summary', str(output / 'capture.json')],
+            ['firefox', str(output / 'capture.json')],
+            ['folded', str(output / 'capture.json'), '-o', str(output / 'stacks.folded')],
+            ['folded', '--vm-only', str(output / 'capture.json'), '-o',
+             str(output / 'stacks-vm.folded')]])
+        lane = self.root / 'target' / 'vm-profiler'
+        prewarm, capture = self.environments()
+        self.assertEqual(prewarm, {'CARGO_TARGET_DIR': str(lane),
+                                   'CRITERION_HOME': str(lane / 'criterion')})
+        self.assertEqual(capture, {'CARGO_TARGET_DIR': str(lane),
+                                   'CRITERION_HOME': str(lane / 'criterion'),
+                                   'DOTNET_RS_PROFILE': str(output / 'capture-{pid}.json'),
+                                   'DOTNET_RS_PROFILE_HZ': '1000'})
+        for name in ('capture.json', 'capture.firefox.json', 'summary.txt', 'stacks.folded',
+                     'flamegraph.svg', 'stacks-vm.folded', 'flamegraph-vm.svg', 'record.log'):
+            self.assertTrue((output / name).is_file(), name)
+        self.assertEqual(list(output.glob('capture-*.json')), [])
+        quality = (output / 'quality.txt').read_text().splitlines()
+        self.assertEqual(quality, [
+            f'[quality] backend=vm capture={output}/capture.json',
+            '[quality] capture capture.json',
+            '[quality] quality 10 samples',
+            '[quality]          uncut-roots=0 dropped-markers=0'])
+        self.assertIn('[quality] quality 10 samples', result.stderr)
+        metadata = (output / 'command.txt').read_text()
+        for line in ('backend: vm', 'raw_artifact: capture.json',
+                     'firefox_profiler_artifact: capture.firefox.json', 'frequency: 1000',
+                     'features: profiler', 'profile_time: 10', 'perf_event: <not applicable>',
+                     f'cargo_target_dir: {lane}', f'dnprof: {self.root / "tools" / "dnprof"}'):
+            self.assertIn(line + '\n', metadata)
+        self.assertFalse((self.root / 'stray.json').exists())
+
+    def test_vm_backend_options(self):
+        self.fake_dnprof()
+        result = self.run_cli('bench', '--backend', 'vm', '--name', 'json', '--features',
+                              'bench-instrumentation', '--frequency', '250', '--alloc-bytes',
+                              '0', '--sample-size', '5', '--no-prewarm')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = self.calls()
+        self.assertEqual(calls[1][calls[1].index('--features') + 1], 'bench-instrumentation,profiler')
+        self.assertEqual([c for c in calls if c[0] == 'selected'],
+                         [['selected', '--bench', 'json', '--sample-size', '5']])
+        environment, = self.environments()
+        self.assertEqual(environment['DOTNET_RS_PROFILE_HZ'], '250')
+        self.assertEqual(environment['DOTNET_RS_PROFILE_ALLOC_BYTES'], '0')
+
+    def test_vm_backend_fixture_and_several_processes(self):
+        self.fake_dnprof()
+        self.env['FAKE_CAPTURES'] = '2'
+        output = self.root / 'fixture'
+        result = self.run_cli('fixture', '--backend', 'vm', '--name', 'fixture_match',
+                              '--output-dir', str(output))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        cargo = [c for c in self.calls() if c[0] == 'cargo']
+        self.assertEqual(cargo[1][:2], ['cargo', 'test'])
+        self.assertEqual(cargo[1][cargo[1].index('--features') + 1], 'profiler')
+        captures = sorted(output.glob('capture-*.json'))
+        captures = [c for c in captures if not c.name.endswith('.firefox.json')]
+        self.assertEqual(len(captures), 2)
+        for capture in captures:
+            stem = capture.stem
+            for name in (f'{stem}.firefox.json', f'{stem}.summary.txt', f'{stem}.stacks.folded',
+                         f'{stem}.stacks-vm.folded', f'{stem}.flamegraph-vm.svg'):
+                self.assertTrue((output / name).is_file(), name)
+        self.assertFalse((output / 'capture.json').exists())
+        self.assertEqual((output / 'quality.txt').read_text().count('backend=vm'), 2)
+
+    def test_vm_backend_requires_a_capture(self):
+        self.fake_dnprof()
+        self.env['FAKE_CAPTURES'] = '0'
+        result = self.run_cli('fixture', '--backend', 'vm', '--name', 'fixture_match')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('no capture was written', result.stderr)
+
+    def test_vm_backend_rejects_other_backends_options(self):
+        for args in [('bench', '--backend', 'vm', '--record-only'),
+                     ('bench', '--backend', 'vm', '--call-graph', 'fp'),
+                     ('bench', '--backend', 'vm', '--event', 'instructions'),
+                     ('bench', '--backend', 'samply', '--alloc-bytes', '4096'),
+                     ('bench', '--backend', 'vm', '--alloc-bytes', 'many'),
+                     ('fixture', '--backend', 'vm', '--profile-time', '5'),
+                     ('bench', '--backend', 'vm', '--profile-time', '5', '--sample-size', '10'),
+                     ('bench', '--backend', 'vm', '--profile-time', 'long')]:
+            with self.subTest(args=args):
+                result = self.run_cli(*args, '--name', 'json')
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('error: ', result.stderr)
+                self.assertFalse(self.log.exists())
 
     def test_invalid_target_rejected_before_build(self):
         for args in [('bench', '--bench-target'), ('bench', '--bench-target', ''),

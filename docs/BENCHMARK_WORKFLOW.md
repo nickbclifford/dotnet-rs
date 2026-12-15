@@ -329,6 +329,50 @@ The perf recorder uses `--user-callchains` to capture user-space callchains with
 kernel stacks, including on hosts with `kernel.perf_event_paranoid=2`. The manifest records
 this scope. This does not establish unwind completeness for prebuilt std or system libraries.
 
+### Backend: vm
+
+`--backend vm` records with the VM's own profiler ([plan 36](plans/36-vm-profiler.md)) instead of
+perf or samply. Each sample carries the guest (C#) call stack, the VM activity in progress, the run
+phase and the Rust frames under them. The capture also holds allocation samples and cache-miss and
+type-load events. It needs no perf permissions, and `auto` never selects it.
+
+```bash
+./scripts/profile_perf.sh bench --backend vm --name linq_pipeline -- --exact
+./scripts/profile_perf.sh bench --backend vm --name ef_inmemory --profile-time 20 -- --exact
+./scripts/profile_perf.sh fixture --backend vm --name system_text_json
+```
+
+- **Lane.** The build adds `profiler` to `--features` and uses its own target directory,
+  `target/vm-profiler`, with `CRITERION_HOME=target/vm-profiler/criterion`. It neither invalidates
+  the default build nor mixes its timings into unprofiled Criterion results. `dnprof` is built in
+  the same directory.
+- **Length.** Bench mode runs Criterion's `--profile-time 10` loop, which does no analysis and saves
+  nothing, unless `--profile-time` or `--sample-size` is given.
+- **Rates.** `--frequency` sets `DOTNET_RS_PROFILE_HZ`, CPU-time samples per second per thread
+  (default 1000; the kernel's `CONFIG_HZ` caps the delivered rate). `--alloc-bytes` sets the mean
+  bytes allocated between allocation samples (default 16384; 0 disables them).
+  `DOTNET_RS_PROFILE_SECONDS` (default 60) passes through from the environment.
+- **Rejected options.** `--record-only`, `--call-graph` and `--event` belong to perf.
+
+A run writes:
+
+- `capture.json`: the raw capture.
+- `capture.firefox.json`: the [Firefox Profiler](https://profiler.firefox.com) import.
+- `summary.txt`: `dnprof summary`'s tables.
+- `stacks-vm.folded` and `flamegraph-vm.svg`: CPU microseconds over guest frames only, that is
+  managed methods with VM activities and opcodes as leaves. This is the quick look at where guest
+  code spends time.
+- `stacks.folded` and `flamegraph.svg`: the same with the Rust frames under each guest frame.
+- The SVGs are written only when Inferno or `flamegraph.pl` is installed.
+- `quality.txt`: the summary's capture and quality lines.
+- `command.txt` and `record.log`, as for the other backends. The manifest adds the workspace commit
+  the recorder was built from, which the capture does not record, and the lane's settings.
+
+When several processes record, each keeps its own `capture-<pid>.json` and exports carry that
+prefix. The `cold_start` workers do this, one runtime per iteration. Other views come from `dnprof`
+directly, for example `target/vm-profiler/release/dnprof folded --weight alloc capture.json` for
+allocated bytes by type or `dnprof summary --top 40 capture.json`.
+
 ### Call graph: fp (default) vs dwarf — perf backend
 
 The perf path defaults to **`fp`** (frame-pointer) unwinding. This is the right default: our
@@ -431,7 +475,9 @@ the recording and replay directories:
 - `quality.txt`: for perf, sample count plus period-weighted unresolved-leaf, foreign-process,
   and single-frame percentages, with the busiest process/thread identities. For samply, it records
   the capture mode and points at the Firefox Profiler artifact; perf-only percentages are not
-  fabricated.
+  fabricated. For vm, it holds `dnprof summary`'s capture and quality lines.
+- `capture.json`, `capture.firefox.json`, `summary.txt` (vm backend): see
+  [Backend: vm](#backend-vm).
 - `command.txt`: the trace manifest, including the discovered executable path, host/kernel and
   recorder data, and the artifact intended for Firefox Profiler import.
 - `record.log`: unfiltered recorder output, retained to diagnose recorder warnings or sample loss.

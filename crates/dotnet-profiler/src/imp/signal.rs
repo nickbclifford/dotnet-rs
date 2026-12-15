@@ -166,10 +166,11 @@ pub(crate) fn create_timer(interval_ns: u64) -> io::Result<usize> {
     // `spec` is live local storage.
     if unsafe { libc::timer_settime(timer, 0, &spec, std::ptr::null_mut()) } != 0 {
         let error = io::Error::last_os_error();
-        delete_timer(timer as usize);
+        delete_timer(timer.addr());
         return Err(error);
     }
-    Ok(timer as usize)
+    // `timer_t` is an opaque kernel ID typed as a pointer; it is never dereferenced.
+    Ok(timer.addr())
 }
 
 /// The calling thread's kernel TID, which profiling timers target.
@@ -184,7 +185,7 @@ pub(crate) fn delete_timer(timer: usize) {
     // SAFETY: F12.SamplerTimerOwned — the caller took this ID out of its single owner slot, so
     // the timer exists and is deleted exactly once.
     unsafe {
-        libc::timer_delete(timer as libc::timer_t);
+        libc::timer_delete(std::ptr::without_provenance_mut(timer));
     }
 }
 
@@ -207,7 +208,8 @@ pub(crate) fn current_stack_top() -> Option<usize> {
     unsafe {
         libc::pthread_attr_destroy(attr.as_mut_ptr());
     }
-    (read == 0).then(|| base as usize + size)
+    // Only a bound: `read_stack_word` reads through inline assembly, not a Rust pointer.
+    (read == 0).then(|| base.addr() + size)
 }
 
 pub(crate) fn monotonic_ns() -> u64 {
@@ -544,7 +546,8 @@ mod tests {
 
     impl FakeStack {
         fn base(&self) -> usize {
-            self.words.as_ptr() as usize
+            // `walk` reads these words back through inline assembly at the integer address.
+            self.words.as_ptr().expose_provenance()
         }
         fn at(&self, index: usize) -> usize {
             self.base() + index * 8

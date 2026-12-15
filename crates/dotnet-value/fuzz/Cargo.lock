@@ -148,6 +148,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "dotnet-profiler"
+version = "0.1.0"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "dotnet-types"
 version = "0.1.0"
 dependencies = [
@@ -176,6 +183,7 @@ version = "0.1.0"
 dependencies = [
  "arbitrary",
  "dashmap",
+ "dotnet-profiler",
  "dotnet-types",
  "dotnet-utils",
  "dotnetdll",

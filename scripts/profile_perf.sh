@@ -55,8 +55,22 @@ CARGO_PROFILE=""
 FEATURES=""
 NO_DEFAULT_FEATURES=0
 SAMPLE_SIZE="30"
+# Whether --frequency / --sample-size were given: the vm backend has its own defaults for both.
+FREQUENCY_SET=0
+SAMPLE_SIZE_SET=0
+# Seconds of Criterion's profiling loop (`--profile-time`: no analysis, no saved results) instead
+# of a measured --sample-size run.  Bench mode only; the vm backend defaults to 10.
+PROFILE_TIME=""
+# vm backend: mean bytes between allocation samples (DOTNET_RS_PROFILE_ALLOC_BYTES).
+ALLOC_BYTES=""
+# vm backend: the profiler lane's own target directory.  Its feature set and RUSTFLAGS would
+# otherwise invalidate the default build, and its Criterion output stays apart from unprofiled
+# results (CRITERION_HOME is set under it).
+VM_TARGET_DIR="target/vm-profiler"
+# vm backend: the dnprof executable built for this run.
+DNPROF=""
 PREWARM=1
-# Capture backend: "auto" (default), "perf", or "samply".
+# Capture backend: "auto" (default), "perf", "samply", or "vm".
 #   samply: frame-pointer sampling profiler with a native Firefox Profiler backend.  The build
 #           sets -Cforce-frame-pointers=yes, so it unwinds the full stack cheaply at every
 #           sample — far denser captures than perf's throttled DWARF path, with near-zero empty
@@ -64,7 +78,11 @@ PREWARM=1
 #           kernel.perf_event_paranoid <= 1.
 #   perf:   perf record → perf script → resolve_perf_syms.py → inferno.  Works at paranoid 2;
 #           produces a self-contained perf.script text dump and a perf.data for other tools.
-# auto picks samply when it is installed and paranoid allows it, else perf.
+#   vm:     the VM's own profiler (docs/plans/36-vm-profiler.md): guest call stacks with the Rust
+#           frames under them, VM activities, allocation samples, and cache-miss and type-load
+#           events.  Builds with the `profiler` feature in its own target directory, records
+#           through DOTNET_RS_PROFILE, and exports with dnprof.  Needs no perf permissions.
+# auto picks samply when it is installed and paranoid allows it, else perf.  It never picks vm.
 BACKEND="auto"
 EXTRA_ARGS=()
 RECORD_ONLY=0
@@ -88,16 +106,23 @@ Common options:
   --bench-target <target> Cargo bench target, bench mode only (default: end_to_end)
   --output-dir <path>     Output directory (default: target/perf-traces/bench-<target>-<name>/<timestamp> for bench)
                           Fixture default: target/perf-traces/fixture-<name>/<timestamp>
-  --frequency <hz>        Sampling frequency for perf or samply (default: 3997)
+  --frequency <hz>        Sampling frequency for perf or samply (default: 3997); for vm, CPU-time
+                          samples per second per thread (default: 1000, the kernel tick caps it)
   --event <event>         perf sampling event (default: cycles; perf backend only)
-  --call-graph <mode>     perf call graph mode (default: fp)
+  --call-graph <mode>     perf call graph mode (default: fp; perf backend only)
   --features <features>   Cargo features to enable
   --no-default-features   Disable Cargo default features
   --profile <profile>     Cargo profile (default: profiling — full debug info + bench-fat opts)
   --sample-size <n>       Criterion sample size for bench mode (default: 30)
-  --backend <name>        Capture backend: auto (default), perf, or samply. auto prefers
+  --profile-time <s>      Bench mode: run Criterion's profiling loop for about <s> seconds (no
+                          analysis, no saved results) instead of a --sample-size measurement.
+                          Default for --backend vm: 10
+  --backend <name>        Capture backend: auto (default), perf, samply, or vm. auto prefers
                           samply (denser, fully-symbolicated, native Firefox Profiler) when
                           it is installed and kernel.perf_event_paranoid <= 1, else perf.
+                          vm uses the VM's own profiler: guest stacks with Rust frames,
+                          activities, allocations and cache misses (never chosen by auto)
+  --alloc-bytes <n>       vm only: mean bytes between allocation samples (default: 16384; 0 off)
   --record-only           Record perf.data and recording.json without processing (perf only)
   --manifest <path>       Completed recording manifest for process mode
   --no-prewarm            Skip the untraced warm-up run (which builds the fixture DLL and
@@ -111,6 +136,7 @@ Examples:
   $0 bench --name json --sample-size 30
   $0 bench --name json -- --measurement-time 5
   $0 bench --bench-target metadata_load --name load_corlib/lazy -- --exact
+  $0 bench --backend vm --name ef_inmemory --profile-time 12 -- --exact
 USAGE
 }
 
@@ -175,6 +201,7 @@ parse_args() {
         ;;
       --frequency)
         FREQUENCY="$2"
+        FREQUENCY_SET=1
         shift 2
         ;;
       --event)
@@ -199,6 +226,15 @@ parse_args() {
         ;;
       --sample-size)
         SAMPLE_SIZE="$2"
+        SAMPLE_SIZE_SET=1
+        shift 2
+        ;;
+      --profile-time)
+        PROFILE_TIME="$2"
+        shift 2
+        ;;
+      --alloc-bytes)
+        ALLOC_BYTES="$2"
         shift 2
         ;;
       --backend)
@@ -257,6 +293,9 @@ ensure_tools() {
   fi
   if [[ "$BACKEND" == "samply" ]]; then
     command -v samply >/dev/null 2>&1 || fail "samply not found on PATH (cargo install samply)"
+  elif [[ "$BACKEND" == "vm" ]]; then
+    # The recorder is compiled into the workload and dnprof is built from the workspace.
+    :
   else
     command -v perf >/dev/null 2>&1 || fail "perf not found on PATH"
     command -v python3 >/dev/null 2>&1 || fail "python3 is required for recording manifests"
@@ -327,6 +366,11 @@ write_metadata() {
     recorder_version="$(perf --version 2>&1 || true)"
     perf_event="$PERF_EVENT"
     call_graph="$CALL_GRAPH"
+  elif [[ "$BACKEND" == "vm" ]]; then
+    # One capture per recording process; several are kept as capture-<pid>.json.
+    raw_artifact="capture.json"
+    profiler_artifact="capture.firefox.json"
+    recorder_version="dotnet-profiler at $(source_revision)"
   else
     raw_artifact="profile.json.gz"
     profiler_artifact="profile.json.gz"
@@ -336,7 +380,7 @@ write_metadata() {
   [[ -r /proc/sys/kernel/perf_event_mlock_kb ]] && perf_mlock_kb="$(< /proc/sys/kernel/perf_event_mlock_kb)"
   [[ -r /proc/sys/kernel/perf_event_max_sample_rate ]] && perf_max_sample_rate="$(< /proc/sys/kernel/perf_event_max_sample_rate)"
   if [[ -r /proc/cpuinfo ]]; then
-    cpu_model="$(awk -F ': ' '$1 == "model name" { print $2; exit }' /proc/cpuinfo 2>/dev/null || true)"
+    cpu_model="$(awk -F '[[:space:]]*: ' '$1 == "model name" { print $2; exit }' /proc/cpuinfo 2>/dev/null || true)"
     [[ -n "$cpu_model" ]] || cpu_model="<unavailable>"
   fi
 
@@ -369,7 +413,29 @@ write_metadata() {
     echo "kernel.perf_event_paranoid: $perf_paranoid"
     echo "kernel.perf_event_mlock_kb: $perf_mlock_kb"
     echo "kernel.perf_event_max_sample_rate: $perf_max_sample_rate"
+    if [[ "$BACKEND" == "vm" ]]; then
+      echo "profile_time: ${PROFILE_TIME:-<none>}"
+      echo "alloc_interval_bytes: ${ALLOC_BYTES:-${DOTNET_RS_PROFILE_ALLOC_BYTES:-<default>}}"
+      echo "sample_cap_seconds: ${DOTNET_RS_PROFILE_SECONDS:-<default>}"
+      echo "cargo_target_dir: $CARGO_TARGET_DIR"
+      echo "criterion_home: $CRITERION_HOME"
+      echo "dnprof: $DNPROF"
+    fi
   } > "$metadata"
+}
+
+# The workspace commit the recorder was built from, marked dirty when tracked files differ from it:
+# the capture itself does not record it.
+source_revision() {
+  local revision
+  revision="$(git -C "$SCRIPT_DIR" rev-parse HEAD 2>/dev/null)" || {
+    echo "<unavailable>"
+    return
+  }
+  if [[ -n "$(git -C "$SCRIPT_DIR" status --porcelain --untracked-files=no 2>/dev/null)" ]]; then
+    revision+="-dirty"
+  fi
+  echo "$revision"
 }
 
 # Emit `perf script` for $1 (perf.data) with the fields we need, falling back gracefully on
@@ -612,18 +678,121 @@ run_samply() {
   write_samply_quality "$profile"
 }
 
-# Dispatch to the selected capture backend.  Both implementations take (exe, target_name, args…).
+# Build dnprof in the lane's target directory.  Runs before the workload build so nothing compiles
+# between the pre-capture hook and the recording.
+build_dnprof() {
+  local cargo_json="$OUTPUT_DIR/cargo-dnprof.json"
+  echo "[vm] building dnprof"
+  cargo build --release -p dotnet-profiler-cli --message-format=json > "$cargo_json"
+  DNPROF="$(extract_executable "$cargo_json" '/dnprof$')"
+  [[ -n "$DNPROF" && -x "$DNPROF" ]] || fail "could not discover the dnprof executable from $cargo_json"
+}
+
+# Export one capture.  `prefix` is empty for a run's only capture and `capture-<pid>.` when
+# several processes recorded.
+export_vm_capture() {
+  local capture="$1"
+  local prefix="$2"
+  local summary="$OUTPUT_DIR/${prefix}summary.txt"
+
+  "$DNPROF" summary "$capture" > "$summary" || fail "dnprof summary failed for $capture"
+  echo "[vm] wrote $summary"
+  # Written next to the capture as <capture>.firefox.json; dnprof reports the path.
+  "$DNPROF" firefox "$capture" || fail "dnprof firefox failed for $capture"
+  # Two quick-look views: guest frames with the Rust frames under them, and guest frames alone
+  # (methods, activities and opcode leaves).
+  export_vm_flamegraph "$capture" "${prefix}stacks.folded" "${prefix}flamegraph.svg" \
+    "mixed stacks (guest and Rust frames)"
+  export_vm_flamegraph "$capture" "${prefix}stacks-vm.folded" "${prefix}flamegraph-vm.svg" \
+    "VM stacks (guest frames, activities, opcodes)" --vm-only
+
+  # The summary opens with its capture and quality lines, ended by a blank line.
+  {
+    echo "[quality] backend=vm capture=$capture"
+    awk 'NF == 0 { exit } { print "[quality] " $0 }' "$summary"
+  } >> "$OUTPUT_DIR/quality.txt"
+}
+
+# Write CPU-microsecond folded stacks, and an SVG from them when a flamegraph renderer is
+# installed: export_vm_flamegraph capture folded-name svg-name title [dnprof folded options…].
+export_vm_flamegraph() {
+  local capture="$1"
+  local folded="$OUTPUT_DIR/$2"
+  local svg="$OUTPUT_DIR/$3"
+  local title="$MODE $DEFAULT_LABEL: $4"
+  [[ "$(basename "$capture")" == capture.json ]] || title+=", $(basename "$capture")"
+  shift 4
+
+  "$DNPROF" folded "$@" "$capture" -o "$folded" || fail "dnprof folded failed for $capture"
+  echo "[vm] wrote $folded"
+  local renderer
+  for renderer in inferno-flamegraph flamegraph.pl; do
+    if command -v "$renderer" >/dev/null 2>&1; then
+      "$renderer" --countname µs --title "$title" "$folded" > "$svg" || fail "$renderer failed"
+      echo "[vm] wrote $svg"
+      return
+    fi
+  done
+}
+
+postprocess_vm_captures() {
+  local captures=()
+  mapfile -t captures < <(compgen -G "$OUTPUT_DIR/capture-*.json" | sort)
+  (( ${#captures[@]} > 0 )) || fail "no capture was written: the run must start a VM runtime (see $OUTPUT_DIR/record.log)"
+  if (( ${#captures[@]} == 1 )); then
+    mv "${captures[0]}" "$OUTPUT_DIR/capture.json"
+    export_vm_capture "$OUTPUT_DIR/capture.json" ""
+  else
+    # Cold-start benchmarks run each iteration in a child process, and each child records.
+    echo "[vm] ${#captures[@]} processes recorded; exporting each capture"
+    local capture
+    for capture in "${captures[@]}"; do
+      export_vm_capture "$capture" "$(basename "${capture%.json}")."
+    done
+  fi
+  cat "$OUTPUT_DIR/quality.txt" >&2
+}
+
+run_vm() {
+  local exe="$1"
+  shift
+  local target_name="$1"
+  shift
+  local record_log="$OUTPUT_DIR/record.log"
+  local output_abs
+  output_abs="$(cd "$OUTPUT_DIR" && pwd)"
+  write_metadata "$exe" "$target_name"
+
+  echo "[vm] output: $OUTPUT_DIR"
+  echo "[vm] executable: $exe"
+  echo "[vm] target: $target_name"
+
+  # `{pid}` keeps each recording process's capture apart.
+  local profile_env=(
+    "DOTNET_RS_PROFILE=$output_abs/capture-{pid}.json"
+    "DOTNET_RS_PROFILE_HZ=$FREQUENCY"
+  )
+  if [[ -n "$ALLOC_BYTES" ]]; then
+    profile_env+=("DOTNET_RS_PROFILE_ALLOC_BYTES=$ALLOC_BYTES")
+  fi
+  if ! env "${profile_env[@]}" "$exe" "$@" 2>&1 | tee "$record_log"; then
+    fail "the profiled run failed; see $record_log"
+  fi
+  postprocess_vm_captures
+}
+
+# Dispatch to the selected capture backend.  Every implementation takes (exe, target_name, args…).
 run_capture() {
   # Optional executable for an idle-host check after build and prewarm, immediately before
   # starting the recorder. A failed check aborts the capture.
   if [[ -n "${PROFILE_PERF_PRE_CAPTURE_HOOK:-}" ]]; then
     "$PROFILE_PERF_PRE_CAPTURE_HOOK" 2>&1 | tee "$OUTPUT_DIR/pre-capture-hook.log"
   fi
-  if [[ "$BACKEND" == "samply" ]]; then
-    run_samply "$@"
-  else
-    run_perf "$@"
-  fi
+  case "$BACKEND" in
+    samply) run_samply "$@" ;;
+    vm) run_vm "$@" ;;
+    *) run_perf "$@" ;;
+  esac
 }
 
 run_fixture_mode() {
@@ -722,7 +891,13 @@ run_bench_mode() {
   # "test mode" (one iteration per case, to support `cargo test`) and barely runs the workload
   # — yielding a sparse, startup-dominated trace.  `cargo bench` passes `--bench` for us; when
   # we exec the binary ourselves we must pass it explicitly to get the real measurement loop.
-  run_capture "$exe" "$bench_case" --bench "$bench_case" --sample-size "$SAMPLE_SIZE" "${EXTRA_ARGS[@]}"
+  local criterion_args=(--bench "$bench_case")
+  if [[ -n "$PROFILE_TIME" ]]; then
+    criterion_args+=(--profile-time "$PROFILE_TIME")
+  else
+    criterion_args+=(--sample-size "$SAMPLE_SIZE")
+  fi
+  run_capture "$exe" "$bench_case" "${criterion_args[@]}" "${EXTRA_ARGS[@]}"
 }
 
 parse_args "$@"
@@ -735,14 +910,26 @@ if [[ "$MODE" == "process" ]]; then
 fi
 [[ -z "$RECORDING_MANIFEST" ]] || fail "--manifest is only valid for process"
 case "$BACKEND" in
-  auto|perf|samply) ;;
-  *) fail "unknown backend: $BACKEND (expected auto, perf, or samply)" ;;
+  auto|perf|samply|vm) ;;
+  *) fail "unknown backend: $BACKEND (expected auto, perf, samply, or vm)" ;;
 esac
 if ! [[ "$FREQUENCY" =~ ^[0-9]+$ ]]; then
   fail "--frequency must be an integer"
 fi
 if ! [[ "$SAMPLE_SIZE" =~ ^[0-9]+$ ]]; then
   fail "--sample-size must be an integer"
+fi
+if [[ -n "$PROFILE_TIME" ]]; then
+  [[ "$PROFILE_TIME" =~ ^[0-9]+(\.[0-9]+)?$ ]] || fail "--profile-time must be a number of seconds"
+  [[ "$MODE" == "bench" ]] || fail "--profile-time is only valid in bench mode"
+  [[ "$SAMPLE_SIZE_SET" -eq 0 ]] || fail "--profile-time and --sample-size are exclusive"
+fi
+if [[ -n "$ALLOC_BYTES" ]]; then
+  [[ "$BACKEND" == "vm" ]] || fail "--alloc-bytes applies only to --backend vm"
+  [[ "$ALLOC_BYTES" =~ ^[0-9]+$ ]] || fail "--alloc-bytes must be an integer"
+fi
+if [[ "$BACKEND" == "vm" && "$CALL_GRAPH" != "auto" ]]; then
+  fail "--call-graph applies only to the perf backend"
 fi
 
 # Resolve "auto" backend before ensure_tools so we verify the recorder we will actually use.
@@ -768,7 +955,7 @@ if [[ "$RECORD_ONLY" -eq 1 && "$BACKEND" != "perf" ]]; then
   fail "--record-only requires the perf backend"
 fi
 
-if [[ "$BACKEND" == "samply" && "$PERF_EVENT" != "cycles" ]]; then
+if [[ "$BACKEND" != "perf" && "$PERF_EVENT" != "cycles" ]]; then
   fail "--event applies only to the perf backend; use --backend perf for '$PERF_EVENT'"
 fi
 
@@ -804,6 +991,23 @@ if [[ "$BACKEND" == "perf" ]]; then
   fi
 fi
 
+# The VM profiler lane: its own target directory and Criterion home, the `profiler` feature, and
+# the profiler's defaults for rate and bench length.
+if [[ "$BACKEND" == "vm" ]]; then
+  [[ "$FREQUENCY_SET" -eq 1 ]] || FREQUENCY="1000"
+  if [[ "$MODE" == "bench" && -z "$PROFILE_TIME" && "$SAMPLE_SIZE_SET" -eq 0 ]]; then
+    PROFILE_TIME="10"
+  fi
+  FEATURES="${FEATURES:+$FEATURES,}profiler"
+  mkdir -p "$VM_TARGET_DIR"
+  CARGO_TARGET_DIR="$(cd "$VM_TARGET_DIR" && pwd)"
+  CRITERION_HOME="$CARGO_TARGET_DIR/criterion"
+  export CARGO_TARGET_DIR CRITERION_HOME
+  # Only the traced run records: the prewarm must not, whatever the caller's environment says.
+  unset DOTNET_RS_PROFILE
+  echo "[vm] target dir=$CARGO_TARGET_DIR, ${FREQUENCY} Hz per thread${PROFILE_TIME:+, Criterion --profile-time $PROFILE_TIME}"
+fi
+
 DEFAULT_LABEL="${NAME:-}"
 if [[ -z "$DEFAULT_LABEL" ]]; then
   if [[ "$MODE" == "fixture" ]]; then
@@ -820,6 +1024,12 @@ fi
 make_run_dir "$DEFAULT_LABEL"
 if [[ "$BACKEND" == "perf" ]]; then
   [[ ! -e "$OUTPUT_DIR/perf.data" && ! -e "$OUTPUT_DIR/recording.json" && ! -e "$OUTPUT_DIR/cargo-bench-no-run.json" && ! -e "$OUTPUT_DIR/cargo-test-no-run.json" ]] || fail "recording output already exists"
+fi
+if [[ "$BACKEND" == "vm" ]]; then
+  if compgen -G "$OUTPUT_DIR/capture*.json" >/dev/null; then
+    fail "recording output already exists"
+  fi
+  build_dnprof
 fi
 
 case "$MODE" in

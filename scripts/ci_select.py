@@ -88,7 +88,9 @@ FUZZ_ENTRIES = {
 # files by test_ci_select.py (which fails if this table drifts).
 #   VALUE_CLOSURE: crates the dotnet-value fuzz workspace builds.
 #   VM_CLOSURE: crates the Miri lanes and the dotnet-vm fuzz workspace build.
-VALUE_CLOSURE = frozenset({"dotnet-value", "dotnet-types", "dotnet-utils", "dotnet-metrics"})
+VALUE_CLOSURE = frozenset(
+    {"dotnet-value", "dotnet-types", "dotnet-utils", "dotnet-metrics", "dotnet-profiler"}
+)
 VM_CLOSURE = VALUE_CLOSURE | frozenset(
     {
         "dotnet-vm",
@@ -114,7 +116,7 @@ VM_CLOSURE = VALUE_CLOSURE | frozenset(
     }
 )
 # Workspace crates that no deep lane builds; their native tests stay in fast-core.
-NON_DEEP_CRATES = frozenset({"dotnet-cli", "dotnet-benchmarks"})
+NON_DEEP_CRATES = frozenset({"dotnet-cli", "dotnet-benchmarks", "dotnet-profiler-cli"})
 
 # Root-level files whose change can alter any build or lint outcome.
 ROOT_BUILD_CONFIG = frozenset(

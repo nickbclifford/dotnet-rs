@@ -172,6 +172,7 @@ version = "0.1.0"
 dependencies = [
  "dashmap",
  "dotnet-build-tools",
+ "dotnet-profiler",
  "dotnet-types",
  "dotnet-utils",
  "dotnet-value",
@@ -192,6 +193,7 @@ version = "0.1.0"
 name = "dotnet-exceptions"
 version = "0.1.0"
 dependencies = [
+ "dotnet-profiler",
  "dotnet-types",
  "dotnet-utils",
  "dotnet-value",
@@ -232,6 +234,7 @@ dependencies = [
  "dotnet-assemblies",
  "dotnet-intrinsics-delegates",
  "dotnet-macros",
+ "dotnet-profiler",
  "dotnet-types",
  "dotnet-utils",
  "dotnet-value",
@@ -320,6 +323,7 @@ dependencies = [
 name = "dotnet-metrics"
 version = "0.1.0"
 dependencies = [
+ "dotnet-profiler",
  "dotnet-utils",
  "serde",
 ]
@@ -342,6 +346,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "dotnet-profiler"
+version = "0.1.0"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "dotnet-runtime-memory"
 version = "0.1.0"
 dependencies = [
@@ -359,6 +370,7 @@ name = "dotnet-runtime-resolver"
 version = "0.1.0"
 dependencies = [
  "dotnet-assemblies",
+ "dotnet-profiler",
  "dotnet-types",
  "dotnet-utils",
  "dotnet-value",
@@ -412,6 +424,7 @@ version = "0.1.0"
 dependencies = [
  "arbitrary",
  "dashmap",
+ "dotnet-profiler",
  "dotnet-types",
  "dotnet-utils",
  "dotnetdll 0.5.1",
@@ -441,6 +454,7 @@ dependencies = [
  "dotnet-macros-core",
  "dotnet-metrics",
  "dotnet-pinvoke",
+ "dotnet-profiler",
  "dotnet-runtime-memory",
  "dotnet-runtime-resolver",
  "dotnet-simd",
@@ -459,6 +473,7 @@ dependencies = [
  "phf_codegen",
  "proc-macro2",
  "quote",
+ "smallvec",
  "syn 3.0.9",
  "tracing",
 ]
@@ -467,6 +482,7 @@ dependencies = [
 name = "dotnet-vm-data"
 version = "0.1.0"
 dependencies = [
+ "dotnet-profiler",
  "dotnet-types",
  "dotnet-utils",
  "dotnet-value",
