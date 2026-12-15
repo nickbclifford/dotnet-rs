@@ -12,8 +12,10 @@
 //!   between publishing a transition and its own publication, `step_normal` runs under the
 //!   transition's anchor.
 //! - **Collapse.** A run of consecutive frames outside the workspace (std, hashbrown, libc) is
-//!   kept as its outermost frame, the call the VM made. `--all-rust-frames` keeps every frame.
-//!   An activity ends a run.
+//!   kept as its outermost frame, the call the VM made. Drop glue for a workspace type ends a
+//!   run: a VM's teardown can run entirely through it, and would otherwise fold into the
+//!   process's start-up frames as `_start`. `--all-rust-frames` keeps every frame. An activity
+//!   ends a run.
 //!
 //! Off-CPU, allocation and event stacks were captured by the profiler itself, in ordinary code,
 //! so their innermost `dotnet_profiler` frames are dropped.
@@ -347,22 +349,41 @@ fn resolve_stack(
                 }
                 first_run = false;
                 let rust = rust.split_off(cut.unwrap_or(0));
-                let mut previous_outside = false;
-                for name in rust {
-                    let outside = !is_workspace(&name);
-                    if !options.all_rust_frames && outside && previous_outside {
-                        continue;
-                    }
-                    previous_outside = outside;
-                    out.push(Entry {
-                        kind: Kind::Rust,
-                        name,
-                    });
-                }
+                let rust = if options.all_rust_frames {
+                    rust
+                } else {
+                    collapse_outside(rust)
+                };
+                out.extend(rust.into_iter().map(|name| Entry {
+                    kind: Kind::Rust,
+                    name,
+                }));
             }
         }
     }
     drop_misattributed(out)
+}
+
+/// Keeps the outermost frame of each run of frames outside the workspace (see the module
+/// documentation). Drop glue for a workspace type counts as inside.
+fn collapse_outside(rust: Vec<Rc<str>>) -> Vec<Rc<str>> {
+    let mut previous_outside = false;
+    rust.into_iter()
+        .filter(|name| {
+            let outside = !is_workspace(name) && !is_workspace_drop(name);
+            let keep = !(outside && previous_outside);
+            previous_outside = outside;
+            keep
+        })
+        .collect()
+}
+
+/// Drop glue for a type that names a workspace crate anywhere in it:
+/// `core::ptr::drop_in_place<alloc::sync::Arc<dotnet_vm::state::SharedGlobalState>>`.
+fn is_workspace_drop(name: &str) -> bool {
+    name.trim_start_matches(['<', '&'])
+        .strip_prefix("core::ptr::drop_in_place<")
+        .is_some_and(|dropped| dropped.contains("dotnet") || dropped.contains("gc_arena"))
 }
 
 /// The plural label of an event kind, for track and table titles.
@@ -520,6 +541,40 @@ mod tests {
 
     fn names(stack: &[Entry]) -> Vec<&str> {
         stack.iter().map(|entry| &*entry.name).collect()
+    }
+
+    #[test]
+    fn workspace_drop_glue_ends_a_collapsed_run() {
+        // A cold VM's teardown: no frame between `_start` and libc names a workspace crate, but
+        // the drop glue names the workspace types it drops.
+        let frames: Vec<Rc<str>> = [
+            "_start",
+            "__libc_start_main",
+            "std::rt::lang_start_internal",
+            "core::ptr::drop_in_place<dotnet_benchmarks::BenchmarkExecutor>",
+            "core::ptr::drop_in_place<alloc::sync::Arc<dotnet_vm::state::SharedGlobalState>>",
+            "<alloc::sync::Arc<T,A> as core::ops::drop::Drop>::drop",
+            "alloc::sync::Arc<T,A>::drop_slow",
+            "core::ptr::drop_in_place<dotnet_vm::state::SharedGlobalState>",
+            "core::ptr::drop_in_place<hashbrown::raw::inner::RawTable<(usize,u8)>>",
+            "__GI___libc_free",
+        ]
+        .into_iter()
+        .map(Rc::from)
+        .collect();
+        let collapsed = collapse_outside(frames);
+        let collapsed: Vec<&str> = collapsed.iter().map(|name| &**name).collect();
+        assert_eq!(
+            collapsed,
+            [
+                "_start",
+                "core::ptr::drop_in_place<dotnet_benchmarks::BenchmarkExecutor>",
+                "core::ptr::drop_in_place<alloc::sync::Arc<dotnet_vm::state::SharedGlobalState>>",
+                "<alloc::sync::Arc<T,A> as core::ops::drop::Drop>::drop",
+                "core::ptr::drop_in_place<dotnet_vm::state::SharedGlobalState>",
+                "core::ptr::drop_in_place<hashbrown::raw::inner::RawTable<(usize,u8)>>",
+            ]
+        );
     }
 
     #[test]

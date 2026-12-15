@@ -156,21 +156,16 @@ pub fn render(
         per_thread.push((resolved.thread, thread_total));
     }
 
-    let _ = writeln!(
-        out,
-        "\nthreads                              samples      cpu    share"
-    );
-    for (thread, ns) in &per_thread {
-        let name = format!("{} ({})", thread.name, thread.tid);
-        let _ = writeln!(
-            out,
-            "  {:<34} {:>7} {:>7.1}ms {:>6.1}%",
-            name,
-            thread.quality.samples,
-            *ns as f64 / 1e6,
-            pct(*ns)
-        );
-    }
+    let rows = per_thread
+        .iter()
+        .map(|(thread, ns)| ThreadRow {
+            name: &thread.name,
+            tid: thread.tid,
+            samples: thread.quality.samples,
+            ns: *ns,
+        })
+        .collect();
+    write_threads(&mut out, rows, options.top, pct);
 
     let _ = writeln!(
         out,
@@ -1015,6 +1010,72 @@ fn guest_caller(stack: &[Entry], at: usize) -> Rc<str> {
         .map_or_else(|| Rc::from("(no guest frame)"), |e| e.name.clone())
 }
 
+/// One thread's line in the threads table.
+struct ThreadRow<'a> {
+    name: &'a str,
+    tid: u32,
+    samples: u64,
+    ns: u64,
+}
+
+/// The threads table: the `top` threads by CPU time, in capture order among equals, then one line
+/// for the rest with their names counted (`dotnet finalizer ×3542`). A cold-start benchmark
+/// starts a VM, and so its threads, on every iteration.
+fn write_threads(
+    out: &mut String,
+    mut rows: Vec<ThreadRow<'_>>,
+    top: usize,
+    pct: impl Fn(u64) -> f64,
+) {
+    let _ = writeln!(
+        out,
+        "\nthreads                              samples      cpu    share"
+    );
+    rows.sort_by_key(|row| std::cmp::Reverse(row.ns));
+    let rest = rows.split_off(rows.len().min(top));
+    for row in &rows {
+        let _ = writeln!(
+            out,
+            "  {:<34} {:>7} {:>7.1}ms {:>6.1}%",
+            format!("{} ({})", row.name, row.tid),
+            row.samples,
+            row.ns as f64 / 1e6,
+            pct(row.ns)
+        );
+    }
+    if rest.is_empty() {
+        return;
+    }
+    let mut counts: Vec<(&str, usize)> = Vec::new();
+    let mut index: HashMap<&str, usize> = HashMap::new();
+    for row in &rest {
+        let slot = *index.entry(row.name).or_insert_with(|| {
+            counts.push((row.name, 0));
+            counts.len() - 1
+        });
+        counts[slot].1 += 1;
+    }
+    counts.sort_by_key(|&(_, count)| std::cmp::Reverse(count));
+    let mut names: Vec<String> = counts
+        .iter()
+        .take(4)
+        .map(|(name, count)| format!("{name} ×{count}"))
+        .collect();
+    if counts.len() > 4 {
+        names.push(format!("{} more names", counts.len() - 4));
+    }
+    let ns: u64 = rest.iter().map(|row| row.ns).sum();
+    let _ = writeln!(
+        out,
+        "  {:<34} {:>7} {:>7.1}ms {:>6.1}%   {}",
+        format!("{} more threads", rest.len()),
+        rest.iter().map(|row| row.samples).sum::<u64>(),
+        ns as f64 / 1e6,
+        pct(ns),
+        names.join(" · ")
+    );
+}
+
 /// The Rust leaf below an entry, with its nearest workspace caller when the leaf is outside the
 /// workspace (`alloc::…::clone ← find_and_cache_method`).
 fn rust_leaf(below: &[Entry]) -> Rc<str> {
@@ -1227,8 +1288,41 @@ fn without_namespaces(name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{entry_group, last_segments, short};
+    use super::{ThreadRow, entry_group, last_segments, short, write_threads};
     use crate::resolve::Kind;
+
+    #[test]
+    fn threads_past_the_top_are_counted_by_name() {
+        let mut rows = vec![ThreadRow {
+            name: "main",
+            tid: 1,
+            samples: 300,
+            ns: 300_000_000,
+        }];
+        rows.extend((2..=6).map(|tid| ThreadRow {
+            name: "dotnet finalizer",
+            tid,
+            samples: u64::from(tid == 4),
+            ns: if tid == 4 { 1_000_000 } else { 0 },
+        }));
+        rows.push(ThreadRow {
+            name: "worker",
+            tid: 7,
+            samples: 0,
+            ns: 0,
+        });
+        let mut out = String::new();
+        write_threads(&mut out, rows, 2, |ns| ns as f64 / 301e6 * 100.0);
+        let lines: Vec<&str> = out.lines().skip(2).collect();
+        assert_eq!(
+            lines,
+            [
+                "  main (1)                               300   300.0ms   99.7%",
+                "  dotnet finalizer (4)                     1     1.0ms    0.3%",
+                "  5 more threads                           0     0.0ms    0.0%   dotnet finalizer ×4 · worker ×1",
+            ]
+        );
+    }
 
     #[test]
     fn entry_groups_fit_the_label_column() {

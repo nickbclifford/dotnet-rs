@@ -290,7 +290,10 @@ Other rules for Rust frames:
   <library>` once to fetch it).
 - **Collapsing.** A run of consecutive frames from `core`, `alloc`, `std`, `hashbrown` and other
   non-workspace crates collapses into one frame named after its outermost function, for example
-  `alloc::sync::Arc<T>::drop_slow`. `--all-rust-frames` keeps every frame.
+  `alloc::sync::Arc<T>::drop_slow`. Drop glue for a workspace type
+  (`core::ptr::drop_in_place<dotnet_types::…>`) ends a run, because a VM teardown runs entirely
+  through drop glue and would otherwise collapse into `_start`, hiding what it drops.
+  `--all-rust-frames` keeps every frame.
 
 ### Off-CPU time
 
@@ -489,7 +492,8 @@ Firefox UI. `--top` sets the rows per table and `--width` the function-name colu
 - **capture** and **quality**: command, rate, duration, samples and CPU; dropped samples, broken
   and truncated chains, overflowed shadows, `host` and `driver` shares, uncut roots, plumbing
   left, publication gaps, dropped markers and events, and timer failures.
-- **threads**: samples and CPU per registered thread.
+- **threads**: samples and CPU for the `--top` threads with the most CPU, then one line for the
+  rest, counted by name (`dotnet finalizer ×3542`: a cold benchmark starts a VM per iteration).
 - **category**: each sample counted toward its innermost activity's category, or else its VM
   entry's group (Interpreter, Transition, Driver, Parked, Host).
 - **activities (inclusive)** with their top guest callers, and **hot Rust under innermost
