@@ -228,7 +228,15 @@ retries or torn samples exist in this design.
   `DOTNET_RS_PROFILE_HZ` changes it. Thread CPU-time timers expire on the scheduler tick, so the
   kernel's `CONFIG_HZ` caps the delivered rate: above it, the extra expirations arrive as timer
   overruns and become sample weight, which keeps CPU totals right but adds no resolution. The
-  timer is deleted when the thread's last registration drops, or by `finish`, whichever comes
+  first expiry is 1 ns, so the timer fires at the first tick that lands on the thread. A
+  registration with less CPU time than one tick is then sampled exactly when a tick lands during
+  it, and at the default 1 kHz on a 1000 Hz kernel its expected weight is its CPU time; at other
+  rates that weight is off by the ratio of interval to tick. Until 2026-12-15 the first expiry
+  was a full interval, which never fires for a registration that short: `worker_join` (9,667
+  threads) recorded no samples and each `static_fields_cold` case 0 to 3, and the first
+  millisecond of each thread and of each cold run (`cold_run_observed`, which registers per run)
+  went unsampled.
+  The timer is deleted when the thread's last registration drops, or by `finish`, whichever comes
   first. The `SIGPROF` handler is installed once with `SA_SIGINFO | SA_RESTART`. No signal
   handlers exist in the VM today.
 - **Handler.** It runs on the sampled thread and is async-signal-safe: no allocation and no locks.

@@ -1,7 +1,8 @@
 //! Per-thread CPU-time timers and the `SIGPROF` handler.
 //!
 //! Each registered thread owns a `CLOCK_THREAD_CPUTIME_ID` timer that targets its own TID, so a
-//! signal arrives only after the thread has used one interval of CPU time, and on that thread.
+//! signal arrives on that thread, at the first scheduler tick that lands on it while registered
+//! and after every interval of CPU time from then on.
 //! The handler copies the thread's shadow and walks frame pointers from the interrupted context
 //! down to the shadow's anchor, then appends one record to the thread's ring.
 
@@ -128,8 +129,18 @@ pub(crate) fn handler_installed() -> bool {
     current.sa_sigaction == handler as libc::sighandler_t
 }
 
-/// Creates and arms a timer that delivers `SIGPROF` to the calling thread after every
-/// `interval_ns` of its CPU time. Returns the timer ID as an integer.
+/// Creates and arms a timer that delivers `SIGPROF` to the calling thread at its first scheduler
+/// tick and after every `interval_ns` of its CPU time from then on. Returns the timer ID as an
+/// integer.
+///
+/// The kernel checks thread CPU-time timers on the scheduler tick, so the first expiry is 1 ns,
+/// the least that arms the timer: the timer fires at the first tick that lands on the thread. A
+/// registration with less CPU time than one tick is then sampled exactly when a tick lands
+/// during it, which makes its expected weight its CPU time when the interval equals the tick
+/// period (the default 1 kHz on a 1000 Hz kernel). A first expiry of a full interval never
+/// fires for such registrations, and a benchmark that registers for each short iteration, or a
+/// short-lived worker thread, went unsampled. With an interval other than the tick period, the
+/// weight of a registration shorter than one tick is off by the ratio of the two.
 pub(crate) fn create_timer(interval_ns: u64) -> io::Result<usize> {
     let tid = current_tid();
     let mut event = SigEvent {
@@ -158,9 +169,13 @@ pub(crate) fn create_timer(interval_ns: u64) -> io::Result<usize> {
         tv_sec: (interval_ns / 1_000_000_000) as libc::time_t,
         tv_nsec: (interval_ns % 1_000_000_000) as libc::c_long,
     };
+    let first = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 1,
+    };
     let spec = libc::itimerspec {
         it_interval: period,
-        it_value: period,
+        it_value: first,
     };
     // SAFETY: F12.SamplerTimerOwned — `timer` was just created by this thread and not deleted;
     // `spec` is live local storage.
