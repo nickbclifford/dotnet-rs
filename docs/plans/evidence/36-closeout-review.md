@@ -1,0 +1,336 @@
+# Plan 36 closeout: where the VM spends its time
+
+This review used the [VM profiler](../36-vm-profiler.md) on every benchmark that runs guest code,
+next to a fresh timing baseline, to rank the areas worth optimizing. It records leads with their
+evidence and code; it changes no VM code. Each lead still needs a matched A/B measurement before
+any change is kept.
+
+## Method
+
+**Source.** `main` at 2a4e06f9 plus the profiler fixes listed [below](#profiler-fixes), which
+touch only `dotnet-profiler` and `dotnet-profiler-cli`. Rust 1.95.0, Linux 7.3.8, AMD Ryzen 9
+9900X (24 logical CPUs), governor `powersave`.
+
+**Timing baseline.** `target/perf-traces/36/baseline/`, run the way
+[plan 34](34-vm-operation-performance.md#matched-baseline-capture) ran its own: `bench-fat`
+binaries, `taskset -c 8 <exe> --bench <ID> --exact --sample-size 10 --warm-up-time 2
+--measurement-time <s> --noplot`, `RAYON_NUM_THREADS=4`, a fresh `CRITERION_HOME` per run, two
+ST and two MT runs per ID in ST, MT, MT, ST order, and a monitor that retried any run during which
+the host went above 35% busy. 236 runs succeeded; `perf stat -r 5 -e instructions:u` ran once
+per lane and ID. ST `synchronized_contended_native_effect` is unsupported (exit 101), as in plan 34.
+
+**Captures.** `target/perf-traces/36/vm/`: `scripts/profile_perf.sh bench --backend vm` on the
+default (MT) profiler lane, pinned with `taskset -c 8` and `RAYON_NUM_THREADS=4` like the
+baseline, at the default 1 kHz. 47 captures across `end_to_end`, `substring`, `synchronized`,
+`static_fields`, `static_fields_cold`, `runtime_type` and `cold_start`. Criterion's
+`--profile-time` ran 10 s per case (30 s for `generics` and `conditional_weak_table_ops`, 20 s
+for `ef_inmemory`). `static_fields_cold` ran in measured mode (`--sample-size 20 --warm-up-time
+0.1 --measurement-time 0.3`) because profile mode builds a VM per iteration until the process
+runs out of managed thread IDs ([below](#finalizer-startup-failure-hangs-the-main-thread)).
+`metadata_load`, `managed_ptr_serde` and `runtime_primitives` run no guest code; the `perf`
+backend is the tool for them.
+
+**Aggregation.** `analyze.py` in the capture root reads every capture's folded stacks, merges
+the per-process captures of `cold_start`, and writes `functions.csv`, `entries.csv` and
+`cross.md`: each function's mean share over benchmarks (each benchmark weighing the same), with
+the count of benchmarks where it reaches 5%. `callers.py` attributes a generic leaf
+(`Option::clone`, `Arc::clone`) to its nearest workspace callers. Neither is part of the
+repository; both answer a question no single-capture view can (see [Slice 4](#slice-4)).
+
+**Profiler overhead** on the same pinned lane, recorder off against on, 10 Criterion samples:
+`memory` +1.3%, `exception_messages` +3.5%, `json` +1.0%, inside the plan's 10% budget.
+
+**Caveat: iteration drift.** In 2 of the 47 pinned captures the later iterations ran slower
+than the first, with CPU time rising alongside wall time: `runtime_type` went from 55 ms to a
+median of 84 ms, stepping up 1.3 s into the run, and `conditional_weak_table_ops` rose from 5.1 s
+to 7.5 s and fell back to 4.8 s. An earlier unpinned run had shown the same pattern in `memory`,
+`exception_messages` and `heap_access`, but not in these two. `runtime_type` builds a fresh VM
+per iteration, so nothing accumulates. A re-capture was flat at 55 ms, matching the baseline's
+56–57 ms, with CPU 8 holding 5.35 GHz throughout; the cause in the drifting runs was not observed.
+This review compares shares within each capture, and takes per-iteration costs only from
+captures whose totals match the timing baseline (leads 9 and 10).
+
+## Profiler fixes
+
+The review found and fixed four problems in the profiler and its tooling; none changes the VM.
+
+- **First timer expiry.** A thread's CPU timer first fired after a full interval of CPU time, so a
+  registration shorter than 1 ms was never sampled: `worker_join` recorded 0 samples in 10 s across
+  9,667 threads, each `static_fields_cold` case 0 to 3, and the first millisecond of every thread
+  and cold run went unsampled. The timer now first expires after 1 ns, which fires at the first
+  scheduler tick that lands on the thread
+  ([plan](../36-vm-profiler.md#sampling-per-thread-cpu-timers-and-an-in-thread-handler)).
+  `short_registrations_are_sampled_in_proportion_to_their_cpu_time` in
+  `crates/dotnet-profiler/tests/capture.rs` fails on the old code ("0 samples weigh 0 ns; expected
+  about 1000000000 ns": 20,000 registrations of 50 µs each) and passes on the new.
+- **Drop glue in folded stacks.** Folding kept the outermost frame of each run of non-workspace
+  frames. Drop glue is named `core::ptr::drop_in_place<…>`, so a VM teardown, which runs entirely
+  through drop glue, folded to `_start`: 9% of the MT `cold_first_use_load` capture. Drop glue for a
+  type that names a workspace crate now ends a run (`collapse_outside` in
+  `crates/dotnet-profiler-cli/src/resolve.rs`). This changes attribution, not totals: the self time
+  that sat in `drop_in_place<MethodDescription>` and its siblings now lands on `<Arc<T,A> as
+  Drop>::drop`, which is how [the largest lead](#1-reference-counted-metadata-handles) became
+  visible.
+- **Thread table.** `dnprof summary` listed every thread, so `worker_join`'s summary had 9,676
+  thread rows. It now lists the `--top` threads by CPU and counts the rest by name.
+- **Artifacts.** `pack_artifacts.py` keeps `quality.txt` and `summary.txt` plain (a cold-start
+  run's `quality.txt` reached 126 KiB and was compressed), and `profile_perf.sh` reports the
+  per-process Firefox profiles of a cold-start run instead of saying there is none.
+
+One gap remains: the main thread's wait in `wait_for_canonical_startup` (a `WakeTicket` wait) is
+not an off-CPU activity, so the summary shows no wall time for the MT finalizer startup
+[below](#9-a-finalizer-thread-per-vm).
+
+## Where the time goes
+
+Averaged over the 47 captures, each benchmark weighing the same: `callvirt` and `call` are 31.4%
+of CPU, field loads and stores 9.7%, and host code (VM construction and teardown, mostly in the
+cold benchmarks) 19.9%. Under the calls, `unified_dispatch_common` is 26.0% inclusive and reaches
+5% in 35 benchmarks. The leaf functions with the most self time are generic:
+
+| Leaf | Mean self | Benchmarks at 5% or more inclusive |
+|---|---:|---:|
+| `<Arc<T,A> as Drop>::drop` | 12.0% | 34 |
+| `<Option<T> as Clone>::clone` (all of it from `ResolutionS::clone`) | 5.5% | 27 |
+| `<Arc<T,A> as Clone>::clone` | 5.3% | 26 |
+| `EvalStackOps::pop_safe` | 4.2% | 18 |
+| `std::thread::available_parallelism` | 4.1% | 6 |
+| `__memcpy_avx512_unaligned_erms` (15% of the two load-dominated cold starts) | 3.0% | 3 |
+| `EvalStackOps::push` | 2.4% | 10 |
+| `alloc::fmt::format::format_inner` | 2.3% | 12 |
+
+## Leads
+
+Numbered for reference: leads 1–7 concern executing instructions, 8 and 9 building and starting a
+VM, 10 MT locking, and 11 a regression. Shares are of each benchmark's CPU; "mean" is over all 47
+captures, each weighing the same.
+
+Leads 1, 2 and 7 are not new. Plan 28a ranked reference counting, temporary keys and the evaluation
+stack first to third ([findings 1–3](../../TRACING_FINDINGS.md#findings)), and plan 28b tried one
+change for each: a borrowed-key VMT lookup, skipping the temporary `GenericLookup` in
+`find_generic_method`, and a direct checked pop. All three improved their target benchmarks and were
+reverted because MT `string` ran 2–6% slower with an unchanged instruction count, a code-layout
+effect that is still unexplained ([String layout and warm instruction
+measurement](../README.md#not-yet-planned)). A new attempt at these three needs that effect
+explained or the `string` regression accepted explicitly. This review adds attribution under them
+(which handles are cloned and dropped, and where) and the leads 28a did not name: 3, 4, 6 and 8–10.
+Lead 5 extends an entry from plan 36's slice 2.
+
+### 1. Reference-counted metadata handles
+
+Reference counting is the largest single cost. `Arc::drop`, `Arc::clone`, `ResolutionS`'s
+`Option::clone` and `Weak::drop` together are 45% of `json`'s CPU, 45% of `linq_pipeline`'s, 35%
+of `ef_inmemory`'s and 32% of `generics`'. A `perf` capture of `json` on the default lane
+(hardware cycles, inline-aware leaves, `target/perf-traces/36/perf-check/json`) agrees: 44.5%
+(`Arc::drop` 21.2%, `Arc::clone` 20.9% with the `Option` clone inlined into it, `Weak::drop` 2.4%).
+
+The cause is structural. `ResolutionS` holds an `Arc<MetadataArena>` beside its resolution pointer
+(`crates/dotnet-types/src/resolution.rs:95`), and every metadata handle contains one or more:
+`TypeDescription` one, `GenericLookup` two (`Arc<[ConcreteType]>` each), `MethodDescription`
+four, and the `ResolutionContext` that `current_context()` builds seven
+(`crates/dotnet-vm/src/stack/resolution_ops_impl.rs:20`). Each clone is an atomic increment and
+each drop an atomic decrement. The drops spread over many sites, none above 1.4% mean; by type
+dropped, `MethodDescription` is 2.5% mean, `ResolutionContext` 1.5%, `VmResolverService` 1.1%
+(built by every `ctx.resolver()` call, `reflection_ops_impl.rs:141`), `GenericLookup` 0.7% and
+`ConcreteType` 0.6%. One `callvirt` builds three resolution contexts: for `find_generic_method`,
+for `get_heap_description`, and in `unified_dispatch_common`, which `dispatch_callvirt` passes
+none (`crates/dotnet-vm/src/instructions/calls.rs:185`). `current_context` itself is 3.1% mean
+inclusive; its doc comment asks for a per-frame cache "if profiling on representative workloads
+ever shows this method as a real hot spot".
+
+Two directions, not exclusive. Cutting clones at the hot sites (pass contexts and handles by
+reference, reuse one context per instruction) is local and incremental; it is the
+[resolution-context entry](../README.md#not-yet-planned) already listed, and 28b's borrowed-key VMT
+lookup was one such cut ([row 1](28b-remediation.md#row-1-disposition-2026-11-21)). Making the
+handles `Copy` removes the cost everywhere but needs the metadata arena's lifetime to be guaranteed
+elsewhere ("compact identities require an equally long-lived metadata owner", [finding
+1](../../TRACING_FINDINGS.md#1-descriptor-and-ownership-lifecycle)), which is a soundness design,
+not a refactor.
+
+### 2. Method-token resolution on every call
+
+`call` and `callvirt` resolve their method token on every execution:
+`ResolverService::find_generic_method` (`crates/dotnet-runtime-resolver/src/methods.rs:57`)
+rebuilds the generic lookup, makes the parent type concrete and calls `locate_method` each time.
+It is 5.8% mean inclusive, 5% or more in 24 benchmarks, and 17.1% of `json`, 18.3% of
+`substring_empty_small`. 28b's [row 3](28b-remediation.md#row-3-disposition) removed only the
+temporary lookup it allocates.
+
+A cache would replace the rest, within the rules recorded after the [rejected instruction-offset
+inline caches](../../TRACING_FINDINGS.md#rejected-design-instruction-offset-inline-caches): that
+prototype keyed resolved descriptors and virtual targets by instruction offset and produced wrong
+virtual targets and crashes under EF Core, because one offset in shared generic code runs under many
+caller lookups. A token-resolution cache has to key on the resolution, the token and the exact
+caller `GenericLookup`, as the constrained-call cache does; cache only the token's resolution,
+leaving the VMT as the only virtual-target cache; and be tested against the uncached path for both
+the method and the final dispatch lookup.
+
+### 3. Non-virtual `callvirt` inserts into the VMT cache
+
+C# compilers emit `callvirt` for instance calls on reference types whether or not the method is
+virtual. For a non-virtual target, `resolve_virtual_method` inserts (base method, receiver type,
+lookup) → base method into the VMT cache on every call and returns (`methods.rs:366–377`, added in
+46980ba3). The insert clones four handles, writes them into the shared sharded cache and, with the
+front cache enabled, clones the key and value again for the thread's front LRU
+(`Cache::insert_with_front`, `crates/dotnet-vm/src/cache.rs:236`). Nothing reads these entries: the
+cache's only lookup (`methods.rs:381`) comes after the non-virtual return. `set_vmt_cached` is 12.7%
+of `json`, 13.5% of `substring_empty_small`, 11.5–11.8% of the JSON cold starts, and 5% or more in 6
+benchmarks. This is the smallest change of all the leads: return without inserting. It is the kind
+of change 28a's [finding 1](../../TRACING_FINDINGS.md#1-descriptor-and-ownership-lifecycle) asked
+for, one specific redundant clone, and it cannot change a cache key or a dispatch result because
+nothing reads the entries.
+
+### 4. Intrinsic classification on every resolved call
+
+`dispatch_resolved_method` classifies the callee on every call
+(`crates/dotnet-vm/src/stack/call_ops_impl.rs:988`), although its own comment notes that current
+workloads report no intrinsic calls there. `IntrinsicRegistry::build_method_key`
+(`crates/dotnet-vm/src/intrinsics/mod.rs:295`) allocates two strings per call: `type_name()` formats
+the nested name, and after `canonical_type_name` looks it up in the loader's stub map, `replace('/',
+"+")` copies it. When the registry misses, a method that carries attributes then has them resolved
+through `locate_attribute` (`intrinsics/metadata.rs:142`). Classification is 5.4% mean inclusive, 5%
+or more in 21 benchmarks: `gc_handle_ops` 19.0%, `canonical_objects` 15.6%, `json_dom` 14.5%. An
+`intrinsic_cache: LockedCache<MethodDescription, bool>` exists, but only `newobj` uses it
+(`instructions/objects/mod.rs:226`). Caching the classification result per method would remove the
+cost.
+
+### 5. Type names formatted on hot paths
+
+`TypeDescription::type_name()` returns a newly formatted `String`
+(`crates/dotnet-types/src/lib.rs:203`). `ldfld` compares it against `"System.String"` and
+`"…RawArrayData"` on every object field load (`instructions/objects/fields.rs:140,182`), and other
+field paths do the same (`fields.rs:97,283,669,701,767`). `format_inner` is 2.3% mean self, 9.9% of
+`conditional_weak_table_ops`, 8.2% of `async_await`, 7.7% of `ef_inmemory` and 7.0% of
+`json_dom`. Comparing type identity against well-known types resolved once would replace the
+string comparisons. Already listed in the [plans README](../README.md#not-yet-planned).
+
+### 6. Field-token resolution on every field access
+
+`locate_field` resolves the field token through the loader on every `ldfld`, `stfld` and
+`ldflda`, building a resolution context and, for generic parents, making the parent type
+concrete (`reflection_ops_impl.rs:866`, `crates/dotnet-assemblies/src/resolution.rs:819`). It is
+3.1% mean inclusive: `conditional_weak_table_ops` 19.2%, `static_fields` 15.0%, `linq_pipeline`
+12.9%, `gc_cross_arena` 12.7%. A cache like lead 2's applies, under the same rules.
+
+### 7. Evaluation stack operations
+
+`pop_safe` and `push` are 5.7% and 3.9% mean inclusive, and 25.0% and 17.5% of `arithmetic`. 28a
+ranked this second ([finding 2](../../TRACING_FINDINGS.md#2-evaluation-stack-and-context-floor));
+28b's direct checked pop improved the named benchmarks by 6–17% and was reverted for a 2.2–2.4% MT
+`string` slowdown ([row 2](28b-remediation.md#row-2-disposition)). Most of it is their own inlined
+code: 20.1% and 10.6% of `arithmetic` is self time. Each operation moves a `StackValue`, which a
+compile-time assertion allows up to 120 bytes (`crates/dotnet-value/src/stack_value.rs:155`);
+updates the current frame's own `stack_height` count, with a checked subtraction on pop; and checks
+whether tracing is enabled (`crates/dotnet-vm/src/stack/context.rs:671–732`). Measure `StackValue`'s
+actual size and the share of each part before changing anything: these run on every instruction.
+
+### 8. VM construction
+
+Building a VM is 23–27 µs (baseline `static_fields_cold/cold_setup_*`: ST 22.9–24.8, MT
+24.8–26.5), and `SharedGlobalState::new` is half of it. In the pinned captures:
+
+- `ThreadPool::default` calls `std::thread::available_parallelism()` for every VM
+  (`crates/dotnet-vm/src/threading/pool.rs:56`). On Linux std reads `/proc/self/cgroup` and the
+  cgroup CPU quota files on every call; its documentation says the value is "not cached and
+  instead recomputed every time this function is called". It is 36–42% of each MT `cold_setup_*`
+  capture and 49% of setup in the ST capture. The CLR computes the processor count once per
+  process.
+- `SharedReflectionRegistry` holds 16 DashMaps, and `SharedGlobalState` and the caches more. A
+  DashMap allocates its shards up front, and their number follows `available_parallelism`
+  (four per CPU, rounded up to a power of two): 4 shards per map when pinned to one CPU, 128 on
+  this host unpinned. Pinned, `DashMap::new` is 4–9% of setup; unpinned, 22%.
+- Teardown drops the same maps (1–5 µs per VM).
+
+This matters for cold starts and for any benchmark that builds a VM per iteration.
+
+### 9. A finalizer thread per VM
+
+On MT, `Executor::run` spawns an OS finalizer thread for every VM and waits until it has opened
+the canonical service (`crates/dotnet-vm/src/executor.rs:991–1019`). In `static_fields_cold`
+`cold_first_use_*`, whose timed region is one `run()` on a fresh VM, the baseline measures
+8.5–10.5 µs on ST and 21.0–24.6 µs on MT. Matched pinned captures account for the difference, in
+CPU per iteration:
+
+| | ST | MT |
+|---|---:|---:|
+| Main thread: spawning the finalizer thread | — | 5.6 µs |
+| Main thread: everything else in `run()` | 9.0 µs | 12.8 µs |
+| Finalizer thread, on the same CPU | — | 6.1 µs |
+| Total | 9.0 µs | 24.5 µs |
+
+The finalizer thread's own time is mostly futex calls in the startup handshake
+(`CanonicalService::open` notifying, `WakeTicket::wait`). On MT the benchmark therefore mostly
+measures thread startup, not first use of a static. The CLR starts one finalizer thread per process.
+Either move the finalizer start out of the timed region (a benchmark change) or share the thread
+across VMs (a runtime change).
+
+### 10. Cross-arena leases on MT
+
+`runtime_type` costs 55.4 ms per iteration on MT and 49.9 ms on ST in matched pinned captures
+(baseline: 56.1–57.1 and 49.8). About 3 ms of the extra 5.5 ms is self time that exists only on MT:
+`RwLock` reads and guard drops 1.3 ms, `HashMap::get` 0.4 ms, `Arc::new` for
+`GenericLookup::default` in `find_generic_method` 0.45 ms (the allocation 28b's row 3 removed),
+`DashMap::contains_key` 0.3 ms (`canonical_miss_key` under `ldtoken_type`), lease bookkeeping 0.25
+ms and `Vec::swap_remove` 0.2 ms. Reading a stored reference to an object that another arena owns
+takes a lease on that arena and records the reference (`ObjectRef::try_from_storage_ptr`,
+`crates/dotnet-value/src/object/mod.rs:618`: an `RwLock` read, a `HashMap` lookup, an `Arc` clone
+and drop). The `Type` objects that `ldtoken` and `GetTypeFromHandle` return are canonical objects
+owned by the canonical service's arena, so `FieldRef::read` under `GetTypeFromHandle` alone costs
+1.3 ms per iteration on MT against 0.02 ms on ST. Whether reads of canonical objects can skip the
+lease needs a soundness argument against the cross-arena protocol.
+
+### 11. `event_handoff` is 4.7% slower than at plan 34
+
+MT `event_handoff` measured 6.11 and 6.10 ms against plan 34's 5.83 ms; both repeats on each side
+agree. Every other shared row is within ±2.4%. Crate changes since plan 34's baseline (b3891846)
+are plan 35's (b656ee51, d04982e2) and plan 36's (9c95a1f3, b99dff9f). Plan 36's hooks compile
+out of default builds, but its thread naming does not: every VM thread is now spawned with a name
+(`crates/dotnet-vm/src/threading/workers.rs`). `event_handoff` spawns about five threads per
+iteration (8,256 threads in 1,651 captured iterations), but naming five threads should cost
+microseconds against the 0.28 ms difference, which points at plan 35's changes; that is
+unverified. The A/B is unrun: build `bench-fat` at b3891846 and at HEAD and interleave them on a
+quiet host.
+
+## Finalizer startup failure hangs the main thread
+
+A correctness bug, not a performance finding, but this review hit it. Managed thread IDs are never
+reused and are capped at 65,535 per process (`allocate_managed_thread_id`,
+`crates/dotnet-vm/src/threading/basic.rs:198`; R08). `static_fields_cold` builds a VM, and so a
+finalizer thread, per iteration, and Criterion's 10 s profile mode ran out of IDs. In
+`cold_setup_load` the main thread panicked ("managed thread ID exhaustion: compact ObjectRef
+supports IDs 1..=65535: 65536") and the process exited. In `cold_first_use_load` the finalizer
+thread panicked with the same message and the main thread waited forever. `spawn_owner_inner`
+catches the panic, marks the worker `Lifecycle::Leaked` and notifies
+(`crates/dotnet-vm/src/threading/workers.rs:264–279`), but `wait_for_canonical_startup`
+(`executor.rs:1004`) leaves its loop only on an abort request or a settled canonical service,
+neither of which a dead finalizer thread produces. The process hung for 18 minutes before it was
+killed. The evidence is in `target/perf-traces/36/vm/run1/run1-static_fields_cold-failures.md`.
+
+## Not covered
+
+- `metadata_load`, `managed_ptr_serde` and `runtime_primitives` run no guest code; use the
+  `perf` backend for them.
+- Lead 9's wall time beyond CPU, the main thread waiting for the finalizer thread, is invisible to
+  the VM profiler (see [Profiler fixes](#profiler-fixes)).
+- The baseline's other MT/ST differences (for example `alloc_throughput` MT +4%) were not
+  attributed.
+
+## Slice 4
+
+This review needed two views that no single capture gives: function shares averaged over many
+captures (with per-process captures merged), and a generic leaf such as `Arc::drop` attributed to
+the workspace frames that reached it. `analyze.py` and `callers.py` in `target/perf-traces/36/vm/`
+answer both from folded stacks. If they are needed again, slice 4 is a multi-capture `dnprof`
+report built from them.
+
+## Artifacts
+
+All under `target/perf-traces/36/` (ignored; packed by `scripts/pack_artifacts.py`):
+
+| Path | Contents | Size |
+|---|---|---:|
+| `baseline/` | timing baseline: per-run Criterion homes (bundled), logs, `timing-summary.csv`, `baseline-table.md`, `stat-summary.csv`, binaries and inputs | 140 MB |
+| `vm/` | the 47 pinned captures, `driver.py`, `driver.log`, `analyze.py`, `callers.py`, `reexport.sh`, `cross.md`, `functions.csv`, `entries.csv` | 317 MB without the two runs below |
+| `vm/run1/`, `vm/run2-unpinned/` | the first run (before the timer fix) and the unpinned second run | 356 MB, 367 MB |
+| `vm-st/`, `vm-recheck/` | the ST captures and the flat MT `runtime_type` re-capture | 5 MB |
+| `perf-check/json/` | the `perf` capture that confirms lead 1 | 25 MB |

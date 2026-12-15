@@ -1,12 +1,13 @@
 # VM-semantic profiler
 
-**Status:** Slices 1 to 3 complete. The recorder (`crates/dotnet-profiler`), the VM hooks and
-`dnprof` (`crates/dotnet-profiler-cli`) exist. The [slice 1 results](#slice-1-results-2026-12-14),
-the [slice 2 walkthrough](#slice-2-results-2026-12-14) and the
-[slice 3 results](#slice-3-results-2026-12-14) meet their exit criteria.
-`scripts/profile_perf.sh --backend vm` builds the lane, records and exports. Slice 4 is scoped only
-from a question the existing views cannot answer. Decisions are recorded in
-[Decisions](#decisions).
+**Status:** Complete. Slices 1 to 3 are done; the recorder (`crates/dotnet-profiler`), the VM
+hooks and `dnprof` (`crates/dotnet-profiler-cli`) exist. The
+[slice 1 results](#slice-1-results-2026-12-14), the [slice 2 walkthrough](#slice-2-results-2026-12-14)
+and the [slice 3 results](#slice-3-results-2026-12-14) meet their exit criteria.
+`scripts/profile_perf.sh --backend vm` builds the lane, records and exports. The
+[closeout](#closeout-2026-12-15) profiled every benchmark that runs guest code and ranked the leads
+in a [review](evidence/36-closeout-review.md). Slice 4 is not started; the closeout names its
+candidate. Decisions are recorded in [Decisions](#decisions).
 
 **Outcome:** A separate profiler build lane. Each sample attributes CPU time to the guest (managed)
 call stack, the VM activity in progress, the run phase, and the Rust code executing under them.
@@ -1067,6 +1068,29 @@ This is the per-runtime first use slice 2 found through counters, now with stack
 
 Only if slices 1–3, used on real performance work, leave a question unanswerable in Firefox
 Profiler. Scope it from that question.
+
+## Closeout (2026-12-15)
+
+The profiler recorded all 47 benchmark cases that run guest code, pinned to one CPU beside a fresh
+timing baseline. The [closeout review](evidence/36-closeout-review.md) has the method, the
+cross-benchmark tables and eleven leads with code locations; none is implemented, and each needs a
+matched A/B before a change is kept. In brief:
+
+- Reference counting of metadata handles (`ResolutionS` holds an `Arc<MetadataArena>`) is 32–45%
+  of CPU in `json`, `linq_pipeline`, `ef_inmemory` and `generics`; a `perf` capture of `json`
+  agrees (44.5%).
+- `call` and `callvirt` resolve their token, classify intrinsics and (for non-virtual `callvirt`)
+  insert an unread VMT cache entry on every execution.
+- Building a VM calls `available_parallelism` and allocates DashMap shards each time; on MT each
+  VM also starts its own finalizer thread, which is most of what MT `static_fields_cold`
+  `cold_first_use_*` measures.
+- A finalizer thread that panics during startup leaves the main thread waiting forever.
+
+The review fixed four problems in the profiler and its tooling: the timer's first expiry (short
+registrations went unsampled), drop glue folding into `_start`, the unbounded thread table, and
+packing of text reports. Slice 4's candidate is the view the review needed and built from scratch
+scripts: function shares aggregated over many captures, and generic leaves attributed to their
+workspace callers.
 
 ## Decisions
 

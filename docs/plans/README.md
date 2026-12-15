@@ -10,8 +10,8 @@ Newest first. Each plan's own `Status:` line is the only record of its status.
 
 | ID | Plan | Note |
 |---|---|---|
-| 37 | [Compact benchmark and profiling artifacts](37-compact-artifacts.md) | Stream and compress perf post-processing, pack run directories by rule with an integrity manifest; build-tree options left to the maintainer |
-| 36 | [VM-semantic profiler](36-vm-profiler.md) | Guest stacks with sampled Rust frames in a separate profiler lane, exported to Firefox Profiler by `dnprof` |
+| 37 | [Compact benchmark and profiling artifacts](37-compact-artifacts.md) | Complete; streamed and compressed perf post-processing, run directories packed by rule with an integrity manifest; build-tree options left to the maintainer |
+| 36 | [VM-semantic profiler](36-vm-profiler.md) | Complete; guest stacks with sampled Rust frames in a separate profiler lane, exported to Firefox Profiler by `dnprof`; [closeout review](evidence/36-closeout-review.md) ranks optimization leads |
 | 35 | [Reduce runtime bookkeeping through ownership](35-runtime-bookkeeping.md) | Explicit invocation ownership, a single effect request handoff, and typed park transitions |
 | 34 | [Optimize VM operation execution](34-vm-operation-performance.md) | Complete without runtime changes; [post-33 baseline and admission evidence](evidence/34-vm-operation-performance.md) |
 | 33 | [Unify async wait registration and notification](33-async-wait-notification.md) | Complete; [maintainer accepted the unresolved one-core contention slowdown](evidence/33-scheduling-exit.md#maintainer-disposition) |
@@ -188,7 +188,9 @@ Evidence and IDs (p01…, R01…) are defined in the
 - **Retired-worker arena-ID capacity (R08):** arena IDs are monotonic and capped at 65,535 per process;
   they are not recycled because owner-keyed state and pointer/registration identities may outlive
   an individual execution. Plan 26 releases eligible empty worker arenas and OS threads, but does
-  not alter the ID cap or release arenas that retain live objects.
+  not alter the ID cap or release arenas that retain live objects. A process that builds VMs in a
+  loop reaches the cap, since each MT VM starts a finalizer thread: `static_fields_cold` does in
+  Criterion's 10 s profile mode ([plan 36 closeout](evidence/36-closeout-review.md#finalizer-startup-failure-hangs-the-main-thread)).
 - **String layout and warm instruction measurement:** the historical code-placement claim is
   unresolved at C: one layout and setup-inclusive fixed-work instructions cannot establish it.
   Design multi-layout, frontend and isolated warm-loop instruction measurements before proposing
@@ -212,7 +214,10 @@ Evidence and IDs (p01…, R01…) are defined in the
   self time). `TypeDescription::type_name()` formats a `String` on hot paths (6.3% and 6.8%):
   `IntrinsicRegistry::build_method_key` on every resolved call, and the `ldfld`/`stfld` type-name
   comparisons. Profiler evidence and callers are in
-  [plan 36's slice 2 results](36-vm-profiler.md#slice-2-results-2026-12-14).
+  [plan 36's slice 2 results](36-vm-profiler.md#slice-2-results-2026-12-14). Over all 47 closeout
+  captures `current_context` is 3.1% mean inclusive, and one `callvirt` builds three contexts;
+  `format_inner` is 2.3% mean self and 7–10% of `conditional_weak_table_ops`, `async_await`,
+  `ef_inmemory` and `json_dom` ([closeout leads 1 and 5](evidence/36-closeout-review.md#leads)).
 - **Canonical-request parks in reflection:** one `ef_inmemory` run parks 8,463 times (about 3 µs
   each) for canonical requests under reflection operations in EF static constructors, each a full
   scheduler park and wake ([plan 36](36-vm-profiler.md#slice-2-results-2026-12-14)).
@@ -226,6 +231,42 @@ Evidence and IDs (p01…, R01…) are defined in the
   build a new comparer on every call (7.3% of `ef_inmemory` benchmark bytes), and
   `MethodBase.GetParameters` builds new `ParameterInfo` objects (12.3%), mostly in EF's static
   constructors ([plan 36](36-vm-profiler.md#slice-3-results-2026-12-14)).
+- **Reference-counted metadata handles:** `ResolutionS` holds an `Arc<MetadataArena>`, so every
+  `TypeDescription`, `GenericLookup` and `MethodDescription` clone and drop is atomic reference
+  counting: 45% of `json` and `linq_pipeline` CPU, 35% of `ef_inmemory`, 32% of `generics`,
+  confirmed for `json` by `perf`. 28a ranked it first and 28b reverted its candidate for a
+  layout-sensitive MT `string` slowdown (see String layout above). Cutting clones on hot paths is
+  incremental; `Copy` handles need the metadata arena's lifetime guaranteed another way, which is
+  a soundness design ([plan 36 closeout lead 1](evidence/36-closeout-review.md#1-reference-counted-metadata-handles)).
+- **Unread VMT cache inserts for non-virtual `callvirt`:** `resolve_virtual_method` inserts an
+  entry for every non-virtual `callvirt` and returns before the cache's only lookup
+  (`crates/dotnet-runtime-resolver/src/methods.rs:366–377`): 12.7% of `json`, 13.5% of
+  `substring_empty_small` ([lead 3](evidence/36-closeout-review.md#3-non-virtual-callvirt-inserts-into-the-vmt-cache)).
+- **Per-execution token resolution and intrinsic classification:** `call`, `callvirt` and the
+  field instructions resolve their token on every execution (`find_generic_method` 5.8% mean
+  inclusive, up to 18%; `locate_field` 3.1%, up to 19%), and `dispatch_resolved_method`
+  classifies every callee as a possible intrinsic, formatting its type name (5.4% mean, up to
+  19%). The CLR resolves each once. A resolution cache must key on the exact caller
+  `GenericLookup` and leave the VMT as the only virtual-target cache: an instruction-offset cache
+  was [rejected](../TRACING_FINDINGS.md#rejected-design-instruction-offset-inline-caches) after
+  wrong targets under EF Core ([leads 2, 4 and 6](evidence/36-closeout-review.md#leads)).
+- **VM construction and a finalizer thread per VM:** every VM calls `available_parallelism`
+  (uncached in std; 36–49% of building a VM) and allocates DashMap shards sized by it, and on MT
+  starts its own finalizer OS thread, which is most of what MT `static_fields_cold`
+  `cold_first_use_*` measures (21–25 µs against 8.5–10.5 µs on ST). The CLR does each once per
+  process ([leads 8 and 9](evidence/36-closeout-review.md#8-vm-construction)).
+- **Cross-arena leases for canonical objects:** reading a reference to a canonical `Type` object
+  takes a lease on the canonical service's arena; with other MT-only locking it makes MT
+  `runtime_type` 5.5 ms (11%) slower than ST. Skipping the lease needs a soundness argument
+  ([lead 10](evidence/36-closeout-review.md#10-cross-arena-leases-on-mt)).
+- **`event_handoff` regression lead:** MT `event_handoff` is 4.7% slower than at plan 34
+  (6.11 against 5.83 ms) while every other row is within ±2.4%. Unbisected; the A/B of b3891846
+  against HEAD needs a quiet host ([lead 11](evidence/36-closeout-review.md#11-event_handoff-is-47-slower-than-at-plan-34)).
+- **Finalizer startup failure hangs the main thread:** if the finalizer thread panics before the
+  canonical service opens, `wait_for_canonical_startup` (`crates/dotnet-vm/src/executor.rs`)
+  never returns, because it checks only for an abort request or a settled service, not for the
+  worker's `Lifecycle::Leaked`. Observed when managed thread IDs ran out
+  ([closeout](evidence/36-closeout-review.md#finalizer-startup-failure-hangs-the-main-thread)).
 
 ## Writing a plan
 

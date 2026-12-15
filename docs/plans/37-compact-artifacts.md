@@ -1,14 +1,14 @@
 # Compact benchmark and profiling artifacts
 
-**Status:** In progress. Steps 1 to 5 are implemented but not yet committed. Every
-[done-when](#done-when) check passes locally: both test files pass under Python 3.12, with and
-without `zstd` on `PATH`, but CI has not run them. On 2026-12-14 a real perf capture of `json` packed from 182 MiB to
-21.6 MiB and a VM capture from 2.7 MiB to 194 KiB. Both verified, unpacked to their recorded
-digests and repacked byte for byte. The packed perf recording replayed to identical `perf.script`
-and `stacks.folded`, and both Firefox files loaded in Firefox Profiler. A two-case `bench.fish`
-run and a resume over a packed root also completed. Step 6 is running. The
-[build-tree options](#build-tree-options-for-the-maintainer) are recorded for the maintainer and
-not planned.
+**Status:** Complete apart from the [build-tree options](#build-tree-options-for-the-maintainer),
+which are recorded for the maintainer and not planned. Steps 1 to 5 were committed in 2a4e06f9
+(2026-12-14); CI has not yet run the script tests. Every [done-when](#done-when) check passes
+locally: both test files pass under Python 3.12, with and without `zstd` on `PATH`. A real perf
+capture of `json` packed from 182 MiB to 21.6 MiB and a VM capture from 2.7 MiB to 194 KiB. Both
+verified, unpacked to their recorded digests and repacked byte for byte. The packed perf recording
+replayed to identical `perf.script` and `stacks.folded`, and both Firefox files loaded in Firefox
+Profiler. A two-case `bench.fish` run and a resume over a packed root also completed.
+[Step 6](#6-plan-36-closeout-baseline) packed plan 36's closeout records.
 
 **Outcome:** Trace and baseline directories keep every result at a fraction of today's size, and
 `/tmp` (tmpfs, RAM) holds only compressed intermediates. A packed directory states, in one
@@ -151,6 +151,15 @@ Update the [benchmark workflow](../BENCHMARK_WORKFLOW.md) sections on trace arti
 The complete benchmark baseline and the VM-profiler run over every relevant fixture both use these
 tools. Each run's Criterion home is archived after its estimates are summarized. The records live
 under `target/perf-traces/36/`.
+
+**Results (2026-12-15).** The baseline's 242 Criterion homes packed from 7.1 MiB to 237 KiB; the
+baseline directory is 140 MB, 133 MB of it the benchmark binaries kept for A/B runs. The 47 VM
+captures packed from 1,701 MiB to 165 MiB, plus 116 MiB of flamegraph SVGs that the `browser`
+rule keeps as they are. One rule was added: a cold-start run writes a summary per process and a
+`quality.txt` with a line per process (126 KiB in one case), which the size floor had sent to
+zstd, so the `report` rule keeps `quality.txt`, `summary.txt` and `*.summary.txt` readable with
+`cat`. `profile_perf.sh` now also reports the per-process Firefox profiles of such a run. The
+[closeout review](evidence/36-closeout-review.md) describes the records.
 
 ## Build-tree options for the maintainer
 
