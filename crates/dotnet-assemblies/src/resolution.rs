@@ -322,6 +322,11 @@ impl AssemblyLoader {
             return Err(TypeResolutionError::SynchronizedValueType);
         }
 
+        if dotnet_profiler::ENABLED {
+            dotnet_profiler::event(dotnet_profiler::EventKind::TypeLoad, || {
+                dotnet_profiler::text(|| result.type_name())
+            });
+        }
         self.type_cache.insert(key, result.clone());
         Ok(result)
     }

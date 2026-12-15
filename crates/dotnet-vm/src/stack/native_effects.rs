@@ -3175,7 +3175,7 @@ impl<'gc> VesContext<'_, 'gc> {
                 }
                 NativeEntry::Initializer(..) => dotnet_profiler::ActivationKind::Initializer,
             },
-            crate::profiler_native_method(&method, generics),
+            crate::profiler_method(&method, generics),
         );
         let (future, resume_target) = match entry {
             NativeEntry::Initializer(description, generics, resume_target) => {

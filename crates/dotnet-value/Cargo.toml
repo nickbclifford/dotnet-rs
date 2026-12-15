@@ -8,6 +8,7 @@ dashmap = { workspace = true }
 dotnet-types = { workspace = true }
 dotnet-utils = { workspace = true, default-features = false }
 dotnet-metrics = { workspace = true, optional = true }
+dotnet-profiler = { workspace = true }
 dotnetdll = { workspace = true }
 gc-arena = { workspace = true }
 hashbrown = { workspace = true }

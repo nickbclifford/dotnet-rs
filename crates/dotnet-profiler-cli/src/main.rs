@@ -6,15 +6,17 @@ mod resolve;
 mod summary;
 mod symbols;
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
+use dotnet_profiler::EventKind;
 use dotnet_profiler::format::{Capture, FORMAT_VERSION};
 
-use crate::resolve::{Kind, ResolveQuality, ResolvedThread};
+use crate::resolve::{Kind, Names, ResolveQuality, ResolvedThread, event_leaf};
 use crate::symbols::Symbolizer;
 
 #[derive(Parser)]
@@ -48,13 +50,18 @@ enum Command {
         #[arg(long, default_value_t = 72)]
         width: usize,
     },
-    /// Write folded stacks (`frame;frame;… cpu-µs`) for Inferno or flamegraph.pl.
+    /// Write folded stacks (`frame;frame;… value`) for Inferno or flamegraph.pl.
     Folded {
         #[command(flatten)]
         input: Input,
         /// Omit Rust frames, leaving the VM stack.
         #[arg(long)]
         vm_only: bool,
+        /// What each stack's value counts: `cpu` (microseconds), `alloc` (estimated bytes
+        /// allocated, with the type as the leaf frame), or an event kind such as `CacheMiss` or
+        /// `TypeLoad` (events, with their detail as the leaf frame).
+        #[arg(long, default_value = "cpu")]
+        weight: Weight,
         /// Output path; defaults to standard output.
         #[arg(short, long)]
         output: Option<PathBuf>,
@@ -119,6 +126,7 @@ fn run(cli: Cli) -> Result<()> {
         Command::Folded {
             input,
             vm_only,
+            weight,
             output,
         } => {
             let loaded = Loaded::read(&input)?;
@@ -127,7 +135,13 @@ fn run(cli: Cli) -> Result<()> {
                 Some(path) => Box::new(BufWriter::new(File::create(path)?)),
                 None => Box::new(BufWriter::new(std::io::stdout().lock())),
             };
-            write_folded(&mut writer, &threads.threads, vm_only)?;
+            write_folded(
+                &mut writer,
+                &loaded.capture,
+                &threads.threads,
+                vm_only,
+                weight,
+            )?;
             writer.flush()?;
             threads.warn();
         }
@@ -188,25 +202,87 @@ impl Loaded {
     }
 }
 
+/// What `dnprof folded` weighs stacks by.
+#[derive(Clone, Copy, Debug)]
+enum Weight {
+    Cpu,
+    Allocation,
+    Event(EventKind),
+}
+
+impl std::str::FromStr for Weight {
+    type Err = String;
+
+    fn from_str(text: &str) -> std::result::Result<Self, String> {
+        match text {
+            "cpu" => Ok(Self::Cpu),
+            "alloc" => Ok(Self::Allocation),
+            _ => EventKind::ALL
+                .into_iter()
+                .find(|kind| kind.name().eq_ignore_ascii_case(text))
+                .map(Self::Event)
+                .ok_or_else(|| {
+                    let kinds: Vec<_> = EventKind::ALL.iter().map(|kind| kind.name()).collect();
+                    format!(
+                        "expected cpu, alloc or an event kind ({})",
+                        kinds.join(", ")
+                    )
+                }),
+        }
+    }
+}
+
 fn write_folded(
     out: &mut dyn Write,
+    capture: &Capture,
     threads: &[ResolvedThread<'_>],
     vm_only: bool,
+    weight: Weight,
 ) -> std::io::Result<()> {
+    let names = Names::new(capture);
     for resolved in threads {
-        let mut totals = vec![0u64; resolved.stacks.len()];
-        for (sample, &stack) in resolved.thread.samples.iter().zip(&resolved.sample_stacks) {
-            totals[stack] += sample.1;
-        }
-        for (stack, ns) in resolved.stacks.iter().zip(totals) {
-            if ns == 0 {
-                continue;
+        let thread = resolved.thread;
+        // `(stack, leaf frame naming the record's detail)` → total.
+        let mut totals: HashMap<(usize, Option<String>), u64> = HashMap::new();
+        match weight {
+            Weight::Cpu => {
+                for (sample, &stack) in thread.samples.iter().zip(&resolved.sample_stacks) {
+                    *totals.entry((stack, None)).or_default() += sample.1 / 1000;
+                }
             }
-            write!(out, "{}", resolved.thread.name.replace(';', ":"))?;
-            for entry in stack.iter().filter(|e| !vm_only || e.kind != Kind::Rust) {
+            Weight::Allocation => {
+                for (sample, &stack) in thread.allocations.iter().zip(&resolved.allocation_stacks) {
+                    let leaf =
+                        format!("new {}", names.detail(sample.3).unwrap_or("(unknown type)"));
+                    *totals.entry((stack, Some(leaf))).or_default() += sample.1;
+                }
+            }
+            Weight::Event(kind) => {
+                let Some(index) = capture.event_kinds.iter().position(|k| k == kind.name()) else {
+                    continue;
+                };
+                for (event, &stack) in thread.events.iter().zip(&resolved.event_stacks) {
+                    if usize::from(event.1) == index {
+                        let leaf = event_leaf(kind.name(), names.detail(event.2));
+                        *totals.entry((stack, Some(leaf))).or_default() += 1;
+                    }
+                }
+            }
+        }
+        let mut rows: Vec<_> = totals.into_iter().filter(|(_, total)| *total > 0).collect();
+        rows.sort_unstable();
+        for ((stack, leaf), total) in rows {
+            write!(out, "{}", thread.name.replace(';', ":"))?;
+            for entry in resolved.stacks[stack]
+                .iter()
+                .filter(|e| !vm_only || e.kind != Kind::Rust)
+            {
                 write!(out, ";{}", entry.name.replace(';', ":"))?;
             }
-            writeln!(out, " {}", ns / 1000)?;
+            if let Some(leaf) = leaf {
+                write!(out, ";{}", leaf.replace(';', ":"))?;
+            }
+            writeln!(out, " {total}")?;
         }
     }
     Ok(())

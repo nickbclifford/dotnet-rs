@@ -215,6 +215,16 @@ Evidence and IDs (p01…, R01…) are defined in the
 - **Canonical-request parks in reflection:** one `ef_inmemory` run parks 8,463 times (about 3 µs
   each) for canonical requests under reflection operations in EF static constructors, each a full
   scheduler park and wake ([plan 36](36-vm-profiler.md#slice-2-results-2026-12-14)).
+- **Boxing value types for null tests and in the support comparers:** generic `x == null`
+  compiles to `box` plus a branch, which the JIT folds and the interpreter allocates, and
+  `DotnetRs.Comparers` (`GenericEqualityComparer<T>`, `FallbackComparer<T>`) boxes value types
+  through `(object?)` casts and `is` tests. Together they are about 90% of `linq_pipeline`'s
+  allocated bytes and about 8% of `ef_inmemory`'s
+  ([plan 36's slice 3 results](36-vm-profiler.md#slice-3-results-2026-12-14)).
+- **Per-call allocations the CLR caches:** `EqualityComparer<T>.Default` and `Comparer<T>.Default`
+  build a new comparer on every call (7.3% of `ef_inmemory` benchmark bytes), and
+  `MethodBase.GetParameters` builds new `ParameterInfo` objects (12.3%), mostly in EF's static
+  constructors ([plan 36](36-vm-profiler.md#slice-3-results-2026-12-14)).
 
 ## Writing a plan
 

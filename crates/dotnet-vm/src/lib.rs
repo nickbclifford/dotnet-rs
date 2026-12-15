@@ -124,9 +124,7 @@ pub fn build_method_info(
         // instruction indices and exception ranges intact for dispatch, debugging and EH.
         let instructions = body.instructions.as_slice();
         let max_stack = body.header.maximum_stack_size;
-        let profile_id = profiler_method(&method, generics, || {
-            instructions.iter().map(|instruction| instruction.name())
-        });
+        let profile_id = profiler_method(&method, generics);
         Ok(MethodInfo {
             is_cctor: method.method().runtime_special_name
                 && method.method().name == ".cctor"
@@ -160,36 +158,30 @@ pub fn build_method_info(
             exceptions: vec![],
             instructions: &[],
             homes: None,
-            profile_id: profiler_native_method(&method, generics),
+            profile_id: profiler_method(&method, generics),
             source: method,
         })
     }
 }
 
-/// The profiler's ID for a method instantiation; `opcodes` names each instruction of its body.
-fn profiler_method<O, I>(
-    method: &MethodDescription,
-    generics: &GenericLookup,
-    opcodes: O,
-) -> dotnet_profiler::MethodId
-where
-    O: FnOnce() -> I,
-    I: Iterator<Item = &'static str>,
-{
-    dotnet_profiler::intern_method(
-        || dotnet_profiler::key_of(&(method, generics)),
-        || profiler_method_name(method, generics),
-        opcodes,
-    )
-}
-
-/// The profiler's ID for a method instantiation without a body to profile by instruction, such
-/// as one that runs as a native activation.
-pub(crate) fn profiler_native_method(
+/// The profiler's ID for a method instantiation. Its opcode table comes from the method's body
+/// whichever path interns it first: a method can run as a native activation (an intrinsic or an
+/// operation) before its IL body runs, and both share one ID.
+pub(crate) fn profiler_method(
     method: &MethodDescription,
     generics: &GenericLookup,
 ) -> dotnet_profiler::MethodId {
-    profiler_method(method, generics, std::iter::empty)
+    dotnet_profiler::intern_method(
+        || dotnet_profiler::key_of(&(method, generics)),
+        || profiler_method_name(method, generics),
+        || {
+            method.body().into_iter().flat_map(|body| {
+                body.instructions
+                    .iter()
+                    .map(|instruction| instruction.name())
+            })
+        },
+    )
 }
 
 /// The profiler's name for a method instantiation: `Type<targs>::Method<margs>(params)`.

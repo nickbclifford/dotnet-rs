@@ -11,6 +11,7 @@ use std::mem::MaybeUninit;
 use std::sync::atomic::{Ordering, compiler_fence};
 
 use super::ThreadProfile;
+use super::ring::Sink;
 use super::shadow::{
     ACTIVITY_CAPACITY, ACTIVITY_ENCLOSING, ANCHOR_PARKED, ANCHOR_TRANSITION, GUEST_CAPACITY,
 };
@@ -19,9 +20,10 @@ use super::thread::with_current;
 /// Native frames kept per sample.
 pub(crate) const MAX_NATIVE: usize = 128;
 
-/// Record words before the guest entries: flags, timestamp, weight, top, guest count and
-/// activity count. Each activity then takes two words: its shadow word and its split.
-pub(crate) const HEADER_WORDS: usize = 6;
+/// Record words before the guest entries: kind and flags, timestamp, three payload words, top,
+/// guest count and activity count. Each activity then takes two words: its shadow word and its
+/// split.
+pub(crate) const HEADER_WORDS: usize = 8;
 
 pub(crate) const FLAG_HOST: u64 = 1;
 pub(crate) const FLAG_DRIVER: u64 = 1 << 1;
@@ -29,11 +31,35 @@ pub(crate) const FLAG_OVERFLOW: u64 = 1 << 2;
 pub(crate) const FLAG_BROKEN: u64 = 1 << 3;
 pub(crate) const FLAG_NATIVE_TRUNCATED: u64 = 1 << 4;
 pub(crate) const FLAG_TRANSITION: u64 = 1 << 5;
-/// An off-CPU interval rather than a sample; see [`record_off_cpu`].
-pub(crate) const FLAG_OFF_CPU: u64 = 1 << 6;
 pub(crate) const FLAG_ACTIVITY_OVERFLOW: u64 = 1 << 7;
 /// The scheduler was parked on the guest wait at the top of the stack; see [`ANCHOR_PARKED`].
 pub(crate) const FLAG_PARKED: u64 = 1 << 8;
+
+/// Bit position of the [`RecordKind`] in a record's first word, above the flags.
+const KIND_SHIFT: u32 = 56;
+
+/// What a record describes, and so what its three payload words mean.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum RecordKind {
+    /// A timer sample. Payload: the timer expirations it stands for.
+    Sample,
+    /// A blocking wait; the record's timestamp is its start. Payload: its end.
+    OffCpu,
+    /// A sampled allocation. Payload: the bytes it stands for, its size, its type detail.
+    Allocation,
+    /// An event. Payload: its [`EventKind`](crate::EventKind) and its detail.
+    Event,
+}
+
+impl RecordKind {
+    /// The kind stored in a record's first word.
+    pub(crate) fn of(word: u64) -> Option<Self> {
+        [Self::Sample, Self::OffCpu, Self::Allocation, Self::Event]
+            .into_iter()
+            .find(|&kind| kind as u64 == word >> KIND_SHIFT)
+    }
+}
 
 /// Split of an activity that encloses the guest region instead of lying above it.
 pub(crate) const SPLIT_ENCLOSING: u64 = u64::MAX;
@@ -217,14 +243,19 @@ struct Registers {
 
 fn sample(info: *const libc::siginfo_t, context: *const c_void) {
     with_current(|profile| {
-        if profile.writing.load(Ordering::Relaxed) {
-            // Interrupted ordinary code in the middle of its own ring write.
-            profile.dropped.fetch_add(1, Ordering::Relaxed);
-            return;
-        }
         let registers = interrupted_registers(context);
         let weight = 1 + timer_overrun(info);
-        record(profile, registers, weight, monotonic_ns(), 0);
+        let recorded = record(
+            &profile.ring,
+            profile,
+            registers,
+            RecordKind::Sample,
+            monotonic_ns(),
+            [weight, 0, 0],
+        );
+        if !recorded {
+            profile.dropped.fetch_add(1, Ordering::Relaxed);
+        }
     });
 }
 
@@ -251,17 +282,17 @@ fn timer_overrun(info: *const libc::siginfo_t) -> u64 {
     }
 }
 
-/// Builds and appends one record. Async-signal-safe: no allocation, locks or panics.
-///
-/// `extra_flags` is zero for a sample, or [`FLAG_OFF_CPU`] for an off-CPU interval recorded in
-/// ordinary code, whose `timestamp` and `weight` words then hold the interval's start and end.
+/// Builds one record with the thread's stack at `registers` and appends it to `sink`; returns
+/// `false` if the sink had no room. Async-signal-safe when the sink is: it allocates nothing,
+/// takes no lock and does not panic.
 fn record(
+    sink: &impl Sink,
     profile: &ThreadProfile,
     registers: Registers,
-    weight: u64,
+    kind: RecordKind,
     timestamp: u64,
-    extra_flags: u64,
-) {
+    payload: [u64; 3],
+) -> bool {
     let shadow = &profile.shadow;
     let tagged = shadow.anchor.load(Ordering::Relaxed);
     let depth = shadow.depth.load(Ordering::Relaxed);
@@ -272,7 +303,7 @@ fn record(
         | u64::from(shadow.top_ip.load(Ordering::Relaxed));
     let anchor = tagged & !ANCHOR_TRANSITION;
 
-    let mut flags = extra_flags;
+    let mut flags = (kind as u64) << KIND_SHIFT;
     let activities = activity_depth.min(ACTIVITY_CAPACITY);
     if activity_depth > ACTIVITY_CAPACITY {
         flags |= FLAG_ACTIVITY_OVERFLOW;
@@ -344,57 +375,81 @@ fn record(
     let header = [
         flags,
         timestamp,
-        weight,
+        payload[0],
+        payload[1],
+        payload[2],
         top,
         guest as u64,
         activities as u64,
     ];
     let len = HEADER_WORDS + guest + 2 * activities + native_len;
-    let pushed = profile.ring.push(len, |writer| {
+    sink.push(len, |put| {
         for word in header {
-            writer.put(word);
+            put(word);
         }
         for entry in &shadow.words[..guest] {
-            writer.put(entry.load(Ordering::Relaxed));
+            put(entry.load(Ordering::Relaxed));
         }
         for index in 0..activities {
-            writer.put(activity_words[index]);
-            writer.put(splits[index]);
+            put(activity_words[index]);
+            put(splits[index]);
         }
         for &address in &native[..native_len] {
-            writer.put(address);
+            put(address);
         }
-    });
-    if !pushed {
-        profile.dropped.fetch_add(1, Ordering::Relaxed);
-    }
+    })
 }
 
-/// Records an off-CPU interval that ended now, with the calling thread's current stack.
+/// Records a [`RecordKind`] other than a sample, with the stack of the function that called this
+/// one, into the thread's event buffer. Runs in ordinary code; does nothing once the capture has
+/// stopped recording.
 ///
-/// Runs in ordinary code. The thread's `SIGPROF` handler may interrupt it, so the ring is marked
-/// busy for the duration and the handler drops a sample that arrives meanwhile.
+/// The walk starts at the caller: with frame pointers forced, `rbp` holds this function's frame
+/// record, which stores the caller's frame pointer and the return address into the caller.
 #[inline(never)]
-pub(crate) fn record_off_cpu(profile: &ThreadProfile, start: u64, end: u64) {
-    let (ip, fp, sp): (usize, usize, usize);
-    // SAFETY: F12.SamplerStackBounded — reads three registers and touches no memory; `walk`
-    // checks every address derived from them against this thread's stack bounds.
+pub(crate) fn record_here(
+    profile: &ThreadProfile,
+    kind: RecordKind,
+    timestamp: u64,
+    payload: [u64; 3],
+) {
+    if !super::recorder::recording() {
+        return;
+    }
+    let (fp, sp): (usize, usize);
+    // SAFETY: F12.SamplerStackBounded — reads two registers and touches no memory; the frame
+    // record is read only after the bounds check below, and `walk` checks every later address.
     unsafe {
         std::arch::asm!(
-            "lea {ip}, [rip]",
             "mov {fp}, rbp",
             "mov {sp}, rsp",
-            ip = out(reg) ip,
             fp = out(reg) fp,
             sp = out(reg) sp,
             options(nomem, nostack, preserves_flags),
         );
     }
-    profile.writing.store(true, Ordering::Relaxed);
-    compiler_fence(Ordering::SeqCst);
-    record(profile, Registers { ip, fp, sp }, end, start, FLAG_OFF_CPU);
-    compiler_fence(Ordering::SeqCst);
-    profile.writing.store(false, Ordering::Relaxed);
+    let registers =
+        if fp >= sp && fp <= profile.stack_top.saturating_sub(16) && fp.is_multiple_of(8) {
+            Registers {
+                ip: read_stack_word(fp + 8).wrapping_sub(1),
+                fp: read_stack_word(fp),
+                sp: fp + 16,
+            }
+        } else {
+            // No frame record (a build without forced frame pointers): `walk` rejects this frame
+            // pointer and the record keeps only its VM stack.
+            Registers { ip: 0, fp, sp }
+        };
+    if !record(
+        &profile.events,
+        profile,
+        registers,
+        kind,
+        timestamp,
+        payload,
+    ) {
+        profile.dropped_events.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 /// Walks frame pointers from `registers`, leaf first.
@@ -458,15 +513,15 @@ fn walk(
     len
 }
 
-/// Reads one word of the interrupted thread's stack.
+/// Reads one word of the calling thread's stack.
 ///
 /// An assembly load keeps the read outside the Rust memory model: a broken chain can point at
 /// bytes that Rust would consider uninitialized, and the walk only needs whatever is stored.
 fn read_stack_word(address: usize) -> usize {
     let value: usize;
-    // SAFETY: F12.SamplerStackBounded — `walk` checked that `address` and the word after it lie
-    // 8-byte aligned in [interrupted stack pointer, stack top − 16], which is mapped stack of
-    // this thread.
+    // SAFETY: F12.SamplerStackBounded — the caller (`walk`, or `record_here` for its own frame
+    // record) checked that `address` and the word after it lie 8-byte aligned in [stack pointer,
+    // stack top − 16], which is mapped stack of this thread.
     unsafe {
         std::arch::asm!(
             "mov {value}, qword ptr [{address}]",

@@ -165,6 +165,33 @@ impl<'gc> HeapStorage<'gc> {
         }
     }
 
+    /// The allocated type's name for the profiler's allocation samples, with generic arguments:
+    /// `System.Collections.Generic.List`1<System.Int32>`, `System.Int32[]`,
+    /// `System.Int32 (boxed)`.
+    pub fn profiler_type_name(&self) -> String {
+        fn object_name(object: &Object<'_>) -> String {
+            let mut name = object.description.type_name();
+            if let Some((first, rest)) = object.generics.type_generics.split_first() {
+                use std::fmt::Write;
+                let _ = write!(name, "<{first:?}");
+                for argument in rest {
+                    let _ = write!(name, ", {argument:?}");
+                }
+                name.push('>');
+            }
+            name
+        }
+        match self {
+            HeapStorage::Vec(v) => {
+                let commas = ",".repeat(v.dims.len().saturating_sub(1));
+                format!("{:?}[{commas}]", v.element)
+            }
+            HeapStorage::Obj(o) => object_name(o),
+            HeapStorage::Str(_) => "System.String".to_owned(),
+            HeapStorage::Boxed(o) => format!("{} (boxed)", object_name(o)),
+        }
+    }
+
     pub fn validate_resurrection_invariants(&self) {
         match self {
             HeapStorage::Vec(v) => v.validate_resurrection_invariants(),

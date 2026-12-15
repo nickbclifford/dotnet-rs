@@ -473,7 +473,7 @@ pub fn intrinsic_constructor_call<'gc, T: VesOps<'gc>>(
         };
         let _profile = dotnet_profiler::activity(
             dotnet_profiler::Activity::Intrinsic,
-            dotnet_profiler::Detail::method(crate::profiler_native_method(&method, generics)),
+            dotnet_profiler::Detail::method(crate::profiler_method(&method, generics)),
         );
         let mut result = dispatch_method_intrinsic(metadata.handler, ctx, method, generics, mode);
         ctx.set_current_intrinsic(None);

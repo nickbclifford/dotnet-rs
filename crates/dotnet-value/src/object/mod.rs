@@ -499,6 +499,11 @@ impl<'gc> ObjectRef<'gc> {
             );
             gc.record_allocation(size);
         }
+        if dotnet_profiler::ENABLED {
+            dotnet_profiler::allocation(size_of::<ObjectInner>() + value.size_bytes(), || {
+                dotnet_profiler::text(|| value.profiler_type_name())
+            });
+        }
 
         let h = Gc::new(&gc, ThreadSafeLock::new(ObjectInner::new(value, owner_id)));
 

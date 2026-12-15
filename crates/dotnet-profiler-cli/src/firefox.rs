@@ -11,6 +11,11 @@
 //! marked activities, host phases, benchmark iterations and thrown exceptions. A thread with
 //! benchmark iterations also gets a synthetic thread whose samples are re-based to the start of
 //! their iteration, so all iterations overlay on one time axis.
+//!
+//! Allocation samples and events become synthetic threads too: `<thread> allocated bytes`,
+//! weighted by the bytes each sample stands for, and one per event kind (`<thread> cache
+//! misses`), one sample per event. The record's detail (the allocated type, the cache, the loaded
+//! type) is the leaf frame, so the inverted call tree groups by it.
 
 use std::collections::HashMap;
 
@@ -19,10 +24,10 @@ use fxprof_processed_profile::{
     CategoryColor, CategoryHandle, CategoryPairHandle, CpuDelta, Frame, FrameFlags, FrameInfo,
     MarkerFieldFlags, MarkerFieldFormat, MarkerLocations, MarkerTiming, Profile,
     ReferenceTimestamp, SamplingInterval, StackHandle, StaticSchemaMarker, StaticSchemaMarkerField,
-    StringHandle, ThreadHandle, Timestamp,
+    StringHandle, ThreadHandle, Timestamp, WeightType,
 };
 
-use crate::resolve::{Entry, Kind, Names, ResolvedThread};
+use crate::resolve::{Entry, Kind, Names, ResolvedThread, event_label, event_leaf};
 
 /// Off-CPU samples per interval are capped; a longer wait gets sparser samples.
 const MAX_OFF_CPU_SAMPLES: u64 = 2_000;
@@ -175,8 +180,17 @@ pub fn export(capture: &Capture, threads: &[ResolvedThread<'_>], counter_detail:
         Timestamp::from_nanos_since_reference(0),
     );
 
+    // Firefox Profiler hides threads it judges idle, which would hide every derived track (they
+    // carry no CPU time). List the visible ones instead: each thread with at least 5% of the
+    // busiest thread's CPU, and the tracks derived from it.
+    let cpu = |resolved: &ResolvedThread<'_>| -> u64 {
+        resolved.thread.samples.iter().map(|sample| sample.1).sum()
+    };
+    let busiest = threads.iter().map(cpu).max().unwrap_or(0);
+
     for (index, resolved) in threads.iter().enumerate() {
         let thread = resolved.thread;
+        let mut tracks = Vec::new();
         let handle = profile.add_thread(
             process,
             thread.tid,
@@ -184,6 +198,7 @@ pub fn export(capture: &Capture, threads: &[ResolvedThread<'_>], counter_detail:
             index == 0,
         );
         profile.set_thread_name(handle, &format!("{} ({})", thread.name, thread.tid));
+        tracks.push(handle);
         if let Some(end) = thread.unregistered_ns {
             profile.set_thread_end_time(handle, Timestamp::from_nanos_since_reference(end));
         }
@@ -203,14 +218,28 @@ pub fn export(capture: &Capture, threads: &[ResolvedThread<'_>], counter_detail:
             profile.set_thread_show_markers_in_timeline(handle, true);
         }
         if iterations.len() > 1 {
-            add_folded_iterations(
+            tracks.push(add_folded_iterations(
                 &mut profile,
                 process,
                 &categories,
                 capture,
                 resolved,
                 &iterations,
-            );
+            ));
+        }
+        for track in event_tracks(resolved, &names) {
+            tracks.push(add_event_track(
+                &mut profile,
+                process,
+                &categories,
+                resolved,
+                &track,
+            ));
+        }
+        if cpu(resolved) * 20 >= busiest {
+            for track in tracks {
+                profile.add_initial_visible_thread(track);
+            }
         }
     }
 
@@ -416,7 +445,7 @@ fn add_folded_iterations(
     capture: &Capture,
     resolved: &ResolvedThread<'_>,
     iterations: &[(u64, u64)],
-) {
+) -> ThreadHandle {
     let thread = resolved.thread;
     let handle = profile.add_thread(
         process,
@@ -456,6 +485,7 @@ fn add_folded_iterations(
             marker,
         );
     }
+    handle
 }
 
 fn intern_stack(
@@ -464,8 +494,13 @@ fn intern_stack(
     categories: &Categories,
     stack: &[Entry],
 ) -> Option<StackHandle> {
+    let frames = stack_frames(profile, categories, stack);
+    profile.intern_stack_frames(thread, frames.into_iter())
+}
+
+fn stack_frames(profile: &mut Profile, categories: &Categories, stack: &[Entry]) -> Vec<FrameInfo> {
     let mut context = None;
-    let frames: Vec<FrameInfo> = stack
+    stack
         .iter()
         .map(|entry| {
             if entry.kind.is_entry() || matches!(entry.kind, Kind::Activity(_)) {
@@ -478,8 +513,103 @@ fn intern_stack(
                 flags,
             }
         })
-        .collect();
-    profile.intern_stack_frames(thread, frames.into_iter())
+        .collect()
+}
+
+/// A synthetic thread of allocation samples or of one kind of event.
+struct EventTrack {
+    /// Thread-name suffix, such as `cache misses`.
+    label: String,
+    weight_type: WeightType,
+    /// `(time, stack index, leaf frame name, weight)`.
+    records: Vec<(u64, usize, String, i32)>,
+}
+
+/// The allocation and event tracks of one thread, leaving out empty ones.
+fn event_tracks(resolved: &ResolvedThread<'_>, names: &Names<'_>) -> Vec<EventTrack> {
+    let thread = resolved.thread;
+    let mut tracks = Vec::new();
+    if !thread.allocations.is_empty() {
+        let records = thread
+            .allocations
+            .iter()
+            .zip(&resolved.allocation_stacks)
+            .map(|(sample, &stack)| {
+                let detail = names.detail(sample.3).unwrap_or("(unknown type)");
+                let bytes = sample.1.min(i32::MAX as u64) as i32;
+                (sample.0, stack, format!("new {detail}"), bytes)
+            })
+            .collect();
+        tracks.push(EventTrack {
+            label: "allocated bytes".into(),
+            weight_type: WeightType::Bytes,
+            records,
+        });
+    }
+    let mut kinds: Vec<u8> = thread.events.iter().map(|event| event.1).collect();
+    kinds.sort_unstable();
+    kinds.dedup();
+    for kind in kinds {
+        let records = thread
+            .events
+            .iter()
+            .zip(&resolved.event_stacks)
+            .filter(|(event, _)| event.1 == kind)
+            .map(|(event, &stack)| {
+                let leaf = event_leaf(names.event_kind(kind), names.detail(event.2));
+                (event.0, stack, leaf, 1)
+            })
+            .collect();
+        tracks.push(EventTrack {
+            label: event_label(names.event_kind(kind)),
+            weight_type: WeightType::Samples,
+            records,
+        });
+    }
+    tracks
+}
+
+fn add_event_track(
+    profile: &mut Profile,
+    process: fxprof_processed_profile::ProcessHandle,
+    categories: &Categories,
+    resolved: &ResolvedThread<'_>,
+    track: &EventTrack,
+) -> ThreadHandle {
+    let thread = resolved.thread;
+    let handle = profile.add_thread(
+        process,
+        thread.tid,
+        Timestamp::from_nanos_since_reference(thread.registered_ns),
+        false,
+    );
+    profile.set_thread_name(handle, &format!("{} {}", thread.name, track.label));
+    profile.set_thread_samples_weight_type(handle, track.weight_type.clone());
+    let mut stacks: HashMap<(usize, &str), Option<StackHandle>> = HashMap::new();
+    for (time, stack, leaf, weight) in &track.records {
+        let handle_stack = *stacks.entry((*stack, leaf.as_str())).or_insert_with(|| {
+            let mut frames = stack_frames(profile, categories, &resolved.stacks[*stack]);
+            // The leaf takes its caller's category, so a track's categories split its bytes or
+            // events by VM category the way the CPU track splits time.
+            let category_pair = frames
+                .last()
+                .map_or(categories.host.into(), |frame| frame.category_pair);
+            frames.push(FrameInfo {
+                frame: Frame::Label(profile.intern_string(leaf)),
+                category_pair,
+                flags: FrameFlags::IS_RELEVANT_FOR_JS,
+            });
+            profile.intern_stack_frames(handle, frames.into_iter())
+        });
+        profile.add_sample(
+            handle,
+            Timestamp::from_nanos_since_reference(*time),
+            handle_stack,
+            CpuDelta::ZERO,
+            *weight,
+        );
+    }
+    handle
 }
 
 fn product_name(capture: &Capture) -> String {

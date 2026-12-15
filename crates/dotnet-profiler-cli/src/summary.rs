@@ -1,6 +1,7 @@
 //! `dnprof summary`: fixed text tables for the terminal and for agents.
 //!
-//! Every share is of total sampled CPU time across threads.
+//! Every share in the CPU tables is of total sampled CPU time across threads; shares in the
+//! allocation and event tables are of that table's own total.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
@@ -8,7 +9,8 @@ use std::rc::Rc;
 
 use dotnet_profiler::format::{Capture, MarkerKind};
 
-use crate::resolve::{Entry, Kind, Names, ResolveQuality, ResolvedThread, is_workspace};
+use crate::resolve::is_workspace;
+use crate::resolve::{Entry, Kind, Names, ResolveQuality, ResolvedThread, event_label};
 
 pub struct Options {
     pub top: usize,
@@ -291,8 +293,10 @@ pub fn render(
     }
 
     phases(&mut out, threads, &names);
-    iterations(&mut out, threads, &names, options);
+    iterations(&mut out, capture, threads, &names, options);
     off_cpu(&mut out, threads, options);
+    allocations(&mut out, capture, threads, &names, options);
+    events(&mut out, capture, threads, &names, options);
     markers(&mut out, threads, &names);
     counters(&mut out, capture, options);
     out
@@ -353,8 +357,10 @@ fn phases(out: &mut String, threads: &[ResolvedThread<'_>], names: &Names<'_>) {
 }
 
 /// First iteration against the rest, per category: the first-use versus steady-state split.
+/// Then allocated bytes and events per iteration, first against the later median.
 fn iterations(
     out: &mut String,
+    capture: &Capture,
     threads: &[ResolvedThread<'_>],
     names: &Names<'_>,
     options: &Options,
@@ -421,6 +427,345 @@ fn iterations(
                 share(rest.get(&key), rest_total),
             );
         }
+
+        // Per-iteration totals of each allocation or event series, first then later median.
+        let per_iteration = |times: &mut dyn Iterator<Item = (u64, u64)>| -> Vec<u64> {
+            let mut totals = vec![0; iterations.len()];
+            for (time, weight) in times {
+                if let Some(index) = iterations
+                    .iter()
+                    .position(|&(start, end)| (start..end).contains(&time))
+                {
+                    totals[index] += weight;
+                }
+            }
+            totals
+        };
+        let thread = resolved.thread;
+        let mut series = Vec::new();
+        if !thread.allocations.is_empty() {
+            let totals = per_iteration(&mut thread.allocations.iter().map(|a| (a.0, a.1)));
+            series.push(("allocated (estimated)".to_owned(), totals, true));
+        }
+        for (kind, name) in capture.event_kinds.iter().enumerate() {
+            let mut times = thread
+                .events
+                .iter()
+                .filter(|e| usize::from(e.1) == kind)
+                .map(|e| (e.0, 1));
+            let totals = per_iteration(&mut times);
+            if totals.iter().any(|&n| n > 0) {
+                series.push((event_label(name), totals, false));
+            }
+        }
+        if series.is_empty() {
+            continue;
+        }
+        let _ = writeln!(
+            out,
+            "  {:<44} {:>7} {:>13}",
+            "per iteration", "first", "later median"
+        );
+        for (label, totals, bytes) in series {
+            let mut later = totals[1..].to_vec();
+            later.sort_unstable();
+            let median = later.get(later.len() / 2).copied().unwrap_or(0);
+            let show = |n: u64| {
+                if bytes {
+                    format_bytes(n)
+                } else {
+                    n.to_string()
+                }
+            };
+            let _ = writeln!(
+                out,
+                "  {:<44} {:>7} {:>13}",
+                label,
+                show(totals[0]),
+                show(median)
+            );
+        }
+    }
+}
+
+/// One allocation sample or event, as the allocation and event tables see it.
+struct Record<'a> {
+    stack: &'a [Entry],
+    /// The allocated type, the cache that missed, the loaded type.
+    detail: Rc<str>,
+    /// Estimated bytes for an allocation sample; one for an event.
+    weight: u64,
+}
+
+/// Frames that only record the event, allocate the object or look up the type; the Rust site is
+/// the first frame above them.
+fn is_recording_layer(name: &str) -> bool {
+    name.starts_with("dotnet_vm::cache::Cache<")
+        || name.starts_with("dotnet_vm_ops::ops::MemoryOps::alloc_")
+        || matches!(
+            name,
+            "dotnet_metrics::RuntimeMetrics::record_cache"
+                | "dotnet_value::object::ObjectRef::new"
+                | "dotnet_assemblies::resolution::<impl dotnet_assemblies::loader::AssemblyLoader>::locate_type"
+        )
+}
+
+/// Width of the first column of the allocation and event tables.
+const RECORD_KEY_WIDTH: usize = 42;
+
+/// Where in the VM's Rust code a record was made: the innermost workspace frame outside the
+/// recording layers, with its caller (`GlobalCaches::get_method_info ← method_info_for_dispatch`).
+/// The caller is shortened first, so the site stays whole.
+fn rust_site(stack: &[Entry]) -> Rc<str> {
+    let mut frames = stack
+        .iter()
+        .rev()
+        .take_while(|e| e.kind == Kind::Rust)
+        .filter(|e| is_workspace(&e.name))
+        .skip_while(|e| is_recording_layer(&e.name));
+    match (frames.next(), frames.next()) {
+        (Some(site), Some(caller)) => {
+            let site = last_segments(&site.name);
+            let room = RECORD_KEY_WIDTH.saturating_sub(site.chars().count() + " ← ".len());
+            if room < 12 {
+                Rc::from(site)
+            } else {
+                Rc::from(format!(
+                    "{site} ← {}",
+                    short(&last_segments(&caller.name), room)
+                ))
+            }
+        }
+        (Some(site), None) => Rc::from(last_segments(&site.name)),
+        _ => Rc::from("(no Rust frame)"),
+    }
+}
+
+/// The innermost activity of a record's stack, else its VM entry.
+fn record_context(stack: &[Entry], names: &Names<'_>) -> Rc<str> {
+    match innermost_activity(stack) {
+        Some((_, kind)) => Rc::from(format!("<{}>", names.activity(kind))),
+        None => stack
+            .iter()
+            .find(|e| e.kind.is_entry())
+            .map_or_else(|| Rc::from("(no VM entry)"), |e| e.name.clone()),
+    }
+}
+
+/// Estimated bytes allocated by type, guest allocator, VM context and Rust site.
+fn allocations(
+    out: &mut String,
+    capture: &Capture,
+    threads: &[ResolvedThread<'_>],
+    names: &Names<'_>,
+    options: &Options,
+) {
+    let mut records = Vec::new();
+    let mut objects = 0.0;
+    for resolved in threads {
+        for (sample, &stack) in resolved
+            .thread
+            .allocations
+            .iter()
+            .zip(&resolved.allocation_stacks)
+        {
+            objects += sample.1 as f64 / sample.2.max(1) as f64;
+            records.push(Record {
+                stack: &resolved.stacks[stack],
+                detail: Rc::from(names.detail(sample.3).unwrap_or("(unknown type)")),
+                weight: sample.1,
+            });
+        }
+    }
+    if records.is_empty() {
+        if capture.header.allocation_interval_bytes > 0 {
+            let _ = writeln!(
+                out,
+                "
+allocations  none sampled (mean interval {})",
+                format_bytes(capture.header.allocation_interval_bytes)
+            );
+        }
+        return;
+    }
+    let total: u64 = records.iter().map(|r| r.weight).sum();
+    let _ = writeln!(
+        out,
+        "
+allocations  {} samples, mean interval {}: ~{} in ~{:.0} objects",
+        records.len(),
+        format_bytes(capture.header.allocation_interval_bytes),
+        format_bytes(total),
+        objects,
+    );
+    record_tables(out, &records, names, options, Unit::Bytes, "type");
+}
+
+/// Each event kind's count by detail, guest caller, VM context and Rust site.
+fn events(
+    out: &mut String,
+    capture: &Capture,
+    threads: &[ResolvedThread<'_>],
+    names: &Names<'_>,
+    options: &Options,
+) {
+    for (kind, name) in capture.event_kinds.iter().enumerate() {
+        let mut records = Vec::new();
+        for resolved in threads {
+            for (event, &stack) in resolved.thread.events.iter().zip(&resolved.event_stacks) {
+                if usize::from(event.1) == kind {
+                    records.push(Record {
+                        stack: &resolved.stacks[stack],
+                        detail: Rc::from(names.detail(event.2).unwrap_or("(none)")),
+                        weight: 1,
+                    });
+                }
+            }
+        }
+        if records.is_empty() {
+            continue;
+        }
+        let _ = writeln!(
+            out,
+            "
+{}  {}",
+            event_label(name),
+            records.len()
+        );
+        let detail = if name == "CacheMiss" { "cache" } else { "type" };
+        record_tables(out, &records, names, options, Unit::Count, detail);
+    }
+}
+
+/// What an allocation or event table weighs its records by.
+#[derive(Clone, Copy)]
+enum Unit {
+    Bytes,
+    Count,
+}
+
+impl Unit {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Bytes => "bytes",
+            Self::Count => "count",
+        }
+    }
+
+    fn show(self, value: u64) -> String {
+        match self {
+            Self::Bytes => format_bytes(value),
+            Self::Count => value.to_string(),
+        }
+    }
+}
+
+/// A key the allocation and event tables group records by.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Dimension {
+    /// The allocated type, the cache that missed or the loaded type.
+    Detail,
+    GuestCaller,
+    /// The innermost activity, else the VM entry.
+    Context,
+    RustSite,
+}
+
+impl Dimension {
+    const ALL: [Self; 4] = [
+        Self::Detail,
+        Self::GuestCaller,
+        Self::Context,
+        Self::RustSite,
+    ];
+
+    fn title(self, detail_name: &str) -> String {
+        match self {
+            Self::Detail => format!("by {detail_name}"),
+            Self::GuestCaller => "by guest caller".into(),
+            Self::Context => "by innermost activity, else VM entry".into(),
+            Self::RustSite => "by Rust site".into(),
+        }
+    }
+
+    fn key(self, record: &Record<'_>, names: &Names<'_>) -> Rc<str> {
+        match self {
+            Self::Detail => record.detail.clone(),
+            Self::GuestCaller => guest_caller(record.stack, record.stack.len()),
+            Self::Context => record_context(record.stack, names),
+            Self::RustSite => rust_site(record.stack),
+        }
+    }
+
+    /// The dimension whose top entries are listed beside each row.
+    fn beside(self) -> Self {
+        match self {
+            Self::Detail | Self::Context => Self::GuestCaller,
+            Self::GuestCaller | Self::RustSite => Self::Detail,
+        }
+    }
+}
+
+/// One table over `records` per [`Dimension`], each row with the top entries of another
+/// dimension beside it.
+fn record_tables(
+    out: &mut String,
+    records: &[Record<'_>],
+    names: &Names<'_>,
+    options: &Options,
+    unit: Unit,
+    detail_name: &str,
+) {
+    let total: u64 = records.iter().map(|r| r.weight).sum();
+    let share = |n: u64| n as f64 * 100.0 / total.max(1) as f64;
+    for dimension in Dimension::ALL {
+        let beside = dimension.beside();
+        let mut by_key = Tally::new();
+        let mut pairs = Tally::new();
+        for record in records {
+            let key = dimension.key(record, names);
+            by_key.add(key.clone(), record.weight);
+            pairs.add((key, beside.key(record, names)), record.weight);
+        }
+        let pairs = pairs.ranked();
+        let beside_title = match beside {
+            Dimension::GuestCaller => "top guest callers",
+            _ => "top",
+        };
+        let _ = writeln!(
+            out,
+            "  {:<44} {:>9}  share   {beside_title}",
+            dimension.title(detail_name),
+            unit.name(),
+        );
+        for (key, weight) in by_key.ranked().into_iter().take(options.top) {
+            let top: Vec<_> = pairs
+                .iter()
+                .filter(|((k, _), _)| *k == key)
+                .take(2)
+                .map(|((_, other), n)| format!("{} {:.1}%", short(other, 40), share(*n)))
+                .collect();
+            let _ = writeln!(
+                out,
+                "    {:<width$} {:>9} {:>5.1}%   {}",
+                short(&key, RECORD_KEY_WIDTH),
+                unit.show(weight),
+                share(weight),
+                top.join(" · "),
+                width = RECORD_KEY_WIDTH,
+            );
+        }
+    }
+}
+
+/// `1.5 MB`, `64.0 KiB`-style sizes in decimal units, except whole binary sizes below a MiB.
+fn format_bytes(bytes: u64) -> String {
+    match bytes {
+        0..1_000 => format!("{bytes} B"),
+        1_000..1_000_000 if bytes.is_multiple_of(1024) => format!("{} KiB", bytes / 1024),
+        1_000..1_000_000 => format!("{:.1} kB", bytes as f64 / 1e3),
+        1_000_000..1_000_000_000 => format!("{:.1} MB", bytes as f64 / 1e6),
+        _ => format!("{:.2} GB", bytes as f64 / 1e9),
     }
 }
 
@@ -599,10 +944,13 @@ fn quality(
     );
     let _ = writeln!(
         out,
-        "         uncut-roots={}  plumbing-left={}  publication-gaps={}  timer-failures={}{}{}",
+        "         uncut-roots={}  plumbing-left={}  publication-gaps={}  dropped-markers={}  \
+         dropped-events={}  timer-failures={}{}{}",
         resolve_quality.uncut_roots,
         resolve_quality.plumbing_left,
         resolve_quality.publication_gaps,
+        sum(|q| q.dropped_markers),
+        sum(|q| q.dropped_events),
         capture.quality.timer_failures,
         if capture.quality.sample_cap_reached {
             "  sample-cap-reached"
@@ -682,9 +1030,16 @@ fn rust_leaf(below: &[Entry]) -> Rc<str> {
     }
 }
 
-/// A function name without module paths: `a::b::Type::method` → `Type::method`, and
-/// `<a::Type as core::clone::Clone>::clone` → `Type::clone`.
+/// A function name without module paths: `a::b::Type::method` → `Type::method`,
+/// `<a::Type as core::clone::Clone>::clone` → `Type::clone`, and
+/// `a::b::<impl a::Type>::method` or `a::b::<impl Trait for a::Type>::method` → `Type::method`.
+/// Closures keep their enclosing function: `a::Type::method::{{closure}}::{{closure}}` →
+/// `Type::method::{{closure}}`.
 fn last_segments(name: &str) -> String {
+    const CLOSURE: &str = "::{{closure}}";
+    if name.ends_with(CLOSURE) {
+        return format!("{}{CLOSURE}", last_segments(name.trim_end_matches(CLOSURE)));
+    }
     if let Some(rest) = name.strip_prefix('<')
         && let Some(close) = top_level(rest, |c, _| c == '>')
     {
@@ -699,7 +1054,23 @@ fn last_segments(name: &str) -> String {
     match cuts.len() {
         0 => name.to_owned(),
         1 => name[cuts[0]..].to_owned(),
-        n => name[cuts[n - 2]..].to_owned(),
+        n => {
+            let owner = &name[cuts[n - 2]..cuts[n - 1] - 2];
+            match owner
+                .strip_prefix("<impl ")
+                .and_then(|owner| owner.strip_suffix('>'))
+            {
+                Some(implemented) => {
+                    let self_type =
+                        match top_level(implemented, |_, tail| tail.starts_with(" for ")) {
+                            Some(at) => &implemented[at + " for ".len()..],
+                            None => implemented,
+                        };
+                    format!("{}::{}", last_segment(self_type), &name[cuts[n - 1]..])
+                }
+                None => name[cuts[n - 2]..].to_owned(),
+            }
+        }
     }
 }
 
@@ -744,19 +1115,119 @@ fn top_level(text: &str, matches: impl Fn(char, &str) -> bool) -> Option<usize> 
     None
 }
 
-/// Shortens `name` to `width` characters, keeping the tail, which names the function.
+/// Fits `name` into `width` characters. Guest names give up their least informative parts first
+/// (assembly qualifiers such as `[System.Runtime]`, then a method's parameter list, then
+/// namespaces); only then is the name cut, keeping the tail, which names the function.
 fn short(name: &str, width: usize) -> String {
-    let count = name.chars().count();
-    if count <= width {
+    let fits = |text: &str| text.chars().count() <= width;
+    if fits(name) {
         return name.to_owned();
     }
-    let tail: String = name.chars().skip(count + 1 - width).collect();
+    let mut text = without_assembly_qualifiers(name);
+    if !fits(&text) {
+        text = without_parameters(&text);
+    }
+    if !fits(&text) {
+        text = without_namespaces(&text);
+    }
+    if fits(&text) {
+        return text;
+    }
+    let count = text.chars().count();
+    let tail: String = text.chars().skip(count + 1 - width).collect();
     format!("…{tail}")
+}
+
+fn is_identifier(c: char) -> bool {
+    c.is_alphanumeric() || c == '_' || c == '`'
+}
+
+/// Drops `[Assembly.Name]` qualifiers that directly precede a type name. Rust slice types such
+/// as `<[T] as …>` are left alone: a space or `>` follows them.
+fn without_assembly_qualifiers(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let mut rest = name;
+    while let Some(open) = rest.find('[') {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 1..];
+        let qualifier = after.find(']').filter(|&close| {
+            let inner = &after[..close];
+            !inner.is_empty()
+                && inner
+                    .chars()
+                    .all(|c| is_identifier(c) || c == '.' || c == '-')
+                && after[close + 1..].starts_with(|c: char| c.is_alphabetic() || c == '_')
+        });
+        match qualifier {
+            Some(close) => rest = &after[close + 1..],
+            None => {
+                out.push('[');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Replaces a guest method's parameter list with `…`: `Type::Method(int, string) [intrinsic]` →
+/// `Type::Method(…) [intrinsic]`.
+fn without_parameters(name: &str) -> String {
+    // A parameter list follows the method name directly; `Int32 (boxed)` has none.
+    let opens_parameters =
+        |c: char, rest: &str| c == '(' && !name[..name.len() - rest.len()].ends_with(' ');
+    let Some(open) = top_level(name, opens_parameters) else {
+        return name.to_owned();
+    };
+    let mut depth = 0usize;
+    for (at, c) in name[open..].char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    let close = open + at;
+                    let tail = &name[close + 1..];
+                    if close == open + 1 || !(tail.is_empty() || tail.starts_with(" [")) {
+                        return name.to_owned();
+                    }
+                    return format!("{}(…){tail}", &name[..open]);
+                }
+            }
+            _ => {}
+        }
+    }
+    name.to_owned()
+}
+
+/// Drops the namespace of every dotted type name: `System.Collections.Generic.List`1<System.Int32>`
+/// → `List`1<Int32>`. `::.ctor` keeps its dot, which follows `::` rather than a name.
+fn without_namespaces(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let mut segment = 0;
+    let mut chars = name.chars().peekable();
+    while let Some(c) = chars.next() {
+        let after_identifier = out.chars().next_back().is_some_and(is_identifier);
+        if c == '.'
+            && after_identifier
+            && chars
+                .peek()
+                .is_some_and(|&next| next.is_alphabetic() || next == '_')
+        {
+            out.truncate(segment);
+            continue;
+        }
+        if is_identifier(c) && !after_identifier {
+            segment = out.len();
+        }
+        out.push(c);
+    }
+    out
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{entry_group, last_segments};
+    use super::{entry_group, last_segments, short};
     use crate::resolve::Kind;
 
     #[test]
@@ -793,7 +1264,59 @@ mod tests {
             last_segments(
                 "dotnet_vm::stack::call_ops_impl::<impl dotnet_vm::stack::context::VesContext>::unified_dispatch_common"
             ),
-            "<impl dotnet_vm::stack::context::VesContext>::unified_dispatch_common"
+            "VesContext::unified_dispatch_common"
+        );
+        assert_eq!(
+            last_segments(
+                "dotnet_runtime_resolver::methods::<impl dotnet_runtime_resolver::ResolverService<C,L>>::is_a"
+            ),
+            "ResolverService<C,L>::is_a"
+        );
+        assert_eq!(
+            last_segments(
+                "dotnet_vm::stack::call_ops_impl::<impl dotnet_vm::stack::ops::VmCallOps for dotnet_vm::stack::context::VesContext>::unified_dispatch"
+            ),
+            "VesContext::unified_dispatch"
+        );
+        assert_eq!(
+            last_segments(
+                "dotnet_vm::state::GlobalCaches::get_method_info::{{closure}}::{{closure}}"
+            ),
+            "GlobalCaches::get_method_info::{{closure}}"
+        );
+    }
+
+    #[test]
+    fn short_names_drop_qualifiers_before_cutting() {
+        let method = "[Microsoft.EntityFrameworkCore]Microsoft.EntityFrameworkCore.Query.Internal.QueryCompiler::Execute<[System.Runtime]System.Collections.Generic.IEnumerable`1<Blog>>([System.Linq.Expressions]System.Linq.Expressions.Expression)";
+        assert_eq!(
+            short(method, 200),
+            "Microsoft.EntityFrameworkCore.Query.Internal.QueryCompiler::Execute<System.Collections.Generic.IEnumerable`1<Blog>>(System.Linq.Expressions.Expression)"
+        );
+        assert_eq!(
+            short(method, 120),
+            "Microsoft.EntityFrameworkCore.Query.Internal.QueryCompiler::Execute<System.Collections.Generic.IEnumerable`1<Blog>>(…)"
+        );
+        assert_eq!(
+            short(method, 46),
+            "QueryCompiler::Execute<IEnumerable`1<Blog>>(…)"
+        );
+        assert_eq!(short(method, 20), "…merable`1<Blog>>(…)");
+        assert_eq!(
+            short("System.Object::.ctor() [operation]", 30),
+            "Object::.ctor() [operation]"
+        );
+        assert_eq!(
+            short("[System.Runtime]System.Int32 (boxed)", 20),
+            "System.Int32 (boxed)"
+        );
+        assert_eq!(
+            short("[System.Runtime]System.Int32 (boxed)", 15),
+            "Int32 (boxed)"
+        );
+        assert_eq!(
+            short("<[T] as core::slice::SlicePattern>::as_slice", 20),
+            "…ePattern>::as_slice"
         );
     }
 }

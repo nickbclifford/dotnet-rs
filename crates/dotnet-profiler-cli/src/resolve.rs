@@ -15,8 +15,8 @@
 //!   kept as its outermost frame, the call the VM made. `--all-rust-frames` keeps every frame.
 //!   An activity ends a run.
 //!
-//! Off-CPU stacks were captured by the profiler itself when the wait ended, so their innermost
-//! `dotnet_profiler` frames are dropped.
+//! Off-CPU, allocation and event stacks were captured by the profiler itself, in ordinary code,
+//! so their innermost `dotnet_profiler` frames are dropped.
 
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -66,13 +66,17 @@ pub struct Entry {
     pub name: Rc<str>,
 }
 
-/// One thread's samples and off-CPU intervals with resolved stacks.
+/// One thread's records with resolved stacks.
 pub struct ResolvedThread<'a> {
     pub thread: &'a Thread,
     /// Resolved stack of each sample, root first; indexes into `stacks`.
     pub sample_stacks: Vec<usize>,
     /// Resolved stack of each off-CPU interval; indexes into `stacks`.
     pub off_cpu_stacks: Vec<usize>,
+    /// Resolved stack of each allocation sample; indexes into `stacks`.
+    pub allocation_stacks: Vec<usize>,
+    /// Resolved stack of each event; indexes into `stacks`.
+    pub event_stacks: Vec<usize>,
     pub stacks: Vec<Rc<[Entry]>>,
 }
 
@@ -195,32 +199,48 @@ pub fn resolve<'a>(
         .map(|thread| {
             let mut by_node: HashMap<(u32, bool), usize> = HashMap::new();
             let mut stacks = Vec::new();
-            let mut intern = |node: u32, off_cpu: bool, quality: &mut ResolveQuality| {
-                *by_node.entry((node, off_cpu)).or_insert_with(|| {
-                    let mut stack =
-                        resolve_stack(thread, node, &mut names, symbols, options, quality);
-                    if off_cpu {
-                        let keep = stack.len()
-                            - stack
-                                .iter()
-                                .rev()
-                                .take_while(|e| e.kind == Kind::Rust && is_profiler(&e.name))
-                                .count();
-                        stack.truncate(keep);
-                    }
-                    stacks.push(Rc::<[Entry]>::from(stack));
-                    stacks.len() - 1
-                })
+            // `recorded_by_profiler`: the stack was captured in ordinary code by the profiler.
+            let mut intern = |node: u32,
+                              recorded_by_profiler: bool,
+                              quality: &mut ResolveQuality| {
+                *by_node
+                    .entry((node, recorded_by_profiler))
+                    .or_insert_with(|| {
+                        let mut stack =
+                            resolve_stack(thread, node, &mut names, symbols, options, quality);
+                        if recorded_by_profiler {
+                            let keep = stack.len()
+                                - stack
+                                    .iter()
+                                    .rev()
+                                    .take_while(|e| e.kind == Kind::Rust && is_profiler(&e.name))
+                                    .count();
+                            stack.truncate(keep);
+                        }
+                        stacks.push(Rc::<[Entry]>::from(stack));
+                        stacks.len() - 1
+                    })
             };
             let sample_stacks = thread
                 .samples
                 .iter()
                 .map(|sample| intern(sample.2, false, quality))
                 .collect::<Vec<_>>();
+            // Resolve quality counts describe samples only.
             let off_cpu_stacks = thread
                 .off_cpu
                 .iter()
                 .map(|interval| intern(interval.2, true, &mut ResolveQuality::default()))
+                .collect();
+            let allocation_stacks = thread
+                .allocations
+                .iter()
+                .map(|allocation| intern(allocation.4, true, &mut ResolveQuality::default()))
+                .collect();
+            let event_stacks = thread
+                .events
+                .iter()
+                .map(|event| intern(event.3, true, &mut ResolveQuality::default()))
                 .collect();
             // Quality counts are per sample, not per distinct stack.
             for &index in &sample_stacks {
@@ -230,6 +250,8 @@ pub fn resolve<'a>(
                 thread,
                 sample_stacks,
                 off_cpu_stacks,
+                allocation_stacks,
+                event_stacks,
                 stacks,
             }
         })
@@ -343,6 +365,28 @@ fn resolve_stack(
     drop_misattributed(out)
 }
 
+/// The plural label of an event kind, for track and table titles.
+pub fn event_label(kind: &str) -> String {
+    match kind {
+        "CacheMiss" => "cache misses".into(),
+        "TypeLoad" => "type loads".into(),
+        other => format!("{other} events"),
+    }
+}
+
+/// The leaf frame naming an event's detail: `miss layout`, `load System.String`.
+pub fn event_leaf(kind: &str, detail: Option<&str>) -> String {
+    let verb = match kind {
+        "CacheMiss" => "miss",
+        "TypeLoad" => "load",
+        other => other,
+    };
+    match detail {
+        Some(detail) => format!("{verb} {detail}"),
+        None => verb.to_owned(),
+    }
+}
+
 /// Names for the capture's non-native frames.
 pub struct Names<'a> {
     capture: &'a Capture,
@@ -391,6 +435,13 @@ impl<'a> Names<'a> {
             .activities
             .get(usize::from(kind))
             .map_or("<unknown activity>", |activity| activity.category.as_str())
+    }
+
+    pub fn event_kind(&self, kind: u8) -> &'a str {
+        self.capture
+            .event_kinds
+            .get(usize::from(kind))
+            .map_or("<unknown event>", String::as_str)
     }
 
     pub fn activity(&self, kind: u8) -> &'a str {
@@ -502,7 +553,7 @@ mod tests {
             (Kind::Rust, "dotnet_profiler::imp::guest::republish"),
             (Kind::Rust, "dotnet_vm::dispatch::profile::describe"),
             (Kind::Rust, "dotnet_profiler::imp::intern_method_keyed"),
-            (Kind::Rust, "dotnet_vm::profiler_native_method::{{closure}}"),
+            (Kind::Rust, "dotnet_vm::profiler_method::{{closure}}"),
             (Kind::Rust, "core::hash::BuildHasher::hash_one"),
         ];
         assert_eq!(drop_misattributed(stack(&frames)), stack(&frames));

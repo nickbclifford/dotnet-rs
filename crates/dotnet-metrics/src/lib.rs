@@ -483,6 +483,8 @@ impl RuntimeMetrics {
         *self.arena_gc_pressure_by_arena.lock() = gc_pressure_by_arena;
     }
 
+    /// Counts a cache hit or miss. With the profiler, a miss is also recorded as an event with
+    /// the calling thread's stack.
     #[inline]
     pub fn record_cache(&self, kind: CacheKind, event: CacheEvent) {
         let counters = &self.cache_counters[kind.as_index()];
@@ -491,6 +493,11 @@ impl RuntimeMetrics {
             CacheEvent::Miss => &counters.misses,
         };
         counter.fetch_add(1, Ordering::Relaxed);
+        if dotnet_profiler::ENABLED && event == CacheEvent::Miss {
+            dotnet_profiler::event(dotnet_profiler::EventKind::CacheMiss, || {
+                dotnet_profiler::static_text(kind.as_key())
+            });
+        }
     }
 
     /// Returns the current hit and miss counts for one cache kind.

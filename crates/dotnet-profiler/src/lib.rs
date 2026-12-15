@@ -14,6 +14,9 @@
 //! off-CPU time, and some activities, the host [`phase`]s and benchmark [`iteration`]s are kept
 //! as timeline markers.
 //!
+//! Costly VM events ([`event`]: cache misses, type loads) are recorded with their stack each time
+//! they happen, and managed allocations ([`allocation`]) are sampled by bytes allocated.
+//!
 //! Without the `profiler` feature every entry point is an empty inline function and the handle
 //! types are zero-sized; callers guard argument computation with [`ENABLED`].
 //!
@@ -27,6 +30,8 @@
 //!   timers expire on the scheduler tick, so rates above the kernel's `CONFIG_HZ` add no samples:
 //!   the extra expirations arrive as timer overruns and only raise each sample's weight.
 //! - `DOTNET_RS_PROFILE_SECONDS`: samples are capped at `HZ × SECONDS` (default 60).
+//! - `DOTNET_RS_PROFILE_ALLOC_BYTES`: mean bytes allocated between allocation samples on each
+//!   thread (default 16384); `0` turns allocation sampling off.
 //!
 //! The first `SharedGlobalState` or thread registration starts the capture; `dotnet-cli`
 //! finishes it after the VM threads stop, and an `atexit` hook finishes it in any other process.
@@ -51,8 +56,8 @@ mod imp;
 #[cfg(feature = "profiler")]
 pub use imp::{
     ActivationProfile, ActivityScope, Detail, MarkerScope, MethodId, ThreadRegistration, activity,
-    exception_thrown, finish, frame_address, guest, intern_method, iteration, phase,
-    register_counters, register_thread, start_from_env, static_text, text,
+    allocation, event, exception_thrown, finish, frame_address, guest, intern_method, iteration,
+    phase, register_counters, register_thread, start_from_env, static_text, text,
 };
 
 #[cfg(not(feature = "profiler"))]
@@ -60,8 +65,8 @@ mod stub;
 #[cfg(not(feature = "profiler"))]
 pub use stub::{
     ActivationProfile, ActivityScope, Detail, MarkerScope, MethodId, ThreadRegistration, activity,
-    exception_thrown, finish, frame_address, guest, intern_method, iteration, phase,
-    register_counters, register_thread, start_from_env, static_text, text,
+    allocation, event, exception_thrown, finish, frame_address, guest, intern_method, iteration,
+    phase, register_counters, register_thread, start_from_env, static_text, text,
 };
 
 /// A 64-bit hash of `value` for [`intern_method`]'s key: cheaper than `std`'s SipHash, and the
@@ -334,6 +339,29 @@ impl Activity {
     }
 }
 
+/// A VM event recorded with its stack every time it happens. Record one with [`event`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum EventKind {
+    /// A lookup in one of the runtime's caches missed; the detail names the cache. Every miss
+    /// that the `Cache misses` counters count is recorded.
+    CacheMiss,
+    /// The loader resolved a type token of a module for the first time; the detail names the
+    /// type. A type referenced from several modules loads once per module.
+    TypeLoad,
+}
+
+impl EventKind {
+    pub const ALL: [Self; 2] = [Self::CacheMiss, Self::TypeLoad];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::CacheMiss => "CacheMiss",
+            Self::TypeLoad => "TypeLoad",
+        }
+    }
+}
+
 /// A phase of the host program around the VM, recorded as a timeline marker.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -360,12 +388,15 @@ impl HostPhase {
 
 #[cfg(test)]
 mod tests {
-    use super::Activity;
+    use super::{Activity, EventKind};
 
     #[test]
     fn activity_table_is_indexed_by_discriminant() {
         for (index, activity) in Activity::ALL.iter().enumerate() {
             assert_eq!(*activity as usize, index, "{}", activity.name());
+        }
+        for (index, kind) in EventKind::ALL.iter().enumerate() {
+            assert_eq!(*kind as usize, index, "{}", kind.name());
         }
     }
 

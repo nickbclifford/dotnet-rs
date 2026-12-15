@@ -1,9 +1,11 @@
 # VM-semantic profiler
 
-**Status:** Slices 1 and 2 complete. The recorder (`crates/dotnet-profiler`), the VM hooks and
-`dnprof` (`crates/dotnet-profiler-cli`) exist. The [slice 1 results](#slice-1-results-2026-12-14)
-and the [slice 2 walkthrough](#slice-2-results-2026-12-14) meet their exit criteria. Slice 3 is
-next. Decisions are recorded in [Decisions](#decisions).
+**Status:** Slices 1 to 3 complete. The recorder (`crates/dotnet-profiler`), the VM hooks and
+`dnprof` (`crates/dotnet-profiler-cli`) exist. The [slice 1 results](#slice-1-results-2026-12-14),
+the [slice 2 walkthrough](#slice-2-results-2026-12-14) and the
+[slice 3 results](#slice-3-results-2026-12-14) meet their exit criteria. Slice 4 is scoped only
+from a question the existing views cannot answer. Decisions are recorded in
+[Decisions](#decisions).
 
 **Outcome:** A separate profiler build lane. Each sample attributes CPU time to the guest (managed)
 call stack, the VM activity in progress, the run phase, and the Rust code executing under them.
@@ -286,8 +288,8 @@ Other rules for Rust frames:
 Every off-CPU activity (`GcSafepoint`, `GcWait`, `Park`, `MonitorContention`) records its start
 and end, and, when its scope closes, the stack inside the wait: the VM stack plus a
 frame-pointer walk, captured in ordinary code on the owning thread with no signal. The record
-goes through the thread's ring like a sample; the ring is marked busy meanwhile, so a `SIGPROF`
-arriving then is dropped rather than interleaved. Nothing polls a parked thread.
+goes into the thread's [event buffer](#allocation-samples-and-events), not the signal handler's
+ring. Nothing polls a parked thread.
 
 The Firefox exporter turns each interval into samples with zero CPU delta and zero weight, one per
 sampling interval (at most 2,000 per interval, so a long wait gets sparser samples), plus an
@@ -330,7 +332,41 @@ breakdown. The groups are `Cache hits` and `Cache misses` (one name per `CacheKi
 `GC collections`, `GC pause µs`, `Monitor contentions` and `Monitor contention µs`. Groups in
 different units are never summed. `dnprof firefox` draws one counter track per group, or one per
 name with `--counter-detail`. `dnprof summary` prints each group's total with its largest parts.
-Allocation counts are left to slice 3's allocation samples.
+Allocations are not counted; they are [sampled](#allocation-samples-and-events).
+
+### Allocation samples and events
+
+Counters say how many cache misses a run had. These records say where each one came from: each
+carries the thread's VM stack and a frame-pointer walk, like a CPU sample.
+
+- **Allocation samples.** `ObjectRef::new` (`crates/dotnet-value/src/object/mod.rs`) calls
+  `dotnet_profiler::allocation(size, detail)` with `size_of::<ObjectInner>()` plus the storage's
+  `size_bytes()`. Each thread counts bytes down to its next sample point, so an allocation that
+  crosses no point costs one subtraction and one compare. Intervals between points are
+  exponentially distributed with mean `DOTNET_RS_PROFILE_ALLOC_BYTES` (default 16384; `0` turns
+  sampling off), which makes the points a Poisson process over allocated bytes: an object is hit in
+  proportion to its size, whatever was allocated before it. A sample records `points × mean`
+  bytes, an unbiased estimate, together with the object's size and its type name
+  (`profiler_type_name`), which is formatted only for a sampled object. The object estimate is
+  `Σ bytes / size`.
+- **Events.** `dotnet_profiler::event(kind, detail)` records every occurrence, unsampled.
+  `EventKind::CacheMiss` comes from `RuntimeMetrics::record_cache`
+  (`crates/dotnet-metrics/src/lib.rs`), with the cache's key name as detail, so the events
+  account for every miss the `Cache misses` counter group counts. `EventKind::TypeLoad` comes
+  from `AssemblyLoader::locate_type` (`crates/dotnet-assemblies/src/resolution.rs`) when a type
+  enters the loader's type cache, with the type's name.
+- **Recording.** `signal::record_here` runs in ordinary code. It is `#[inline(never)]` and walks
+  frame pointers from its caller's frame record, then writes the record (header, payload, native
+  frames, VM stack) to the thread's `EventBuffer`, a vector behind a mutex that only the drain
+  thread also takes, capped at 2^22 words per drain period. Records past the cap are counted as
+  `dropped_events`. Off-CPU intervals use the same path. The signal handler's ring stays
+  single-producer, and a record made in ordinary code never displaces a CPU sample, which matters
+  at `ef_inmemory`'s rate of about 14,000 cache misses per second.
+
+All three record kinds share the sample's header. The capture (format version 3) stores
+`Thread.allocations` (time, bytes estimate, size, type, stack) and `Thread.events` (time, kind,
+detail, stack), the sampling interval in the header, and the event kind names in
+`Capture.event_kinds`.
 
 ### Identity and names
 
@@ -342,11 +378,15 @@ Allocation counts are left to slice 3's allocation samples.
   keys it has seen, so a repeat `build_method_info` (every benchmark iteration builds a new
   runtime) costs one hash and one lookup. On first sight per thread, the name is formatted with
   generic arguments (`MethodDescription`'s `Debug` omits type generics) and looked up in the
-  global name table: one `MethodId` per distinct name in the capture. Intrinsic and P/Invoke
-  activity details intern the method the same way, with no opcodes.
+  global name table: one `MethodId` per distinct name in the capture. Native activations and the
+  `Intrinsic` and `PInvoke` details intern through the same function, `profiler_method`
+  (`crates/dotnet-vm/src/lib.rs`).
 - **Opcodes.** The first interning of a name also records the opcode name of each instruction
   index into a shared opcode table. The capture cannot resolve them at export, because a
-  `MethodInfo` and its `SharedGlobalState` can be dropped first.
+  `MethodInfo` and its `SharedGlobalState` can be dropped first. `profiler_method` reads the
+  opcodes from the method's body on every path. Until slice 3 the native path passed none, and
+  when a method ran natively before its IL body ran (EF's reflection), its frames later showed
+  as `[il N]`.
 - **Texts.** `text(|| …)` interns a formatted detail and is for cold sites. `static_text(&str)`
   is keyed by the string's address and length and is cheap enough for hot ones (the park wait
   kind, the GC phase).
@@ -413,8 +453,23 @@ the crate samply uses:
 - **Diff (not built).** `dnprof firefox --diff before.json after.json` would emit before samples
   with weight −1 and after samples with weight +1, a mode `add_sample` supports, so the call tree
   ranks the stacks that grew.
+- **Allocation and event tracks.** A thread with allocation samples gets a synthetic thread,
+  `<thread> allocated bytes`, whose samples carry the byte estimates as weights
+  (`WeightType::Bytes`; Firefox shows "Total Size (bytes)"), with `new <type>` as the leaf frame.
+  Each event kind gets `<thread> cache misses` or `<thread> type loads`, weighted by count, with
+  `miss <cache>` or `load <type>` as the leaf. The leaf inherits its caller's category, so the
+  sidebar's category split says where the bytes or misses arose. Firefox's native allocation
+  table is not used: `fxprof-processed-profile` 0.8 files every allocation sample under the
+  process's first thread while each thread keeps its own stack table, so a second thread's
+  allocations would point at the wrong stacks. The invert button turns these tracks into
+  "by type" or "by cache" views, and the plain tree gives the guest call path.
+- **Initial visibility.** Firefox hides threads it judges idle, which hid the synthetic tracks. The
+  export marks as visible every thread with at least 5% of the busiest thread's CPU, with its
+  derived tracks.
 - `dnprof folded` writes folded stacks for Inferno: mixed by default, `--vm-only` for the VM
-  stack, `--all-rust-frames` to keep std frames uncollapsed.
+  stack, `--all-rust-frames` to keep std frames uncollapsed. `--weight alloc` weights stacks by
+  estimated bytes and `--weight CacheMiss` or `--weight TypeLoad` by event count, each with its
+  leaf (`new <type>`, `miss <cache>`, `load <type>`) appended; the default is `--weight cpu`.
 
 ### Text summary
 
@@ -423,7 +478,7 @@ Firefox UI. `--top` sets the rows per table and `--width` the function-name colu
 
 - **capture** and **quality**: command, rate, duration, samples and CPU; dropped samples, broken
   and truncated chains, overflowed shadows, `host` and `driver` shares, uncut roots, plumbing
-  left, publication gaps and timer failures.
+  left, publication gaps, dropped markers and events, and timer failures.
 - **threads**: samples and CPU per registered thread.
 - **category**: each sample counted toward its innermost activity's category, or else its VM
   entry's group (Interpreter, Transition, Driver, Parked, Host).
@@ -435,14 +490,21 @@ Firefox UI. `--top` sets the rows per table and `--width` the function-name colu
 - **host phases**: count, wall and CPU per phase and thread.
 - **iterations**: for benchmark captures, the first iteration's wall and CPU against the later
   median, and the category split of each.
+  Since slice 3 it also gives allocated bytes and each event kind's count per iteration.
 - **off-CPU (wall)**, **markers** (count, wall, longest details) and **counters** (group totals
   with their largest parts).
+- **allocations** and one table per **event kind** (`cache misses`, `type loads`): the total,
+  then the records split four ways, each row with its top two entries of another dimension. The
+  dimensions are the type or cache, the guest caller, the innermost activity or VM entry, and
+  the Rust site. The Rust site is the nearest workspace function outside the recording layer
+  (`ObjectRef::new`, `MemoryOps::alloc_*`, `Cache<…>`, `record_cache`, `locate_type`), shown as
+  `site ← caller`.
 
 An excerpt from the `linq_pipeline` benchmark capture:
 
 ```
 quality  dropped=0 (0.0%)  broken-chains=0.0%  native-truncated=0.0%  overflowed=0.0%  host=1.1%  driver=0.8%
-         uncut-roots=0  plumbing-left=0  publication-gaps=0  timer-failures=0
+         uncut-roots=0  plumbing-left=0  publication-gaps=0  dropped-markers=0  dropped-events=0  timer-failures=0
 iterations on main (1923476): 5  first wall=507.3ms cpu=505.0ms  later median wall=504.5ms cpu/iteration=501.2ms
   category                                      first   later
   Interpreter (opcodes)                          94.9%   95.6%
@@ -483,8 +545,9 @@ A custom viewer would read the same capture file.
     drops
 
   The target is at most 10% median wall overhead at 1 kHz. Slice 1 measured 1–3% on its four
-  cases ([results](#slice-1-results-2026-12-14)) and slice 2, with activities and activations,
-  1.4–4.8% ([results](#slice-2-results-2026-12-14)), so instruction positions stay per
+  cases ([results](#slice-1-results-2026-12-14)), slice 2, with activities and activations,
+  1.4–4.8% ([results](#slice-2-results-2026-12-14)), and slice 3, with allocation samples and
+  events, 1.5–5.9% ([results](#slice-3-results-2026-12-14)), so instruction positions stay per
   instruction.
   If a later case breaks the target, fall back to per-burst instruction positions and say so in
   the capture header.
@@ -494,7 +557,7 @@ A custom viewer would read the same capture file.
   - dropped samples
   - overflowed shadows
   - broken native chains
-  - dropped markers
+  - dropped markers and dropped events (off-CPU intervals, allocation samples and events)
   - the share of samples cut at no anchor (`Host`)
   - the share whose leaf is a guest frame with no opcode leaf (a publication gap)
 
@@ -820,11 +883,167 @@ For reading the 28a warm ranking, this means:
 
 ### 3. Attributed events
 
-Add allocation samples at `ObjectHandle::new` (Firefox Profiler's allocation-sample track), with
-byte-interval sampling so the cost is bounded. Add type-load and cache-miss events with their VM
-stacks.
+Add allocation samples at `ObjectRef::new`, with byte-interval sampling so the cost is bounded.
+Add type-load and cache-miss events with their VM stacks.
 
 Exit: allocation-by-guest-stack and miss-by-guest-stack views for the four slice 1 cases.
+
+#### Slice 3 results (2026-12-14)
+
+The mechanism is described in [Allocation samples and events](#allocation-samples-and-events), the
+views in [Firefox Profiler export](#firefox-profiler-export) and [Text summary](#text-summary).
+The plan named Firefox Profiler's allocation track; the export uses weighted synthetic threads
+instead, because `fxprof-processed-profile` files allocations under the wrong thread's stacks.
+
+**Captures** at the 16 KiB default, made with the [slice 2 commands](#slice-2-results-2026-12-14).
+The fixture path must be absolute; a relative one fails with `failed to scan app directory ''`.
+The views below come from `dnprof summary`, `dnprof folded --weight alloc|CacheMiss|TypeLoad`
+and the Firefox export.
+
+| capture | CPU samples | allocation samples | estimated bytes | cache misses | type loads |
+|---|---|---|---|---|---|
+| `dispatch` | 444 | 0 | — | 29 | 10 |
+| `generics` | 9,923 | 0 | — | 47 | 17 |
+| `linq_pipeline` | 596 | 262 | 4.3 MB | 396 | 173 |
+| `ef_inmemory` | 2,145 | 615 | 10.1 MB | 34,683 | 3,007 |
+| `linq_pipeline` benchmark (3 s) | 2,659 | 1,294 | 21.3 MB | 1,864 | 225 |
+| `ef_inmemory` benchmark (12 s, 5 iterations) | 9,875 | 3,108 | 51.2 MB | 173,383 | 3,183 |
+
+In every capture the cache-miss events equal the `Cache misses` counter total, and no record was
+dropped. `dispatch` and `generics` allocate almost nothing: at a 512-byte interval each takes a
+single sample. The `ef_inmemory` benchmark capture is 19.9 MB (12.3 MB in slice 2).
+
+**Views for the four slice 1 cases** (CLI captures; shares are of estimated bytes, misses or
+loads):
+
+- **`dispatch`** samples no allocation. Its 29 misses are all first use: `method_info` 8 and
+  `value_type` 5, mostly under `Program::Main()` (45%), plus `has_finalizer` and
+  `instance_field_layout` under each `*Worker::.ctor()` `[operation]`.
+  Its 10 type loads are the worker types and their attributes.
+- **`generics`** has the same shape: 47 misses, led by `method_info` (11) and `layout` (9) under the
+  `MulticastDelegate<int, int, int>` constructor and `Program/<>c::.cctor()`, and 17 type loads.
+  Its 9.3 s is steady-state interpretation that neither allocates nor misses.
+- **`linq_pipeline`**: 90.5% of its 4.3 MB is boxed `Int32`, all in `[BoxValue]`:
+  `GenericEqualityComparer<int>.Equals` 46.9%, `GenericEqualityComparer<int>.GetHashCode` 17.9%,
+  `Lookup<int, int>.InternalGetHashCode` 17.9% and `FallbackComparer<int>.Compare` 7.6%. Its 396
+  misses spread over LINQ's generic instantiations (`method_info` 30%). 31 of its 173 type loads
+  are under `ArgumentOutOfRangeException.ThrowIfNegative<int>`, 30 of them inside
+  `<StaticConstrainedResolve>`.
+- **`ef_inmemory`** ranks the same leaders in the CLI capture and the benchmark capture, which has
+  five times the samples and is described next.
+
+**`ef_inmemory` benchmark views.** Shares are of the capture's estimated bytes or misses.
+
+- **Bytes by type:** `[System.Runtime]System.Type[]` 10.3%, `DotnetRs.ParameterInfo` 8.5%,
+  `System.Type[]` 5.8%, `object[]` 5.2%, `DotnetRs.RuntimeType` 4.3%, boxed `Int32` 4.3%.
+- **Bytes by guest caller:** EF's `EnumerableMethods/<>c__DisplayClass210_2::<.cctor>b__72`, a
+  method-matching lambda, is 11.7% (`ParameterInfo` 5.3%, `Type[]` 3.8%). Under it and its
+  `QueryableMethods` counterpart `<>c__DisplayClass191_2::<.cctor>b__65`, the LINQ it calls
+  allocates on every call: `Enumerable.Select<ParameterInfo, Type>` (4.0%),
+  `Enumerable.SequenceEqual<Type>` (3.9%, all of it the comparer) and
+  `SZArrayHelper<Type>.GetEnumerator` (3.3%). In all, 44.8% of bytes are allocated under a guest
+  static constructor: 30.2% under `EnumerableMethods::.cctor()` and 11.1% under
+  `QueryableMethods::.cctor()`. Static constructors hold 31.5% of CPU
+  ([slice 2](#slice-2-results-2026-12-14)).
+- **Bytes by innermost activity or VM entry:** `<Intrinsic>` 27.2%, `[NewArray]` 24.2%,
+  `[NewObject]` 23.6%, `[BoxValue]` 13.3%.
+- **Misses by cache:** `method_info` 29.6% (`GlobalCaches::get_method_info`), `vmt` 11.7%,
+  `hierarchy` 11.3%, `instance_field_layout` 8.6%, `layout` 8.3%, `shared_runtime_types` 7.4%.
+  Static constructors hold only 10.1% of misses.
+- **Misses by guest caller:** `ConventionSet::Add` 8.1%, nearly all of it `hierarchy` misses
+  under `[IsInstance]`. 10.7% have no guest frame, mostly `shared_runtime_types` and
+  `shared_runtime_methods`.
+- **Type loads by Rust site:** `AssemblyLoader::find_concrete_type` 44.9%, `locate_type` (direct)
+  17.9%, `locate_method` 14.9%.
+
+**Per iteration.** The summary's new rows for the `ef_inmemory` benchmark:
+
+```
+  per iteration                                  first  later median
+  allocated (estimated)                         9.3 MB        9.6 MB
+  cache misses                                   30966         30966
+  type loads                                      3001            43
+```
+
+Every iteration repeats every cache miss, because the VM caches belong to the runtime each
+iteration rebuilds, while type loads stop after the first, because the assembly loader is shared.
+This is the per-runtime first use slice 2 found through counters, now with stacks.
+
+**Leads for later plans.** Recorded, not acted on:
+
+- **Comparer instances.** The `EqualityComparer<T>.Default` and `Comparer<T>.Default` intrinsics
+  (`instantiate_comparer`, `crates/dotnet-intrinsics-core/src/math.rs`) allocate a new comparer
+  on every call: 7.3% of the `ef_inmemory` benchmark's bytes. The CLR creates each once and keeps
+  it in a static field.
+- **Boxing for null tests in generic code.** C# `x == null` on an unconstrained type parameter
+  compiles to `box` followed by a branch, which the JIT folds away for value types; the
+  interpreter allocates. In `linq_pipeline`, `Lookup<int, int>.InternalGetHashCode`
+  (`key == null`) is 17.9% of bytes. In `ef_inmemory`, `Dictionary` and `ConcurrentDictionary`
+  with value-type keys box 2.7% of bytes in `[BoxValue]`, presumably through the same check; their
+  IL was not read. ECMA-335 defines the result of boxing a non-nullable value type as non-null, so
+  a `box` whose only use is a null test needs no object.
+- **Support comparers.** `DotnetRs.Comparers.Equality.GenericEqualityComparer<T>`
+  (`crates/dotnet-assemblies/src/support/Comparers/Equality.cs`) tests `x != null` and
+  `y != null` and then calls `x.Equals((object?)y)`, so comparing two value types boxes up to
+  three times, and its `GetHashCode` boxes through `obj?.`. `Ordering.FallbackComparer<T>.Compare`
+  boxes through `ReferenceEquals` and `is IComparable<T>`. These are 72.4% of `linq_pipeline`'s
+  bytes and 5.4% of `ef_inmemory`'s (EF's `ServiceIdentifier` and `ServiceCacheKey` keys,
+  `ushort`, `int`). The CLR's `GenericEqualityComparer<T>` calls `IEquatable<T>.Equals` without
+  boxing, and `Comparer<int>.Default` is a `GenericComparer<int>`.
+- **`GetParameters`.** `MethodBase.GetParameters` (`runtime_method_info_intrinsic_call`,
+  `crates/dotnet-intrinsics-reflection/src/methods.rs`) allocates new `DotnetRs.ParameterInfo`
+  objects and a new array on every call: 12.3% of bytes, nearly all from EF's static
+  constructors. The CLR caches the `ParameterInfo` objects per method and copies only the array.
+- **Two names for one type.** The bytes-by-type table lists `[System.Runtime]System.Type[]` and
+  `System.Type[]` separately. The first is an array whose element is still EF's `TypeRef` into
+  the `System.Runtime` facade; the second's element is the resolved definition. Whether the two
+  compare equal as `ConcreteType` cache keys was not checked; if not, every cache keyed by them
+  fills twice.
+- **Per-iteration misses** in the `ef_inmemory` benchmark: `method_info` alone misses 51,300
+  times in the capture, about 9,000 per iteration. Caches shared across runtimes would remove most
+  misses from "warm" iterations, as the shared loader does for type loads. A long-running process
+  pays them once, so this matters mainly for reading the benchmark.
+
+**Profiler self-cost.**
+
+- **Overhead.** Median wall time against the lane built without the feature (9 runs; 4 for
+  `generics`):
+
+  | case | feature built, idle | recording 1 kHz | recording, allocation sampling off | slice 2, recording |
+  |---|---|---|---|---|
+  | `dispatch` (409 ms) | +1.3% | +5.0% | +5.0% | +4.8% |
+  | `linq_pipeline` (552 ms) | +1.5% | +3.7% | +2.0% | +3.1% |
+  | `ef_inmemory` (1,890 ms) | +2.0% | +5.9% | +5.9% | +3.5% |
+  | `generics` (9,380 ms) | +1.4% | +1.5% | +2.0% | +1.4% |
+
+  All four are within the 10% target. Allocation sampling at 16 KiB costs nothing measurable:
+  turning it off moves the median by at most 1.7 points, in both directions. In the
+  `ef_inmemory` capture, profiler code is 2.35% of CPU: first-sight method interning 1.13% (as in
+  slice 2), the 34,683 cache-miss events 0.63%, and allocation sampling 0.09%. The capture is
+  9.0 MB (4.7 MB in slice 2) and takes 9 ms to write at exit. Those account for about half of
+  `ef_inmemory`'s rise from 3.5% to 5.9%. The baseline's own median moved 3% between two sessions
+  (1,890 and 1,954 ms), and a rerun put the idle cost at +1.4%, so the remainder is within the
+  spread. Nothing new runs when the feature is built but idle: `allocation` and `event` read a
+  thread-local and find no registered thread.
+- **Interval.** On the `ef_inmemory` CLI run, intervals of 64, 16 and 4 KiB cost the same within
+  noise (5 runs each). 16 KiB gives 615 samples per run, which puts the standard error of a 5%
+  share under one point, and keeps the capture smaller than 4 KiB would.
+- **Dropped records.** `dnprof summary`'s quality line now also prints `dropped-markers` and
+  `dropped-events`; both were in the capture but not reported. Both are zero in every capture
+  above.
+
+- **Default lane.** HEAD (9c95a1f3) and the slice 3 tree were compared at `bench-fat`, as in
+  slices 1 and 2. 3,824 of 3,851 shared functions are instruction-identical, including
+  `step_normal`, `run_outcome`, `run_inner`, `native_park`, `ObjectRef::new`, `locate_type`,
+  `locate_type_ref` and every function that inlines `record_cache`. The other 27 are `main` (a
+  different call address into std), std and core functions (panic, backtrace, environment,
+  allocation errors, `available_parallelism`), libffi, and `drop_in_place<HandlerKind>`, which
+  differs only in padding.
+- **Checks.** Workspace tests (1,631), and the `dotnet-vm` and `dotnet-profiler` tests in the
+  profiler lane with `DOTNET_RS_PROFILE` set (509), pass. CI has no profiler-lane job; the lane is
+  checked by hand with
+  `cargo clippy -p dotnet-vm -p dotnet-profiler -p dotnet-value -p dotnet-metrics -p dotnet-assemblies -p dotnet-cli -p dotnet-benchmarks --features dotnet-profiler/profiler --all-targets -- -D warnings`
+  and `cargo nextest run -p dotnet-vm -p dotnet-profiler --features dotnet-profiler/profiler`.
 
 ### 4. Custom views
 
@@ -849,7 +1068,7 @@ Profiler. Scope it from that question.
 
 ## Appendix: initial hook sites
 
-Anchors are at the slice 2 tree (uncommitted on d04982e2).
+Anchors are at the slice 3 tree (uncommitted on 9c95a1f3).
 
 | Purpose | Site |
 |---|---|
@@ -876,7 +1095,9 @@ Anchors are at the slice 2 tree (uncommitted on d04982e2).
 | `Park` (off-CPU) | scheduler `ticket.wait` in `Executor::run_inner`, with `guest::park()` before it — `executor.rs:1364`–`1372` |
 | `MonitorContention` (off-CPU) | `enter`, `enter_with_timeout` — `crates/dotnet-vm/src/sync/threaded.rs:123`, `:162` |
 | `DynamicMethodCompile` | `build` — `crates/dotnet-intrinsics-reflection/src/dynamic_method.rs:1225` |
-| Allocation samples (slice 3) | `ObjectHandle::new` — `crates/dotnet-value/src/object/mod.rs:484` |
+| Allocation samples | `ObjectRef::new` — `crates/dotnet-value/src/object/mod.rs:503`; type name from `HeapStorage::profiler_type_name` — `crates/dotnet-value/src/object/heap_storage.rs:171` |
+| `CacheMiss` events | `RuntimeMetrics::record_cache` — `crates/dotnet-metrics/src/lib.rs:497` |
+| `TypeLoad` events | `AssemblyLoader::locate_type`, before the type-cache insert — `crates/dotnet-assemblies/src/resolution.rs:326` |
 
 Slice 1 gaps, as resolved in slice 2:
 

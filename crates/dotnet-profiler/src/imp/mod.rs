@@ -9,14 +9,15 @@ mod thread;
 use std::path::PathBuf;
 use std::ptr;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
 pub use thread::{ThreadRegistration, register_thread};
 
 use crate::format::{Marker, MarkerKind};
-use crate::{Activity, HostPhase};
-use ring::Ring;
+use crate::{Activity, EventKind, HostPhase};
+use ring::{EventBuffer, Ring};
 use shadow::Shadow;
+use signal::RecordKind;
 use thread::with_current;
 
 /// Words per thread ring: 1 MiB, about a second of deep samples at 1 kHz between drains.
@@ -193,7 +194,7 @@ impl Drop for ActivityScope {
             if self.kind.marked() || self.kind.off_cpu() {
                 let end = signal::monotonic_ns();
                 if self.kind.off_cpu() {
-                    signal::record_off_cpu(profile, self.start, end);
+                    signal::record_here(profile, RecordKind::OffCpu, self.start, [end, 0, 0]);
                 }
                 if self.kind.marked() {
                     profile.push_marker(Marker {
@@ -273,6 +274,131 @@ pub fn exception_thrown(detail: Detail) {
     });
 }
 
+/// Records one `kind` event with the calling thread's stack. `detail` runs only while the thread
+/// is being sampled.
+#[inline(always)]
+pub fn event(kind: EventKind, detail: impl FnOnce() -> Detail) {
+    with_current(|profile| {
+        let detail = detail();
+        signal::record_here(
+            profile,
+            RecordKind::Event,
+            signal::monotonic_ns(),
+            [kind as u64, u64::from(detail.0), 0],
+        );
+    });
+}
+
+/// Counts a managed allocation of `size` bytes toward the calling thread's sampling interval and
+/// records a sample with its stack when an interval ends inside it. `detail` names the allocated
+/// type and runs only for a sampled allocation.
+#[inline(always)]
+pub fn allocation(size: usize, detail: impl FnOnce() -> Detail) {
+    with_current(|profile| {
+        let intervals = profile.allocations.count(size);
+        if intervals > 0 {
+            record_allocation(profile, size, intervals, detail);
+        }
+    });
+}
+
+#[cold]
+#[inline(never)]
+fn record_allocation(
+    profile: &ThreadProfile,
+    size: usize,
+    intervals: u64,
+    detail: impl FnOnce() -> Detail,
+) {
+    let detail = detail();
+    signal::record_here(
+        profile,
+        RecordKind::Allocation,
+        signal::monotonic_ns(),
+        [
+            intervals.saturating_mul(profile.allocations.mean),
+            size as u64,
+            u64::from(detail.0),
+        ],
+    );
+}
+
+/// Byte-interval allocation sampling for one thread.
+///
+/// The bytes between samples are exponentially distributed with mean `mean`, so samples land at
+/// the points of a Poisson process over the bytes allocated: an allocation of `size` bytes
+/// contains `size / mean` sample points on average, whatever its size and whatever came before
+/// it. Each point stands for `mean` bytes, which makes the per-stack byte totals unbiased.
+pub(crate) struct AllocationSampler {
+    /// Bytes left before the next sample point. Only the owning thread reads and writes it.
+    left: AtomicI64,
+    /// xorshift64* state; only the owning thread reads and writes it.
+    random: AtomicU64,
+    /// Mean bytes between sample points; zero disables sampling.
+    pub(crate) mean: u64,
+}
+
+impl AllocationSampler {
+    pub(crate) fn new(mean: u64, seed: u64) -> Self {
+        let sampler = Self {
+            left: AtomicI64::new(i64::MAX),
+            random: AtomicU64::new(seed | 1),
+            mean,
+        };
+        if mean > 0 {
+            sampler
+                .left
+                .store(sampler.next_interval(), Ordering::Relaxed);
+        }
+        sampler
+    }
+
+    /// Counts `size` bytes and returns the number of sample points that fell inside them.
+    #[inline(always)]
+    fn count(&self, size: usize) -> u64 {
+        let left = self
+            .left
+            .load(Ordering::Relaxed)
+            .saturating_sub(i64::try_from(size).unwrap_or(i64::MAX));
+        if left > 0 {
+            self.left.store(left, Ordering::Relaxed);
+            return 0;
+        }
+        self.cross(left)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn cross(&self, mut left: i64) -> u64 {
+        if self.mean == 0 {
+            self.left.store(i64::MAX, Ordering::Relaxed);
+            return 0;
+        }
+        let mut points = 0;
+        while left <= 0 {
+            points += 1;
+            left = left.saturating_add(self.next_interval());
+        }
+        self.left.store(left, Ordering::Relaxed);
+        points
+    }
+
+    /// An exponentially distributed interval with mean `mean`, at least one byte.
+    fn next_interval(&self) -> i64 {
+        let mut x = self.random.load(Ordering::Relaxed);
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.random.store(x, Ordering::Relaxed);
+        // 53 random bits, as a uniform value in (0, 1).
+        let bits = x.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 11;
+        let uniform = (bits as f64 + 0.5) / (1u64 << 53) as f64;
+        (-uniform.ln() * self.mean as f64)
+            .round()
+            .clamp(1.0, i64::MAX as f64 / 2.0) as i64
+    }
+}
+
 /// Guest-region publication, called by the VM's driver.
 pub mod guest {
     use super::shadow::{ANCHOR_PARKED, ANCHOR_TRANSITION};
@@ -350,13 +476,17 @@ pub mod guest {
 /// Everything recorded for one registered thread.
 pub(crate) struct ThreadProfile {
     pub(crate) shadow: Shadow,
+    /// Samples, written by the signal handler.
     pub(crate) ring: Ring,
-    /// Set while ordinary code writes the ring; the signal handler then drops its sample.
-    pub(crate) writing: AtomicBool,
+    /// Off-CPU intervals, allocation samples and events, written by ordinary code.
+    pub(crate) events: EventBuffer,
+    pub(crate) allocations: AllocationSampler,
     /// Top of the thread's stack; the frame walk never reads at or above it.
     pub(crate) stack_top: usize,
-    /// Samples lost to a full ring or a busy writer; incremented by the signal handler.
+    /// Samples lost to a full ring; incremented by the signal handler.
     pub(crate) dropped: AtomicU64,
+    /// Records lost to a full event buffer.
+    pub(crate) dropped_events: AtomicU64,
     pub(crate) tid: u32,
     pub(crate) name: String,
     /// When the thread first registered.
@@ -372,14 +502,21 @@ pub(crate) struct ThreadProfile {
 }
 
 impl ThreadProfile {
-    pub(crate) fn new(name: String, registered_ns: u64) -> Self {
+    /// `allocation_mean` is the mean bytes between allocation samples, zero for none.
+    pub(crate) fn new(name: String, registered_ns: u64, allocation_mean: u64) -> Self {
+        let tid = signal::current_tid() as u32;
         Self {
             shadow: Shadow::new(),
             ring: Ring::new(RING_WORDS),
-            writing: AtomicBool::new(false),
+            events: EventBuffer::default(),
+            allocations: AllocationSampler::new(
+                allocation_mean,
+                crate::key_of(&(tid, signal::monotonic_ns())),
+            ),
             stack_top: signal::current_stack_top().unwrap_or(0),
             dropped: AtomicU64::new(0),
-            tid: signal::current_tid() as u32,
+            dropped_events: AtomicU64::new(0),
+            tid,
             name,
             registered_ns,
             unregistered_ns: AtomicU64::new(0),
@@ -410,5 +547,42 @@ impl ThreadProfile {
         } else {
             self.dropped_markers.fetch_add(1, Ordering::Relaxed);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AllocationSampler;
+
+    /// Sampled bytes estimate allocated bytes per allocation size, including sizes far below and
+    /// far above the mean interval.
+    #[test]
+    fn allocation_samples_estimate_bytes_without_size_bias() {
+        let mean = 256;
+        let sampler = AllocationSampler::new(mean, 0x1234_5678);
+        let sizes = [24_usize, 200, 4096, 100_000];
+        let mut estimated = [0u64; 4];
+        let mut allocated = [0u64; 4];
+        for round in 0..400_000 {
+            let which = round % sizes.len();
+            // The large size is rare, so each size class allocates a similar byte total.
+            if which == 3 && round % 1_000 != 3 {
+                continue;
+            }
+            let size = sizes[which];
+            allocated[which] += size as u64;
+            estimated[which] += sampler.count(size) * mean;
+        }
+        for (estimate, actual) in estimated.iter().zip(allocated) {
+            let error = (*estimate as f64 - actual as f64).abs() / actual as f64;
+            assert!(error < 0.05, "estimated {estimate} for {actual} bytes");
+        }
+    }
+
+    #[test]
+    fn zero_mean_never_samples() {
+        let sampler = AllocationSampler::new(0, 1);
+        assert_eq!(sampler.count(usize::MAX), 0);
+        assert_eq!(sampler.count(1 << 40), 0);
     }
 }

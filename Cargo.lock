@@ -589,6 +589,7 @@ dependencies = [
 name = "dotnet-metrics"
 version = "0.1.0"
 dependencies = [
+ "dotnet-profiler",
  "dotnet-utils",
  "serde",
  "static_assertions",
@@ -711,6 +712,7 @@ dependencies = [
  "arbitrary",
  "dashmap",
  "dotnet-metrics",
+ "dotnet-profiler",
  "dotnet-types",
  "dotnet-utils",
  "dotnetdll",

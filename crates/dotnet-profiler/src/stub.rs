@@ -4,7 +4,7 @@
 use std::marker::PhantomData;
 use std::path::PathBuf;
 
-use crate::{Activity, HostPhase};
+use crate::{Activity, EventKind, HostPhase};
 
 /// Zero-sized without the `profiler` feature.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -122,6 +122,12 @@ pub fn iteration() -> MarkerScope {
 
 #[inline(always)]
 pub fn exception_thrown(_detail: Detail) {}
+
+#[inline(always)]
+pub fn event(_kind: EventKind, _detail: impl FnOnce() -> Detail) {}
+
+#[inline(always)]
+pub fn allocation(_size: usize, _detail: impl FnOnce() -> Detail) {}
 
 #[inline(always)]
 pub fn register_counters<F>(_source: impl FnOnce() -> F)

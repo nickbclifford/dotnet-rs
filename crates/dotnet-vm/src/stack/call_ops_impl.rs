@@ -1008,7 +1008,7 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
             }
             let _profile = dotnet_profiler::activity(
                 dotnet_profiler::Activity::Intrinsic,
-                dotnet_profiler::Detail::method(crate::profiler_native_method(&method, &lookup)),
+                dotnet_profiler::Detail::method(crate::profiler_method(&method, &lookup)),
             );
             // Native entry selects and parks its own synchronous fallback. Only a direct
             // synchronous handler needs the dispatcher to retain a descriptor for retry.
@@ -1070,7 +1070,7 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
             let shared = self.shared.clone();
             let _profile = dotnet_profiler::activity(
                 dotnet_profiler::Activity::PInvoke,
-                dotnet_profiler::Detail::method(crate::profiler_native_method(&method, &lookup)),
+                dotnet_profiler::Detail::method(crate::profiler_method(&method, &lookup)),
             );
             let result = dotnet_pinvoke::external_call(self, method, &shared.pinvoke);
             return match result {

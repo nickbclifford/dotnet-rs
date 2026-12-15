@@ -9,7 +9,7 @@
 use serde::{Deserialize, Serialize};
 
 /// Bumped whenever a reader of an older capture would misread a newer one.
-pub const FORMAT_VERSION: u32 = 2;
+pub const FORMAT_VERSION: u32 = 3;
 
 /// Bit of a detail value that marks an index into [`Capture::texts`]; without it, a nonzero
 /// detail is a method ID.
@@ -29,6 +29,8 @@ pub struct Capture {
     pub activation_kinds: Vec<String>,
     /// Host phase names, indexed by [`MarkerKind::Phase`].
     pub phases: Vec<String>,
+    /// Event kind names, indexed by [`Event`]'s kind.
+    pub event_kinds: Vec<String>,
     /// Detail texts, indexed by a detail value without [`DETAIL_TEXT`].
     pub texts: Vec<String>,
     pub objects: Vec<LoadedObject>,
@@ -43,6 +45,9 @@ pub struct Header {
     pub pid: u32,
     /// Requested CPU time between samples on each thread.
     pub interval_ns: u64,
+    /// Mean bytes allocated between allocation samples on each thread; zero when allocations
+    /// were not sampled.
+    pub allocation_interval_bytes: u64,
     /// Wall-clock start, for the Firefox Profiler reference timestamp.
     pub start_unix_ns: u64,
     /// Every other timestamp in the capture is nanoseconds after this monotonic instant.
@@ -89,6 +94,10 @@ pub struct Thread {
     pub samples: Vec<Sample>,
     /// Blocking waits, in the order they ended.
     pub off_cpu: Vec<OffCpu>,
+    /// Sampled managed allocations, in the order they happened.
+    pub allocations: Vec<Allocation>,
+    /// Recorded events, in the order they happened.
+    pub events: Vec<Event>,
     /// Markers, in the order they ended.
     pub markers: Vec<Marker>,
     pub quality: ThreadQuality,
@@ -106,6 +115,21 @@ pub struct Sample(pub u64, pub u64, pub u32);
 /// nanoseconds after start.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct OffCpu(pub u64, pub u64, pub u32);
+
+/// `(nanoseconds after start, bytes the sample stands for, the object's own size in bytes, type
+/// detail, stack node)`.
+///
+/// Allocations are sampled at exponentially distributed byte intervals with the header's mean, so
+/// the bytes a sample stands for (the mean times the intervals that ended inside the allocation)
+/// are an unbiased estimate of the bytes allocated, and that estimate divided by the object's
+/// size estimates the number of objects. The detail is as in [`DETAIL_TEXT`].
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct Allocation(pub u64, pub u64, pub u64, pub u32, pub u32);
+
+/// `(nanoseconds after start, kind, detail, stack node)`: one event, with the stack where it
+/// happened. The kind indexes [`Capture::event_kinds`]; the detail is as in [`DETAIL_TEXT`].
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct Event(pub u64, pub u8, pub u32, pub u32);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "frame")]
@@ -188,6 +212,9 @@ pub struct ThreadQuality {
     pub host: u64,
     /// Markers lost because the thread's marker list was full.
     pub dropped_markers: u64,
+    /// Off-CPU intervals, allocation samples and events lost because the thread's event buffer
+    /// was full.
+    pub dropped_events: u64,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

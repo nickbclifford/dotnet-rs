@@ -13,8 +13,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::shadow::ACTIVATION_POSITION;
 use super::signal::{self, FLAG_ACTIVITY_OVERFLOW, FLAG_BROKEN, FLAG_DRIVER, FLAG_HOST};
-use super::signal::{FLAG_NATIVE_TRUNCATED, FLAG_OFF_CPU, FLAG_OVERFLOW, FLAG_TRANSITION};
-use super::signal::{FLAG_PARKED, HEADER_WORDS, SPLIT_ENCLOSING};
+use super::signal::{FLAG_NATIVE_TRUNCATED, FLAG_OVERFLOW, FLAG_PARKED, FLAG_TRANSITION};
+use super::signal::{HEADER_WORDS, RecordKind, SPLIT_ENCLOSING};
 use super::{Detail, MethodId, ThreadProfile};
 use crate::format;
 
@@ -54,6 +54,14 @@ thread_local! {
 
 const DRAIN_PERIOD: Duration = Duration::from_millis(10);
 
+/// Default mean bytes between allocation samples on each thread.
+const DEFAULT_ALLOCATION_INTERVAL: u64 = 16 * 1024;
+
+/// Whether a capture is recording.
+pub(crate) fn recording() -> bool {
+    RECORDING.load(Ordering::Relaxed)
+}
+
 /// A process records at most one capture.
 enum Capture {
     /// `DOTNET_RS_PROFILE` has not been read yet.
@@ -77,6 +85,8 @@ struct Shared {
     start_ns: u64,
     interval_ns: u64,
     max_samples: u64,
+    /// Mean bytes between allocation samples; zero for none.
+    allocation_interval: u64,
     stop: AtomicBool,
     registry: Mutex<Registry>,
     counters: Mutex<Counters>,
@@ -142,6 +152,8 @@ struct ThreadEntry {
     stacks: StackTable,
     samples: Vec<format::Sample>,
     off_cpu: Vec<format::OffCpu>,
+    allocations: Vec<format::Allocation>,
+    events: Vec<format::Event>,
     quality: format::ThreadQuality,
 }
 
@@ -199,10 +211,16 @@ fn start(path: PathBuf) -> Result<Recorder, String> {
     }
     let hz = env_u64("DOTNET_RS_PROFILE_HZ").unwrap_or(1000).min(100_000);
     let seconds = env_u64("DOTNET_RS_PROFILE_SECONDS").unwrap_or(60);
+    // Zero is meaningful here: it turns allocation sampling off.
+    let allocation_interval = std::env::var("DOTNET_RS_PROFILE_ALLOC_BYTES")
+        .ok()
+        .and_then(|value| value.trim().parse().ok())
+        .unwrap_or(DEFAULT_ALLOCATION_INTERVAL);
     let shared = Arc::new(Shared {
         start_ns: signal::monotonic_ns(),
         interval_ns: 1_000_000_000 / hz,
         max_samples: hz.saturating_mul(seconds),
+        allocation_interval,
         stop: AtomicBool::new(false),
         registry: Mutex::new(Registry::default()),
         counters: Mutex::new(Counters::default()),
@@ -247,12 +265,15 @@ pub(crate) fn attach_current_thread() -> Option<Arc<ThreadProfile>> {
     let profile = Arc::new(ThreadProfile::new(
         thread.name().unwrap_or("unnamed").to_owned(),
         signal::monotonic_ns().saturating_sub(shared.start_ns),
+        shared.allocation_interval,
     ));
     lock(&shared.registry).threads.push(ThreadEntry {
         profile: Arc::clone(&profile),
         stacks: StackTable::default(),
         samples: Vec::new(),
         off_cpu: Vec::new(),
+        allocations: Vec::new(),
+        events: Vec::new(),
         quality: format::ThreadQuality::default(),
     });
     Some(profile)
@@ -368,6 +389,7 @@ fn build(shared: &Shared, start_unix_ns: u64) -> format::Capture {
         .map(|mut entry| {
             entry.quality.dropped = entry.profile.dropped.load(Ordering::Relaxed);
             entry.quality.dropped_markers = entry.profile.dropped_markers.load(Ordering::Relaxed);
+            entry.quality.dropped_events = entry.profile.dropped_events.load(Ordering::Relaxed);
             let unregistered = entry.profile.unregistered_ns.load(Ordering::Relaxed);
             let markers = std::mem::take(&mut *lock(&entry.profile.markers))
                 .into_iter()
@@ -386,6 +408,8 @@ fn build(shared: &Shared, start_unix_ns: u64) -> format::Capture {
                 stacks: entry.stacks.nodes,
                 samples: entry.samples,
                 off_cpu: entry.off_cpu,
+                allocations: entry.allocations,
+                events: entry.events,
                 markers,
                 quality: entry.quality,
             }
@@ -397,6 +421,7 @@ fn build(shared: &Shared, start_unix_ns: u64) -> format::Capture {
             command: std::env::args().collect(),
             pid: std::process::id(),
             interval_ns: shared.interval_ns,
+            allocation_interval_bytes: shared.allocation_interval,
             start_unix_ns,
             start_monotonic_ns: shared.start_ns,
             duration_ns: end_ns.saturating_sub(shared.start_ns),
@@ -420,6 +445,10 @@ fn build(shared: &Shared, start_unix_ns: u64) -> format::Capture {
             .iter()
             .map(|phase| phase.name().to_owned())
             .collect(),
+        event_kinds: crate::EventKind::ALL
+            .iter()
+            .map(|kind| kind.name().to_owned())
+            .collect(),
         texts: names.texts,
         objects: loaded_objects(),
         threads,
@@ -441,7 +470,7 @@ fn write_capture(path: &Path, capture: &format::Capture) -> std::io::Result<()> 
 }
 
 fn drain_loop(shared: &Shared) {
-    let mut scratch = Vec::new();
+    let mut scratch = Scratch::default();
     loop {
         std::thread::sleep(DRAIN_PERIOD);
         let stopping = shared.stop.load(Ordering::Acquire);
@@ -454,8 +483,20 @@ fn drain_loop(shared: &Shared) {
     }
 }
 
-fn drain_all(shared: &Shared, scratch: &mut Vec<u64>) {
-    let mut path = Vec::new();
+/// Buffers the drain thread reuses between periods.
+#[derive(Default)]
+struct Scratch {
+    record: Vec<u64>,
+    events: Vec<u64>,
+    path: Vec<format::Frame>,
+}
+
+fn drain_all(shared: &Shared, scratch: &mut Scratch) {
+    let Scratch {
+        record,
+        events,
+        path,
+    } = scratch;
     let mut registry = lock(&shared.registry);
     let Registry {
         threads,
@@ -464,29 +505,39 @@ fn drain_all(shared: &Shared, scratch: &mut Vec<u64>) {
     } = &mut *registry;
     for entry in threads.iter_mut() {
         let profile = Arc::clone(&entry.profile);
-        profile.ring.drain(scratch, |record| {
-            let off_cpu = record
-                .first()
-                .is_some_and(|&flags| flags & FLAG_OFF_CPU != 0);
-            if !off_cpu {
-                if *samples >= shared.max_samples {
-                    quality.sample_cap_reached = true;
-                    return;
-                }
-                *samples += 1;
+        profile.ring.drain(record, |record| {
+            if *samples >= shared.max_samples {
+                quality.sample_cap_reached = true;
+                return;
             }
-            entry.add(record, shared, &mut path);
+            *samples += 1;
+            entry.add(record, shared, path);
         });
+        profile
+            .events
+            .drain(events, |record| entry.add(record, shared, path));
     }
 }
 
 impl ThreadEntry {
-    /// Decodes one ring record (see `signal::record`) into a sample or an off-CPU interval.
+    /// Decodes one record (see `signal::record`) into a sample, an off-CPU interval, an
+    /// allocation sample or an event.
     fn add(&mut self, record: &[u64], shared: &Shared, path: &mut Vec<format::Frame>) {
         use format::Frame;
-        let Some((&[flags, timestamp, weight, top, guest_len, activity_len], rest)) =
-            record.split_first_chunk::<HEADER_WORDS>()
-        else {
+        let Some((header, rest)) = record.split_first_chunk::<HEADER_WORDS>() else {
+            return;
+        };
+        let [
+            flags,
+            timestamp,
+            payload0,
+            payload1,
+            payload2,
+            top,
+            guest_len,
+            activity_len,
+        ] = *header;
+        let Some(kind) = RecordKind::of(flags) else {
             return;
         };
         let Some((guest, rest)) = rest.split_at_checked(guest_len as usize) else {
@@ -506,9 +557,8 @@ impl ThreadEntry {
             })
             .collect();
         let (top_method, top_ip) = ((top >> 32) as u32, top as u32);
-        let off_cpu = flags & FLAG_OFF_CPU != 0;
 
-        if !off_cpu {
+        if kind == RecordKind::Sample {
             let quality = &mut self.quality;
             quality.samples += 1;
             for (flag, counter) in [
@@ -587,18 +637,29 @@ impl ThreadEntry {
         );
 
         let stack = self.stacks.intern(path);
-        if off_cpu {
-            self.off_cpu.push(format::OffCpu(
-                timestamp.saturating_sub(shared.start_ns),
-                weight.saturating_sub(shared.start_ns),
+        let at = timestamp.saturating_sub(shared.start_ns);
+        match kind {
+            RecordKind::Sample => self.samples.push(format::Sample(
+                at,
+                payload0.saturating_mul(shared.interval_ns),
                 stack,
-            ));
-        } else {
-            self.samples.push(format::Sample(
-                timestamp.saturating_sub(shared.start_ns),
-                weight.saturating_mul(shared.interval_ns),
+            )),
+            RecordKind::OffCpu => self.off_cpu.push(format::OffCpu(
+                at,
+                payload0.saturating_sub(shared.start_ns),
                 stack,
-            ));
+            )),
+            RecordKind::Allocation => self.allocations.push(format::Allocation(
+                at,
+                payload0,
+                payload1,
+                payload2 as u32,
+                stack,
+            )),
+            RecordKind::Event => {
+                self.events
+                    .push(format::Event(at, payload0 as u8, payload1 as u32, stack));
+            }
         }
     }
 }
