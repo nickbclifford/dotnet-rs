@@ -120,7 +120,7 @@ jobs:
       - name: Test build invocation guard
         run: python3 scripts/tests/test_build_script_guards.py
       - name: Test profiling capture tooling
-        run: bash -n scripts/profile_perf.sh && python3 scripts/tests/test_profile_perf.py
+        run: bash -n scripts/profile_perf.sh && python3 scripts/tests/test_profile_perf.py && python3 scripts/tests/test_pack_artifacts.py
       - name: Check doc-to-code drift
         run: bash scripts/check_doc_drift.sh
       - name: Check intra-doc links

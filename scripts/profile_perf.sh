@@ -86,6 +86,11 @@ PREWARM=1
 BACKEND="auto"
 EXTRA_ARGS=()
 RECORD_ONLY=0
+# Pack the run directory when the capture ends (scripts/pack_artifacts.py); --no-pack keeps every
+# file plain, for a driver that writes into the directory after this script returns.
+PACK=1
+# `perf record -z` when perf supports it (perf backend; set by run_perf).
+PERF_COMPRESSION=()
 # --list [<filter>]: print the selectable fixtures or Criterion cases and exit.
 LIST=0
 LIST_FILTER=""
@@ -136,6 +141,10 @@ Common options:
                           activities, allocations and cache misses (never chosen by auto)
   --alloc-bytes <n>       vm only: mean bytes between allocation samples (default: 16384; 0 off)
   --record-only           Record perf.data and recording.json without processing (perf only)
+  --no-pack               Leave the run directory unpacked. By default scripts/pack_artifacts.py
+                          compresses it when the capture ends: perf.script and *.firefox.json
+                          become .gz (Firefox Profiler opens them), other large files .zst, and
+                          artifacts.json records each original's SHA-256
   --manifest <path>       Completed recording manifest for process mode
   --no-prewarm            Skip the untraced warm-up run (which builds the fixture DLL and
                           warms caches OUTSIDE the trace; without it, a first-time dotnet
@@ -190,6 +199,10 @@ parse_args() {
     case "$1" in
       --record-only)
         RECORD_ONLY=1
+        shift
+        ;;
+      --no-pack)
+        PACK=0
         shift
         ;;
       --manifest)
@@ -308,6 +321,9 @@ cargo_feature_args() {
 
 ensure_tools() {
   command -v cargo >/dev/null 2>&1 || fail "cargo not found on PATH"
+  if [[ "$PACK" -eq 1 ]]; then
+    command -v python3 >/dev/null 2>&1 || fail "python3 is required to pack the run directory (or pass --no-pack)"
+  fi
   if [[ "$MODE" == "bench" ]]; then
     command -v python3 >/dev/null 2>&1 || fail "python3 is required to select a Cargo bench artifact"
   fi
@@ -422,6 +438,7 @@ write_metadata() {
     echo "call_graph: $call_graph"
     if [[ "$BACKEND" == "perf" ]]; then
       echo "callchain_scope: user (--user-callchains)"
+      echo "perf_data_compression: ${PERF_COMPRESSION[*]:-<none>}"
     fi
     echo "features: ${FEATURES:-<default>}"
     echo "no_default_features: $NO_DEFAULT_FEATURES"
@@ -474,11 +491,23 @@ emit_perf_script() {
     perf script -i "$data" -F +pid "$@" 2>> "$OUTPUT_DIR/perf-script.stderr"
 }
 
-# Split only the expensive inline expansion. Each worker reads the same immutable recording;
-# concatenate in time order and verify against the physical pass before using the result.
+# Compress a stream for a temporary file in $TMPDIR (often tmpfs, so RAM), and read such files
+# back in order.  zstd when installed, else gzip; level 1 either way, since the files are
+# short-lived.
+spool_compress() {
+  if command -v zstd >/dev/null 2>&1; then zstd -q -1 -c; else gzip -1 -c; fi
+}
+spool_cat() {
+  if command -v zstd >/dev/null 2>&1; then zstd -q -dc -- "$@"; else gzip -dc -- "$@"; fi
+}
+
+# Emit the inline-expanded `perf script` for $1 (perf.data).  With $2 = 4, split the expensive
+# expansion into four time slices run in parallel from the same immutable recording, and
+# concatenate them in time order.  The caller checks the slices against the physical pass.
 emit_inline_perf_script() {
   local data="$1"
-  if [[ "${PROFILE_PERF_INLINE_JOBS:-1}" != 4 ]]; then
+  local jobs="$2"
+  if [[ "$jobs" != 4 ]]; then
     emit_perf_script "$data"
     return
   fi
@@ -486,12 +515,12 @@ emit_inline_perf_script() {
   local -a pids=()
   tmp="$(mktemp -d "${TMPDIR:-/tmp}/perf-inline.XXXXXXXX")" || return 1
   for slice in 1 2 3 4; do
-    emit_perf_script "$data" --time "25%/$slice" > "$tmp/$slice" &
+    (emit_perf_script "$data" --time "25%/$slice" | spool_compress > "$tmp/$slice") &
     pids+=("$!")
   done
   for pid in "${pids[@]}"; do wait "$pid" || failed=1; done
   if (( failed == 0 )); then
-    cat "$tmp/1" "$tmp/2" "$tmp/3" "$tmp/4" || failed=1
+    spool_cat "$tmp/1" "$tmp/2" "$tmp/3" "$tmp/4" || failed=1
   fi
   rm -rf "$tmp"
   return "$failed"
@@ -500,7 +529,6 @@ emit_inline_perf_script() {
 postprocess_perf_data() {
   local perf_data="${PERF_DATA:-$OUTPUT_DIR/perf.data}"
   local perf_script="$OUTPUT_DIR/perf.script"
-  local perf_inline_script="$OUTPUT_DIR/perf.inline.script"
   local folded="$OUTPUT_DIR/stacks.folded"
   local svg="$OUTPUT_DIR/flamegraph.svg"
   local resolver
@@ -513,79 +541,103 @@ postprocess_perf_data() {
     resolve=(python3 "$resolver" --perf-data "$perf_data" --target-comm "${TARGET_COMM:-}")
   fi
 
+  # The inline-expanded pass exists only to be collapsed into folded stacks, so it streams
+  # straight into the collapse tool and is skipped when none is installed.
+  local collapse=() render=()
+  if command -v inferno-collapse-perf >/dev/null 2>&1; then
+    collapse=(inferno-collapse-perf)
+    command -v inferno-flamegraph >/dev/null 2>&1 && render=(inferno-flamegraph)
+  elif command -v stackcollapse-perf.pl >/dev/null 2>&1; then
+    collapse=(stackcollapse-perf.pl)
+    command -v flamegraph.pl >/dev/null 2>&1 && render=(flamegraph.pl)
+  fi
+
+  # Time slices are checked by comparing the resolver's digests of the sample headers in the two
+  # passes, so they need the resolver.
+  local inline_jobs="${PROFILE_PERF_INLINE_JOBS:-1}"
+  [[ "${resolve[0]}" != cat ]] || inline_jobs=1
+  local digests="" physical_resolve=("${resolve[@]}") inline_resolve=("${resolve[@]}")
+  if [[ "$inline_jobs" == 4 ]]; then
+    digests="$(mktemp -d "${TMPDIR:-/tmp}/perf-headers.XXXXXXXX")" || return 1
+    physical_resolve+=(--header-digest "$digests/physical")
+    inline_resolve+=(--header-digest "$digests/inline")
+  fi
+
   # `--no-inline` keeps one physical frame per line: with fat LTO every physical frame sits
   # inside inlined code, so the default expansion produces only `(inlined)` entries with no
   # root frame to anchor them in Firefox Profiler.  Stats (the [quality] lines) are printed
   # to the terminal from this pass.
   # Both passes read the completed recording independently. Run them together, but wait for
   # both before producing the flamegraph or returning to a subsequent measurement.
-  (emit_perf_script "$perf_data" --no-inline | "${resolve[@]}" > "$perf_script" 2> "$OUTPUT_DIR/quality.txt") &
+  (emit_perf_script "$perf_data" --no-inline | "${physical_resolve[@]}" > "$perf_script" 2> "$OUTPUT_DIR/quality.txt") &
   local physical_pid=$!
-  (emit_inline_perf_script "$perf_data" | "${resolve[@]}" 2>> "$OUTPUT_DIR/inline-quality.txt" > "$perf_inline_script") &
-  local inline_pid=$!
+  local inline_pid=""
+  if (( ${#collapse[@]} > 0 )); then
+    (emit_inline_perf_script "$perf_data" "$inline_jobs" | "${inline_resolve[@]}" 2>> "$OUTPUT_DIR/inline-quality.txt" | "${collapse[@]}" > "$folded") &
+    inline_pid=$!
+  fi
   local physical_ok=0 inline_ok=0
   wait "$physical_pid" || physical_ok=$?
-  wait "$inline_pid" || inline_ok=$?
+  if [[ -n "$inline_pid" ]]; then
+    wait "$inline_pid" || inline_ok=$?
+  fi
   if (( physical_ok == 0 )); then
     [[ -s "$OUTPUT_DIR/quality.txt" ]] && cat "$OUTPUT_DIR/quality.txt" >&2
-    echo "[perf] wrote $perf_script (symbol-resolved; load directly in Firefox Profiler: https://profiler.firefox.com)"
+    echo "[perf] wrote $perf_script (symbol-resolved; Firefox Profiler loads it: https://profiler.firefox.com)"
   else
+    [[ -z "$digests" ]] || rm -rf "$digests"
     echo "[perf] perf script failed" >&2
     return "$physical_ok"
   fi
 
-  # A time-slice boundary must neither omit nor repeat a sample. Compare the ordered sample
-  # headers, not frame lines (which intentionally differ between physical and inline streams).
-  if [[ "${PROFILE_PERF_INLINE_JOBS:-1}" == 4 ]]; then
-    if (( inline_ok != 0 )) || ! python3 - "$perf_script" "$perf_inline_script" "$(dirname "$0")" <<'PY'
-import itertools
-import sys
-sys.path.insert(0, sys.argv[3])
-from resolve_perf_syms import HEADER_RE
-def headers(path):
-    with open(path, encoding="utf-8") as stream:
-        yield from (line for line in stream if HEADER_RE.match(line))
-a, b = headers(sys.argv[1]), headers(sys.argv[2])
-first = next(a, None)
-if first is None or first != next(b, None) or any(x != y for x, y in itertools.zip_longest(a, b)):
-    sys.exit(1)
-PY
-    then
-      echo "[perf] time-slice processing failed or sample mismatch; retrying inline expansion sequentially" >&2
-      inline_ok=0
-      emit_perf_script "$perf_data" | "${resolve[@]}" 2>> "$OUTPUT_DIR/inline-quality.txt" > "$perf_inline_script" || inline_ok=$?
-    fi
-  fi
-
-  # Second script with inline expansion enabled for richer folded stacks and finer
-  # flamegraphs.  Same resolution; quality summary suppressed (identical to the pass above).
-  if (( inline_ok == 0 )); then
-    echo "[perf] wrote $perf_inline_script (inline-expanded)"
-  else
-    echo "[perf] inline-expanded perf script failed; using physical stacks" >&2
-    perf_inline_script="$perf_script"
-  fi
-
-  if command -v inferno-collapse-perf >/dev/null 2>&1; then
-    inferno-collapse-perf "$perf_inline_script" > "$folded" || return 1
-    echo "[perf] wrote $folded"
-
-    if command -v inferno-flamegraph >/dev/null 2>&1; then
-      inferno-flamegraph --countname "$PERF_EVENT" "$folded" > "$svg" || return 1
-      echo "[perf] wrote $svg"
-    fi
-  elif command -v stackcollapse-perf.pl >/dev/null 2>&1; then
-    stackcollapse-perf.pl "$perf_inline_script" > "$folded" || return 1
-    echo "[perf] wrote $folded"
-
-    if command -v flamegraph.pl >/dev/null 2>&1; then
-      flamegraph.pl --countname "$PERF_EVENT" "$folded" > "$svg" || return 1
-      echo "[perf] wrote $svg"
-    fi
-  else
+  if (( ${#collapse[@]} == 0 )); then
     echo "[perf] no flamegraph tool found — install one for an SVG: cargo install inferno"
     echo "[perf]   (perf.script already loads in the Firefox Profiler without it)"
+    return 0
   fi
+
+  # A time-slice boundary must neither omit nor repeat a sample. Compare the ordered sample
+  # headers, not frame lines (which intentionally differ between physical and inline streams).
+  if [[ -n "$digests" ]]; then
+    if (( inline_ok != 0 )) || ! cmp -s "$digests/physical" "$digests/inline"; then
+      echo "[perf] time-slice processing failed or sample mismatch; retrying inline expansion sequentially" >&2
+      inline_ok=0
+      (emit_perf_script "$perf_data" | "${resolve[@]}" 2>> "$OUTPUT_DIR/inline-quality.txt" | "${collapse[@]}" > "$folded") || inline_ok=$?
+    fi
+    rm -rf "$digests"
+  fi
+
+  # The inline expansion gives richer folded stacks and finer flamegraphs.  Without it, collapse
+  # the physical stacks.
+  if (( inline_ok == 0 )); then
+    echo "[perf] wrote $folded (inline-expanded)"
+  else
+    echo "[perf] inline-expanded perf script failed; using physical stacks" >&2
+    "${collapse[@]}" < "$perf_script" > "$folded" || return 1
+    echo "[perf] wrote $folded (physical stacks)"
+  fi
+
+  if (( ${#render[@]} > 0 )); then
+    "${render[@]}" --countname "$PERF_EVENT" "$folded" > "$svg" || return 1
+    echo "[perf] wrote $svg"
+  fi
+}
+
+# Compress the run directory in place.  Logical names stay in command.txt, recording.json and
+# processed.json; artifacts.json maps each one to the file that now holds it.
+pack_outputs() {
+  [[ "$PACK" -eq 1 ]] || return 0
+  python3 "$SCRIPT_DIR/pack_artifacts.py" pack "$OUTPUT_DIR" || fail "packing $OUTPUT_DIR failed"
+}
+
+# Name the file to open in Firefox Profiler, wherever packing put it: report_firefox_artifact name.
+report_firefox_artifact() {
+  local found="$OUTPUT_DIR/$1"
+  if [[ "$PACK" -eq 1 ]]; then
+    found="$(python3 "$SCRIPT_DIR/pack_artifacts.py" locate "$OUTPUT_DIR" "$1")" || return 0
+  fi
+  [[ -e "$found" ]] && echo "[profile] Firefox Profiler: load $found at https://profiler.firefox.com (Load a profile from file)"
+  return 0
 }
 
 process_recording_inner() {
@@ -600,9 +652,21 @@ process_recording_inner() {
   postprocess_perf_data
 }
 
+# processed.json digests the outputs before packing, so it reads the same whether or not this
+# directory is packed now or by a driver later.
 process_recording() {
   process_recording_inner "$1" 2>&1 | tee "$OUTPUT_DIR/process.log" >&2 || return 1
   python3 "$SCRIPT_DIR/perf_recording.py" processed "$1" "$OUTPUT_DIR"
+  pack_outputs
+  report_firefox_artifact perf.script
+}
+
+# perf compresses its event stream with zstd (`perf record -z`) when it was built with zstd
+# support; perf script, report and buildid-list decode it transparently.
+perf_compression_args() {
+  if perf version --build-options 2>/dev/null | grep -Eq 'zstd: \[ on'; then
+    printf '%s\n' -z
+  fi
 }
 
 run_perf() {
@@ -618,6 +682,7 @@ run_perf() {
   TARGET_COMM="$(basename "$exe")"
 
   [[ ! -e "$OUTPUT_DIR/recording.json" && ! -e "$perf_data" ]] || fail "recording output already exists"
+  mapfile -t PERF_COMPRESSION < <(perf_compression_args)
   write_metadata "$exe" "$target_name"
 
   echo "[perf] output: $OUTPUT_DIR"
@@ -637,21 +702,28 @@ run_perf() {
   started="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   # Kernel callchains require extra privileges even for user-only events on some hosts.
   # These profiles attribute user-space work, so request only user callchains.
-  if ! perf record \
-    -o "$perf_data" \
-    -e "$PERF_EVENT" \
-    -F "$FREQUENCY" \
-    -m "$mmap_pages" \
-    --call-graph "$CALL_GRAPH" \
-    --user-callchains \
-    -- "$exe" "$@" 2>&1 | tee "$record_log"; then
+  local record=(
+    perf record
+    -o "$perf_data"
+    "${PERF_COMPRESSION[@]}"
+    -e "$PERF_EVENT"
+    -F "$FREQUENCY"
+    -m "$mmap_pages"
+    --call-graph "$CALL_GRAPH"
+    --user-callchains
+    -- "$exe" "$@"
+  )
+  if ! "${record[@]}" 2>&1 | tee "$record_log"; then
     fail "perf record failed; see $record_log"
   fi
 
   echo "[perf] wrote $perf_data"
-  python3 "$SCRIPT_DIR/perf_recording.py" record "$OUTPUT_DIR" "$exe" "$TARGET_COMM" "$PERF_EVENT" "$started" perf record -o "$perf_data" -e "$PERF_EVENT" -F "$FREQUENCY" -m "$mmap_pages" --call-graph "$CALL_GRAPH" --user-callchains -- "$exe" "$@"
+  python3 "$SCRIPT_DIR/perf_recording.py" record "$OUTPUT_DIR" "$exe" "$TARGET_COMM" "$PERF_EVENT" "$started" "${record[@]}"
   if [[ "$RECORD_ONLY" -eq 0 ]]; then
     process_recording "$OUTPUT_DIR/recording.json"
+  else
+    # The retained symbols are the bulk of a recording; replay reads them through the manifest.
+    pack_outputs
   fi
 }
 
@@ -696,6 +768,7 @@ run_samply() {
   echo "[samply] wrote $profile"
   echo "[samply] view it (opens the Firefox Profiler, symbolicates on load): samply load $profile"
   write_samply_quality "$profile"
+  pack_outputs
 }
 
 # The profiler lane's build: the `profiler` feature, in its own target directory and Criterion
@@ -814,6 +887,8 @@ run_vm() {
     fail "the profiled run failed; see $record_log"
   fi
   postprocess_vm_captures
+  pack_outputs
+  report_firefox_artifact capture.firefox.json
 }
 
 # Dispatch to the selected capture backend.  Every implementation takes (exe, target_name, args…).
@@ -1127,7 +1202,7 @@ if [[ "$BACKEND" == "perf" ]]; then
   [[ ! -e "$OUTPUT_DIR/perf.data" && ! -e "$OUTPUT_DIR/recording.json" && ! -e "$OUTPUT_DIR/cargo-bench-no-run.json" && ! -e "$OUTPUT_DIR/cargo-test-no-run.json" ]] || fail "recording output already exists"
 fi
 if [[ "$BACKEND" == "vm" ]]; then
-  if compgen -G "$OUTPUT_DIR/capture*.json" >/dev/null; then
+  if compgen -G "$OUTPUT_DIR/capture*.json*" >/dev/null; then
     fail "recording output already exists"
   fi
   build_dnprof

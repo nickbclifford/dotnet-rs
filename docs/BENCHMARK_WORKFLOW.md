@@ -302,9 +302,10 @@ script builds the selected target first, then profiles the test or benchmark exe
 so build work does not pollute the trace.
 
 The primary output is a Firefox-Profiler-importable trace, not the generated SVG. For the perf
-backend, drag `perf.script` into [profiler.firefox.com](https://profiler.firefox.com); it keeps
-the captured instruction addresses, process/thread identity, and resolved symbols. The SVG is a
-secondary quick-look export for tools that prefer folded stacks.
+backend, drag `perf.script.gz` (`perf.script` with `--no-pack`) into
+[profiler.firefox.com](https://profiler.firefox.com); it keeps the captured instruction addresses,
+process/thread identity, and resolved symbols. The script prints the path when it finishes. The
+SVG is a secondary quick-look export for tools that prefer folded stacks.
 
 Both modes build with the dedicated `profiling` Cargo profile (inherits `bench-fat`, adds
 `debug = "full"` and `strip = false`) and force frame pointers via
@@ -368,10 +369,15 @@ A run writes:
 - `command.txt` and `record.log`, as for the other backends. The manifest adds the workspace commit
   the recorder was built from, which the capture does not record, and the lane's settings.
 
+Packing (see [Packed artifacts](#packed-artifacts)) then stores `capture.json` as
+`capture.json.zst` and `capture.firefox.json` as `capture.firefox.json.gz`, which Firefox Profiler
+opens as is.
+
 When several processes record, each keeps its own `capture-<pid>.json` and exports carry that
 prefix. The `cold_start` workers do this, one runtime per iteration. Other views come from `dnprof`
-directly, for example `target/vm-profiler/release/dnprof folded --weight alloc capture.json` for
-allocated bytes by type or `dnprof summary --top 40 capture.json`.
+directly, which reads plain, zstd and gzip captures alike: for example
+`target/vm-profiler/release/dnprof folded --weight alloc capture.json.zst` for allocated bytes by
+type or `dnprof summary --top 40 capture.json.zst`.
 
 ### Call graph: fp (default) vs dwarf — perf backend
 
@@ -460,9 +466,10 @@ The perf backend normally records and processes in one invocation. To defer proc
 ./scripts/profile_perf.sh process --manifest target/perf-traces/json-record/recording.json --output-dir target/perf-traces/json-replay
 ```
 
-Recording writes `perf.data`, `recording.json` and content-addressed symbol copies. Replay checks
-raw data, the executable, live symbol paths and retained copies before processing offline; copies
-are for recovery and are not substituted automatically. Restore the recorded paths and matching
+Recording writes `perf.data`, `recording.json` and content-addressed symbol copies, and packs the
+copies. Replay checks raw data, the executable, live symbol paths and retained copies (through
+`artifacts.json` when packed) before processing offline; copies are for recovery and are not
+substituted automatically. Restore the recorded paths and matching
 cache when needed. Each replay needs a new directory and writes `process.log` and `processed.json`;
 a successful recording alone is not a quality-reviewed profile. Use the host-quality and
 artifact-retention guidance in the [28b evidence ledger](plans/evidence/28b-remediation.md) when
@@ -473,21 +480,25 @@ scheduling captures; `--record-only` is not supported by samply.
 A combined run writes the applicable artifacts below; record-only and replay split them between
 the recording and replay directories:
 
-- `perf.data` (perf backend): raw perf profile for external tooling.
+- `perf.data` (perf backend): raw perf profile for external tooling. It is recorded with
+  `perf record -z` (zstd, level 1, about a fifth of the uncompressed size) when
+  `perf version --build-options` shows `zstd: [ on ]`; `perf script` and `perf report` read it
+  unchanged. `command.txt` records whether it was.
 - `perf.script`: symbol-resolved text dump (`perf script -F +pid,+dsoff --no-inline` piped
   through `resolve_perf_syms.py`), the primary perf artifact for
   [Firefox Profiler](https://profiler.firefox.com). System-library internals (libc/ld.so) are
   resolved to real names rather than `[unknown]`.
-- `perf.inline.script` (perf backend): inline-expanded form used only to generate folded stacks.
-  The physical and inline passes run concurrently after recording. Set
-  `PROFILE_PERF_INLINE_JOBS=4` to split inline expansion into four time slices; the script
-  checks their ordered sample headers against the physical pass and retries sequentially if
-  slicing fails or changes the sample sequence. Allow disk space for the temporary slices.
-  `PROFILE_PERF_PRE_CAPTURE_HOOK` may point to an executable idle check; it runs after build
-  and prewarm and must succeed before recording begins.
+- The inline-expanded perf script that feeds the folded stacks is streamed into the collapse
+  tool and never written. The physical and inline passes run concurrently after recording. Set
+  `PROFILE_PERF_INLINE_JOBS=4` to split inline expansion into four time slices, spooled through
+  zstd (or gzip) in `$TMPDIR`; the script checks their ordered sample headers against the
+  physical pass and retries sequentially if slicing fails or changes the sample sequence. Without
+  a collapse tool the inline pass is skipped. `PROFILE_PERF_PRE_CAPTURE_HOOK` may point to an
+  executable idle check; it runs after build and prewarm and must succeed before recording
+  begins.
 - `profile.json.gz` (samply backend): self-contained Firefox Profiler profile; open it with
   `samply load profile.json.gz` to serve symbols from the capture machine.
-- `stacks.folded` and `flamegraph.svg`: generated from `perf.inline.script` via Inferno (or
+- `stacks.folded` and `flamegraph.svg`: generated from the inline-expanded stacks via Inferno (or
   Brendan Gregg tools). These are secondary quick-look exports; their width is labeled with the
   selected perf event rather than the generic “samples”. Install with `cargo install inferno` if
   absent.
@@ -500,6 +511,7 @@ the recording and replay directories:
 - `command.txt`: the trace manifest, including the discovered executable path, host/kernel and
   recorder data, and the artifact intended for Firefox Profiler import.
 - `record.log`: unfiltered recorder output, retained to diagnose recorder warnings or sample loss.
+- `artifacts.json`: written when the run directory is packed; see below.
 
 Common options:
 
@@ -516,14 +528,57 @@ If `perf record` fails with a permissions error, check the local
 `kernel.perf_event_paranoid` setting or run the script in an environment where
 perf events are permitted.
 
+### Packed artifacts
+
+When a capture ends, `profile_perf.sh` compresses its run directory in place with
+`scripts/pack_artifacts.py` ([plan 37](plans/37-compact-artifacts.md)); `--no-pack` skips this.
+Each file is handled by the first rule that matches it:
+
+| Rule | Matches | Stored as |
+|---|---|---|
+| `raw-perf-recording` | `perf.data` | unchanged (replay hashes it; `-z` already compressed it) |
+| `index` | `recording.json`, `processed.json`, `command.txt`, `artifacts.json`, `*.tsv` | unchanged |
+| `browser` | `*.svg`, `*.html` | unchanged |
+| `compressed` | already compressed files (`*.gz`, `*.zst`, `*.xz`, `*.png` and similar) | unchanged |
+| `firefox-profiler` | `perf.script`, `*.firefox.json`, 64 KiB or more | `.gz`, which Firefox Profiler opens; it does not read zstd |
+| `criterion-home` | directories `criterion`, `criterion.*`, `criterion-*` | one `.tar.zst` |
+| `large` | any other file of 64 KiB or more | `.zst`, level 12 |
+
+zstd comes from the `zstd` command; without it every rule falls back to gzip. A 3 s perf
+capture of `json` packed from 182 MiB to 21.6 MiB, most of it the retained 98 MiB executable
+(18.7 MiB packed); `perf.script` went from 72 MiB to 1.8 MiB. A 5 s VM capture of the same
+benchmark packed from 2.7 MiB to 194 KiB. `artifacts.json` maps each logical name to its stored file with
+the original's SHA-256, size, mode and modification time. `command.txt`, `recording.json` and
+`processed.json` keep logical names, and `processed.json` is written before packing, so its
+digests are of the originals. A directory that holds an `artifacts.json` is a unit of its own and
+is skipped when its parent is packed.
+
+```bash
+python3 scripts/pack_artifacts.py inventory                    # sizes under target/perf-traces
+python3 scripts/pack_artifacts.py pack target/perf-traces/run   # pack an older or --no-pack run
+python3 scripts/pack_artifacts.py verify target/perf-traces     # decode every stored copy, check digests
+python3 scripts/pack_artifacts.py locate target/perf-traces/run perf.script   # path of the stored file
+python3 scripts/pack_artifacts.py unpack target/perf-traces/run stacks.folded # restore one (or all)
+zstd -dc target/perf-traces/run/stacks.folded.zst | inferno-flamegraph > flame.svg
+```
+
+Packing writes each copy beside its original, decodes it to check the digest, and only then
+removes the original, so an interrupted pack leaves every file readable; rerunning it finishes the
+job. Packing an already packed directory changes nothing, and it refuses to replace a stored copy
+with an original that no longer matches it.
+
 ### Capturing a trace corpus (`bench.fish`)
 
 `./bench.fish [options] [benchmark ...]` (repo root) captures one trace per `end_to_end` case
 through `profile_perf.sh`, into a new corpus directory with a `runs.tsv` index. Without
 positional arguments it captures its default case list (see the script), sampling slow cases at a
 lower frequency. `--resume` skips cases already marked ok, and `--standard-baseline NAME` also
-saves a clean, unprofiled `bench-fat` Criterion baseline. `./bench.fish --help` lists the options
-and their `TRACE_*` environment equivalents.
+saves a clean, unprofiled `bench-fat` Criterion baseline, first moving the existing
+`target/criterion` into the corpus as `criterion.pre-baseline-<time>`. Each case directory is
+packed when its capture ends and the corpus root when the run ends. `--resume` unpacks the root
+first, because a resumed run rewrites `session.log` and the other root files; `--no-pack` leaves
+everything unpacked.
+`./bench.fish --help` lists the options and their `TRACE_*` environment equivalents.
 
 ## Alternative: samply (native Firefox Profiler backend)
 

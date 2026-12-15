@@ -3,7 +3,8 @@
 # Capture one machine-readable perf trace per end_to_end benchmark.  Positional arguments select
 # cases; without them the 17-case default set below (the 2026-08-06 trace set, not the whole
 # end_to_end suite) is captured.  Default sampling frequencies are deliberately lower than
-# profile_perf.sh's 3997 Hz so a corpus-wide capture stays small.
+# profile_perf.sh's 3997 Hz so a corpus-wide capture stays small.  Each case directory is packed
+# (scripts/pack_artifacts.py) when its capture ends, and the corpus root when the run ends.
 
 function usage
     printf '%s\n' \
@@ -23,13 +24,15 @@ function usage
         '      --no-default-features  Disable Cargo default features' \
         '      --min-free-kb N        Stop starting cases below this free-space floor (default: 2097152)' \
         '      --resume               Skip cases already marked ok in runs.tsv' \
-        '      --standard-baseline NAME  Archive target/criterion and save a fresh bench-fat baseline' \
+        '      --standard-baseline NAME  Move target/criterion into the corpus as' \
+        '                             criterion.pre-baseline-<time> and save a fresh bench-fat baseline' \
+        '      --no-pack              Leave case directories and the corpus root unpacked' \
         '  -h, --help                 Show this help' \
         '' \
         'Environment equivalents: TRACE_ROOT, TRACE_BACKEND, TRACE_STANDARD_FREQUENCY,' \
         'TRACE_SLOW_FREQUENCY, TRACE_CALL_GRAPH, TRACE_RAYON_THREADS, TRACE_SAMPLE_SIZE,' \
         'TRACE_STANDARD_SAMPLE_SIZE, TRACE_STANDARD_BASELINE, TRACE_PROFILE, TRACE_FEATURES,' \
-        'TRACE_NO_DEFAULT_FEATURES, TRACE_MIN_FREE_KB, TRACE_RESUME, TRACE_BENCHES,' \
+        'TRACE_NO_DEFAULT_FEATURES, TRACE_MIN_FREE_KB, TRACE_RESUME, TRACE_NO_PACK, TRACE_BENCHES,' \
         'and TRACE_SLOW_BENCHES (the two benchmark-list variables are comma-separated).'
 end
 
@@ -115,6 +118,7 @@ argparse -n bench.fish \
     'min-free-kb=' \
     'resume' \
     'standard-baseline=' \
+    'no-pack' \
     -- $argv
 or begin
     usage >&2
@@ -221,6 +225,10 @@ set -l resume 0
 set -q TRACE_RESUME; and set resume $TRACE_RESUME[1]
 set -q _flag_resume; and set resume 1
 
+set -l no_pack 0
+set -q TRACE_NO_PACK; and set no_pack $TRACE_NO_PACK[1]
+set -q _flag_no_pack; and set no_pack 1
+
 for setting in \
     "--frequency $standard_frequency" \
     "--slow-frequency $slow_frequency" \
@@ -240,6 +248,15 @@ if not string match -qr '^[01]$' -- "$resume"
     printf 'error: TRACE_RESUME must be 0 or 1; got %s\n' "$resume" >&2
     exit 2
 end
+if not string match -qr '^[01]$' -- "$no_pack"
+    printf 'error: TRACE_NO_PACK must be 0 or 1; got %s\n' "$no_pack" >&2
+    exit 2
+end
+set -l pack_tool "$repo_root/scripts/pack_artifacts.py"
+if test "$no_pack" -eq 0; and not type -q python3
+    echo 'error: python3 is required to pack the corpus (or pass --no-pack)' >&2
+    exit 2
+end
 
 set -l trace_root ''
 set -q TRACE_ROOT; and set trace_root $TRACE_ROOT[1]
@@ -255,6 +272,13 @@ else if test -e "$trace_root"
     end
 else
     mkdir -p "$trace_root"; or exit 2
+end
+
+# A resumed run rewrites the root's own files below (session.log, trace-config.tsv, the host
+# records), and packing refuses an original that differs from its stored copy, so restore them
+# first; packed case directories stay packed.
+if test "$resume" -eq 1; and test -f "$trace_root/artifacts.json"
+    command python3 "$pack_tool" unpack "$trace_root"; or exit 2
 end
 
 set -l run_index "$trace_root/runs.tsv"
@@ -282,6 +306,7 @@ printf 'features\t%s\n' "$features" >> "$trace_root/trace-config.tsv"
 printf 'no_default_features\t%s\n' "$no_default_features" >> "$trace_root/trace-config.tsv"
 printf 'minimum_free_kb\t%s\n' "$minimum_free_kb" >> "$trace_root/trace-config.tsv"
 printf 'resume\t%s\n' "$resume" >> "$trace_root/trace-config.tsv"
+printf 'pack\t%s\n' (test "$no_pack" -eq 0; and echo 1; or echo 0) >> "$trace_root/trace-config.tsv"
 printf 'slow_benches\t%s\n' (string join ',' $slow_benches) >> "$trace_root/trace-config.tsv"
 printf 'benchmarks\t%s\n' (string join ',' $benches) >> "$trace_root/trace-config.tsv"
 
@@ -330,10 +355,12 @@ for bench in $benches
         "$bench" "$started_at" "$frequency" "$sample_size" "$run_dir" > "$current_run"
     echo "=== tracing $bench (frequency=$frequency Hz, sample_size=$sample_size) ==="
 
+    # workflow.log is written into the run directory until profile_perf.sh exits, so the case is
+    # packed here afterwards rather than by profile_perf.sh.
     set -l profile_args \
         bench --name "$bench" --backend "$backend" --frequency "$frequency" \
         --call-graph "$call_graph" --sample-size "$sample_size" --profile "$cargo_profile" \
-        --output-dir "$run_dir"
+        --output-dir "$run_dir" --no-pack
     if test -n "$features"
         set -a profile_args --features "$features"
     end
@@ -362,12 +389,22 @@ for bench in $benches
         "$profile_exit" "$log_exit" "$run_dir" "$run_dir/quality.txt" "$workflow_log" \
         >> "$run_index"
     rm -f "$current_run"
+
+    if test "$no_pack" -eq 0
+        command python3 "$pack_tool" pack "$run_dir" 2>&1 | tee -a "$session_log"
+        if test $pipestatus[1] -ne 0
+            # Packing verifies before it deletes anything, so the trace is intact either way.
+            printf 'warning: packing %s failed; its files are left as written\n' "$run_dir" >&2
+            set failures 1
+        end
+    end
 end
 
 if test -n "$standard_baseline"
     set -l standard_log "$trace_root/standard-benchmark.log"
     set -l criterion_dir "$repo_root/target/criterion"
-    set -l archived_criterion "$repo_root/target/criterion.pre-baseline-"(date -u +%Y%m%dT%H%M%SZ)
+    # Kept with the corpus, where packing bundles it, instead of accumulating under target/.
+    set -l archived_criterion "$trace_root/criterion.pre-baseline-"(date -u +%Y%m%dT%H%M%SZ)
     set -l baseline_status "$trace_root/standard-baseline.tsv"
     printf 'baseline\tsample_size\trayon_threads\tarchived_criterion\tresult\tcargo_exit_code\tlog_exit_code\tlog_file\n' \
         > "$baseline_status"
@@ -407,8 +444,20 @@ if test -n "$standard_baseline"
     end
 end
 
+# Not logged to session.log, which this pack may compress.
+if test "$no_pack" -eq 0
+    if not command python3 "$pack_tool" pack "$trace_root"
+        printf 'warning: packing %s failed; its files are left as written\n' "$trace_root" >&2
+        set failures 1
+    end
+end
+
 echo "Trace corpus: $trace_root"
 echo "Run index: $run_index"
+if test "$no_pack" -eq 0
+    echo "Packed: artifacts.json in each directory lists the stored files;" \
+        "scripts/pack_artifacts.py unpack DIR restores one"
+end
 
 if test "$failures" -ne 0
     exit 1

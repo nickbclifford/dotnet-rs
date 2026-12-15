@@ -8,6 +8,14 @@ import tempfile
 import unittest
 
 SCRIPT = Path(__file__).resolve().parents[1] / 'profile_perf.sh'
+PACK = SCRIPT.with_name('pack_artifacts.py')
+
+
+def path_without_collapse_tools():
+    """PATH minus any directory holding a real stack-collapse tool."""
+    return os.pathsep.join(
+        d for d in os.environ['PATH'].split(os.pathsep)
+        if not any((Path(d) / t).exists() for t in ('inferno-collapse-perf', 'stackcollapse-perf.pl')))
 
 
 class PerfRecorderTests(unittest.TestCase):
@@ -27,7 +35,7 @@ emit_perf_script() {
         for i in 1 2 3 4; do printf 'worker 1/1 %s.000: 100 cycles:\n\n' "$i"; done
     fi
 }
-inferno-collapse-perf() { cat "$1"; }
+inferno-collapse-perf() { cat "$@"; }
 inferno-flamegraph() { :; }
 postprocess_perf_data
 '''
@@ -36,7 +44,11 @@ postprocess_perf_data
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertNotIn('retrying inline expansion sequentially', result.stderr)
             physical = (Path(directory) / 'perf.script').read_text()
-            self.assertEqual((Path(directory) / 'perf.inline.script').read_text(), physical)
+            self.assertEqual(physical.count('cycles:'), 4)
+            self.assertEqual((Path(directory) / 'stacks.folded').read_text(), physical)
+            self.assertFalse((Path(directory) / 'perf.inline.script').exists())
+            # Only the compressed slices and the header digests were in TMPDIR, and they are gone.
+            self.assertEqual(sorted(p.name for p in Path(directory).glob('perf-*')), [])
 
     def test_slice_mismatch_retries_inline_sequentially(self):
         source = SCRIPT.read_text().split('\nparse_args "$@"\n')[0]
@@ -53,7 +65,7 @@ emit_perf_script() {
         printf 'worker 1/1 1.000: 100 cycles:\n\n'
     fi
 }
-inferno-collapse-perf() { cat "$1"; }
+inferno-collapse-perf() { cat "$@"; }
 inferno-flamegraph() { :; }
 postprocess_perf_data
 '''
@@ -62,7 +74,7 @@ postprocess_perf_data
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn('retrying inline expansion sequentially', result.stderr)
             physical = (Path(directory) / 'perf.script').read_text()
-            self.assertEqual((Path(directory) / 'perf.inline.script').read_text(), physical)
+            self.assertEqual((Path(directory) / 'stacks.folded').read_text(), physical)
 
     def test_postprocess_runs_both_passes_and_falls_back_on_inline_failure(self):
         source = SCRIPT.read_text().split('\nparse_args "$@"\n')[0]
@@ -84,7 +96,7 @@ emit_perf_script() {
         return 1
     fi
 }
-inferno-collapse-perf() { cat "$1"; }
+inferno-collapse-perf() { cat "$@"; }
 inferno-flamegraph() { cat "$3" >/dev/null; }
 postprocess_perf_data
 '''
@@ -94,6 +106,28 @@ postprocess_perf_data
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn('inline-expanded perf script failed', result.stderr)
             self.assertEqual((Path(directory) / 'perf.script').read_text(), 'physical\n')
+            self.assertEqual((Path(directory) / 'stacks.folded').read_text(), 'physical\n')
+
+    def test_inline_pass_is_skipped_without_a_collapse_tool(self):
+        source = SCRIPT.read_text().split('\nparse_args "$@"\n')[0]
+        with tempfile.TemporaryDirectory() as directory:
+            command = source + r'''
+OUTPUT_DIR="$1"
+PERF_EVENT=cycles
+emit_perf_script() {
+    echo "$*" >> "$OUTPUT_DIR/emitted"
+    printf 'worker 1/1 1.000: 100 cycles:\n\n'
+}
+postprocess_perf_data
+'''
+            env = dict(os.environ, PATH=path_without_collapse_tools())
+            result = subprocess.run(['bash', '-c', command, str(SCRIPT), directory], env=env,
+                                    capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('no flamegraph tool found', result.stdout)
+            self.assertEqual((Path(directory) / 'emitted').read_text().split(),
+                             [f'{directory}/perf.data', '--no-inline'])
+            self.assertFalse((Path(directory) / 'stacks.folded').exists())
 
     def test_user_callchains_and_workload_arguments(self):
         # Load the script's functions; exercise the actual recorder with a fake perf.
@@ -122,6 +156,32 @@ run_perf /tmp/benchmark arithmetic --bench arithmetic --exact
                 '-F', '3997', '-m', '128', '--call-graph', 'fp',
                 '--user-callchains', '--', '/tmp/benchmark', '--bench',
                 'arithmetic', '--exact'])
+
+    def test_record_compresses_when_perf_has_zstd(self):
+        source = SCRIPT.read_text().split('\nparse_args "$@"\n')[0]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            perf = root / 'perf'
+            perf.write_text('#!/bin/bash\n'
+                            'if [[ $1 == version ]]; then echo "                  zstd: [ on  ]  # HAVE_ZSTD_SUPPORT"; exit; fi\n'
+                            'printf "%s\\n" "$@" > "$ARGS_FILE"\n')
+            perf.chmod(0o755)
+            env = dict(os.environ, PATH=f'{root}:{os.environ["PATH"]}',
+                       ARGS_FILE=str(root / 'args'))
+            command = source + '''
+write_metadata() { :; }
+python3() { :; }
+process_recording() { :; }
+OUTPUT_DIR="$1"
+PERF_EVENT=cycles
+FREQUENCY=3997
+CALL_GRAPH=fp
+run_perf /tmp/benchmark arithmetic --bench arithmetic
+'''
+            subprocess.run(['bash', '-c', command, 'test', directory], env=env,
+                           check=True, capture_output=True, text=True)
+            args = (root / 'args').read_text().splitlines()
+            self.assertEqual(args[:4], ['record', '-o', str(root / 'perf.data'), '-z'])
 
 
 class ProfileCliTests(unittest.TestCase):
@@ -305,6 +365,8 @@ sys.exit(1)
         import signal
         import time
         self.fake_perf()
+        self._program('inferno-collapse-perf', '#!/bin/sh\ncat "$@"\n')
+        self._program('inferno-flamegraph', '#!/bin/sh\necho "<svg/>"\n')
         (self.root / 'library').write_bytes(b'library symbols')
         combined = self.root / 'combined'
         result = self.run_cli('bench', '--backend', 'perf', '--output-dir', str(combined),
@@ -312,6 +374,11 @@ sys.exit(1)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue((combined / 'processed.json').is_file())
         self.assertTrue((combined / 'perf.script').is_file())
+        self.assertTrue((combined / 'artifacts.json').is_file())
+        self.assertFalse((combined / 'perf.inline.script').exists())
+        processed = json.loads((combined / 'processed.json').read_text())
+        self.assertIn('stacks.folded', processed['outputs'])
+        self.assertNotIn('artifacts.json', processed['outputs'])
         record = self.root / 'record'
         result = self.run_cli('bench', '--backend', 'perf', '--record-only', '--output-dir', str(record),
                               '--name', 'arithmetic', '--', '--exact')
@@ -346,8 +413,64 @@ sys.exit(1)
         result = replay('retry')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual((combined / 'perf.script').read_text(), (self.root / 'retry' / 'perf.script').read_text())
-        self.assertEqual((combined / 'perf.inline.script').read_text(), (self.root / 'retry' / 'perf.inline.script').read_text())
+        self.assertEqual((combined / 'stacks.folded').read_text(), (self.root / 'retry' / 'stacks.folded').read_text())
         self.assertTrue((self.root / 'retry' / 'processed.json').is_file())
+
+    def test_packed_recording_replays(self):
+        self.fake_perf()
+        (self.root / 'library').write_bytes(b'library symbols')
+        record = self.root / 'record'
+        result = self.run_cli('bench', '--backend', 'perf', '--record-only', '--output-dir', str(record),
+                              '--name', 'arithmetic', '--', '--exact')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        # The fake symbols are small; pack them anyway, as a real executable would be.
+        subprocess.run(['python3', str(PACK), 'pack', '--min-size', '0', str(record)], check=True,
+                       capture_output=True, text=True)
+        stored = [p for p in (record / 'symbols').iterdir()]
+        self.assertTrue(stored and all(p.suffix in ('.zst', '.gz') for p in stored), stored)
+        self.assertTrue((record / 'perf.data').is_file())
+        manifest = record / 'recording.json'
+        result = self.run_cli('process', '--manifest', str(manifest), '--output-dir', str(self.root / 'replay'))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((self.root / 'replay' / 'processed.json').is_file())
+        stored[0].chmod(0o644)
+        stored[0].write_bytes(b'corrupt')
+        result = self.run_cli('process', '--manifest', str(manifest), '--output-dir', str(self.root / 'corrupt'))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('missing or changed retained', result.stderr)
+
+    def test_vm_backend_packs_large_outputs(self):
+        self.fake_dnprof()
+        self.env['FAKE_FOLDED'] = 'main;f 1\n' * 10000
+        output = self.root / 'packed'
+        result = self.run_cli('fixture', '--backend', 'vm', '--name', 'fixture_match',
+                              '--output-dir', str(output))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        entries = json.loads((output / 'artifacts.json').read_text())['entries']
+        self.assertEqual(sorted(entries), ['stacks-vm.folded', 'stacks.folded'])
+        self.assertEqual(entries['stacks.folded']['rule'], 'large')
+        self.assertFalse((output / 'stacks.folded').exists())
+        self.assertTrue((output / entries['stacks.folded']['stored']).is_file())
+        self.assertIn(f'[profile] Firefox Profiler: load {output}/capture.firefox.json', result.stdout)
+        verify = subprocess.run(['python3', str(PACK), 'verify', str(output)], capture_output=True, text=True)
+        self.assertEqual(verify.returncode, 0, verify.stderr)
+
+        plain = self.root / 'plain'
+        result = self.run_cli('fixture', '--backend', 'vm', '--name', 'fixture_match',
+                              '--output-dir', str(plain), '--no-pack')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((plain / 'artifacts.json').exists())
+        self.assertTrue((plain / 'stacks.folded').is_file())
+
+    def test_vm_backend_refuses_a_packed_capture_directory(self):
+        self.fake_dnprof()
+        output = self.root / 'reused'
+        output.mkdir()
+        (output / 'capture.json.zst').write_bytes(b'')
+        result = self.run_cli('fixture', '--backend', 'vm', '--name', 'fixture_match',
+                              '--output-dir', str(output))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('recording output already exists', result.stderr)
 
     def test_help_describes_target_selection(self):
         result = self.run_cli('--help')

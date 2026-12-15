@@ -629,9 +629,11 @@ dependencies = [
  "addr2line",
  "clap",
  "dotnet-profiler",
+ "flate2",
  "fxprof-processed-profile",
  "object 0.37.3",
  "rustc-demangle",
+ "ruzstd",
  "serde_json",
 ]
 

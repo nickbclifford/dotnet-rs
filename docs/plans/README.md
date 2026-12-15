@@ -10,6 +10,7 @@ Newest first. Each plan's own `Status:` line is the only record of its status.
 
 | ID | Plan | Note |
 |---|---|---|
+| 37 | [Compact benchmark and profiling artifacts](37-compact-artifacts.md) | Stream and compress perf post-processing, pack run directories by rule with an integrity manifest; build-tree options left to the maintainer |
 | 36 | [VM-semantic profiler](36-vm-profiler.md) | Guest stacks with sampled Rust frames in a separate profiler lane, exported to Firefox Profiler by `dnprof` |
 | 35 | [Reduce runtime bookkeeping through ownership](35-runtime-bookkeeping.md) | Explicit invocation ownership, a single effect request handoff, and typed park transitions |
 | 34 | [Optimize VM operation execution](34-vm-operation-performance.md) | Complete without runtime changes; [post-33 baseline and admission evidence](evidence/34-vm-operation-performance.md) |

@@ -23,9 +23,16 @@ the trace — whether the capture is dominated by real work or by startup/idle/s
 Usage:
   perf script -i perf.data -F +pid,+dsoff --no-inline \
     | resolve_perf_syms.py --perf-data perf.data --target-comm end_to_end > perf.script
+
+`--header-digest PATH` writes the count and SHA-256 of the sample header lines. Two passes over
+the same recording (with and without inline expansion, or in time slices) emit identical headers,
+so profile_perf.sh compares digests instead of keeping both outputs.
 """
 
 import argparse
+import gzip
+import hashlib
+import io
 import os
 import re
 import shutil
@@ -155,6 +162,8 @@ def main():
     ap.add_argument("--perf-data", default="")
     ap.add_argument("--target-comm", default="", help="process comm prefix considered 'signal'")
     ap.add_argument("--input", default="-")
+    ap.add_argument("--header-digest", default="",
+                    help="write '<count> <sha256>' of the sample header lines to this path")
     args = ap.parse_args()
 
     resolver = Resolver(args.perf_data)
@@ -162,22 +171,25 @@ def main():
     # A resolution pass must see all unknown offsets before it can rewrite the trace.  Spool
     # stdin to a temporary file, then make two streaming passes over that file.  Holding the
     # raw trace, split lines, and rewritten output in lists previously multiplied the memory
-    # footprint of long Criterion captures into the multi-gigabyte range.
-    source = (
-        tempfile.TemporaryFile(mode="w+t", encoding="utf-8")
-        if args.input == "-"
-        else open(args.input, encoding="utf-8")
-    )
+    # footprint of long Criterion captures into the multi-gigabyte range.  The spool is gzip
+    # level 1: $TMPDIR is often tmpfs, and a trace text compresses about 30x.
+    spool = tempfile.TemporaryFile() if args.input == "-" else None
+    source = None
     try:
-        if args.input == "-":
-            for line in sys.stdin:
-                source.write(line)
-                m = FRAME_RE.match(line)
-                if m and m.group(3) == "[unknown]":
-                    dso, off = split_dsoff(m.group(4))
-                    if dso.startswith("/") and off is not None:
-                        resolver.note(dso, off)
+        if spool is not None:
+            with io.TextIOWrapper(gzip.GzipFile(fileobj=spool, mode="wb", compresslevel=1,
+                                                mtime=0), encoding="utf-8") as writer:
+                for line in sys.stdin:
+                    writer.write(line)
+                    m = FRAME_RE.match(line)
+                    if m and m.group(3) == "[unknown]":
+                        dso, off = split_dsoff(m.group(4))
+                        if dso.startswith("/") and off is not None:
+                            resolver.note(dso, off)
+            spool.seek(0)
+            source = io.TextIOWrapper(gzip.GzipFile(fileobj=spool, mode="rb"), encoding="utf-8")
         else:
+            source = open(args.input, encoding="utf-8")
             for line in source:
                 m = FRAME_RE.match(line)
                 if m and m.group(3) == "[unknown]":
@@ -186,7 +198,8 @@ def main():
                         resolver.note(dso, off)
 
         resolver.run_batches()
-        source.seek(0)
+        if spool is None:
+            source.seek(0)
 
         # Pass 2: rewrite frames (strip +0x.. suffix; fill in resolved names) and gather stats.
         total_samples = empty_samples = single_frame_samples = 0
@@ -199,6 +212,7 @@ def main():
         cur_comm = ""
         cur_leaf_unresolved = None
         cur_frame_count = 0
+        headers = hashlib.sha256()
 
         def flush_sample():
             nonlocal empty_samples, single_frame_samples, unresolved_period, single_frame_period
@@ -229,6 +243,7 @@ def main():
                 thread_period[(cur_comm, tid)] += cur_period
                 cur_leaf_unresolved = None
                 cur_frame_count = 0
+                headers.update(line.encode("utf-8"))
                 sys.stdout.write(line)
                 continue
 
@@ -253,8 +268,14 @@ def main():
 
         if cur_comm:
             flush_sample()
+        if args.header_digest:
+            with open(args.header_digest, "w", encoding="utf-8") as digest:
+                digest.write(f"{total_samples} {headers.hexdigest()}\n")
     finally:
-        source.close()
+        if source is not None:
+            source.close()
+        if spool is not None:
+            spool.close()
 
     # ---- quality summary (stderr) ----
     if total_period == 0:

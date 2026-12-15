@@ -16,6 +16,9 @@ object = { version = "0.37", default-features = false, features = ["read", "std"
 rustc-demangle = "0.1"
 serde_json = { workspace = true }
 clap = { version = "4.5", features = ["derive"] }
+# Already in the tree through object's compression support; read packed captures.
+flate2 = "1"
+ruzstd = "0.8"
 
 [lints]
 workspace = true

@@ -10,6 +10,8 @@ import shutil
 import subprocess
 import sys
 
+from pack_artifacts import original_digest
+
 
 def digest(path):
     h = hashlib.sha256()
@@ -124,12 +126,14 @@ def main():
         for path, expected in [(m['raw'], m['raw_sha256']), (m['executable'], m['executable_sha256'])]:
             if identity(path) != expected:
                 sys.exit(f'checksum mismatch: {path}')
-        if identity(Path(sys.argv[2]).resolve().parent / 'symbols' / m['executable_sha256']) != m['executable_sha256']:
+        # Retained copies may be packed (scripts/pack_artifacts.py); read them through the manifest.
+        recording = Path(sys.argv[2]).resolve().parent
+        if original_digest(recording, f"symbols/{m['executable_sha256']}") != m['executable_sha256']:
             sys.exit('missing or changed retained executable')
         env = dict(os.environ, DEBUGINFOD_URLS='')
         for item in m['symbols']:
             for h in (item['sha256'], item['debug_sha256'], item['perf_cache_sha256']):
-                if h and identity(Path(sys.argv[2]).resolve().parent / 'symbols' / h) != h:
+                if h and original_digest(recording, f'symbols/{h}') != h:
                     sys.exit(f'missing or changed retained symbol: {h}')
             if identity(item['perf_cache']) != item['perf_cache_sha256']:
                 sys.exit(f"perf symbol cache mismatch: {item['perf_cache']}")

@@ -1,6 +1,8 @@
 //! `dnprof`: reads a `dotnet-profiler` capture (written when `DOTNET_RS_PROFILE` is set on a
 //! `profiler` build) and exports it for Firefox Profiler, as a text summary, or as folded stacks.
+//! The capture may be plain JSON or compressed with zstd or gzip.
 
+mod compressed;
 mod firefox;
 mod resolve;
 mod summary;
@@ -8,7 +10,7 @@ mod symbols;
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Write};
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -32,7 +34,8 @@ enum Command {
     Firefox {
         #[command(flatten)]
         input: Input,
-        /// Output path; defaults to the capture path with a `.firefox.json` suffix.
+        /// Output path; defaults to the capture path with a `.firefox.json` suffix in place of
+        /// `.json`, `.json.zst` or `.json.gz`.
         #[arg(short, long)]
         output: Option<PathBuf>,
         /// One counter track per breakdown (each cache, say) instead of one per group.
@@ -70,7 +73,7 @@ enum Command {
 
 #[derive(Args)]
 struct Input {
-    /// The capture file.
+    /// The capture file: JSON, or JSON compressed with zstd or gzip.
     capture: PathBuf,
     /// Keep every Rust frame instead of collapsing runs outside the workspace.
     #[arg(long)]
@@ -170,10 +173,11 @@ impl Resolved<'_> {
 
 impl Loaded {
     fn read(input: &Input) -> Result<Self> {
-        let file = File::open(&input.capture)
-            .map_err(|error| format!("{}: {error}", input.capture.display()))?;
-        let capture: Capture = serde_json::from_reader(BufReader::new(file))
-            .map_err(|error| format!("{}: {error}", input.capture.display()))?;
+        let context =
+            |error: &dyn std::fmt::Display| format!("{}: {error}", input.capture.display());
+        let file = File::open(&input.capture).map_err(|error| context(&error))?;
+        let reader = compressed::decompressing(file).map_err(|error| context(&error))?;
+        let capture: Capture = serde_json::from_reader(reader).map_err(|error| context(&error))?;
         if capture.version != FORMAT_VERSION {
             return Err(format!(
                 "{} has capture format {}, this dnprof reads {FORMAT_VERSION}",
@@ -288,10 +292,43 @@ fn write_folded(
     Ok(())
 }
 
+/// `path` with its last extension replaced by `suffix`, looking past a `.zst` or `.gz`:
+/// `capture.json`, `capture.json.zst` and `capture.json.gz` all become `capture.<suffix>`.
 fn suffixed(path: &Path, suffix: &str) -> PathBuf {
-    let stem = path.file_stem().unwrap_or(path.as_os_str());
-    let mut name = stem.to_os_string();
+    let mut base = path.to_path_buf();
+    if matches!(
+        base.extension().and_then(|e| e.to_str()),
+        Some("zst" | "gz")
+    ) {
+        base.set_extension("");
+    }
+    let mut name = base.file_stem().unwrap_or(base.as_os_str()).to_os_string();
     name.push(".");
     name.push(suffix);
     path.with_file_name(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_outputs_replace_the_capture_extension() {
+        for capture in [
+            "run/capture.json",
+            "run/capture.json.zst",
+            "run/capture.json.gz",
+            "run/capture",
+        ] {
+            assert_eq!(
+                suffixed(Path::new(capture), "firefox.json"),
+                Path::new("run/capture.firefox.json"),
+                "{capture}"
+            );
+        }
+        assert_eq!(
+            suffixed(Path::new("capture-1.2.json.zst"), "firefox.json"),
+            Path::new("capture-1.2.firefox.json")
+        );
+    }
 }
