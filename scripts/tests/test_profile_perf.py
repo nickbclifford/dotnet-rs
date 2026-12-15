@@ -140,6 +140,9 @@ from pathlib import Path
 root = Path(os.environ['PROFILE_TEST_ROOT'])
 with (root / 'calls.jsonl').open('a') as f:
     f.write(json.dumps(['cargo', *sys.argv[1:]]) + '\n')
+with (root / 'cargo-env.jsonl').open('a') as f:
+    f.write(json.dumps({k: v for k, v in os.environ.items()
+                        if k in ('DOTNET_TEST_FILTER', 'CARGO_TARGET_DIR')}) + '\n')
 args = sys.argv[1:]
 if args[0] == 'test':
     print(json.dumps({'executable': str(root / 'integration_tests-fake')}, separators=(',', ':')))
@@ -177,8 +180,14 @@ with (root / 'calls.jsonl').open('a') as f:
 with (root / 'env.jsonl').open('a') as f:
     f.write(json.dumps({k: v for k, v in os.environ.items()
                         if k.startswith(('DOTNET_RS_PROFILE', 'CARGO_TARGET_DIR', 'CRITERION_HOME'))}) + '\n')
-if '--list' in sys.argv:
-    print('fixture_match: test')
+if '--list' in sys.argv and '--bench' in sys.argv:
+    print('json: benchmark\n\nlinq_pipeline: benchmark\n\nef_inmemory: benchmark\n')
+elif '--list' in sys.argv:
+    # libtest lists only the ignored tests under --ignored.
+    variable = 'FAKE_IGNORED_TESTS' if '--ignored' in sys.argv else 'FAKE_TESTS'
+    for name in filter(None, os.environ.get(variable, 'fixture_match' if variable == 'FAKE_TESTS' else '').split(',')):
+        print(f'{name}: test')
+    print('\n2 tests, 0 benchmarks')
 # Stand in for the recorder: one capture per recording process (FAKE_CAPTURES of them).
 if 'DOTNET_RS_PROFILE' in os.environ:
     for pid in range(os.getpid(), os.getpid() + int(os.environ.get('FAKE_CAPTURES', '1'))):
@@ -210,7 +219,7 @@ if command == 'summary':
 elif command == 'firefox':
     capture.with_name(capture.stem + '.firefox.json').write_text('{}')
 elif command == 'folded':
-    Path(sys.argv[sys.argv.index('-o') + 1]).write_text('main;f 1\n')
+    Path(sys.argv[sys.argv.index('-o') + 1]).write_text(os.environ.get('FAKE_FOLDED', 'main;f 1\n'))
 """)
         path.chmod(0o755)
         self._program('inferno-flamegraph', '#!/bin/sh\necho "<svg/>"\n')
@@ -468,6 +477,18 @@ sys.exit(1)
         self.assertFalse((output / 'capture.json').exists())
         self.assertEqual((output / 'quality.txt').read_text().count('backend=vm'), 2)
 
+    def test_vm_backend_skips_flamegraphs_without_samples(self):
+        self.fake_dnprof()
+        self.env['FAKE_FOLDED'] = ''
+        output = self.root / 'empty'
+        result = self.run_cli('fixture', '--backend', 'vm', '--name', 'fixture_match',
+                              '--output-dir', str(output))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('no CPU samples', result.stdout)
+        self.assertTrue((output / 'stacks.folded').is_file())
+        self.assertEqual(list(output.glob('*.svg')), [])
+        self.assertTrue((output / 'capture.firefox.json').is_file())
+
     def test_vm_backend_requires_a_capture(self):
         self.fake_dnprof()
         self.env['FAKE_CAPTURES'] = '0'
@@ -489,6 +510,83 @@ sys.exit(1)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn('error: ', result.stderr)
                 self.assertFalse(self.log.exists())
+
+    def fixture_names(self):
+        fixtures = SCRIPT.parents[1] / 'crates/dotnet-cli/tests/fixtures'
+        return sorted(str(p.relative_to(fixtures).with_suffix('')) for p in fixtures.rglob('*.cs'))
+
+    def test_list_fixtures_reads_the_source_tree(self):
+        result = self.run_cli('fixture', '--list')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines(), self.fixture_names())
+        self.assertIn('basic/system_text_json_42', result.stdout.splitlines())
+        result = self.run_cli('fixture', '--list', 'basic_42')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines(),
+                         [n for n in self.fixture_names() if 'basic_42' in n])
+        self.assertIn('threading/event_basic_42', result.stdout.splitlines())
+        self.assertFalse(self.log.exists())
+        self.assertFalse((self.root / 'target').exists())
+
+    def test_list_bench_cases_builds_the_target(self):
+        result = self.run_cli('bench', '--bench-target', 'end_to_end', '--list', 'inmemory')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, 'ef_inmemory\n')
+        calls = self.calls()
+        self.assertEqual(calls[0][:2], ['cargo', 'bench'])
+        self.assertEqual(calls[0][calls[0].index('--profile') + 1], 'profiling')
+        self.assertEqual(calls[1:], [['selected', '--bench', '--list']])
+        self.assertFalse((self.root / 'target/perf-traces').exists())
+        result = self.run_cli('bench', '--backend', 'vm', '--list')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, 'json\nlinq_pipeline\nef_inmemory\n')
+        cargo = self.calls()[2]
+        self.assertEqual(cargo[cargo.index('--features') + 1], 'profiler')
+        lane = json.loads((self.root / 'cargo-env.jsonl').read_text().splitlines()[1])
+        self.assertEqual(lane['CARGO_TARGET_DIR'], str(self.root / 'target/vm-profiler'))
+
+    def test_list_rejections(self):
+        for args, message in [(('fixture', '--list', '--name', 'json'), 'not --name'),
+                              (('fixture', '--list', 'no-such-fixture'), 'nothing to list'),
+                              (('process', '--list'), 'process')]:
+            with self.subTest(args=args):
+                result = self.run_cli(*args)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
+                self.assertFalse(self.log.exists())
+
+    def test_fixture_exact_selection_resolves_overlapping_names(self):
+        self.env['FAKE_TESTS'] = ('integration_tests_impl::fixtures::basic_basic_42,'
+                                  'integration_tests_impl::fixtures::threading_event_basic_42')
+        result = self.run_cli('fixture', '--name', 'basic_42', '--backend', 'samply')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('found 2', result.stderr)
+        self.assertIn('--name <category>/<name>', result.stderr)
+        self.log.unlink()
+        (self.root / 'cargo-env.jsonl').unlink()
+        result = self.run_cli('fixture', '--name', 'basic/basic_42', '--backend', 'samply')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        filters = [json.loads(line)['DOTNET_TEST_FILTER']
+                   for line in (self.root / 'cargo-env.jsonl').read_text().splitlines()]
+        self.assertEqual(filters, ['basic/basic_42'])
+        runs = [c for c in self.calls() if c[0] == 'integration_tests-fake' and '--exact' in c]
+        self.assertEqual([c[1] for c in runs], ['integration_tests_impl::fixtures::basic_basic_42'] * 2)
+        self.assertTrue((self.root / 'target/perf-traces/fixture-basic_basic_42').is_dir())
+        result = self.run_cli('fixture', '--name', 'basic/no_such_fixture_42', '--backend', 'samply')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('no fixture basic/no_such_fixture_42', result.stderr)
+
+    def test_ignored_fixture_is_rejected_unless_requested(self):
+        self.env['FAKE_IGNORED_TESTS'] = 'fixture_match'
+        result = self.run_cli('fixture', '--name', 'fixture_match', '--backend', 'samply')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('#[ignore]', result.stderr)
+        self.assertIn('--include-ignored', result.stderr)
+        self.assertFalse(any('--exact' in c for c in self.calls()))
+        result = self.run_cli('fixture', '--name', 'fixture_match', '--backend', 'samply',
+                              '--', '--include-ignored')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(any('--exact' in c for c in self.calls()))
 
     def test_invalid_target_rejected_before_build(self):
         for args in [('bench', '--bench-target'), ('bench', '--bench-target', ''),

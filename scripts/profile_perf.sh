@@ -86,15 +86,22 @@ PREWARM=1
 BACKEND="auto"
 EXTRA_ARGS=()
 RECORD_ONLY=0
+# --list [<filter>]: print the selectable fixtures or Criterion cases and exit.
+LIST=0
+LIST_FILTER=""
 RECORDING_MANIFEST=""
 PERF_DATA=""
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
+# Fixture sources.  dotnet-cli's build.rs turns <category>/<name>.cs into the generated test
+# integration_tests_impl::fixtures::<category>_<name>.
+FIXTURE_DIR="$SCRIPT_DIR/../crates/dotnet-cli/tests/fixtures"
 
 print_usage() {
   cat <<USAGE
 Usage:
   $0 fixture [options] [-- <extra libtest args>]
   $0 bench [options] [-- <extra Criterion args>]
+  $0 fixture|bench --list [<filter>] [--bench-target <target>]
   $0 process --manifest <recording.json> --output-dir <fresh-directory>
 
 Modes:
@@ -102,7 +109,12 @@ Modes:
   bench                   Profile a dotnet-benchmarks Criterion case.
 
 Common options:
-  --name <name>           Fixture substring or benchmark case (default: system_text_json for fixture, json for bench)
+  --name <name>           Fixture: a substring of exactly one fixture's name, or <category>/<name>
+                          for an exact fixture. Bench: the Criterion case filter.
+                          (default: system_text_json for fixture, json for bench)
+  --list [<filter>]       Print the fixtures as <category>/<name> (read from the source tree, no
+                          build) or the bench target's Criterion cases (builds the target), only
+                          those containing <filter> if given, and exit
   --bench-target <target> Cargo bench target, bench mode only (default: end_to_end)
   --output-dir <path>     Output directory (default: target/perf-traces/bench-<target>-<name>/<timestamp> for bench)
                           Fixture default: target/perf-traces/fixture-<name>/<timestamp>
@@ -188,6 +200,14 @@ parse_args() {
       --name|--case)
         NAME="$2"
         shift 2
+        ;;
+      --list)
+        LIST=1
+        if [[ $# -ge 2 && "$2" != -* ]]; then
+          LIST_FILTER="$2"
+          shift
+        fi
+        shift
         ;;
       --bench-target)
         [[ $# -ge 2 && -n "$2" && "$2" != -* ]] || fail "--bench-target requires a target name"
@@ -678,6 +698,16 @@ run_samply() {
   write_samply_quality "$profile"
 }
 
+# The profiler lane's build: the `profiler` feature, in its own target directory and Criterion
+# home.
+use_vm_lane() {
+  FEATURES="${FEATURES:+$FEATURES,}profiler"
+  mkdir -p "$VM_TARGET_DIR"
+  CARGO_TARGET_DIR="$(cd "$VM_TARGET_DIR" && pwd)"
+  CRITERION_HOME="$CARGO_TARGET_DIR/criterion"
+  export CARGO_TARGET_DIR CRITERION_HOME
+}
+
 # Build dnprof in the lane's target directory.  Runs before the workload build so nothing compiles
 # between the pre-capture hook and the recording.
 build_dnprof() {
@@ -725,6 +755,11 @@ export_vm_flamegraph() {
 
   "$DNPROF" folded "$@" "$capture" -o "$folded" || fail "dnprof folded failed for $capture"
   echo "[vm] wrote $folded"
+  if [[ ! -s "$folded" ]]; then
+    # A run shorter than one sampling period records no CPU samples.
+    echo "[vm] no CPU samples; skipping $svg"
+    return
+  fi
   local renderer
   for renderer in inferno-flamegraph flamegraph.pl; do
     if command -v "$renderer" >/dev/null 2>&1; then
@@ -795,14 +830,46 @@ run_capture() {
   esac
 }
 
+# Every fixture as <category>/<name>, the exact form --name accepts.
+list_fixtures() {
+  (cd "$FIXTURE_DIR" && find . -name '*.cs') | sed 's|^\./||; s|\.cs$||' | LC_ALL=C sort
+}
+
+# Prints the selectable fixtures or Criterion cases, keeping those containing LIST_FILTER.
+list_targets() {
+  local names
+  if [[ "$MODE" == "fixture" ]]; then
+    names="$(list_fixtures)"
+  else
+    local cargo_json exe
+    cargo_json="$(mktemp)"
+    exe="$(build_bench_executable "$cargo_json")" || exit 1
+    rm -f "$cargo_json"
+    # Criterion prints `<id>: benchmark` for each case.
+    names="$("$exe" --bench --list | sed -n 's/: benchmark$//p')"
+  fi
+  if [[ -n "$LIST_FILTER" ]]; then
+    names="$(grep -F -- "$LIST_FILTER" <<<"$names" || true)"
+  fi
+  [[ -n "$names" ]] || fail "nothing to list${LIST_FILTER:+ containing '$LIST_FILTER'}"
+  printf '%s\n' "$names"
+}
+
 run_fixture_mode() {
-  local fixture_filter="${NAME:-system_text_json}"
+  local fixture_name="${NAME:-system_text_json}"
   local cargo_json="$OUTPUT_DIR/cargo-test-no-run.json"
   local feature_args=()
   mapfile -t feature_args < <(cargo_feature_args)
 
-  if [[ -z "$CARGO_PROFILE" ]]; then
-    CARGO_PROFILE="profiling"
+  # DOTNET_TEST_FILTER keeps the fixtures whose absolute source path (build.rs) and whose
+  # <category>/<name> (BatchFixtures.csproj, which compiles the DLLs) contain it.  A bare name is
+  # a substring of both and of the test name.  <category>/<name> is too, and its test is then
+  # matched exactly, so it selects a fixture whose name is contained in another's.
+  local exact_test=""
+  if [[ "$fixture_name" == */* ]]; then
+    fixture_name="${fixture_name%.cs}"
+    [[ -f "$FIXTURE_DIR/$fixture_name.cs" ]] || fail "no fixture $fixture_name (--list shows them)"
+    exact_test="integration_tests_impl::fixtures::${fixture_name//\//_}"
   fi
 
   local cargo_args=(
@@ -815,7 +882,7 @@ run_fixture_mode() {
   cargo_args+=("${feature_args[@]}")
 
   echo "[perf] building integration test binary"
-  DOTNET_TEST_FILTER="$fixture_filter" \
+  DOTNET_TEST_FILTER="$fixture_name" \
   RUSTFLAGS="$(append_rustflag "${RUSTFLAGS:-}" "-Cforce-frame-pointers=yes")" \
   cargo "${cargo_args[@]}" > "$cargo_json"
 
@@ -823,16 +890,37 @@ run_fixture_mode() {
   exe="$(extract_executable "$cargo_json" "integration_tests")"
   [[ -n "$exe" && -x "$exe" ]] || fail "could not discover integration_tests executable from $cargo_json"
 
-  local tests
-  tests="$("$exe" --list | sed 's/: test$//' | grep "$fixture_filter" || true)"
-  [[ -n "$tests" ]] || fail "no generated tests matched '$fixture_filter'"
+  local listed tests
+  listed="$("$exe" --list | sed -n 's/: test$//p')"
+  if [[ -n "$exact_test" ]]; then
+    tests="$(grep -Fx -- "$exact_test" <<<"$listed" || true)"
+    [[ -n "$tests" ]] || fail "no generated test $exact_test; build.rs registers a few fixtures under other names"
+  else
+    tests="$(grep -F -- "$fixture_name" <<<"$listed" || true)"
+    [[ -n "$tests" ]] || fail "no generated tests matched '$fixture_name' (--list shows the fixtures)"
+  fi
 
   local count
   count="$(printf '%s\n' "$tests" | sed '/^$/d' | wc -l | tr -d ' ')"
-  [[ "$count" == "1" ]] || fail "expected one test matching '$fixture_filter', found $count: $tests"
+  [[ "$count" == "1" ]] || fail "expected one test matching '$fixture_name', found $count:
+$tests
+Select one exactly with --name <category>/<name> (--list shows them)."
 
   local test_name
   test_name="$tests"
+
+  # An ignored test does not run without --ignored or --include-ignored, so the capture would
+  # record nothing.
+  local arg runs_ignored=0
+  for arg in "${EXTRA_ARGS[@]}"; do
+    if [[ "$arg" == --ignored || "$arg" == --include-ignored ]]; then
+      runs_ignored=1
+    fi
+  done
+  if [[ "$runs_ignored" -eq 0 ]] \
+    && grep -Fxq -- "$test_name" < <("$exe" --list --ignored | sed -n 's/: test$//p'); then
+    fail "$test_name is #[ignore] in this build: crates/dotnet-cli/build.rs ignores a fixture whose DLL is missing or that needs a feature this build lacks (multithreaded fixtures under --no-default-features; generic_constraints_fail_0 without generic-constraint-validation). Pass -- --include-ignored to run it anyway."
+  fi
 
   # In DWARF mode, cap rayon's global pool to match what the production CLI does
   # via P1 (run_cli init).  The integration-test binary bypasses run_cli, so
@@ -853,17 +941,13 @@ run_fixture_mode() {
   run_capture "$exe" "$test_name" "$test_name" --exact --nocapture --test-threads=1 "${EXTRA_ARGS[@]}"
 }
 
-run_bench_mode() {
-  local bench_case="${NAME:-json}"
-  local cargo_json="$OUTPUT_DIR/cargo-bench-no-run.json"
+# Build the selected bench target, writing Cargo's JSON to $1, and print its executable.
+build_bench_executable() {
+  local cargo_json="$1"
   local feature_args=()
   mapfile -t feature_args < <(cargo_feature_args)
 
-  if [[ -z "$CARGO_PROFILE" ]]; then
-    CARGO_PROFILE="profiling"
-  fi
-
-  echo "[perf] building benchmark binary"
+  echo "[perf] building benchmark binary" >&2
   RUSTFLAGS="$(append_rustflag "${RUSTFLAGS:-}" "-Cforce-frame-pointers=yes")" \
   cargo bench \
     --profile "$CARGO_PROFILE" \
@@ -876,6 +960,13 @@ run_bench_mode() {
   local exe
   exe="$(extract_bench_executable "$cargo_json" "$BENCH_TARGET")" || fail "could not discover $BENCH_TARGET benchmark executable from $cargo_json"
   [[ -n "$exe" && -x "$exe" ]] || fail "could not discover $BENCH_TARGET benchmark executable from $cargo_json"
+  echo "$exe"
+}
+
+run_bench_mode() {
+  local bench_case="${NAME:-json}"
+  local exe
+  exe="$(build_bench_executable "$OUTPUT_DIR/cargo-bench-no-run.json")" || exit 1
 
   # Warm up untraced.  The harness lazily runs a one-time `dotnet build` to compile the
   # fixture .cs into a DLL on the first iteration; if that lands inside `perf record` the
@@ -904,6 +995,7 @@ parse_args "$@"
 if [[ "$MODE" == "process" ]]; then
   [[ -n "$RECORDING_MANIFEST" && -n "$OUTPUT_DIR" ]] || fail "process requires --manifest and --output-dir"
   [[ "$RECORD_ONLY" -eq 0 ]] || fail "--record-only is not valid for process"
+  [[ "$LIST" -eq 0 ]] || fail "--list is not valid for process"
   mkdir "$OUTPUT_DIR" || fail "process output directory must be fresh"
   process_recording "$RECORDING_MANIFEST"
   exit
@@ -930,6 +1022,18 @@ if [[ -n "$ALLOC_BYTES" ]]; then
 fi
 if [[ "$BACKEND" == "vm" && "$CALL_GRAPH" != "auto" ]]; then
   fail "--call-graph applies only to the perf backend"
+fi
+CARGO_PROFILE="${CARGO_PROFILE:-profiling}"
+
+# --list needs no recorder.  It reads the fixture tree, or builds the bench target as a capture
+# would, in the profiler lane for --backend vm so the capture reuses the build.
+if [[ "$LIST" -eq 1 ]]; then
+  [[ -z "$NAME" ]] || fail "--list takes its filter as its own argument (--list <filter>), not --name"
+  if [[ "$BACKEND" == "vm" ]]; then
+    use_vm_lane
+  fi
+  list_targets
+  exit 0
 fi
 
 # Resolve "auto" backend before ensure_tools so we verify the recorder we will actually use.
@@ -998,11 +1102,7 @@ if [[ "$BACKEND" == "vm" ]]; then
   if [[ "$MODE" == "bench" && -z "$PROFILE_TIME" && "$SAMPLE_SIZE_SET" -eq 0 ]]; then
     PROFILE_TIME="10"
   fi
-  FEATURES="${FEATURES:+$FEATURES,}profiler"
-  mkdir -p "$VM_TARGET_DIR"
-  CARGO_TARGET_DIR="$(cd "$VM_TARGET_DIR" && pwd)"
-  CRITERION_HOME="$CARGO_TARGET_DIR/criterion"
-  export CARGO_TARGET_DIR CRITERION_HOME
+  use_vm_lane
   # Only the traced run records: the prewarm must not, whatever the caller's environment says.
   unset DOTNET_RS_PROFILE
   echo "[vm] target dir=$CARGO_TARGET_DIR, ${FREQUENCY} Hz per thread${PROFILE_TIME:+, Criterion --profile-time $PROFILE_TIME}"
@@ -1016,9 +1116,10 @@ if [[ -z "$DEFAULT_LABEL" ]]; then
     DEFAULT_LABEL="json"
   fi
 fi
+# Criterion IDs and <category>/<name> fixtures contain slashes; keep the default output in one
+# directory per case.
+DEFAULT_LABEL="${DEFAULT_LABEL//[^a-zA-Z0-9_.-]/_}"
 if [[ "$MODE" == "bench" ]]; then
-  # Criterion IDs may contain slashes; keep the default output in one directory per case.
-  DEFAULT_LABEL="${DEFAULT_LABEL//[^a-zA-Z0-9_.-]/_}"
   DEFAULT_LABEL="${BENCH_TARGET}-${DEFAULT_LABEL}"
 fi
 make_run_dir "$DEFAULT_LABEL"

@@ -401,6 +401,24 @@ Default behavior:
 - Runs only `integration_tests_impl::fixtures::basic_system_text_json_42`.
 - Writes artifacts under `target/perf-traces/fixture-system_text_json/<timestamp>/`.
 
+Selecting a fixture:
+
+- `--list [<filter>]` prints every fixture as `<category>/<name>`, read from
+  `crates/dotnet-cli/tests/fixtures` without building. A filter keeps the names that contain it.
+- `--name` takes a substring that matches exactly one fixture, or `<category>/<name>` from the
+  list for an exact selection. The exact form is the only way to select a fixture whose name is
+  contained in another's: `basic_42` also matches `threading/event_basic_42`, so use
+  `--name basic/basic_42`.
+- `build.rs` marks some fixtures `#[ignore]`: those whose DLL is missing, and those that need a
+  feature the build lacks (multithreaded fixtures under `--no-default-features`,
+  `generic_constraints_fail_0` without `generic-constraint-validation`). The script refuses an
+  ignored test, which would otherwise run nothing, unless `-- --include-ignored` is passed.
+
+```bash
+./scripts/profile_perf.sh fixture --list linq
+./scripts/profile_perf.sh fixture --backend vm --name basic/basic_42
+```
+
 ### JSON Benchmark Trace
 
 The Criterion benchmark is the **recommended** steady-state target for flamegraph analysis:
@@ -418,7 +436,8 @@ Default behavior:
 - Writes artifacts under `target/perf-traces/bench-end_to_end-json/<timestamp>/`.
 
 Select another registered Criterion target with `--bench-target`; `--name` is its Criterion
-filter, not the Cargo target name. For an exact case, forward `--exact`:
+filter, not the Cargo target name. `--list [<filter>]` builds the target and prints its cases
+(`bench --bench-target metadata_load --list`). For an exact case, forward `--exact`:
 
 ```bash
 ./scripts/profile_perf.sh bench --bench-target metadata_load --name load_corlib/lazy \
@@ -429,7 +448,7 @@ The script selects the exact package and bench target executable from Cargo JSON
 flags to that build, and records `bench_target` and executable in `command.txt`. Default output
 directory names include the target and a sanitized case name; `--output-dir` overrides this.
 Prewarm is an untraced, failure-suppressed test-mode invocation, not a measured Criterion loop.
-Verify the selected ID with the executable's `--list` and inspect quality before using a trace.
+Verify the selected ID with `--list` and inspect quality before using a trace.
 
 ### Record and replay separately
 
