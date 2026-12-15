@@ -198,6 +198,28 @@ pub trait TypedStackOps<'gc>: EvalStackOps<'gc> {
     fn pop_managed_ptr(&mut self) -> ManagedPtr<'gc> {
         self.pop().as_managed_ptr()
     }
+    /// Pops a `ref T` argument as the location it addresses. IL may pass an unmanaged pointer or a
+    /// native int where a byref parameter is declared (C#'s `ref *p`), and the location is then
+    /// that unmanaged address.
+    fn pop_byref_location(&mut self) -> Result<(PointerOrigin<'gc>, ByteOffset), VmError> {
+        match self.pop() {
+            StackValue::ManagedPtr(pointer) => {
+                Ok((pointer.origin().clone(), pointer.byte_offset()?))
+            }
+            StackValue::UnmanagedPtr(pointer) => Ok((
+                PointerOrigin::Unmanaged,
+                ByteOffset::new(pointer.0.as_ptr().expose_provenance()),
+            )),
+            StackValue::NativeInt(address) => {
+                Ok((PointerOrigin::Unmanaged, ByteOffset::new(address as usize)))
+            }
+            other => Err(dotnet_types::error::ExecutionError::TypeMismatch {
+                expected: "byref",
+                actual: dotnet_value::stack_value::stack_value_kind(&other).into(),
+            }
+            .into()),
+        }
+    }
 }
 
 pub trait LocalOps<'gc> {

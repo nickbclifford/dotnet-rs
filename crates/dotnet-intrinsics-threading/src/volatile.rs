@@ -10,8 +10,9 @@ use dotnet_types::{
     generics::GenericLookup,
     members::MethodDescription,
 };
+use dotnet_utils::ByteOffset;
 use dotnet_utils::{atomic::PointerAtomicOp, sync::Ordering};
-use dotnet_value::{StackValue, object::ObjectRef, pointer::ManagedPtr};
+use dotnet_value::{StackValue, object::ObjectRef, pointer::PointerOrigin};
 use dotnet_vm_data::StepResult;
 use dotnet_vm_ops::ops::RawMemoryOps;
 use dotnetdll::prelude::BaseType;
@@ -52,60 +53,33 @@ pub fn intrinsic_volatile_read<'gc, T: ThreadingIntrinsicHost<'gc>>(
 
     match volatile_atomic_dispatch(target_type.get()) {
         VolatileAtomicTypeDispatch::Byte => {
-            let target_ptr = ctx.pop_managed_ptr();
-            // SAFETY: F10.RawMemoryAccessValid, F4.WidthAligned — The intrinsic resolves `target_ptr` from a by-ref CLR argument and this
+            let (target_origin, target_offset) = dotnet_vm_ops::vm_try!(ctx.pop_byref_location());
+            // SAFETY: F10.RawMemoryAccessValid, F4.WidthAligned — The target is the `ref T` argument (managed, or an unmanaged address under the guest contract) and this
             // branch enforces a 1-byte atomic width that matches the target type dispatch.
             // The atomic subsystem uses the selected width for an aligned atomic operation or a synchronized fallback.
-            let val = unsafe {
-                RawMemoryOps::load_atomic(
-                    ctx,
-                    target_ptr.origin().clone(),
-                    dotnet_vm_ops::vm_try!(target_ptr.byte_offset()),
-                    1,
-                    Ordering::Acquire,
-                )
-                .expect(
-                    "the by-ref pointer and size are dispatch-selected to match the target type",
-                )
-            };
+            let val = crate::try_memory!(ctx, unsafe {
+                RawMemoryOps::load_atomic(ctx, target_origin, target_offset, 1, Ordering::Acquire)
+            });
             ctx.push_i32(val as i32);
         }
         VolatileAtomicTypeDispatch::Int16 => {
-            let target_ptr = ctx.pop_managed_ptr();
-            // SAFETY: F10.RawMemoryAccessValid, F4.WidthAligned — The pointer came from managed by-ref argument materialization and this branch
+            let (target_origin, target_offset) = dotnet_vm_ops::vm_try!(ctx.pop_byref_location());
+            // SAFETY: F10.RawMemoryAccessValid, F4.WidthAligned — The target is the `ref T` argument (managed, or an unmanaged address under the guest contract) and this branch
             // performs a 2-byte atomic read consistent with the dispatch-selected type width.
             // The atomic subsystem uses the selected width for an aligned atomic operation or a synchronized fallback.
-            let val = unsafe {
-                RawMemoryOps::load_atomic(
-                    ctx,
-                    target_ptr.origin().clone(),
-                    dotnet_vm_ops::vm_try!(target_ptr.byte_offset()),
-                    2,
-                    Ordering::Acquire,
-                )
-                .expect(
-                    "the by-ref pointer and size are dispatch-selected to match the target type",
-                )
-            };
+            let val = crate::try_memory!(ctx, unsafe {
+                RawMemoryOps::load_atomic(ctx, target_origin, target_offset, 2, Ordering::Acquire)
+            });
             ctx.push_i32(val as i32);
         }
         VolatileAtomicTypeDispatch::Word32 => {
-            let target_ptr = ctx.pop_managed_ptr();
-            // SAFETY: F10.RawMemoryAccessValid, F4.WidthAligned — `target_ptr` is a managed by-ref location and this dispatch arm guarantees a
+            let (target_origin, target_offset) = dotnet_vm_ops::vm_try!(ctx.pop_byref_location());
+            // SAFETY: F10.RawMemoryAccessValid, F4.WidthAligned — the target is the `ref T` argument (managed, or an unmanaged address under the guest contract) and this dispatch arm guarantees a
             // 4-byte atomic read for 32-bit scalar/float payloads.
             // The atomic subsystem uses the selected width for an aligned atomic operation or a synchronized fallback.
-            let val = unsafe {
-                RawMemoryOps::load_atomic(
-                    ctx,
-                    target_ptr.origin().clone(),
-                    dotnet_vm_ops::vm_try!(target_ptr.byte_offset()),
-                    4,
-                    Ordering::Acquire,
-                )
-                .expect(
-                    "the by-ref pointer and size are dispatch-selected to match the target type",
-                )
-            };
+            let val = crate::try_memory!(ctx, unsafe {
+                RawMemoryOps::load_atomic(ctx, target_origin, target_offset, 4, Ordering::Acquire)
+            });
             if matches!(target_type.get(), BaseType::Float32) {
                 ctx.push_f64(f32::from_bits(val as u32) as f64);
             } else {
@@ -113,22 +87,13 @@ pub fn intrinsic_volatile_read<'gc, T: ThreadingIntrinsicHost<'gc>>(
             }
         }
         VolatileAtomicTypeDispatch::Word64 => {
-            let target_ptr = ctx.pop_managed_ptr();
-            // SAFETY: F10.RawMemoryAccessValid, F4.WidthAligned — `target_ptr` is validated by the VM and this arm uses an 8-byte atomic read,
+            let (target_origin, target_offset) = dotnet_vm_ops::vm_try!(ctx.pop_byref_location());
+            // SAFETY: F10.RawMemoryAccessValid, F4.WidthAligned — the target is the `ref T` argument (managed, or an unmanaged address under the guest contract) and this arm uses an 8-byte atomic read,
             // matching the resolved 64-bit payload kind.
             // The atomic subsystem uses the selected width for an aligned atomic operation or a synchronized fallback.
-            let val = unsafe {
-                RawMemoryOps::load_atomic(
-                    ctx,
-                    target_ptr.origin().clone(),
-                    dotnet_vm_ops::vm_try!(target_ptr.byte_offset()),
-                    8,
-                    Ordering::Acquire,
-                )
-                .expect(
-                    "the by-ref pointer and size are dispatch-selected to match the target type",
-                )
-            };
+            let val = crate::try_memory!(ctx, unsafe {
+                RawMemoryOps::load_atomic(ctx, target_origin, target_offset, 8, Ordering::Acquire)
+            });
             if matches!(target_type.get(), BaseType::Float64) {
                 ctx.push_f64(f64::from_bits(val));
             } else {
@@ -136,42 +101,36 @@ pub fn intrinsic_volatile_read<'gc, T: ThreadingIntrinsicHost<'gc>>(
             }
         }
         VolatileAtomicTypeDispatch::PointerSized => {
-            let target_ptr = ctx.pop_managed_ptr();
+            let (target_origin, target_offset) = dotnet_vm_ops::vm_try!(ctx.pop_byref_location());
             let size = ObjectRef::SIZE;
             // SAFETY: F10.RawMemoryAccessValid, F4.WidthAligned — Pointer-sized volatile reads use the runtime's object-reference width and the
-            // by-ref target pointer is sourced from managed stack state.
+            // target is the `ref T` argument (managed, or an unmanaged address under the guest contract).
             // The atomic subsystem uses the selected width for an aligned atomic operation or a synchronized fallback.
-            let val = unsafe {
+            let val = crate::try_memory!(ctx, unsafe {
                 RawMemoryOps::load_atomic(
                     ctx,
-                    target_ptr.origin().clone(),
-                    dotnet_vm_ops::vm_try!(target_ptr.byte_offset()),
+                    target_origin,
+                    target_offset,
                     size,
                     Ordering::Acquire,
                 )
-                .expect(
-                    "the by-ref pointer and size are dispatch-selected to match the target type",
-                )
-            };
+            });
             ctx.push_isize(val as isize);
         }
         VolatileAtomicTypeDispatch::ObjectRef => {
             // Assume ObjectRef
-            let target_ptr = ctx.pop_managed_ptr();
+            let (target_origin, target_offset) = dotnet_vm_ops::vm_try!(ctx.pop_byref_location());
             // SAFETY: F10.RawMemoryAccessValid, F4.WidthAligned — This path is selected only for object-reference targets and reads exactly
-            // one pointer-sized slot atomically from managed memory.
+            // one pointer-sized slot atomically from the `ref T` target.
             // The atomic subsystem uses the selected width for an aligned atomic operation or a synchronized fallback.
-            let val = unsafe {
+            let val = crate::try_memory!(ctx, unsafe {
                 RawMemoryOps::object_atomic(
                     ctx,
-                    target_ptr.origin().clone(),
-                    dotnet_vm_ops::vm_try!(target_ptr.byte_offset()),
+                    target_origin,
+                    target_offset,
                     PointerAtomicOp::Load(Ordering::Acquire),
                 )
-                .expect(
-                    "the by-ref pointer and size are dispatch-selected to match the target type",
-                )
-            };
+            });
             // SAFETY: F1.GcHandleRooted — `val` was read from a live object-reference slot in the active GC scope.
             let obj = unsafe { ObjectRef::from_storage_ptr(val) };
             ctx.push_obj(obj);
@@ -183,7 +142,8 @@ pub fn intrinsic_volatile_read<'gc, T: ThreadingIntrinsicHost<'gc>>(
 
 fn store_int_volatile<'gc, T: ThreadingIntrinsicHost<'gc>>(
     ctx: &mut T,
-    target_ptr: &ManagedPtr<'gc>,
+    target_origin: PointerOrigin<'gc>,
+    target_offset: ByteOffset,
     value: &StackValue<'gc>,
     width: usize,
 ) -> StepResult {
@@ -197,21 +157,20 @@ fn store_int_volatile<'gc, T: ThreadingIntrinsicHost<'gc>>(
         }
     };
 
-    // SAFETY: F10.RawMemoryAccessValid, F4.WidthAligned — `target_ptr` is the materialized
-    // managed by-ref argument, and Byte and Int16 paths store the dispatch-selected integer
+    // SAFETY: F10.RawMemoryAccessValid, F4.WidthAligned — the target is the `ref T` argument
+    // (managed, or an unmanaged address under the guest contract), and Byte and Int16 paths store the dispatch-selected integer
     // width. The atomic subsystem uses that width for an aligned atomic operation or a
     // synchronized fallback.
-    unsafe {
+    crate::try_memory!(ctx, unsafe {
         RawMemoryOps::store_atomic(
             ctx,
-            target_ptr.origin().clone(),
-            dotnet_vm_ops::vm_try!(target_ptr.byte_offset()),
+            target_origin,
+            target_offset,
             val,
             width,
             Ordering::Release,
         )
-        .expect("the by-ref pointer and size are dispatch-selected to match the target type");
-    }
+    });
 
     StepResult::Continue
 }
@@ -243,7 +202,7 @@ pub fn intrinsic_volatile_write<'gc, T: ThreadingIntrinsicHost<'gc>>(
         "ObjectRef must be pointer-sized for atomic pointer stores"
     );
     let value = ctx.pop();
-    let target_ptr = ctx.pop_managed_ptr();
+    let (target_origin, target_offset) = dotnet_vm_ops::vm_try!(ctx.pop_byref_location());
     let target_type = dotnet_vm_ops::vm_try!(resolve_atomic_ref_target_type(
         ctx,
         &method,
@@ -252,12 +211,14 @@ pub fn intrinsic_volatile_write<'gc, T: ThreadingIntrinsicHost<'gc>>(
     ));
 
     match volatile_atomic_dispatch(target_type.get()) {
-        VolatileAtomicTypeDispatch::Byte => match store_int_volatile(ctx, &target_ptr, &value, 1) {
-            StepResult::Continue => {}
-            other => return other,
-        },
+        VolatileAtomicTypeDispatch::Byte => {
+            match store_int_volatile(ctx, target_origin, target_offset, &value, 1) {
+                StepResult::Continue => {}
+                other => return other,
+            }
+        }
         VolatileAtomicTypeDispatch::Int16 => {
-            match store_int_volatile(ctx, &target_ptr, &value, 2) {
+            match store_int_volatile(ctx, target_origin, target_offset, &value, 2) {
                 StepResult::Continue => {}
                 other => return other,
             }
@@ -276,19 +237,16 @@ pub fn intrinsic_volatile_write<'gc, T: ThreadingIntrinsicHost<'gc>>(
             // SAFETY: F10.RawMemoryAccessValid, F4.WidthAligned — This branch is only for 32-bit payloads and stores exactly 4 bytes into the
             // managed by-ref location selected by the intrinsic dispatch.
             // The atomic subsystem uses the selected width for an aligned atomic operation or a synchronized fallback.
-            unsafe {
+            crate::try_memory!(ctx, unsafe {
                 RawMemoryOps::store_atomic(
                     ctx,
-                    target_ptr.origin().clone(),
-                    dotnet_vm_ops::vm_try!(target_ptr.byte_offset()),
+                    target_origin,
+                    target_offset,
                     val,
                     4,
                     Ordering::Release,
                 )
-                .expect(
-                    "the by-ref pointer and size are dispatch-selected to match the target type",
-                );
-            }
+            });
         }
         VolatileAtomicTypeDispatch::Word64 => {
             let val = match value {
@@ -304,19 +262,16 @@ pub fn intrinsic_volatile_write<'gc, T: ThreadingIntrinsicHost<'gc>>(
             // SAFETY: F10.RawMemoryAccessValid, F4.WidthAligned — This arm handles only 64-bit payloads and performs an 8-byte atomic write
             // against a managed by-ref pointer validated by the VM.
             // The atomic subsystem uses the selected width for an aligned atomic operation or a synchronized fallback.
-            unsafe {
+            crate::try_memory!(ctx, unsafe {
                 RawMemoryOps::store_atomic(
                     ctx,
-                    target_ptr.origin().clone(),
-                    dotnet_vm_ops::vm_try!(target_ptr.byte_offset()),
+                    target_origin,
+                    target_offset,
                     val,
                     8,
                     Ordering::Release,
                 )
-                .expect(
-                    "the by-ref pointer and size are dispatch-selected to match the target type",
-                );
-            }
+            });
         }
         VolatileAtomicTypeDispatch::PointerSized => {
             let val = match value {
@@ -332,19 +287,16 @@ pub fn intrinsic_volatile_write<'gc, T: ThreadingIntrinsicHost<'gc>>(
             // SAFETY: F10.RawMemoryAccessValid, F4.WidthAligned — Pointer-sized values are written using the runtime pointer width and the
             // destination pointer originates from a managed by-ref argument.
             // The atomic subsystem uses the selected width for an aligned atomic operation or a synchronized fallback.
-            unsafe {
+            crate::try_memory!(ctx, unsafe {
                 RawMemoryOps::store_atomic(
                     ctx,
-                    target_ptr.origin().clone(),
-                    dotnet_vm_ops::vm_try!(target_ptr.byte_offset()),
+                    target_origin,
+                    target_offset,
                     val,
                     size,
                     Ordering::Release,
                 )
-                .expect(
-                    "the by-ref pointer and size are dispatch-selected to match the target type",
-                );
-            }
+            });
         }
         VolatileAtomicTypeDispatch::ObjectRef => {
             // Assume ObjectRef
@@ -363,17 +315,14 @@ pub fn intrinsic_volatile_write<'gc, T: ThreadingIntrinsicHost<'gc>>(
             // SAFETY: F10.RawMemoryAccessValid, F4.WidthAligned — This branch stores one object-reference-sized slot atomically; ObjectRef values
             // are serialized through `ObjectRef::write` to preserve any runtime tagging protocol.
             // The atomic subsystem uses the selected width for an aligned atomic operation or a synchronized fallback.
-            unsafe {
+            crate::try_memory!(ctx, unsafe {
                 RawMemoryOps::object_atomic(
                     ctx,
-                    target_ptr.origin().clone(),
-                    dotnet_vm_ops::vm_try!(target_ptr.byte_offset()),
+                    target_origin,
+                    target_offset,
                     PointerAtomicOp::Store(val_raw, Ordering::Release),
                 )
-                .expect(
-                    "the by-ref pointer and size are dispatch-selected to match the target type",
-                );
-            }
+            });
         }
     }
 

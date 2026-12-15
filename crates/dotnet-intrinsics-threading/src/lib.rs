@@ -29,6 +29,37 @@ use dotnet_utils::{ArenaId, gc::GCHandle};
 use dotnet_value::{StackValue, object::ObjectRef};
 use dotnet_vm_ops::ops::{RawMemoryOps, ThreadingBaseOps};
 
+/// Turns a failed atomic access into the exception the CLR raises for it. A `ref T` target can be an
+/// unmanaged address, which may be null.
+pub(crate) fn memory_access_failure<'gc, T: ThreadingIntrinsicHost<'gc>>(
+    ctx: &mut T,
+    error: dotnet_types::error::MemoryAccessError,
+) -> dotnet_vm_data::StepResult {
+    use dotnet_types::error::MemoryAccessError;
+    match error {
+        MemoryAccessError::NullPointer(_) => ctx.throw_by_name_with_message(
+            "System.NullReferenceException",
+            "Object reference not set to an instance of an object.",
+        ),
+        MemoryAccessError::UnalignedAccess(_) => ctx.throw_by_name_with_message(
+            "System.DataMisalignedException",
+            "Object accessed by unaligned reference.",
+        ),
+        error => dotnet_vm_data::StepResult::Error(error.into()),
+    }
+}
+
+/// Unwraps an atomic access result, or returns from the handler with [`memory_access_failure`].
+macro_rules! try_memory {
+    ($ctx:expr, $result:expr) => {
+        match $result {
+            Ok(value) => value,
+            Err(error) => return $crate::memory_access_failure($ctx, error),
+        }
+    };
+}
+pub(crate) use try_memory;
+
 pub(crate) mod atomic_dispatch;
 pub mod events;
 pub mod interlocked;

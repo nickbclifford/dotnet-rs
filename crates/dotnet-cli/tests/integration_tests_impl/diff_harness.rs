@@ -739,6 +739,10 @@ diff_test!(
     "tests/fixtures/threading/interlocked_42.cs"
 );
 diff_test!(
+    threading_interlocked_native_memory_42_matches_dotnet,
+    "tests/fixtures/threading/interlocked_native_memory_42.cs"
+);
+diff_test!(
     threading_volatile_intrinsics_42_matches_dotnet,
     "tests/fixtures/threading/volatile_intrinsics_42.cs"
 );

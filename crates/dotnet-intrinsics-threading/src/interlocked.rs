@@ -6,7 +6,7 @@ use crate::{
 };
 use dotnet_macros::dotnet_intrinsic;
 use dotnet_types::{
-    error::{CompareExchangeError, ExecutionError, MemoryAccessError, VmError},
+    error::{CompareExchangeError, ExecutionError, VmError},
     generics::GenericLookup,
     members::MethodDescription,
 };
@@ -14,19 +14,6 @@ use dotnet_utils::{atomic::PointerAtomicOp, sync::Ordering};
 use dotnet_value::{StackValue, object::ObjectRef};
 use dotnet_vm_data::StepResult;
 use dotnet_vm_ops::ops::RawMemoryOps;
-
-const DATA_MISALIGNED_MESSAGE: &str = "Object accessed by unaligned reference.";
-
-fn handle_interlocked_memory_access_error<'gc, T: ThreadingIntrinsicHost<'gc>>(
-    ctx: &mut T,
-    error: MemoryAccessError,
-) -> StepResult {
-    match error {
-        MemoryAccessError::UnalignedAccess(_) => ctx
-            .throw_by_name_with_message("System.DataMisalignedException", DATA_MISALIGNED_MESSAGE),
-        error => StepResult::Error(VmError::from(error)),
-    }
-}
 
 /// System.Threading.Interlocked::CompareExchange(ref T, T, T)
 /// Atomically compares two values for equality and, if they are equal,
@@ -73,15 +60,15 @@ pub fn intrinsic_interlocked_compare_exchange<'gc, T: ThreadingIntrinsicHost<'gc
             let is_signed = matches!(target_type.get(), dotnetdll::prelude::BaseType::Int8);
             let comparand = ctx.pop_i32() as u8;
             let value = ctx.pop_i32() as u8;
-            let target_ptr = ctx.pop_managed_ptr();
+            let (target_origin, target_offset) = dotnet_vm_ops::vm_try!(ctx.pop_byref_location());
 
-            // SAFETY: F10.RawMemoryAccessValid, F4.WidthAligned — `target_ptr` is the managed `ref T` argument and size matches byte-width CAS.
+            // SAFETY: F10.RawMemoryAccessValid, F4.WidthAligned — the target is the `ref T` argument (managed, or an unmanaged address under the guest contract) and size matches byte-width CAS.
             // The atomic subsystem uses the selected width for an aligned atomic operation or a synchronized fallback.
             let prev = match unsafe {
                 RawMemoryOps::compare_exchange_atomic(
                     ctx,
-                    target_ptr.origin().clone(),
-                    dotnet_vm_ops::vm_try!(target_ptr.byte_offset()),
+                    target_origin,
+                    target_offset,
                     comparand as u64,
                     value as u64,
                     1,
@@ -91,7 +78,7 @@ pub fn intrinsic_interlocked_compare_exchange<'gc, T: ThreadingIntrinsicHost<'gc
             } {
                 Ok(prev) | Err(CompareExchangeError::Mismatch(prev)) => prev as u8,
                 Err(CompareExchangeError::Bounds(error)) => {
-                    return handle_interlocked_memory_access_error(ctx, error);
+                    return crate::memory_access_failure(ctx, error);
                 }
             };
 
@@ -105,15 +92,15 @@ pub fn intrinsic_interlocked_compare_exchange<'gc, T: ThreadingIntrinsicHost<'gc
             let is_signed = matches!(target_type.get(), dotnetdll::prelude::BaseType::Int16);
             let comparand = ctx.pop_i32() as u16;
             let value = ctx.pop_i32() as u16;
-            let target_ptr = ctx.pop_managed_ptr();
+            let (target_origin, target_offset) = dotnet_vm_ops::vm_try!(ctx.pop_byref_location());
 
-            // SAFETY: F10.RawMemoryAccessValid, F4.WidthAligned — `target_ptr` is the managed `ref T` argument and size matches 16-bit CAS.
+            // SAFETY: F10.RawMemoryAccessValid, F4.WidthAligned — the target is the `ref T` argument (managed, or an unmanaged address under the guest contract) and size matches 16-bit CAS.
             // The atomic subsystem uses the selected width for an aligned atomic operation or a synchronized fallback.
             let prev = match unsafe {
                 RawMemoryOps::compare_exchange_atomic(
                     ctx,
-                    target_ptr.origin().clone(),
-                    dotnet_vm_ops::vm_try!(target_ptr.byte_offset()),
+                    target_origin,
+                    target_offset,
                     comparand as u64,
                     value as u64,
                     2,
@@ -123,7 +110,7 @@ pub fn intrinsic_interlocked_compare_exchange<'gc, T: ThreadingIntrinsicHost<'gc
             } {
                 Ok(prev) | Err(CompareExchangeError::Mismatch(prev)) => prev as u16,
                 Err(CompareExchangeError::Bounds(error)) => {
-                    return handle_interlocked_memory_access_error(ctx, error);
+                    return crate::memory_access_failure(ctx, error);
                 }
             };
 
@@ -136,16 +123,16 @@ pub fn intrinsic_interlocked_compare_exchange<'gc, T: ThreadingIntrinsicHost<'gc
         InterlockedAtomicTypeDispatch::Int32 => {
             let comparand = ctx.pop_i32();
             let value = ctx.pop_i32();
-            let target_ptr = ctx.pop_managed_ptr();
+            let (target_origin, target_offset) = dotnet_vm_ops::vm_try!(ctx.pop_byref_location());
 
-            // SAFETY: F10.RawMemoryAccessValid, F4.WidthAligned — `target_ptr` is the managed `ref T` argument for this intrinsic,
+            // SAFETY: F10.RawMemoryAccessValid, F4.WidthAligned — the target is the `ref T` argument (managed, or an unmanaged address under the guest contract) for this intrinsic,
             // and the size/orderings match the selected primitive operation.
             // The atomic subsystem uses the selected width for an aligned atomic operation or a synchronized fallback.
             let prev = match unsafe {
                 RawMemoryOps::compare_exchange_atomic(
                     ctx,
-                    target_ptr.origin().clone(),
-                    dotnet_vm_ops::vm_try!(target_ptr.byte_offset()),
+                    target_origin,
+                    target_offset,
                     comparand as u64,
                     value as u64,
                     4,
@@ -155,7 +142,7 @@ pub fn intrinsic_interlocked_compare_exchange<'gc, T: ThreadingIntrinsicHost<'gc
             } {
                 Ok(prev) | Err(CompareExchangeError::Mismatch(prev)) => prev as i32,
                 Err(CompareExchangeError::Bounds(error)) => {
-                    return handle_interlocked_memory_access_error(ctx, error);
+                    return crate::memory_access_failure(ctx, error);
                 }
             };
 
@@ -164,16 +151,16 @@ pub fn intrinsic_interlocked_compare_exchange<'gc, T: ThreadingIntrinsicHost<'gc
         InterlockedAtomicTypeDispatch::Int64 => {
             let comparand = ctx.pop_i64();
             let value = ctx.pop_i64();
-            let target_ptr = ctx.pop_managed_ptr();
+            let (target_origin, target_offset) = dotnet_vm_ops::vm_try!(ctx.pop_byref_location());
 
-            // SAFETY: F10.RawMemoryAccessValid, F4.WidthAligned — `target_ptr` is the managed `ref T` argument for this intrinsic,
+            // SAFETY: F10.RawMemoryAccessValid, F4.WidthAligned — the target is the `ref T` argument (managed, or an unmanaged address under the guest contract) for this intrinsic,
             // and the size/orderings match the selected primitive operation.
             // The atomic subsystem uses the selected width for an aligned atomic operation or a synchronized fallback.
             let prev = match unsafe {
                 RawMemoryOps::compare_exchange_atomic(
                     ctx,
-                    target_ptr.origin().clone(),
-                    dotnet_vm_ops::vm_try!(target_ptr.byte_offset()),
+                    target_origin,
+                    target_offset,
                     comparand as u64,
                     value as u64,
                     8,
@@ -183,7 +170,7 @@ pub fn intrinsic_interlocked_compare_exchange<'gc, T: ThreadingIntrinsicHost<'gc
             } {
                 Ok(prev) | Err(CompareExchangeError::Mismatch(prev)) => prev as i64,
                 Err(CompareExchangeError::Bounds(error)) => {
-                    return handle_interlocked_memory_access_error(ctx, error);
+                    return crate::memory_access_failure(ctx, error);
                 }
             };
 
@@ -192,17 +179,17 @@ pub fn intrinsic_interlocked_compare_exchange<'gc, T: ThreadingIntrinsicHost<'gc
         InterlockedAtomicTypeDispatch::PointerSized => {
             let comparand = ctx.pop_isize();
             let value = ctx.pop_isize();
-            let target_ptr = ctx.pop_managed_ptr();
+            let (target_origin, target_offset) = dotnet_vm_ops::vm_try!(ctx.pop_byref_location());
 
             let size = ObjectRef::SIZE;
-            // SAFETY: F10.RawMemoryAccessValid, F4.WidthAligned — `target_ptr` is the managed `ref T` argument for this intrinsic,
+            // SAFETY: F10.RawMemoryAccessValid, F4.WidthAligned — the target is the `ref T` argument (managed, or an unmanaged address under the guest contract) for this intrinsic,
             // and the size/orderings match pointer-width CAS.
             // The atomic subsystem uses the selected width for an aligned atomic operation or a synchronized fallback.
             let prev = match unsafe {
                 RawMemoryOps::compare_exchange_atomic(
                     ctx,
-                    target_ptr.origin().clone(),
-                    dotnet_vm_ops::vm_try!(target_ptr.byte_offset()),
+                    target_origin,
+                    target_offset,
                     comparand as u64,
                     value as u64,
                     size,
@@ -212,7 +199,7 @@ pub fn intrinsic_interlocked_compare_exchange<'gc, T: ThreadingIntrinsicHost<'gc
             } {
                 Ok(prev) | Err(CompareExchangeError::Mismatch(prev)) => prev as isize,
                 Err(CompareExchangeError::Bounds(error)) => {
-                    return handle_interlocked_memory_access_error(ctx, error);
+                    return crate::memory_access_failure(ctx, error);
                 }
             };
 
@@ -222,7 +209,7 @@ pub fn intrinsic_interlocked_compare_exchange<'gc, T: ThreadingIntrinsicHost<'gc
             // Assume ObjectRef (pointer sized) for all other types for now.
             let comparand = ctx.pop_obj();
             let value = ctx.pop_obj();
-            let target_ptr = ctx.pop_managed_ptr();
+            let (target_origin, target_offset) = dotnet_vm_ops::vm_try!(ctx.pop_byref_location());
 
             let val_raw = value.to_storage_ptr();
             let comp_raw = comparand.to_storage_ptr();
@@ -230,8 +217,8 @@ pub fn intrinsic_interlocked_compare_exchange<'gc, T: ThreadingIntrinsicHost<'gc
             let prev_raw = match unsafe {
                 RawMemoryOps::object_atomic(
                     ctx,
-                    target_ptr.origin().clone(),
-                    dotnet_vm_ops::vm_try!(target_ptr.byte_offset()),
+                    target_origin,
+                    target_offset,
                     PointerAtomicOp::CompareExchange(
                         comp_raw,
                         val_raw,
@@ -242,7 +229,7 @@ pub fn intrinsic_interlocked_compare_exchange<'gc, T: ThreadingIntrinsicHost<'gc
             } {
                 Ok(prev) => prev,
                 Err(error) => {
-                    return handle_interlocked_memory_access_error(ctx, error);
+                    return crate::memory_access_failure(ctx, error);
                 }
             };
             // SAFETY: F1.GcHandleRooted — The previous slot value remains rooted in the active GC scope.
@@ -278,22 +265,22 @@ pub fn intrinsic_interlocked_exchange<'gc, T: ThreadingIntrinsicHost<'gc>>(
         InterlockedAtomicTypeDispatch::Byte => {
             let is_signed = matches!(target_type.get(), dotnetdll::prelude::BaseType::Int8);
             let value = ctx.pop_i32() as u8;
-            let target_ptr = ctx.pop_managed_ptr();
+            let (target_origin, target_offset) = dotnet_vm_ops::vm_try!(ctx.pop_byref_location());
 
-            // SAFETY: F10.RawMemoryAccessValid, F4.WidthAligned — `target_ptr` is the managed `ref T` argument and size matches byte-width exchange.
+            // SAFETY: F10.RawMemoryAccessValid, F4.WidthAligned — the target is the `ref T` argument (managed, or an unmanaged address under the guest contract) and size matches byte-width exchange.
             // The atomic subsystem uses the selected width for an aligned atomic operation or a synchronized fallback.
             let prev = match unsafe {
                 RawMemoryOps::exchange_atomic(
                     ctx,
-                    target_ptr.origin().clone(),
-                    dotnet_vm_ops::vm_try!(target_ptr.byte_offset()),
+                    target_origin,
+                    target_offset,
                     value as u64,
                     1,
                     Ordering::SeqCst,
                 )
             } {
                 Ok(prev) => prev as u8,
-                Err(error) => return handle_interlocked_memory_access_error(ctx, error),
+                Err(error) => return crate::memory_access_failure(ctx, error),
             };
 
             if is_signed {
@@ -305,22 +292,22 @@ pub fn intrinsic_interlocked_exchange<'gc, T: ThreadingIntrinsicHost<'gc>>(
         InterlockedAtomicTypeDispatch::Int16 => {
             let is_signed = matches!(target_type.get(), dotnetdll::prelude::BaseType::Int16);
             let value = ctx.pop_i32() as u16;
-            let target_ptr = ctx.pop_managed_ptr();
+            let (target_origin, target_offset) = dotnet_vm_ops::vm_try!(ctx.pop_byref_location());
 
-            // SAFETY: F10.RawMemoryAccessValid, F4.WidthAligned — `target_ptr` is the managed `ref T` argument and size matches 16-bit exchange.
+            // SAFETY: F10.RawMemoryAccessValid, F4.WidthAligned — the target is the `ref T` argument (managed, or an unmanaged address under the guest contract) and size matches 16-bit exchange.
             // The atomic subsystem uses the selected width for an aligned atomic operation or a synchronized fallback.
             let prev = match unsafe {
                 RawMemoryOps::exchange_atomic(
                     ctx,
-                    target_ptr.origin().clone(),
-                    dotnet_vm_ops::vm_try!(target_ptr.byte_offset()),
+                    target_origin,
+                    target_offset,
                     value as u64,
                     2,
                     Ordering::SeqCst,
                 )
             } {
                 Ok(prev) => prev as u16,
-                Err(error) => return handle_interlocked_memory_access_error(ctx, error),
+                Err(error) => return crate::memory_access_failure(ctx, error),
             };
 
             if is_signed {
@@ -331,67 +318,67 @@ pub fn intrinsic_interlocked_exchange<'gc, T: ThreadingIntrinsicHost<'gc>>(
         }
         InterlockedAtomicTypeDispatch::Int32 => {
             let value = ctx.pop_i32();
-            let target_ptr = ctx.pop_managed_ptr();
+            let (target_origin, target_offset) = dotnet_vm_ops::vm_try!(ctx.pop_byref_location());
 
-            // SAFETY: F10.RawMemoryAccessValid, F4.WidthAligned — `target_ptr` is the managed `ref T` argument and size matches `i32`.
+            // SAFETY: F10.RawMemoryAccessValid, F4.WidthAligned — the target is the `ref T` argument (managed, or an unmanaged address under the guest contract) and size matches `i32`.
             // The atomic subsystem uses the selected width for an aligned atomic operation or a synchronized fallback.
             let prev = match unsafe {
                 RawMemoryOps::exchange_atomic(
                     ctx,
-                    target_ptr.origin().clone(),
-                    dotnet_vm_ops::vm_try!(target_ptr.byte_offset()),
+                    target_origin,
+                    target_offset,
                     value as u64,
                     4,
                     Ordering::SeqCst,
                 )
             } {
                 Ok(prev) => prev as i32,
-                Err(error) => return handle_interlocked_memory_access_error(ctx, error),
+                Err(error) => return crate::memory_access_failure(ctx, error),
             };
 
             ctx.push_i32(prev);
         }
         InterlockedAtomicTypeDispatch::Int64 => {
             let value = ctx.pop_i64();
-            let target_ptr = ctx.pop_managed_ptr();
+            let (target_origin, target_offset) = dotnet_vm_ops::vm_try!(ctx.pop_byref_location());
 
-            // SAFETY: F10.RawMemoryAccessValid, F4.WidthAligned — `target_ptr` is the managed `ref T` argument and size matches `i64`.
+            // SAFETY: F10.RawMemoryAccessValid, F4.WidthAligned — the target is the `ref T` argument (managed, or an unmanaged address under the guest contract) and size matches `i64`.
             // The atomic subsystem uses the selected width for an aligned atomic operation or a synchronized fallback.
             let prev = match unsafe {
                 RawMemoryOps::exchange_atomic(
                     ctx,
-                    target_ptr.origin().clone(),
-                    dotnet_vm_ops::vm_try!(target_ptr.byte_offset()),
+                    target_origin,
+                    target_offset,
                     value as u64,
                     8,
                     Ordering::SeqCst,
                 )
             } {
                 Ok(prev) => prev as i64,
-                Err(error) => return handle_interlocked_memory_access_error(ctx, error),
+                Err(error) => return crate::memory_access_failure(ctx, error),
             };
 
             ctx.push_i64(prev);
         }
         InterlockedAtomicTypeDispatch::PointerSized => {
             let value = ctx.pop_isize();
-            let target_ptr = ctx.pop_managed_ptr();
+            let (target_origin, target_offset) = dotnet_vm_ops::vm_try!(ctx.pop_byref_location());
 
             let size = ObjectRef::SIZE;
-            // SAFETY: F10.RawMemoryAccessValid, F4.WidthAligned — `target_ptr` is the managed `ref T` argument and size matches pointer width.
+            // SAFETY: F10.RawMemoryAccessValid, F4.WidthAligned — the target is the `ref T` argument (managed, or an unmanaged address under the guest contract) and size matches pointer width.
             // The atomic subsystem uses the selected width for an aligned atomic operation or a synchronized fallback.
             let prev = match unsafe {
                 RawMemoryOps::exchange_atomic(
                     ctx,
-                    target_ptr.origin().clone(),
-                    dotnet_vm_ops::vm_try!(target_ptr.byte_offset()),
+                    target_origin,
+                    target_offset,
                     value as u64,
                     size,
                     Ordering::SeqCst,
                 )
             } {
                 Ok(prev) => prev as isize,
-                Err(error) => return handle_interlocked_memory_access_error(ctx, error),
+                Err(error) => return crate::memory_access_failure(ctx, error),
             };
 
             ctx.push_isize(prev);
@@ -400,7 +387,7 @@ pub fn intrinsic_interlocked_exchange<'gc, T: ThreadingIntrinsicHost<'gc>>(
             // Assume ObjectRef (pointer sized) for all other types for now.
             // We use manual popping to handle both ObjectRef and NativeInt (which might be used for null or pointers).
             let value = ctx.pop();
-            let target_ptr = ctx.pop_managed_ptr();
+            let (target_origin, target_offset) = dotnet_vm_ops::vm_try!(ctx.pop_byref_location());
 
             let val_raw = match value {
                 StackValue::ObjectRef(ref obj_ref) => obj_ref.to_storage_ptr(),
@@ -415,17 +402,17 @@ pub fn intrinsic_interlocked_exchange<'gc, T: ThreadingIntrinsicHost<'gc>>(
                 }
             };
 
-            // SAFETY: F10.RawMemoryAccessValid, F4.WidthAligned — `target_ptr` is a live object slot and the value uses its representation.
+            // SAFETY: F10.RawMemoryAccessValid, F4.WidthAligned — the target is a live object slot and the value uses its representation.
             let prev_raw = match unsafe {
                 RawMemoryOps::object_atomic(
                     ctx,
-                    target_ptr.origin().clone(),
-                    dotnet_vm_ops::vm_try!(target_ptr.byte_offset()),
+                    target_origin,
+                    target_offset,
                     PointerAtomicOp::Exchange(val_raw, Ordering::SeqCst),
                 )
             } {
                 Ok(prev) => prev,
-                Err(error) => return handle_interlocked_memory_access_error(ctx, error),
+                Err(error) => return crate::memory_access_failure(ctx, error),
             };
 
             // SAFETY: F1.GcHandleRooted — The previous slot value remains rooted in the active GC scope.
@@ -462,22 +449,22 @@ pub fn intrinsic_interlocked_exchange_add<'gc, T: ThreadingIntrinsicHost<'gc>>(
         }
         InterlockedAtomicTypeDispatch::Int32 => {
             let value = ctx.pop_i32();
-            let target_ptr = ctx.pop_managed_ptr();
+            let (target_origin, target_offset) = dotnet_vm_ops::vm_try!(ctx.pop_byref_location());
 
-            // SAFETY: F10.RawMemoryAccessValid, F4.WidthAligned — `target_ptr` is the managed `ref T` argument and size matches `i32`.
+            // SAFETY: F10.RawMemoryAccessValid, F4.WidthAligned — the target is the `ref T` argument (managed, or an unmanaged address under the guest contract) and size matches `i32`.
             // The atomic subsystem uses the selected width for an aligned atomic operation or a synchronized fallback.
             let prev = match unsafe {
                 RawMemoryOps::exchange_add_atomic(
                     ctx,
-                    target_ptr.origin().clone(),
-                    dotnet_vm_ops::vm_try!(target_ptr.byte_offset()),
+                    target_origin,
+                    target_offset,
                     value as u64,
                     4,
                     Ordering::SeqCst,
                 )
             } {
                 Ok(prev) => prev as i32,
-                Err(error) => return handle_interlocked_memory_access_error(ctx, error),
+                Err(error) => return crate::memory_access_failure(ctx, error),
             };
 
             if method.method().name.contains("Add") && !method.method().name.contains("ExchangeAdd")
@@ -489,22 +476,22 @@ pub fn intrinsic_interlocked_exchange_add<'gc, T: ThreadingIntrinsicHost<'gc>>(
         }
         InterlockedAtomicTypeDispatch::Int64 => {
             let value = ctx.pop_i64();
-            let target_ptr = ctx.pop_managed_ptr();
+            let (target_origin, target_offset) = dotnet_vm_ops::vm_try!(ctx.pop_byref_location());
 
-            // SAFETY: F10.RawMemoryAccessValid, F4.WidthAligned — `target_ptr` is the managed `ref T` argument and size matches `i64`.
+            // SAFETY: F10.RawMemoryAccessValid, F4.WidthAligned — the target is the `ref T` argument (managed, or an unmanaged address under the guest contract) and size matches `i64`.
             // The atomic subsystem uses the selected width for an aligned atomic operation or a synchronized fallback.
             let prev = match unsafe {
                 RawMemoryOps::exchange_add_atomic(
                     ctx,
-                    target_ptr.origin().clone(),
-                    dotnet_vm_ops::vm_try!(target_ptr.byte_offset()),
+                    target_origin,
+                    target_offset,
                     value as u64,
                     8,
                     Ordering::SeqCst,
                 )
             } {
                 Ok(prev) => prev as i64,
-                Err(error) => return handle_interlocked_memory_access_error(ctx, error),
+                Err(error) => return crate::memory_access_failure(ctx, error),
             };
 
             if method.method().name.contains("Add") && !method.method().name.contains("ExchangeAdd")
