@@ -257,7 +257,8 @@ EOF
         rg -q 'unselected_native_entry::<T, NativeSelector_.*>\(ctx, method, generics, _mode\)' "$generated" || fail "missing unselected wiring ($config)"
         sed -n '/pub fn dispatch_method_intrinsic/,/^}/p' "$generated" | grep -v 'DotnetRs_AsyncProbe_' > "$LOG_DIR/async-$config-arms"
         cmp "$LOG_DIR/async-baseline-arms" "$LOG_DIR/async-$config-arms" || fail "existing dispatch arms changed ($config)"
-        run_logged "$LOG_DIR/async-dispatch-$config.log" cargo nextest run -p dotnet-vm "${features[@]}" async_probe_
+        # The summary is parsed below, so keep CI's CARGO_TERM_COLOR=always out of it.
+        run_logged "$LOG_DIR/async-dispatch-$config.log" cargo nextest run --color never -p dotnet-vm "${features[@]}" async_probe_
         rg -q '2 tests run: 2 passed' "$LOG_DIR/async-dispatch-$config.log" || fail "async dispatch probe did not pass both tests ($config)"
     done
 
