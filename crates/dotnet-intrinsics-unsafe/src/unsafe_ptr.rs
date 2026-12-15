@@ -10,7 +10,9 @@ use dotnet_value::{
     pointer::{ManagedPtr, PointerOrigin, RetainedPtr, unmanaged_ptr_from_addr},
 };
 use dotnet_vm_data::StepResult;
-use dotnet_vm_ops::ops::{EvalStackOps, ExceptionOps, LoaderOps, RawMemoryOps, TypedStackOps};
+use dotnet_vm_ops::ops::{
+    EvalStackOps, ExceptionOps, LoaderOps, MemoryOps, RawMemoryOps, TypedStackOps,
+};
 use dotnetdll::prelude::{BaseType, MethodType, ParameterType};
 use std::{
     mem,
@@ -338,8 +340,10 @@ pub fn intrinsic_unsafe_as_generic<'gc, T: UnsafeIntrinsicHost<'gc>>(
     StepResult::Continue
 }
 
+/// The CLR's body checks that the sizes match, throwing `NotSupportedException` otherwise, and
+/// then returns `ReadUnaligned<TTo>(ref Unsafe.As<TFrom, byte>(ref source))`.
 #[dotnet_intrinsic("static TTo System.Runtime.CompilerServices.Unsafe::BitCast<TFrom, TTo>(TFrom)")]
-pub fn intrinsic_unsafe_bitcast<'gc, T: UnsafeIntrinsicHost<'gc>>(
+pub fn intrinsic_unsafe_bitcast<'gc, T: UnsafeIntrinsicHost<'gc> + MemoryOps<'gc>>(
     ctx: &mut T,
     method: MethodDescription,
     generics: &GenericLookup,
@@ -351,19 +355,29 @@ pub fn intrinsic_unsafe_bitcast<'gc, T: UnsafeIntrinsicHost<'gc>>(
         return StepResult::Continue;
     }
     let src_layout = dotnet_vm_ops::vm_try!(ctx.unsafe_type_layout(src_type));
-    let dst_layout = dotnet_vm_ops::vm_try!(ctx.unsafe_type_layout(dst_type));
+    let dst_layout = dotnet_vm_ops::vm_try!(ctx.unsafe_type_layout(dst_type.clone()));
     let src_size = src_layout.size().as_usize();
     let dst_size = dst_layout.size().as_usize();
-    if src_size != dst_size || src_size > 16 {
-        return StepResult::not_implemented(format!(
-            "Unsafe.BitCast<TFrom, TTo> unsupported size cast: {} -> {}",
-            src_size, dst_size
-        ));
+    if src_size != dst_size {
+        return ctx.throw_by_name_with_message(
+            "System.NotSupportedException",
+            "Specified method is not supported.",
+        );
     }
 
     let value = ctx.pop();
-    let mut bytes = [0u8; 16];
-    let src_slice = &mut bytes[..src_size];
+    if matches!(value, StackValue::ValueType(_)) {
+        return bitcast_struct(ctx, &value, dst_type, &dst_layout);
+    }
+
+    // A non-struct source is a scalar of at most eight bytes.
+    let mut bytes = [0u8; 8];
+    let Some(src_slice) = bytes.get_mut(..src_size) else {
+        return StepResult::not_implemented(format!(
+            "Unsafe.BitCast unsupported source layout: {:?}",
+            src_layout
+        ));
+    };
 
     let as_i32 = |v: &StackValue<'gc>| match v {
         StackValue::Int32(i) => Some(*i),
@@ -511,6 +525,11 @@ pub fn intrinsic_unsafe_bitcast<'gc, T: UnsafeIntrinsicHost<'gc>>(
             let f = f64::from_bits(u64::from_ne_bytes(arr));
             ctx.push_f64(f);
         }
+        // A scalar carries no references, so the target must not expect any.
+        LayoutManager::Field(_) if !dst_layout.is_or_contains_refs() => {
+            let value = dotnet_vm_ops::vm_try!(ctx.read_cts_value(&dst_type, dst_slice));
+            ctx.push(value.into_stack());
+        }
         _ => {
             return StepResult::not_implemented(format!(
                 "Unsafe.BitCast unsupported target layout: {:?}",
@@ -520,6 +539,31 @@ pub fn intrinsic_unsafe_bitcast<'gc, T: UnsafeIntrinsicHost<'gc>>(
     }
 
     StepResult::Continue
+}
+
+/// Reads the target from the struct source's own storage, as `ReadUnaligned` over the source's
+/// bytes does, so references in the source keep their provenance.
+fn bitcast_struct<'gc, T: UnsafeIntrinsicHost<'gc>>(
+    ctx: &mut T,
+    source: &StackValue<'gc>,
+    dst_type: dotnet_types::generics::ConcreteType,
+    dst_layout: &LayoutManager,
+) -> StepResult {
+    let (origin, offset) = match ptr_info(ctx, source) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let target_type = dotnet_vm_ops::vm_try!(ctx.loader().find_concrete_type(dst_type));
+    // SAFETY: F10.RawMemoryAccessValid — `ptr_info` gave a transient origin over the source
+    // value's storage at offset 0, the caller checked that the source is exactly as large as
+    // `dst_layout`, and `target_type` was resolved for that layout's type.
+    match unsafe { ctx.read_unaligned(origin, offset, dst_layout, Some(target_type)) } {
+        Ok(value) => {
+            ctx.push(value);
+            StepResult::Continue
+        }
+        Err(e) => StepResult::not_implemented(format!("Unsafe.BitCast failed: {e}")),
+    }
 }
 
 // System.Runtime.CompilerServices.Unsafe::AsRef<T>(in T source)
