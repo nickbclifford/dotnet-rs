@@ -4,11 +4,11 @@ use dotnet_types::{
     error::TypeResolutionError,
     generics::{ConcreteType, GenericLookup},
     members::{FieldDescription, MethodDescription},
-    resolution::{MetadataArena, RawMethodDetails, RawMethodMetadata, ResolutionS},
+    resolution::{MetadataArena, ResolutionS},
 };
 use dotnet_utils::sync::Ordering;
 use dotnetdll::prelude::{FieldSource, *};
-use std::{collections::HashMap, fs, io::Read, path::Path, ptr, sync::Arc};
+use std::{fs, io::Read, path::Path, ptr, sync::Arc};
 use thiserror::Error;
 
 impl TypeResolver for AssemblyLoader {
@@ -906,190 +906,6 @@ impl<'a> Resolver<'a> for &'a AssemblyLoader {
     }
 }
 
-pub(crate) fn raw_method_metadata(
-    resolution: &Resolution<'_>,
-    metadata: &dotnetdll::binary::metadata::header::Header,
-) -> RawMethodMetadata {
-    use dotnetdll::binary::metadata::index::HasSemantics;
-
-    let tables = &metadata.tables;
-    let mut rows_by_type: Vec<Vec<usize>> = tables
-        .type_def
-        .iter()
-        .enumerate()
-        .map(|(index, ty)| {
-            let end = tables
-                .type_def
-                .get(index + 1)
-                .map_or(tables.method_def.len() + 1, |next| next.method_list.0);
-            (ty.method_list.0 - 1..end - 1).collect()
-        })
-        .collect();
-    let mut flags = HashMap::with_capacity(tables.method_def.len());
-    let mut record = |ty, member, row: usize| {
-        let ty = resolution
-            .type_definition_index(ty)
-            .expect("resolved TypeDef");
-        let method = &tables.method_def[row];
-        let start = method.param_list.0 - 1;
-        let end = tables
-            .method_def
-            .get(row + 1)
-            .map_or(tables.param.len(), |next| next.param_list.0 - 1);
-        let params = &tables.param[start..end];
-        let mut last_sequence = 0;
-        let mut needs_raw = false;
-        for param in params {
-            if param.sequence == 0 {
-                continue;
-            }
-            if param.sequence <= last_sequence || (param.flags as u8 & !0x13) != 0 {
-                needs_raw = true;
-            }
-            last_sequence = param.sequence;
-        }
-        let parameter_flags = needs_raw.then(|| {
-            params
-                .iter()
-                .filter(|param| param.sequence != 0)
-                .map(|param| param.flags as u8)
-                .collect::<Box<[_]>>()
-        });
-        flags.insert(
-            (ty, member),
-            RawMethodDetails {
-                impl_flags: method.impl_flags,
-                row,
-                parameter_flags,
-            },
-        );
-    };
-
-    // The reader relocates accessors out of the ordinary method list using swap_remove.
-    // Follow its extraction order on row indices, not names (overloads may share a name).
-    let mut event_semantics = vec![Vec::new(); tables.event.len()];
-    for (index, semantics) in tables.method_semantics.iter().enumerate() {
-        if let HasSemantics::Event(row) = semantics.association {
-            event_semantics[row - 1].push(index);
-        }
-    }
-    let mut event_locations = vec![(0, 0); tables.event.len()];
-    let mut event_listener = vec![false; tables.method_semantics.len()];
-    for (map_index, map) in tables.event_map.iter().enumerate() {
-        let ty = map.parent.0 - 1;
-        let start = map.event_list.0 - 1;
-        let end = tables
-            .event_map
-            .get(map_index + 1)
-            .map_or(tables.event.len(), |next| next.event_list.0 - 1);
-        for row in start..end {
-            let index = row - start;
-            event_locations[row] = (ty, index);
-            let entries = &mut event_semantics[row];
-            for (bit, member) in [
-                (0x8, MethodMemberIndex::EventAdd(index)),
-                (0x10, MethodMemberIndex::EventRemove(index)),
-            ] {
-                let pos = entries
-                    .iter()
-                    .position(|&i| tables.method_semantics[i].semantics & bit != 0)
-                    .expect("resolved event listener");
-                let semantics_index = entries.swap_remove(pos);
-                event_listener[semantics_index] = true;
-                let method_row = tables.method_semantics[semantics_index].method.0 - 1;
-                let rows = &mut rows_by_type[ty];
-                let pos = rows
-                    .iter()
-                    .position(|&r| r == method_row)
-                    .expect("resolved event method");
-                rows.swap_remove(pos);
-                record(ty, member, method_row);
-            }
-        }
-    }
-
-    let mut property_locations = vec![(0, 0); tables.property.len()];
-    for (map_index, map) in tables.property_map.iter().enumerate() {
-        let start = map.property_list.0 - 1;
-        let end = tables
-            .property_map
-            .get(map_index + 1)
-            .map_or(tables.property.len(), |next| next.property_list.0 - 1);
-        for (index, location) in property_locations[start..end].iter_mut().enumerate() {
-            *location = (map.parent.0 - 1, index);
-        }
-    }
-
-    // Other accessors are extracted in descending current slot order, then assigned to
-    // properties and events in MethodSemantics order.
-    let mut extracted = vec![Vec::new(); rows_by_type.len()];
-    let mut property_other = vec![0; tables.property.len()];
-    let mut event_other = vec![0; tables.event.len()];
-    for (index, semantics) in tables.method_semantics.iter().enumerate() {
-        if event_listener[index] {
-            continue;
-        }
-        let (ty, member) = match semantics.association {
-            HasSemantics::Property(row) => {
-                let (ty, property) = property_locations[row - 1];
-                let member = if semantics.semantics & 0x1 != 0 {
-                    Some(MethodMemberIndex::PropertySetter(property))
-                } else if semantics.semantics & 0x2 != 0 {
-                    Some(MethodMemberIndex::PropertyGetter(property))
-                } else if semantics.semantics & 0x4 != 0 {
-                    let other = &mut property_other[row - 1];
-                    let member = MethodMemberIndex::PropertyOther {
-                        property,
-                        other: *other,
-                    };
-                    *other += 1;
-                    Some(member)
-                } else {
-                    None
-                };
-                (ty, member)
-            }
-            HasSemantics::Event(row) => {
-                let (ty, event) = event_locations[row - 1];
-                let member = if semantics.semantics & 0x20 != 0 {
-                    Some(MethodMemberIndex::EventRaise(event))
-                } else if semantics.semantics & 0x4 != 0 {
-                    let other = &mut event_other[row - 1];
-                    let member = MethodMemberIndex::EventOther {
-                        event,
-                        other: *other,
-                    };
-                    *other += 1;
-                    Some(member)
-                } else {
-                    None
-                };
-                (ty, member)
-            }
-            HasSemantics::Null => continue,
-        };
-        let row = semantics.method.0 - 1;
-        let slot = rows_by_type[ty]
-            .iter()
-            .position(|&r| r == row)
-            .expect("resolved accessor method");
-        extracted[ty].push(slot);
-        if let Some(member) = member {
-            record(ty, member, row);
-        }
-    }
-    for (ty, (mut rows, mut extracted)) in rows_by_type.into_iter().zip(extracted).enumerate() {
-        extracted.sort_unstable_by(|a, b| b.cmp(a));
-        for slot in extracted {
-            rows.swap_remove(slot);
-        }
-        for (index, row) in rows.into_iter().enumerate() {
-            record(ty, MethodMemberIndex::Method(index), row);
-        }
-    }
-    flags
-}
-
 pub(crate) fn load_resolution_core(
     path: impl AsRef<Path>,
     arena: &Arc<MetadataArena>,
@@ -1128,24 +944,20 @@ pub(crate) fn load_resolution_core(
     // assembly (especially System.Private.CoreLib), so deferring IL decoding to first execution
     // via `Resolution::method_body` (see `MethodDescription::body`) avoids decoding bodies that
     // are never run.
-    let (res, raw_metadata) = {
+    let res = {
         let _profile = dotnet_profiler::activity(
             dotnet_profiler::Activity::MetadataParse,
             dotnet_profiler::Detail::NONE,
         );
         let dll = dotnetdll::dll::DLL::parse(byte_slice).map_err(AssemblyLoadError::from)?;
-        let (_, _, _, _, metadata) = dll.get_all_streams().map_err(AssemblyLoadError::from)?;
-        let resolution = dll.resolve(options).map_err(AssemblyLoadError::from)?;
-        let raw_metadata = raw_method_metadata(&resolution, &metadata);
-        (resolution, raw_metadata)
+        dll.resolve(options).map_err(AssemblyLoadError::from)?
     };
 
     #[cfg(feature = "metadata-validation")]
     crate::validation::validate_metadata(&res)?;
 
     let res_ptr = Box::into_raw(Box::new(res));
-    arena.set_raw_method_metadata(res_ptr, raw_metadata);
-    arena.set_return_parameter_source(res_ptr, byte_slice, options);
+    arena.set_metadata_source(res_ptr, byte_slice, options);
     // SAFETY: F10.RawAllocationOwnership. We manually track this leaked box to reclaim it later.
     unsafe {
         arena.add_resolution(res_ptr);

@@ -22,27 +22,51 @@ pub struct RawMethodDetails {
 }
 
 /// Raw method details indexed by their resolved type and method member.
-pub type RawMethodMetadata = HashMap<(TypeIndex, MethodMemberIndex), RawMethodDetails>;
-type RawMethodMetadataByResolution = HashMap<usize, RawMethodMetadata>;
+type RawMethodMetadata = HashMap<(TypeIndex, MethodMemberIndex), RawMethodDetails>;
 
 /// Custom attributes on the return parameter of every method that declares any.
 type ReturnParameterAttributes = HashMap<MethodIndex, Vec<Attribute<'static>>>;
 
-/// Metadata input retained for resolutions whose custom attributes are decoded lazily. Return
-/// parameter attributes are not covered by that lazy path, so the first query for a resolution
-/// parses the same input once with eager attributes and keeps only the return-parameter entries.
-struct ReturnParameterSource {
+/// The PE image a resolution was read from, kept so metadata the decoded form does not carry can
+/// be read on demand. Only reflection asks for it, so loading an assembly does no work for it:
+/// each table is built on its first query and kept for the arena's lifetime.
+struct MetadataSource {
     bytes: &'static [u8],
     options: ReadOptions,
-    attributes: Option<ReturnParameterAttributes>,
+    method_metadata: Option<RawMethodMetadata>,
+    return_attributes: Option<ReturnParameterAttributes>,
 }
 
-impl ReturnParameterSource {
-    fn attributes(&mut self) -> dotnetdll::dll::Result<&ReturnParameterAttributes> {
-        if self.attributes.is_none() {
-            self.attributes = Some(parse_return_parameter_attributes(self.bytes, self.options)?);
+impl MetadataSource {
+    /// MethodDef rows, implementation flags and exceptional parameter flags. The table rows are
+    /// read from a second parse of the retained image's metadata header.
+    fn method_metadata(
+        &mut self,
+        resolution: &Resolution<'static>,
+    ) -> dotnetdll::dll::Result<&RawMethodMetadata> {
+        if self.method_metadata.is_none() {
+            let dll = dotnetdll::dll::DLL::parse(self.bytes)?;
+            let (_, _, _, _, header) = dll.get_all_streams()?;
+            self.method_metadata = Some(build_raw_method_metadata(resolution, &header));
         }
-        Ok(self.attributes.get_or_insert_default())
+        Ok(self.method_metadata.get_or_insert_default())
+    }
+
+    /// Return-parameter attributes, for resolutions whose custom attributes are decoded lazily:
+    /// that lazy path does not cover return parameters, so the first query parses the image once
+    /// with eager attributes and keeps only the return-parameter entries. `None` when attributes
+    /// were distributed eagerly and the decoded methods already carry them.
+    fn return_attributes(&mut self) -> Option<dotnetdll::dll::Result<&ReturnParameterAttributes>> {
+        if !self.options.lazy_attributes {
+            return None;
+        }
+        if self.return_attributes.is_none() {
+            match parse_return_parameter_attributes(self.bytes, self.options) {
+                Ok(attributes) => self.return_attributes = Some(attributes),
+                Err(error) => return Some(Err(error)),
+            }
+        }
+        Some(Ok(self.return_attributes.get_or_insert_default()))
     }
 }
 
@@ -111,8 +135,8 @@ pub struct MetadataArena {
     dynamic_method: bool,
     resolutions: Mutex<Vec<*mut Resolution<'static>>>,
     u64_slices: Mutex<Vec<*mut [u64]>>,
-    method_metadata: Mutex<RawMethodMetadataByResolution>,
-    return_parameter_sources: Mutex<HashMap<usize, ReturnParameterSource>>,
+    /// Keyed by the address of the resolution read from each source.
+    sources: Mutex<HashMap<usize, MetadataSource>>,
 }
 
 impl MetadataArena {
@@ -121,8 +145,7 @@ impl MetadataArena {
             dynamic_method: false,
             resolutions: Mutex::new(Vec::new()),
             u64_slices: Mutex::new(Vec::new()),
-            method_metadata: Mutex::new(HashMap::new()),
-            return_parameter_sources: Mutex::new(HashMap::new()),
+            sources: Mutex::new(HashMap::new()),
         }
     }
 
@@ -132,8 +155,7 @@ impl MetadataArena {
             dynamic_method: true,
             resolutions: Mutex::new(Vec::new()),
             u64_slices: Mutex::new(Vec::new()),
-            method_metadata: Mutex::new(HashMap::new()),
-            return_parameter_sources: Mutex::new(HashMap::new()),
+            sources: Mutex::new(HashMap::new()),
         }
     }
 
@@ -155,66 +177,53 @@ impl MetadataArena {
         self.u64_slices.lock().push(slice);
     }
 
-    /// Retains MethodDef ordering, implementation flags, and exceptional parameter flag bytes.
-    pub fn set_raw_method_metadata(
-        &self,
-        resolution: *const Resolution<'static>,
-        metadata: RawMethodMetadata,
-    ) {
-        self.method_metadata
-            .lock()
-            .insert(resolution.addr(), metadata);
-    }
-
-    /// Retains the metadata input of a resolution parsed with lazy custom attributes, so return
-    /// parameter attributes can be read on demand.
-    pub fn set_return_parameter_source(
+    /// Retains the PE image `resolution` was read from, for metadata reflection reads on demand.
+    pub fn set_metadata_source(
         &self,
         resolution: *const Resolution<'static>,
         bytes: &'static [u8],
         options: ReadOptions,
     ) {
-        if !options.lazy_attributes {
-            return;
-        }
-        self.return_parameter_sources.lock().insert(
+        self.sources.lock().insert(
             resolution.addr(),
-            ReturnParameterSource {
+            MetadataSource {
                 bytes,
                 options,
-                attributes: None,
+                method_metadata: None,
+                return_attributes: None,
             },
         );
     }
 
-    /// Reads the return-parameter attributes of `method` from the input retained for
-    /// `resolution`, or `None` when no input was retained. The first read of a resolution parses
-    /// it; the parse runs under the source table's lock, so concurrent first reads share it.
+    /// Reads the return-parameter attributes of `method` from the image retained for
+    /// `resolution`, or `None` when none was retained or its attributes were decoded eagerly. The
+    /// first read of a resolution parses it under the source table's lock, so concurrent first
+    /// reads share one parse.
     fn return_parameter_attributes(
         &self,
         resolution: *const Resolution<'static>,
         method: MethodIndex,
     ) -> Option<dotnetdll::dll::Result<Vec<Attribute<'static>>>> {
-        let mut sources = self.return_parameter_sources.lock();
-        let source = sources.get_mut(&(resolution.addr()))?;
+        let mut sources = self.sources.lock();
+        let source = sources.get_mut(&resolution.addr())?;
         Some(
             source
-                .attributes()
+                .return_attributes()?
                 .map(|attributes| attributes.get(&method).cloned().unwrap_or_default()),
         )
     }
 
-    fn raw_method_impl_flags(
+    /// Looks up the raw MethodDef details of one method, building the resolution's table on the
+    /// first query. `None` when no image was retained or it no longer parses.
+    fn raw_method_details<R>(
         &self,
-        resolution: *const Resolution<'static>,
-        type_index: TypeIndex,
-        member_index: MethodMemberIndex,
-    ) -> Option<u16> {
-        self.method_metadata
-            .lock()
-            .get(&(resolution.addr()))?
-            .get(&(type_index, member_index))
-            .map(|details| details.impl_flags)
+        resolution: &'static Resolution<'static>,
+        key: (TypeIndex, MethodMemberIndex),
+        read: impl FnOnce(&RawMethodDetails) -> R,
+    ) -> Option<R> {
+        let mut sources = self.sources.lock();
+        let source = sources.get_mut(&ptr::from_ref(resolution).addr())?;
+        source.method_metadata(resolution).ok()?.get(&key).map(read)
     }
 }
 
@@ -351,12 +360,10 @@ impl ResolutionS {
         type_index: TypeIndex,
         member_index: MethodMemberIndex,
     ) -> Option<usize> {
-        let (arena, resolution) = self.0.as_ref()?;
-        let metadata = arena.method_metadata.lock();
-        metadata
-            .get(&(resolution.as_ptr().addr()))?
-            .get(&(type_index, member_index))
-            .map(|details| details.row)
+        let (arena, _) = self.0.as_ref()?;
+        arena.raw_method_details(self.definition(), (type_index, member_index), |details| {
+            details.row
+        })
     }
 
     /// Returns raw parameter flag bytes when their metadata representation cannot be reconstructed
@@ -366,13 +373,12 @@ impl ResolutionS {
         type_index: TypeIndex,
         member_index: MethodMemberIndex,
     ) -> Option<Box<[u8]>> {
-        let (arena, resolution) = self.0.as_ref()?;
-        let metadata = arena.method_metadata.lock();
-        metadata
-            .get(&(resolution.as_ptr().addr()))?
-            .get(&(type_index, member_index))?
-            .parameter_flags
-            .clone()
+        let (arena, _) = self.0.as_ref()?;
+        arena
+            .raw_method_details(self.definition(), (type_index, member_index), |details| {
+                details.parameter_flags.clone()
+            })
+            .flatten()
     }
 
     /// Returns the original MethodImpl flags for a defined method, when its metadata was loaded
@@ -382,8 +388,10 @@ impl ResolutionS {
         type_index: TypeIndex,
         member_index: MethodMemberIndex,
     ) -> Option<u16> {
-        let (arena, resolution) = self.0.as_ref()?;
-        arena.raw_method_impl_flags(resolution.as_ptr(), type_index, member_index)
+        let (arena, _) = self.0.as_ref()?;
+        arena.raw_method_details(self.definition(), (type_index, member_index), |details| {
+            details.impl_flags
+        })
     }
 }
 
@@ -500,4 +508,188 @@ impl Hash for ResolutionS {
             Some((_, p)) => p.hash(state),
         }
     }
+}
+
+fn build_raw_method_metadata(
+    resolution: &Resolution<'_>,
+    metadata: &dotnetdll::binary::metadata::header::Header,
+) -> RawMethodMetadata {
+    use dotnetdll::binary::metadata::index::HasSemantics;
+
+    let tables = &metadata.tables;
+    let mut rows_by_type: Vec<Vec<usize>> = tables
+        .type_def
+        .iter()
+        .enumerate()
+        .map(|(index, ty)| {
+            let end = tables
+                .type_def
+                .get(index + 1)
+                .map_or(tables.method_def.len() + 1, |next| next.method_list.0);
+            (ty.method_list.0 - 1..end - 1).collect()
+        })
+        .collect();
+    let mut flags = HashMap::with_capacity(tables.method_def.len());
+    let mut record = |ty, member, row: usize| {
+        let ty = resolution
+            .type_definition_index(ty)
+            .expect("resolved TypeDef");
+        let method = &tables.method_def[row];
+        let start = method.param_list.0 - 1;
+        let end = tables
+            .method_def
+            .get(row + 1)
+            .map_or(tables.param.len(), |next| next.param_list.0 - 1);
+        let params = &tables.param[start..end];
+        let mut last_sequence = 0;
+        let mut needs_raw = false;
+        for param in params {
+            if param.sequence == 0 {
+                continue;
+            }
+            if param.sequence <= last_sequence || (param.flags as u8 & !0x13) != 0 {
+                needs_raw = true;
+            }
+            last_sequence = param.sequence;
+        }
+        let parameter_flags = needs_raw.then(|| {
+            params
+                .iter()
+                .filter(|param| param.sequence != 0)
+                .map(|param| param.flags as u8)
+                .collect::<Box<[_]>>()
+        });
+        flags.insert(
+            (ty, member),
+            RawMethodDetails {
+                impl_flags: method.impl_flags,
+                row,
+                parameter_flags,
+            },
+        );
+    };
+
+    // The reader relocates accessors out of the ordinary method list using swap_remove.
+    // Follow its extraction order on row indices, not names (overloads may share a name).
+    let mut event_semantics = vec![Vec::new(); tables.event.len()];
+    for (index, semantics) in tables.method_semantics.iter().enumerate() {
+        if let HasSemantics::Event(row) = semantics.association {
+            event_semantics[row - 1].push(index);
+        }
+    }
+    let mut event_locations = vec![(0, 0); tables.event.len()];
+    let mut event_listener = vec![false; tables.method_semantics.len()];
+    for (map_index, map) in tables.event_map.iter().enumerate() {
+        let ty = map.parent.0 - 1;
+        let start = map.event_list.0 - 1;
+        let end = tables
+            .event_map
+            .get(map_index + 1)
+            .map_or(tables.event.len(), |next| next.event_list.0 - 1);
+        for row in start..end {
+            let index = row - start;
+            event_locations[row] = (ty, index);
+            let entries = &mut event_semantics[row];
+            for (bit, member) in [
+                (0x8, MethodMemberIndex::EventAdd(index)),
+                (0x10, MethodMemberIndex::EventRemove(index)),
+            ] {
+                let pos = entries
+                    .iter()
+                    .position(|&i| tables.method_semantics[i].semantics & bit != 0)
+                    .expect("resolved event listener");
+                let semantics_index = entries.swap_remove(pos);
+                event_listener[semantics_index] = true;
+                let method_row = tables.method_semantics[semantics_index].method.0 - 1;
+                let rows = &mut rows_by_type[ty];
+                let pos = rows
+                    .iter()
+                    .position(|&r| r == method_row)
+                    .expect("resolved event method");
+                rows.swap_remove(pos);
+                record(ty, member, method_row);
+            }
+        }
+    }
+
+    let mut property_locations = vec![(0, 0); tables.property.len()];
+    for (map_index, map) in tables.property_map.iter().enumerate() {
+        let start = map.property_list.0 - 1;
+        let end = tables
+            .property_map
+            .get(map_index + 1)
+            .map_or(tables.property.len(), |next| next.property_list.0 - 1);
+        for (index, location) in property_locations[start..end].iter_mut().enumerate() {
+            *location = (map.parent.0 - 1, index);
+        }
+    }
+
+    // Other accessors are extracted in descending current slot order, then assigned to
+    // properties and events in MethodSemantics order.
+    let mut extracted = vec![Vec::new(); rows_by_type.len()];
+    let mut property_other = vec![0; tables.property.len()];
+    let mut event_other = vec![0; tables.event.len()];
+    for (index, semantics) in tables.method_semantics.iter().enumerate() {
+        if event_listener[index] {
+            continue;
+        }
+        let (ty, member) = match semantics.association {
+            HasSemantics::Property(row) => {
+                let (ty, property) = property_locations[row - 1];
+                let member = if semantics.semantics & 0x1 != 0 {
+                    Some(MethodMemberIndex::PropertySetter(property))
+                } else if semantics.semantics & 0x2 != 0 {
+                    Some(MethodMemberIndex::PropertyGetter(property))
+                } else if semantics.semantics & 0x4 != 0 {
+                    let other = &mut property_other[row - 1];
+                    let member = MethodMemberIndex::PropertyOther {
+                        property,
+                        other: *other,
+                    };
+                    *other += 1;
+                    Some(member)
+                } else {
+                    None
+                };
+                (ty, member)
+            }
+            HasSemantics::Event(row) => {
+                let (ty, event) = event_locations[row - 1];
+                let member = if semantics.semantics & 0x20 != 0 {
+                    Some(MethodMemberIndex::EventRaise(event))
+                } else if semantics.semantics & 0x4 != 0 {
+                    let other = &mut event_other[row - 1];
+                    let member = MethodMemberIndex::EventOther {
+                        event,
+                        other: *other,
+                    };
+                    *other += 1;
+                    Some(member)
+                } else {
+                    None
+                };
+                (ty, member)
+            }
+            HasSemantics::Null => continue,
+        };
+        let row = semantics.method.0 - 1;
+        let slot = rows_by_type[ty]
+            .iter()
+            .position(|&r| r == row)
+            .expect("resolved accessor method");
+        extracted[ty].push(slot);
+        if let Some(member) = member {
+            record(ty, member, row);
+        }
+    }
+    for (ty, (mut rows, mut extracted)) in rows_by_type.into_iter().zip(extracted).enumerate() {
+        extracted.sort_unstable_by(|a, b| b.cmp(a));
+        for slot in extracted {
+            rows.swap_remove(slot);
+        }
+        for (index, row) in rows.into_iter().enumerate() {
+            record(ty, MethodMemberIndex::Method(index), row);
+        }
+    }
+    flags
 }

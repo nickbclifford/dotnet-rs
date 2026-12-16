@@ -145,7 +145,16 @@ it does not assert platform-dependent out-of-range results for primitive destina
 Return-parameter attribute reads reuse the PE bytes already owned by `MetadataArena`; they do
 not retain a second PE image. The first lazy return-attribute query for an assembly temporarily
 re-parses its metadata with eager attributes but without IL bodies, then keeps only the return
-attributes. MethodDef order and raw flags have a separate per-method index created at load time.
+attributes. MethodDef order, MethodImpl flags and raw parameter flags come from a per-method index
+that the first reflection query for an assembly builds from the same retained image.
+
+That index was first built at load time, which re-parsed every assembly's metadata tables after
+`DLL::resolve` had already parsed them. Callgrind on `basic/arithmetic_message_0` put 22% of
+the run's instructions in the second `get_all_streams` and 5% in building the index (42,133
+MethodDefs), and debug startup rose from 155 ms to 220 ms (median of seven). Across a test lane's
+roughly 720 VM starts this pushed the multithreading,simd and multithreading,memory-validation CI
+lanes past their 20-minute step limit (runs 49899359484 and 49924291977). Building the index on
+first query brought startup back to 161 ms.
 
 
 ## Ask the maintainer only if

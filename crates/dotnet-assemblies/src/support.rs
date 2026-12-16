@@ -157,25 +157,19 @@ impl AssemblyLoader {
         // however, so support-library method signatures must be decoded eagerly. Preserve the
         // loader's body/attribute choices while enforcing that signature requirement.
         let support_options = self.read_options.with_lazy_method_signatures(false);
-        let (support_res_raw, raw_metadata) = {
+        let support_res_raw = {
             let _profile = dotnet_profiler::activity(
                 dotnet_profiler::Activity::MetadataParse,
                 dotnet_profiler::static_text("support library"),
             );
             let dll = dotnetdll::dll::DLL::parse(byte_slice).map_err(AssemblyLoadError::from)?;
-            let (_, _, _, _, metadata) = dll.get_all_streams().map_err(AssemblyLoadError::from)?;
-            let resolution = dll
-                .resolve(support_options)
-                .map_err(AssemblyLoadError::from)?;
-            let raw_metadata = crate::resolution::raw_method_metadata(&resolution, &metadata);
-            (resolution, raw_metadata)
+            dll.resolve(support_options)
+                .map_err(AssemblyLoadError::from)?
         };
         let support_res_box = Box::new(support_res_raw);
         let support_res_ptr = Box::into_raw(support_res_box);
         self.metadata
-            .set_raw_method_metadata(support_res_ptr, raw_metadata);
-        self.metadata
-            .set_return_parameter_source(support_res_ptr, byte_slice, support_options);
+            .set_metadata_source(support_res_ptr, byte_slice, support_options);
         // SAFETY: F9.MetadataArenaOutlivesDescriptors; F10.RawAllocationOwnership. `support_res_ptr` came from `Box::into_raw` immediately above. MetadataArena
         // tracks and eventually reclaims it, and its owning Arc outlives every ResolutionS that
         // receives this `'static` reference.
