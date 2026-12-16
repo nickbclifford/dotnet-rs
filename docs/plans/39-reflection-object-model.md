@@ -22,8 +22,12 @@ differ from the CLR:
   `GetTypeInfo()` returns a new `TypeDelegator`, and reflection code reads the private
   `TypeDelegator.typeImpl` field to see through it. `t.GetType().FullName` is
   `DotnetRs.RuntimeType`.
-- There is no `EventInfo`: `GetEvent`/`GetEvents` stop the VM (plan 38 slice 2 only registers the
-  extern; it has nothing to return).
+- There is no `EventInfo`. Plan 38 deferred `GetEvent`/`GetEvents`, event results from
+  `GetMember`/`GetMembers` and event binding in `InvokeMember` until one exists.
+- `DotnetRs.RuntimeType` inherits `Type`'s base enum members instead of `RuntimeType`'s overrides:
+  `Enum.GetValues(Type)` throws `NotImplementedException`, `GetEnumName` and
+  `Enum.IsDefined(Type, value)` stop in `RuntimeTypeHandle.get_Value`, and `GetNames` and
+  `GetEnumValuesAsUnderlyingType` return the wrong order (README "Enum reflection on `Type`").
 - `GetCustomAttributesData()` returns an empty list on every support member, and
   `DotnetRs.ParameterInfo` returns no custom attributes at all (README entry "ParameterInfo custom
   attributes"), so `ParamArrayAttribute` is invisible.
@@ -46,8 +50,9 @@ In:
   virtuals, `Assembly` representation, `EventInfo`, `CustomAttributeData`, `MethodBody` with
   `GetILAsByteArray`, locals and exception clauses, and string members through reflection.
 - README entries absorbed: "ParameterInfo custom attributes", "Generic field declaring type",
-  "Reflection binding gaps" (`GetConstructor` binder arguments; `InvokeMember` after plan 38), and
-  the missing static `Delegate.CreateDelegate(Type, MethodInfo)` overloads from "Delegate creation
+  "Reflection binding gaps" (`GetConstructor` binder arguments; `InvokeMember` on events and the
+  event results of `GetMember`/`GetMembers`, which plan 38 deferred), "Enum reflection on `Type`",
+  and the missing static `Delegate.CreateDelegate(Type, MethodInfo)` overloads from "Delegate creation
   gaps".
 
 Out:
@@ -75,8 +80,15 @@ answers that and records the answer here.
 
 ## Slices
 
-1. **`RuntimeType : TypeInfo` and the type overrides.** Change the base; replace the 20 `Type`
-   base-virtual intercepts with overrides; delete the alias registrations. Decide the `Assembly`
+1. **`RuntimeType : TypeInfo` and the type overrides.** Change the base; replace the `Type`
+   base-virtual intercepts with overrides; delete the alias registrations. Override the enum
+   members (`GetEnumName`, `GetEnumNames`, `GetEnumValues`, `GetEnumValuesAsUnderlyingType`,
+   `IsEnumDefined`, `GetEnumUnderlyingType`) the way CoreLib's `RuntimeType` does, on
+   `Enum.GetEnumInfo<TStorage>`, whose metadata cache plan 38 added; this fixes
+   `Enum.GetValues(Type)`, `Enum.IsDefined(Type, value)`, `GetNames` order and the
+   `RuntimeTypeHandle.get_Value` stop, and deletes the `GetEnumValuesAsUnderlyingType` intercept.
+   Fixture `enums/enum_type_reflection_42` covers each with signed and unsigned underlying types
+   and high-bit values. Decide the `Assembly`
    representation by tracing which CoreLib paths cast to `RuntimeAssembly`. Fixture
    `reflection/typeinfo_identity_42` (`is TypeInfo`, `GetTypeInfo` identity, `AsType`,
    `GetType().FullName`, `DeclaredMembers`) and a `TypeDelegator` subclass fixture that observes
@@ -85,9 +97,12 @@ answers that and records the answer here.
    base-virtual intercepts with overrides on the support classes; move `Assembly` to the slice 1
    decision. Fixed: generic field `DeclaringType`, `GetConstructor` binder arguments.
 3. **Events.** Add `DotnetRs.EventInfo` with add/remove/raise methods; `GetEvent`/`GetEvents` and
-   `BindingFlags` filtering. Fixture `reflection/events_42`.
+   `BindingFlags` filtering, event results from `GetMember`/`GetMembers`, and event binding in
+   `Type.InvokeMember`. Fixture `reflection/events_42`.
 4. **Custom attribute data.** `GetCustomAttributesData` on types, members, parameters and
-   assemblies, and parameter custom attributes; fixture covers constructor and named arguments,
+   assemblies, and parameter custom attributes. Plan 38 reads return-parameter attributes from
+   metadata (`MetadataArena`, lazily re-parsed per assembly); ordinary parameters reuse that path
+   rather than adding a second one. The fixture covers constructor and named arguments,
    arrays, enums and `ParamArrayAttribute`, plus `Activator.CreateInstance` binding a `params`
    constructor.
 5. **Method bodies and string members.** `GetMethodBody` and its locals and clauses;
