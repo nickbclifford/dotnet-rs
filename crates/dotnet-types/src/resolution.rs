@@ -163,7 +163,7 @@ impl MetadataArena {
     ) {
         self.method_metadata
             .lock()
-            .insert(resolution as usize, metadata);
+            .insert(resolution.addr(), metadata);
     }
 
     /// Retains the metadata input of a resolution parsed with lazy custom attributes, so return
@@ -178,7 +178,7 @@ impl MetadataArena {
             return;
         }
         self.return_parameter_sources.lock().insert(
-            resolution as usize,
+            resolution.addr(),
             ReturnParameterSource {
                 bytes,
                 options,
@@ -196,7 +196,7 @@ impl MetadataArena {
         method: MethodIndex,
     ) -> Option<dotnetdll::dll::Result<Vec<Attribute<'static>>>> {
         let mut sources = self.return_parameter_sources.lock();
-        let source = sources.get_mut(&(resolution as usize))?;
+        let source = sources.get_mut(&(resolution.addr()))?;
         Some(
             source
                 .attributes()
@@ -212,7 +212,7 @@ impl MetadataArena {
     ) -> Option<u16> {
         self.method_metadata
             .lock()
-            .get(&(resolution as usize))?
+            .get(&(resolution.addr()))?
             .get(&(type_index, member_index))
             .map(|details| details.impl_flags)
     }
@@ -354,7 +354,7 @@ impl ResolutionS {
         let (arena, resolution) = self.0.as_ref()?;
         let metadata = arena.method_metadata.lock();
         metadata
-            .get(&(resolution.as_ptr() as usize))?
+            .get(&(resolution.as_ptr().addr()))?
             .get(&(type_index, member_index))
             .map(|details| details.row)
     }
@@ -369,7 +369,7 @@ impl ResolutionS {
         let (arena, resolution) = self.0.as_ref()?;
         let metadata = arena.method_metadata.lock();
         metadata
-            .get(&(resolution.as_ptr() as usize))?
+            .get(&(resolution.as_ptr().addr()))?
             .get(&(type_index, member_index))?
             .parameter_flags
             .clone()
