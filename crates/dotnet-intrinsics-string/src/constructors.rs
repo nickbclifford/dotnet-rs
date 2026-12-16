@@ -89,10 +89,7 @@ fn readonly_span_to_vec<'gc, T: IntrinsicStringHost<'gc>>(
 }
 
 /// System.String::FastAllocateString(int)
-#[dotnet_intrinsic("static string System.String::FastAllocateString(int)")]
 #[dotnet_intrinsic("static string System.String::FastAllocateString(IntPtr)")]
-#[dotnet_intrinsic("static string System.String::FastAllocateString(int, IntPtr)")]
-#[dotnet_intrinsic("static string System.String::FastAllocateString(IntPtr, IntPtr)")]
 pub fn intrinsic_string_fast_allocate_string<
     'gc,
     T: TypedStackOps<'gc> + ExceptionOps<'gc> + RawMemoryOps<'gc>,

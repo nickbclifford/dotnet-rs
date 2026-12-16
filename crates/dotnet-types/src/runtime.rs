@@ -12,6 +12,19 @@ use dotnetdll::{
 use gc_arena::static_collect;
 use std::{fmt::Debug, hash::Hash};
 
+/// Encode a registry index as a guest-visible managed function pointer, reserving zero for null.
+pub fn managed_method_pointer(index: usize) -> isize {
+    isize::try_from(index)
+        .ok()
+        .and_then(|index| index.checked_add(1))
+        .expect("managed method pointer token space exhausted")
+}
+
+/// Decode a guest-visible managed function pointer; native pointers are not registry tokens.
+pub fn managed_method_index(pointer: isize) -> Option<usize> {
+    usize::try_from(pointer).ok()?.checked_sub(1)
+}
+
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct RuntimeMethodSignature {
     pub instance: bool,
@@ -354,6 +367,31 @@ impl RuntimeType {
     /// The CLR's Type.FullName representation (absent for open constructed types).
     pub fn full_name(&self, loader: &impl TypeResolver) -> Option<String> {
         self.format_name(loader, true)
+    }
+
+    /// The CLR's Type.AssemblyQualifiedName representation.
+    pub fn assembly_qualified_name(&self, loader: &impl TypeResolver) -> Option<String> {
+        let name = self.full_name(loader)?;
+        let assembly = self
+            .assembly_resolution(loader)
+            .definition()
+            .assembly
+            .clone()?;
+        let version = assembly.version;
+        let token = assembly
+            .public_key
+            .as_deref()
+            .map(public_key_token)
+            .unwrap_or_else(|| "null".into());
+        Some(format!(
+            "{name}, {}, Version={}.{}.{}.{}, Culture={}, PublicKeyToken={token}",
+            assembly.name,
+            version.major,
+            version.minor,
+            version.build,
+            version.revision,
+            assembly.culture.as_deref().unwrap_or("neutral"),
+        ))
     }
 
     fn assembly_resolution(&self, loader: &impl TypeResolver) -> ResolutionS {

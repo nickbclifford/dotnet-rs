@@ -11,7 +11,7 @@ Newest first. Each plan's own `Status:` line is the only record of its status.
 | ID | Plan | Note |
 |---|---|---|
 | 39 | [Reflection objects shaped like the runtimes' own](39-reflection-object-model.md) | Not started; `RuntimeType : TypeInfo`, events, custom attribute data and method bodies, overrides instead of base-virtual intercepts |
-| 38 | [Check the intrinsic registry against the class library](38-intrinsic-registry-boundary.md) | Not started; contract test over registrations, support externs and `[Intrinsic]` methods, the gaps it finds, `Enum` through `GetEnumInfo`; from the [boundary survey](evidence/bcl-boundary-survey.md) |
+| 38 | [Check the intrinsic registry against the class library](38-intrinsic-registry-boundary.md) | Complete; boundary audits, .NET 11 metadata in CI, and Enum formatting/parsing seam with an accepted direct `ToString()` handler; from the [boundary survey](evidence/bcl-boundary-survey.md) |
 | 37 | [Compact benchmark and profiling artifacts](37-compact-artifacts.md) | Complete; streamed and compressed perf post-processing, run directories packed by rule with an integrity manifest; build-tree options left to the maintainer |
 | 36 | [VM-semantic profiler](36-vm-profiler.md) | Complete; guest stacks with sampled Rust frames in a separate profiler lane, exported to Firefox Profiler by `dnprof`; [closeout review](evidence/36-closeout-review.md) ranks optimization leads |
 | 35 | [Reduce runtime bookkeeping through ownership](35-runtime-bookkeeping.md) | Explicit invocation ownership, a single effect request handoff, and typed park transitions |
@@ -137,8 +137,24 @@ Evidence and IDs (p01…, R01…) are defined in the
   method reached through different types) is not modeled
   ([plan 14](14-canonical-reflection-objects.md#remaining-limit)).
 - **Reflection binding gaps:** `GetConstructor` pops and ignores its `Binder`,
-  `CallingConventions` and `ParameterModifier` arguments, and `Type.InvokeMember` throws
-  `NotSupportedException` ([plan 19](19-reflection-invoke-clr-parity.md)).
+  `CallingConventions` and `ParameterModifier` arguments ([plan 19](19-reflection-invoke-clr-parity.md)).
+  `Type.InvokeMember` supports method invocation, constructor creation, and field/property get/set via
+  the existing binder and reflection-invocation paths; event invocation is deferred. `Type.GetEvent`,
+  `Type.GetEvents`, and event results from `Type.GetMember`/`Type.GetMembers` are also deferred until
+  the `EventInfo` reflection shape is modeled; non-event member queries remain supported.
+- **Enum reflection on `Type`:** `DotnetRs.RuntimeType` inherits `Type`'s base enum members
+  instead of CoreLib's `RuntimeType` overrides, which sit on `Enum.GetEnumInfo<TStorage>`.
+  `Type.GetEnumName` and `Enum.IsDefined(Type, value)` with an enum or integer value stop in
+  `RuntimeTypeHandle.get_Value` (`m_handle`); `Enum.GetValues(Type)` throws
+  `NotImplementedException`; `Enum.GetNames(Type)` sorts by signed value through
+  `Type.GetEnumData` (`HighBit,Negative,Zero,Positive` where `dotnet` gives
+  `Zero,Positive,HighBit,Negative`); and the `GetEnumValuesAsUnderlyingType` intercept returns
+  declaration order rather than unsigned-sorted order. Moving these onto the shared seam changes
+  live `Type` base-virtual intercepts, which [plan 39](39-reflection-object-model.md) owns. The
+  public `RuntimeHelpers.Box(ref byte, RuntimeTypeHandle)` also reaches `RuntimeType`'s native box
+  cache; the non-generic `Enum.Parse`/`TryParse`/`ToObject` overloads avoid it through the
+  `Enum.InternalBoxEnum` intercept. The generic `Enum` APIs, formatting and parsing match `dotnet`
+  (`enums/flags_format_42`).
 - **Array store checks:** `stelem` never throws `ArrayTypeMismatchException` for an incompatible
   reference element ([plan 18](18-managed-api-clr-gaps.md)).
 - **ParameterInfo custom attributes:** `DotnetRs.ParameterInfo` returns no custom attributes
@@ -146,6 +162,8 @@ Evidence and IDs (p01…, R01…) are defined in the
   `ParamArrayAttribute` and other parameter attributes are invisible to reflection. This is why
   `Activator.CreateInstance` with `BindingFlags.CreateInstance` can't bind a `params` constructor
   ([plan 24](24-reflection-emit-investigation.md), slice 2).
+  Return-parameter attributes (`MethodInfo.ReturnTypeCustomAttributes`, `ReturnParameter`) are
+  read from metadata; ordinary parameters still are not.
 - **Userland breadth is untracked:** the only real-application rungs are the Newtonsoft
   roundtrip (`crates/dotnet-cli/tests/host_projects/newtonsoft_roundtrip`) and the EF Core
   InMemory smoke test
@@ -285,8 +303,9 @@ Evidence and IDs (p01…, R01…) are defined in the
   so .NET 11 virtuals are answered at the `System.Type` base; .NET 11 also replaced QCalls these
   fixtures did not reach (`SpanHelpers` `memmove`/`memset` behind `Buffer.Memmove`, `Array_Ctor`,
   `Delegate_Construct` and the other delegate-binding QCalls, the managed wait subsystem's
-  `SystemNative_LowLevelFutex_*`); and no CI job runs the fixtures on a second major, so the next
-  boundary change shows up only in a manual sweep.
+  `SystemNative_LowLevelFutex_*`). CI checks registry keys and non-runnable public intrinsic
+  metadata against the .NET 11.0.0 runtime pack in its no-features lane, but all fixture execution
+  stays on .NET 10; CI does not run second-major fixtures.
 
 ## Writing a plan
 

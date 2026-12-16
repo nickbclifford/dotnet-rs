@@ -130,6 +130,7 @@ pub fn intrinsic_avx_is_supported<'gc, T: TypedStackOps<'gc>>(
 }
 
 #[dotnet_intrinsic("static bool System.Runtime.Intrinsics.X86.Avx2::get_IsSupported()")]
+#[dotnet_intrinsic("static bool System.Runtime.Intrinsics.X86.AvxVnni/V512::get_IsSupported()")]
 pub fn intrinsic_avx2_is_supported<'gc, T: TypedStackOps<'gc>>(
     ctx: &mut T,
     _method: MethodDescription,

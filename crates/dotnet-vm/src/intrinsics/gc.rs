@@ -351,52 +351,6 @@ pub fn intrinsic_gchandle_internal_set<'gc, T: TypedStackOps<'gc> + MemoryOps<'g
     StepResult::Continue
 }
 
-#[dotnet_intrinsic(
-    "static IntPtr System.Runtime.InteropServices.GCHandle::InternalAddrOfPinnedObject(IntPtr)"
-)]
-pub fn intrinsic_gchandle_internal_addr_of_pinned_object<
-    'gc,
-    T: TypedStackOps<'gc> + MemoryOps<'gc>,
->(
-    ctx: &mut T,
-    _method: MethodDescription,
-    _generics: &GenericLookup,
-) -> StepResult {
-    let handle = ctx.pop_isize();
-    // SAFETY: F1.GcHandleRooted — the mutator remains active through this intrinsic and the pinned
-    // slot roots the target while its address is obtained.
-    let entry = decode_gc_handle(handle).and_then(|index| unsafe { ctx.gc_handles().get(index) });
-    let addr = if let Some((obj, GCHandleType::Pinned)) = entry {
-        if let Some(ptr) = obj.0 {
-            #[cfg(feature = "multithreading")]
-            let _lease = {
-                let owner = obj.as_ptr().unwrap().owner_id();
-                if owner != dotnet_utils::sync::get_current_thread_id() {
-                    Some(
-                        dotnet_utils::gc::try_acquire_lease(owner)
-                            .expect("pinned object owner must remain registered"),
-                    )
-                } else {
-                    None
-                }
-            };
-            match &ptr.borrow().storage {
-                // SAFETY: F1.GcHandleRooted — the pinned slot keeps this storage live and stable.
-                HeapStorage::Obj(_) => unsafe { ptr.as_ptr() }.expose_provenance() as isize,
-                HeapStorage::Vec(v) => v.get().as_ptr().expose_provenance() as isize,
-                HeapStorage::Str(s) => s.as_ptr().expose_provenance() as isize,
-                _ => 0,
-            }
-        } else {
-            0
-        }
-    } else {
-        0
-    };
-    ctx.push_isize(addr);
-    StepResult::Continue
-}
-
 #[dotnet_intrinsic("static IntPtr System.Runtime.DependentHandle::InternalAlloc(object, object)")]
 pub fn intrinsic_dependent_handle_internal_alloc<'gc, T: TypedStackOps<'gc> + MemoryOps<'gc>>(
     ctx: &mut T,

@@ -113,6 +113,12 @@ internal class RuntimeType : Type
     // read raised AccessViolationException before this override existed (plan 24 slice 2).
     internal bool IsActualInterface => IsInterface;
 
+    // Replaces CoreLib's `RuntimeType.IsActualEnum`, which compares the method table's parent with
+    // `Enum` through `GetNativeTypeHandle` (`m_handle`). The non-generic `Enum.Parse`,
+    // `Enum.TryParse` and `Enum.ToObject` overloads validate their `Type` argument with it. Like
+    // CoreLib, generic parameters constrained to `Enum` are not actual enums.
+    internal bool IsActualEnum => !IsGenericParameter && IsEnum;
+
     // Replaces CoreLib's `RuntimeType.CreateInstanceImpl`, the funnel for every
     // `Activator.CreateInstance(Type, BindingFlags, Binder, object[], CultureInfo, ...)` overload.
     // CoreLib's body enumerates constructors through `RuntimeType.Cache`, which reads `m_cache`, a
@@ -141,7 +147,7 @@ internal class RuntimeType : Type
         var count = 0;
         foreach (var constructor in all)
         {
-            if (ConstructorAcceptsArity(constructor, bindingAttr, argumentTypes))
+            if (MethodAcceptsArity(constructor, bindingAttr, argumentTypes))
                 candidates[count++] = constructor;
         }
         if (count == 0)
@@ -175,11 +181,10 @@ internal class RuntimeType : Type
         return result;
     }
 
-    // The argument-count part of CoreLib's `RuntimeType.FilterApplyMethodBase`; `GetConstructors`
-    // has already applied the binding-flag part.
-    private static bool ConstructorAcceptsArity(ConstructorInfo constructor, BindingFlags bindingAttr, Type?[] argumentTypes)
+    // The argument-count part of CoreLib's `RuntimeType.FilterApplyMethodBase`.
+    private static bool MethodAcceptsArity(MethodBase method, BindingFlags bindingAttr, Type?[] argumentTypes)
     {
-        var parameters = constructor.GetParameters();
+        var parameters = method.GetParameters();
         if (argumentTypes.Length == parameters.Length)
         {
             if ((bindingAttr & BindingFlags.ExactBinding) == 0 || (bindingAttr & BindingFlags.InvokeMethod) != 0)
@@ -200,7 +205,7 @@ internal class RuntimeType : Type
 
         bool needsParamArray;
         if (argumentTypes.Length > parameters.Length)
-            needsParamArray = (constructor.CallingConvention & CallingConventions.VarArgs) == 0;
+            needsParamArray = (method.CallingConvention & CallingConventions.VarArgs) == 0;
         else if ((bindingAttr & BindingFlags.OptionalParamBinding) == 0)
             needsParamArray = true;
         else
@@ -215,6 +220,18 @@ internal class RuntimeType : Type
     }
 
     public override extern System.RuntimeTypeHandle TypeHandle { [MethodImpl(MethodImplOptions.InternalCall)] get; }
+
+    public override MemberTypes MemberType
+    {
+        get
+        {
+            var visibility = (int)(Attributes & TypeAttributes.VisibilityMask);
+            return visibility >= (int)TypeAttributes.NestedPublic &&
+                   visibility <= (int)TypeAttributes.NestedFamORAssem
+                ? MemberTypes.NestedType
+                : MemberTypes.TypeInfo;
+        }
+    }
 
     // shrug
     public override Type UnderlyingSystemType => this;
@@ -309,8 +326,7 @@ internal class RuntimeType : Type
     private extern byte[] GetGuid();
     public override Guid GUID => new (GetGuid());
 
-    [MethodImpl(MethodImplOptions.InternalCall)]
-    public override extern object? InvokeMember(
+    public override object? InvokeMember(
         string name,
         BindingFlags invokeAttr,
         Binder? binder,
@@ -319,7 +335,191 @@ internal class RuntimeType : Type
         ParameterModifier[]? modifiers,
         CultureInfo? culture,
         string[]? namedParameters
-    );
+    )
+    {
+        const BindingFlags memberOps = BindingFlags.InvokeMethod | BindingFlags.GetField |
+            BindingFlags.SetField | BindingFlags.GetProperty | BindingFlags.SetProperty;
+        var operations = invokeAttr & (memberOps | BindingFlags.CreateInstance);
+        if (operations == 0
+            || ((operations & BindingFlags.CreateInstance) != 0 && operations != BindingFlags.CreateInstance)
+            || ((operations & BindingFlags.GetField) != 0 && (operations & BindingFlags.SetField) != 0)
+            || ((operations & BindingFlags.GetProperty) != 0 && (operations & BindingFlags.SetProperty) != 0)
+            || ((operations & BindingFlags.SetField) != 0 && (operations & (BindingFlags.GetProperty | BindingFlags.InvokeMethod)) != 0)
+            || ((operations & BindingFlags.SetProperty) != 0 && (operations & (BindingFlags.GetField | BindingFlags.InvokeMethod)) != 0))
+        {
+            throw new ArgumentException("Invalid member invocation operation flags.", nameof(invokeAttr));
+        }
+
+        if ((invokeAttr & (BindingFlags)0xff) == 0)
+        {
+            invokeAttr |= BindingFlags.Public | BindingFlags.Instance;
+            if (operations != BindingFlags.CreateInstance)
+                invokeAttr |= BindingFlags.Static;
+        }
+
+        if (namedParameters != null && (namedParameters.Length > (args?.Length ?? 0)
+            || System.Array.IndexOf(namedParameters, null) >= 0))
+            throw new ArgumentException("Invalid named arguments.", nameof(namedParameters));
+
+        args ??= [];
+        binder ??= DefaultBinder;
+
+        if ((invokeAttr & BindingFlags.CreateInstance) != 0)
+            return CreateInstanceImpl(invokeAttr, binder, args, culture);
+
+        if (name == null)
+            throw new ArgumentNullException(nameof(name));
+        if (name.Length == 0 || name == "[DISPID=0]")
+        {
+            Type? defaultType = this;
+            string? defaultName = null;
+            while (defaultType != null && defaultName == null)
+            {
+                var attributes = defaultType.GetCustomAttributes(typeof(DefaultMemberAttribute), false);
+                if (attributes.Length != 0)
+                    defaultName = ((DefaultMemberAttribute)attributes[0]).MemberName;
+                defaultType = defaultType.BaseType;
+            }
+            name = defaultName ?? nameof(ToString);
+        }
+
+        if ((invokeAttr & (BindingFlags.GetField | BindingFlags.SetField)) != 0)
+        {
+            Type? fieldType = this;
+            System.Reflection.FieldInfo? field = null;
+            var isDeclaredFieldType = true;
+            while (fieldType != null)
+            {
+                var found = fieldType.GetField(name, invokeAttr | BindingFlags.DeclaredOnly);
+                if (found != null && (isDeclaredFieldType || !found.IsPrivate)
+                    && (!found.IsStatic || isDeclaredFieldType || (invokeAttr & BindingFlags.FlattenHierarchy) != 0))
+                {
+                    field = found;
+                    break;
+                }
+                if ((invokeAttr & BindingFlags.DeclaredOnly) != 0)
+                    break;
+                fieldType = fieldType.BaseType;
+                isDeclaredFieldType = false;
+            }
+            if (field != null)
+            {
+                if ((invokeAttr & BindingFlags.SetField) != 0)
+                {
+                    if (args.Length != 1)
+                        throw new TargetParameterCountException();
+                    field.SetValue(target, args[0], invokeAttr, binder, culture);
+                    return null;
+                }
+                if (args.Length != 0)
+                    throw new ArgumentException("Field access does not take arguments.", nameof(args));
+                return field.GetValue(target);
+            }
+            if ((operations & (BindingFlags.InvokeMethod | BindingFlags.GetProperty | BindingFlags.SetProperty)) == 0)
+                throw new MissingFieldException($"Field '{name}' on type '{FullName}' was not found.");
+        }
+
+        var comparison = (invokeAttr & BindingFlags.IgnoreCase) != 0
+            ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        var argumentTypes = new Type?[args.Length];
+        var candidates = new List<MethodBase>();
+        if ((operations & BindingFlags.InvokeMethod) != 0)
+        {
+            Type? searchType = this;
+            var isDeclaredType = true;
+            while (searchType != null)
+            {
+                foreach (var candidateMethod in searchType.GetMethods(invokeAttr | BindingFlags.DeclaredOnly))
+                {
+                    if ((!isDeclaredType && candidateMethod.IsPrivate && !candidateMethod.IsVirtual)
+                        || (candidateMethod.IsStatic && !isDeclaredType
+                            && (invokeAttr & BindingFlags.FlattenHierarchy) == 0)
+                        || !candidateMethod.Name.Equals(name, comparison)
+                        || !MethodAcceptsArity(candidateMethod, invokeAttr, argumentTypes))
+                        continue;
+                    var parameters = candidateMethod.GetParameters();
+                    if (!isDeclaredType && candidates.Any(candidate =>
+                        candidate.IsVirtual && candidateMethod.IsVirtual
+                        && (candidate.Attributes & MethodAttributes.NewSlot) == 0
+                        && candidate.Name == candidateMethod.Name
+                        && candidate.IsStatic == candidateMethod.IsStatic
+                        && candidate.GetGenericArguments().Length == candidateMethod.GetGenericArguments().Length
+                        && candidate.GetParameters().Select(parameter => parameter.ParameterType)
+                            .SequenceEqual(parameters.Select(parameter => parameter.ParameterType))))
+                        continue;
+                    candidates.Add(candidateMethod);
+                }
+                if ((invokeAttr & BindingFlags.DeclaredOnly) != 0)
+                    break;
+                searchType = searchType.BaseType;
+                isDeclaredType = false;
+            }
+        }
+        if (candidates.Count == 0 && (operations & (BindingFlags.GetProperty | BindingFlags.SetProperty)) != 0)
+        {
+            Type? searchType = this;
+            var isDeclaredType = true;
+            var seenProperties = new List<(string Name, Type Type, Type[] Indices)>();
+            while (searchType != null)
+            {
+                foreach (var property in searchType.GetProperties(invokeAttr | BindingFlags.DeclaredOnly |
+                             BindingFlags.Public | BindingFlags.NonPublic))
+                {
+                    if (!property.Name.Equals(name, comparison))
+                        continue;
+                    var getter = property.GetGetMethod(true);
+                    var setter = property.GetSetMethod(true);
+                    if (!isDeclaredType && (getter == null || getter.IsPrivate) && (setter == null || setter.IsPrivate))
+                        continue;
+
+                    // A derived property hides a base property of the same signature, not a
+                    // differently typed overload. Collect the latter for the binder to choose.
+                    var indices = property.GetIndexParameters().Select(p => p.ParameterType).ToArray();
+                    if (!isDeclaredType && seenProperties.Any(seen => seen.Name == property.Name
+                            && seen.Type == property.PropertyType && seen.Indices.SequenceEqual(indices)))
+                        continue;
+                    seenProperties.Add((property.Name, property.PropertyType, indices));
+
+                    var propertyAccess = getter?.IsPublic == true || setter?.IsPublic == true
+                        ? BindingFlags.Public : BindingFlags.NonPublic;
+                    var accessor = (operations & BindingFlags.SetProperty) != 0 ? setter : getter;
+                    if ((invokeAttr & propertyAccess) != 0 && accessor != null
+                        && (invokeAttr & (accessor.IsPublic ? BindingFlags.Public : BindingFlags.NonPublic)) != 0
+                        && (isDeclaredType || !accessor.IsPrivate)
+                        && (!accessor.IsStatic || isDeclaredType || (invokeAttr & BindingFlags.FlattenHierarchy) != 0)
+                        && MethodAcceptsArity(accessor, invokeAttr, argumentTypes))
+                        candidates.Add(accessor);
+                }
+                if ((invokeAttr & BindingFlags.DeclaredOnly) != 0)
+                    break;
+                searchType = searchType.BaseType;
+                isDeclaredType = false;
+            }
+        }
+        if (candidates.Count == 0)
+            throw new MissingMethodException($"Member '{name}' on type '{FullName}' was not found.");
+
+        object? state;
+        var selected = binder.BindToMethod(
+            invokeAttr,
+            candidates.ToArray(),
+            ref args,
+            modifiers,
+            culture,
+            namedParameters,
+            out state);
+        if (selected is not MethodInfo method)
+            throw new MissingMethodException($"Method '{name}' on type '{FullName}' was not found.");
+        try
+        {
+            return method.Invoke(target, invokeAttr, binder, args, culture);
+        }
+        finally
+        {
+            if (state != null)
+                binder.ReorderArgumentArray(ref args, state);
+        }
+    }
 
     [MethodImpl(MethodImplOptions.InternalCall)]
     protected override extern bool IsArrayImpl();

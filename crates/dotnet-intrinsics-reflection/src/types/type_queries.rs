@@ -25,7 +25,7 @@ use dotnetdll::{
 };
 use std::collections::{HashSet, VecDeque};
 
-fn resolve_base_runtime_type(
+pub(super) fn resolve_base_runtime_type(
     loader: &impl TypeResolver,
     curr_td: &TypeDescription,
     curr_lookup: &GenericLookup,
@@ -318,7 +318,7 @@ pub fn intrinsic_get_from_handle<'gc, T: TypedStackOps<'gc> + MemoryOps<'gc> + L
 #[dotnet_intrinsic(
     "static System.IntPtr System.RuntimeTypeHandle::ToIntPtr(System.RuntimeTypeHandle)"
 )]
-pub fn intrinsic_type_handle_to_int_ptr<'gc, T: TypedStackOps<'gc> + LoaderOps>(
+pub fn intrinsic_type_handle_to_int_ptr<'gc, T: ReflectionIntrinsicHost<'gc>>(
     ctx: &mut T,
     _method: MethodDescription,
     _generics: &GenericLookup,
@@ -326,10 +326,19 @@ pub fn intrinsic_type_handle_to_int_ptr<'gc, T: TypedStackOps<'gc> + LoaderOps>(
     let handle = ctx.pop_value_type();
     let target = ctx
         .loader()
-        .rth_value_usize_field(&handle.instance_storage, handle.description)
+        .rth_value_field(&handle.instance_storage, handle.description)
         .expect("validated RuntimeTypeHandle support slot")
         .read();
-    ctx.push_isize(target as isize);
+    if target.0.is_none() {
+        ctx.push_isize(0);
+    } else {
+        let target = dotnet_vm_ops::vm_try!(crate::common::resolve_runtime_type(ctx, target));
+        let token = ctx
+            .reflection_runtime_type_index_get_or_insert(target)
+            .checked_add(1)
+            .expect("runtime type handle token space exhausted");
+        ctx.push_isize(token as isize);
+    }
     StepResult::Continue
 }
 
@@ -499,8 +508,6 @@ pub fn intrinsic_json_converter_get_type<'gc, T: ReflectionIntrinsicHost<'gc>>(
 }
 
 #[dotnet_intrinsic("bool System.Type::get_IsValueType()")]
-#[dotnet_intrinsic("bool System.RuntimeType::get_IsValueType()")]
-#[dotnet_intrinsic("bool System.RuntimeType::GetIsValueType()")]
 pub fn intrinsic_type_get_is_value_type<'gc, T: ReflectionIntrinsicHost<'gc>>(
     ctx: &mut T,
     _method: MethodDescription,
@@ -536,7 +543,6 @@ pub fn intrinsic_type_get_is_generic_type_definition<'gc, T: ReflectionIntrinsic
 
 #[dotnet_intrinsic("bool System.Type::get_IsEnum()")]
 #[dotnet_intrinsic("bool System.RuntimeType::get_IsEnum()")]
-#[dotnet_intrinsic("bool System.RuntimeType::GetIsEnum()")]
 pub fn intrinsic_type_get_is_enum<'gc, T: ReflectionIntrinsicHost<'gc>>(
     ctx: &mut T,
     _method: MethodDescription,
@@ -654,8 +660,6 @@ pub fn intrinsic_type_get_enum_values_as_underlying_type<'gc, T: ReflectionIntri
 }
 
 #[dotnet_intrinsic("bool System.Type::get_IsInterface()")]
-#[dotnet_intrinsic("bool System.RuntimeType::get_IsInterface()")]
-#[dotnet_intrinsic("bool System.RuntimeType::GetIsInterface()")]
 pub fn intrinsic_type_get_is_interface<'gc, T: ReflectionIntrinsicHost<'gc>>(
     ctx: &mut T,
     _method: MethodDescription,
@@ -674,8 +678,6 @@ pub fn intrinsic_type_get_is_interface<'gc, T: ReflectionIntrinsicHost<'gc>>(
 }
 
 #[dotnet_intrinsic("bool System.Type::get_IsPrimitive()")]
-#[dotnet_intrinsic("bool System.RuntimeType::get_IsPrimitive()")]
-#[dotnet_intrinsic("bool System.RuntimeType::GetIsPrimitive()")]
 pub fn intrinsic_type_get_is_primitive<'gc, T: ReflectionIntrinsicHost<'gc>>(
     ctx: &mut T,
     _method: MethodDescription,
@@ -686,7 +688,6 @@ pub fn intrinsic_type_get_is_primitive<'gc, T: ReflectionIntrinsicHost<'gc>>(
 
 #[dotnet_intrinsic("bool System.Type::get_IsByRefLike()")]
 #[dotnet_intrinsic("bool System.RuntimeType::get_IsByRefLike()")]
-#[dotnet_intrinsic("bool System.RuntimeType::GetIsByRefLike()")]
 pub fn intrinsic_type_get_is_by_ref_like<'gc, T: ReflectionIntrinsicHost<'gc>>(
     ctx: &mut T,
     _method: MethodDescription,
@@ -730,21 +731,341 @@ pub fn intrinsic_type_op_inequality<'gc, T: TypedStackOps<'gc>>(
 }
 
 #[dotnet_intrinsic("static System.RuntimeTypeHandle System.Type::GetTypeHandle(object)")]
-pub fn intrinsic_type_get_type_handle<'gc, T: TypedStackOps<'gc> + LoaderOps + MemoryOps<'gc>>(
+pub fn intrinsic_type_get_type_handle<'gc, T: ReflectionIntrinsicHost<'gc>>(
     ctx: &mut T,
     _method: MethodDescription,
     _generics: &GenericLookup,
 ) -> StepResult {
     let obj = ctx.pop_obj();
+    if obj.0.is_none() {
+        return ctx.throw_by_name_with_message(
+            "System.ArgumentNullException",
+            "Value cannot be null. (Parameter 'o')",
+        );
+    }
+    let target = ctx.reflection_heap_object_type(obj);
+    let type_object = crate::common::get_runtime_type(ctx, target);
 
     let rth = dotnet_vm_ops::vm_try!(ctx.loader().corlib_wkt(WellKnown::RuntimeTypeHandle));
     let instance = dotnet_vm_ops::vm_try!(ctx.new_object(rth.clone()));
     ctx.loader()
         .rth_value_field(&instance.instance_storage, rth)
         .expect("validated RuntimeTypeHandle support slot")
-        .write(obj);
+        .write(type_object);
 
     ctx.push_value_type(instance);
+    StepResult::Continue
+}
+
+#[dotnet_intrinsic("void System.RuntimeTypeHandle::.ctor(IntPtr)")]
+pub fn intrinsic_runtime_type_handle_from_int_ptr<'gc, T: ReflectionIntrinsicHost<'gc>>(
+    ctx: &mut T,
+    _method: MethodDescription,
+    _generics: &GenericLookup,
+) -> StepResult {
+    let value = ctx.pop_isize();
+    let handle_type = dotnet_vm_ops::vm_try!(ctx.loader().corlib_wkt(WellKnown::RuntimeTypeHandle));
+    let pointer = match ctx.pop() {
+        StackValue::ManagedPtr(pointer) => pointer,
+        value => {
+            let message = format!("Invalid RuntimeTypeHandle receiver on stack: {value:?}.");
+            return ctx.throw_by_name_with_message("System.InvalidCastException", &message);
+        }
+    };
+    let type_object = if value == 0 {
+        ObjectRef(None)
+    } else {
+        let Some(index) = usize::try_from(value)
+            .ok()
+            .and_then(|value| value.checked_sub(1))
+        else {
+            return ctx.throw_by_name_with_message(
+                "System.ArgumentException",
+                "The RuntimeTypeHandle value is not valid in this runtime.",
+            );
+        };
+        let Some(target) = ctx.reflection_runtime_type_try_by_index(index) else {
+            return ctx.throw_by_name_with_message(
+                "System.ArgumentException",
+                "The RuntimeTypeHandle value is not valid in this runtime.",
+            );
+        };
+        crate::common::get_runtime_type(ctx, target)
+    };
+
+    let handle = dotnet_vm_ops::vm_try!(ctx.new_object(handle_type.clone()));
+    ctx.loader()
+        .rth_value_field(&handle.instance_storage, handle_type.clone())
+        .expect("validated RuntimeTypeHandle support slot")
+        .write(type_object);
+    let layout =
+        dotnet_vm_ops::vm_try!(ctx.reflection_type_layout(ConcreteType::from(handle_type)));
+    // SAFETY: F2.DescriptorMatchesEcmaLayout; F10.RawMemoryAccessValid — `pointer` is the
+    // by-reference `this` argument for RuntimeTypeHandle::.ctor, and the complete value is written
+    // with the resolved layout of that exact support type.
+    unsafe {
+        dotnet_vm_ops::vm_try!(ctx.write_unaligned(
+            pointer.origin().clone(),
+            dotnet_vm_ops::vm_try!(pointer.byte_offset()),
+            StackValue::ValueType(handle),
+            &layout,
+        ));
+    }
+    StepResult::Continue
+}
+
+pub fn handle_get_qualified_name<'gc, T: ReflectionIntrinsicHost<'gc>>(
+    ctx: &mut T,
+    _generics: &GenericLookup,
+) -> StepResult {
+    let obj = ctx.pop_obj();
+    let target = dotnet_vm_ops::vm_try!(crate::common::resolve_runtime_type(ctx, obj));
+    match target.assembly_qualified_name(ctx.loader().as_ref()) {
+        Some(name) => ctx.push_string(name.into()),
+        None => ctx.push(StackValue::null()),
+    }
+    StepResult::Continue
+}
+
+pub fn handle_get_guid<'gc, T: ReflectionIntrinsicHost<'gc>>(
+    ctx: &mut T,
+    _generics: &GenericLookup,
+) -> StepResult {
+    use dotnetdll::prelude::{AlwaysFailsResolver, FixedArg};
+
+    let obj = ctx.pop_obj();
+    let target = dotnet_vm_ops::vm_try!(crate::common::resolve_runtime_type(ctx, obj));
+    let td = match target {
+        RuntimeType::Type(td) | RuntimeType::Generic(td, _) => td,
+        RuntimeType::Array(..)
+        | RuntimeType::Vector(_)
+        | RuntimeType::Pointer(_)
+        | RuntimeType::ByRef(_)
+        | RuntimeType::ValuePointer(..)
+        | RuntimeType::FunctionPointer(_)
+        | RuntimeType::TypeParameter { .. }
+        | RuntimeType::MethodParameter { .. } => return push_guid_bytes(ctx, [0; 16]),
+        primitive => dotnet_vm_ops::vm_try!(
+            ctx.loader()
+                .find_concrete_type(primitive.to_concrete(ctx.loader().as_ref()))
+        ),
+    };
+
+    let attributes = td
+        .resolution
+        .definition()
+        .type_attributes(td.index)
+        .unwrap_or_default();
+    let mut guid = None;
+    for attribute in &attributes {
+        let Ok(ctor) = ctx
+            .loader()
+            .locate_attribute(td.resolution.clone(), attribute)
+        else {
+            continue;
+        };
+        if ctor.parent.type_name() != "System.Runtime.InteropServices.GuidAttribute" {
+            continue;
+        }
+        let Ok(data) =
+            attribute.instantiation_data(&AlwaysFailsResolver, td.resolution.definition())
+        else {
+            continue;
+        };
+        if let Some(FixedArg::String(Some(value))) = data.constructor_args.first() {
+            guid = Some(value.to_string());
+            break;
+        }
+    }
+
+    let explicit = if let Some(guid) = guid {
+        let Some(bytes) = parse_guid_bytes(&guid) else {
+            return ctx.throw_by_name_with_message(
+                "System.ArgumentException",
+                "The GuidAttribute value is invalid.",
+            );
+        };
+        (bytes != [0; 16]).then_some(bytes)
+    } else {
+        None
+    };
+    let bytes = if let Some(bytes) = explicit {
+        bytes
+    } else {
+        let Some(bytes) = generated_type_guid(&td, ctx.loader().as_ref()) else {
+            return ctx.throw_by_name_with_message(
+                "System.NotSupportedException",
+                "A GUID could not be generated for this runtime type.",
+            );
+        };
+        bytes
+    };
+
+    push_guid_bytes(ctx, bytes)
+}
+
+fn push_guid_bytes<'gc, T: ReflectionIntrinsicHost<'gc>>(
+    ctx: &mut T,
+    bytes: [u8; 16],
+) -> StepResult {
+    let byte_type = dotnet_vm_ops::vm_try!(ctx.loader().corlib_wkt(WellKnown::Byte));
+    let gc = ctx.gc_with_token(&ctx.no_active_borrows_token());
+    let mut vector =
+        dotnet_vm_ops::vm_try!(ctx.new_vector(ConcreteType::from(byte_type), bytes.len()));
+    vector.get_mut().copy_from_slice(&bytes);
+    ctx.push_obj(ctx.alloc_vec_ref(gc, vector));
+    StepResult::Continue
+}
+
+fn parse_guid_bytes(value: &str) -> Option<[u8; 16]> {
+    let mut hex = value.bytes().filter(|byte| *byte != b'-');
+    let mut canonical = [0u8; 16];
+    for byte in &mut canonical {
+        let high = char::from(hex.next()?).to_digit(16)? as u8;
+        let low = char::from(hex.next()?).to_digit(16)? as u8;
+        *byte = (high << 4) | low;
+    }
+    if hex.next().is_some() {
+        return None;
+    }
+    Some(guid_bytes_for_array(canonical))
+}
+
+fn generated_type_guid(
+    td: &TypeDescription,
+    loader: &dotnet_assemblies::AssemblyLoader,
+) -> Option<[u8; 16]> {
+    let name = RuntimeType::Type(td.clone()).full_name(loader)?;
+    let mut stringized = name
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect::<Vec<_>>();
+    if matches!(td.definition().flags.kind, Kind::Interface) {
+        super::interface_guid::append_members(&mut stringized, td, loader)?;
+    } else {
+        let assembly = td.resolution.definition().assembly.as_ref()?;
+        let assembly_name = assembly
+            .name
+            .chars()
+            .flat_map(char::to_lowercase)
+            .map(|character| match character {
+                '.' | ' ' => '_',
+                character => character,
+            })
+            .collect::<String>();
+        for character in assembly_name.encode_utf16() {
+            stringized.extend_from_slice(&character.to_le_bytes());
+        }
+        stringized.extend_from_slice(b"TypeLib");
+
+        // CoreCLR preserves this historical version layout when generating a type-library identity.
+        let version = assembly.version;
+        for part in [
+            version.major,
+            version.major,
+            version.build,
+            version.revision,
+        ] {
+            stringized.extend_from_slice(&part.to_le_bytes());
+        }
+        if version.minor != 0 {
+            stringized.extend_from_slice(&version.minor.to_le_bytes());
+        }
+        if let Some(public_key) = &assembly.public_key {
+            stringized.extend_from_slice(public_key);
+        }
+    }
+    if stringized.len() % 2 != 0 {
+        stringized.push(0);
+    }
+
+    let namespace = [
+        0x69, 0xf9, 0xcb, 0xc9, 0xda, 0x05, 0x11, 0xd1, 0x94, 0x08, 0x00, 0x00, 0xf8, 0x08, 0x34,
+        0x60,
+    ];
+    let mut hash_input = Vec::with_capacity(namespace.len() + stringized.len());
+    hash_input.extend_from_slice(&namespace);
+    hash_input.extend_from_slice(&stringized);
+    let mut guid = md5_digest(&hash_input);
+    guid[6] = (guid[6] & 0x0f) | 0x30;
+    guid[8] = (guid[8] & 0x3f) | 0x80;
+    Some(guid_bytes_for_array(guid))
+}
+
+fn guid_bytes_for_array(mut guid: [u8; 16]) -> [u8; 16] {
+    guid[..4].reverse();
+    guid[4..6].reverse();
+    guid[6..8].reverse();
+    guid
+}
+
+fn md5_digest(input: &[u8]) -> [u8; 16] {
+    const SHIFT: [u32; 64] = [
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5,
+        9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10,
+        15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+    ];
+    const K: [u32; 64] = [
+        0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613,
+        0xfd469501, 0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193,
+        0xa679438e, 0x49b40821, 0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d,
+        0x02441453, 0xd8a1e681, 0xe7d3fbc8, 0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed,
+        0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a, 0xfffa3942, 0x8771f681, 0x6d9d6122,
+        0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70, 0x289b7ec6, 0xeaa127fa,
+        0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665, 0xf4292244,
+        0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+        0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb,
+        0xeb86d391,
+    ];
+
+    let bit_length = (input.len() as u64).wrapping_mul(8);
+    let mut padded = input.to_vec();
+    padded.push(0x80);
+    while padded.len() % 64 != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_length.to_le_bytes());
+
+    let mut state = [0x67452301u32, 0xefcdab89, 0x98badcfe, 0x10325476];
+    for chunk in padded.chunks_exact(64) {
+        let mut words = [0u32; 16];
+        for (word, bytes) in words.iter_mut().zip(chunk.chunks_exact(4)) {
+            *word = u32::from_le_bytes(bytes.try_into().expect("four-byte MD5 word"));
+        }
+        let [mut a, mut b, mut c, mut d] = state;
+        for index in 0..64 {
+            let (round, word_index) = match index {
+                0..=15 => ((b & c) | (!b & d), index),
+                16..=31 => ((d & b) | (!d & c), (5 * index + 1) % 16),
+                32..=47 => (b ^ c ^ d, (3 * index + 5) % 16),
+                _ => (c ^ (b | !d), (7 * index) % 16),
+            };
+            let sum = a
+                .wrapping_add(round)
+                .wrapping_add(K[index])
+                .wrapping_add(words[word_index]);
+            let rotated = sum.rotate_left(SHIFT[index]);
+            (a, b, c, d) = (d, b.wrapping_add(rotated), b, c);
+        }
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+    }
+
+    let mut digest = [0u8; 16];
+    for (bytes, value) in digest.chunks_exact_mut(4).zip(state) {
+        bytes.copy_from_slice(&value.to_le_bytes());
+    }
+    digest
+}
+
+pub fn handle_is_com_object_impl<'gc, T: ReflectionIntrinsicHost<'gc>>(
+    ctx: &mut T,
+    _generics: &GenericLookup,
+) -> StepResult {
+    let _obj = ctx.pop_obj();
+    ctx.push_i32(0);
     StepResult::Continue
 }
 
@@ -1223,12 +1544,11 @@ pub fn handle_get_nullable_underlying_type<'gc, T: ReflectionIntrinsicHost<'gc>>
     StepResult::Continue
 }
 
-pub fn handle_get_type_handle<'gc, T: TypedStackOps<'gc> + LoaderOps + MemoryOps<'gc>>(
+pub fn handle_get_type_handle<'gc, T: ReflectionIntrinsicHost<'gc>>(
     ctx: &mut T,
     _generics: &GenericLookup,
 ) -> StepResult {
     let obj = ctx.pop_obj();
-
     let rth = dotnet_vm_ops::vm_try!(ctx.loader().corlib_wkt(WellKnown::RuntimeTypeHandle));
     let instance = dotnet_vm_ops::vm_try!(ctx.new_object(rth.clone()));
     ctx.loader()

@@ -328,3 +328,25 @@ pub fn intrinsic_volatile_write<'gc, T: ThreadingIntrinsicHost<'gc>>(
 
     StepResult::Continue
 }
+
+/// A CoreLib read barrier is an Acquire fence, including when no particular location is involved.
+#[dotnet_intrinsic("static void System.Threading.Volatile::ReadBarrier()")]
+pub fn intrinsic_volatile_read_barrier<'gc, T: ThreadingIntrinsicHost<'gc>>(
+    _ctx: &mut T,
+    _method: MethodDescription,
+    _generics: &GenericLookup,
+) -> StepResult {
+    dotnet_utils::sync::fence(Ordering::Acquire);
+    StepResult::Continue
+}
+
+/// A CoreLib write barrier is a Release fence, including when no particular location is involved.
+#[dotnet_intrinsic("static void System.Threading.Volatile::WriteBarrier()")]
+pub fn intrinsic_volatile_write_barrier<'gc, T: ThreadingIntrinsicHost<'gc>>(
+    _ctx: &mut T,
+    _method: MethodDescription,
+    _generics: &GenericLookup,
+) -> StepResult {
+    dotnet_utils::sync::fence(Ordering::Release);
+    StepResult::Continue
+}

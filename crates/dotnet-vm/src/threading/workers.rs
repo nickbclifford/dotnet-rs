@@ -814,9 +814,15 @@ mod tests {
 
         let registry = WorkerRegistry::default();
         let (release, held) = std::sync::mpsc::channel();
-        let completion = registry.spawn(move || {
+        let (published, publication) = std::sync::mpsc::channel();
+        // Retirement also notifies subscribers; hold it until the late-subscription check.
+        let (retire, retirement) = std::sync::mpsc::channel();
+        let completion = registry.spawn_owner(move |running| {
             held.recv().unwrap();
-            ExecutorResult::Exited(0)
+            let completed = running.complete(ExecutorResult::Exited(0));
+            published.send(()).unwrap();
+            retirement.recv().unwrap();
+            completed.retire();
         });
         let endpoint = Arc::new(WakeEndpoint::new());
         let observed = endpoint.observe();
@@ -825,7 +831,13 @@ mod tests {
         assert!(!completion.is_finished());
         release.send(()).unwrap();
         endpoint.wait(observed, Some(Instant::now() + Duration::from_secs(5)));
+        assert_ne!(
+            endpoint.observe(),
+            observed,
+            "publication wakes subscribers"
+        );
         assert!(completion.is_finished());
+        publication.recv_timeout(Duration::from_secs(5)).unwrap();
 
         // Subscribe after terminal publication, then recheck before deciding whether to park.
         let late_endpoint = Arc::new(WakeEndpoint::new());
@@ -835,6 +847,7 @@ mod tests {
             registry.subscribe_wake(Arc::new(move || notify_late_endpoint.notify()));
         assert!(completion.is_finished());
         assert_eq!(late_endpoint.observe(), late_observed);
+        retire.send(()).unwrap();
         registry.shutdown(|| {});
     }
 

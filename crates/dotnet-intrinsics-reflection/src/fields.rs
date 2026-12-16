@@ -15,8 +15,96 @@ use dotnet_vm_ops::SupportSlotOps;
 use dotnet_vm_ops::effects::{
     NativeFailure, NativeInvocation, NativeOperandView, NativeResult, NativeSelection, VmEffects,
 };
-use dotnet_vm_ops::ops::{LoaderOps, MemoryOps, TypedStackOps};
 use dotnetdll::prelude::Constant;
+
+#[dotnet_intrinsic("void System.RuntimeFieldHandle::.ctor(IntPtr)")]
+pub fn intrinsic_runtime_field_handle_from_int_ptr<'gc, T: ReflectionIntrinsicHost<'gc>>(
+    ctx: &mut T,
+    _method: MethodDescription,
+    _generics: &GenericLookup,
+) -> StepResult {
+    let value = ctx.pop_isize();
+    let handle_type =
+        dotnet_vm_ops::vm_try!(ctx.loader().corlib_wkt(WellKnown::RuntimeFieldHandle));
+    let pointer = match ctx.pop() {
+        StackValue::ManagedPtr(pointer) => pointer,
+        value => {
+            let message = format!("Invalid RuntimeFieldHandle receiver on stack: {value:?}.");
+            return ctx.throw_by_name_with_message("System.InvalidCastException", &message);
+        }
+    };
+    if value == 0 {
+        return ctx.throw_by_name_with_message(
+            "System.ArgumentNullException",
+            "Value cannot be null. (Parameter 'Invalid handle.')",
+        );
+    }
+    let Some(index) = usize::try_from(value)
+        .ok()
+        .and_then(|value| value.checked_sub(1))
+    else {
+        return ctx.throw_by_name_with_message(
+            "System.ArgumentException",
+            "The RuntimeFieldHandle value is not valid in this runtime.",
+        );
+    };
+    let Some((field, lookup)) = ctx.reflection_runtime_field_try_by_index(index) else {
+        return ctx.throw_by_name_with_message(
+            "System.ArgumentException",
+            "The RuntimeFieldHandle value is not valid in this runtime.",
+        );
+    };
+    let field_object = crate::common::get_runtime_field_obj(ctx, field, lookup);
+    let handle = dotnet_vm_ops::vm_try!(ctx.new_object(handle_type.clone()));
+    ctx.loader()
+        .rfh_value_field(&handle.instance_storage, handle_type.clone())
+        .expect("validated RuntimeFieldHandle support slot")
+        .write(field_object);
+    let layout =
+        dotnet_vm_ops::vm_try!(ctx.reflection_type_layout(ConcreteType::from(handle_type)));
+    // SAFETY: F2.DescriptorMatchesEcmaLayout; F10.RawMemoryAccessValid — `pointer` is the
+    // by-reference `this` argument for RuntimeFieldHandle::.ctor, and the complete value is written
+    // with the resolved layout of that exact support type.
+    unsafe {
+        dotnet_vm_ops::vm_try!(ctx.write_unaligned(
+            pointer.origin().clone(),
+            dotnet_vm_ops::vm_try!(pointer.byte_offset()),
+            StackValue::ValueType(handle),
+            &layout,
+        ));
+    }
+    StepResult::Continue
+}
+
+#[dotnet_intrinsic(
+    "static System.IntPtr System.RuntimeFieldHandle::ToIntPtr(System.RuntimeFieldHandle)"
+)]
+pub fn intrinsic_runtime_field_handle_to_int_ptr<'gc, T: ReflectionIntrinsicHost<'gc>>(
+    ctx: &mut T,
+    _method: MethodDescription,
+    _generics: &GenericLookup,
+) -> StepResult {
+    let handle = ctx.pop_value_type();
+    let handle_type =
+        dotnet_vm_ops::vm_try!(ctx.loader().corlib_wkt(WellKnown::RuntimeFieldHandle));
+    let field_object = ctx
+        .loader()
+        .rfh_value_field(&handle.instance_storage, handle_type)
+        .expect("validated RuntimeFieldHandle support slot")
+        .read();
+    if field_object.0.is_none() {
+        ctx.push_isize(0);
+    } else {
+        let (field, lookup) =
+            dotnet_vm_ops::vm_try!(crate::common::resolve_runtime_field(ctx, field_object));
+        let token = ctx
+            .reflection_runtime_field_index_get_or_insert(field, lookup)
+            .checked_add(1)
+            .expect("runtime field handle token space exhausted");
+        ctx.push_isize(token as isize);
+    }
+    StepResult::Continue
+}
 
 #[dotnet_intrinsic("bool DotnetRs.FieldInfo::IsDefined(System.Type, bool)")]
 pub fn intrinsic_field_info_is_defined<'gc, T: ReflectionIntrinsicHost<'gc>>(
@@ -100,6 +188,16 @@ pub fn runtime_field_type<'gc, T: ReflectionIntrinsicHost<'gc>>(
 ) -> Result<RuntimeType, dotnet_types::error::VmError> {
     let (field, lookup) = crate::common::resolve_runtime_field(ctx, receiver)?;
     if declaring {
+        let arity = field.parent.definition().generic_parameters.len();
+        if arity != 0
+            && lookup.type_generics.len() >= arity
+            && let Some(args) = lookup.type_generics[..arity]
+                .iter()
+                .map(|arg| runtime_type_from_concrete(ctx.loader().as_ref(), arg))
+                .collect::<Option<Vec<_>>>()
+        {
+            return Ok(RuntimeType::Generic(field.parent, args));
+        }
         return Ok(RuntimeType::Type(field.parent));
     }
     let field_type: dotnetdll::prelude::MethodType = field.field().return_type.clone().into();
@@ -796,10 +894,7 @@ fn write_instance_field_value<'gc>(
 }
 
 #[dotnet_intrinsic("System.RuntimeFieldHandle DotnetRs.FieldInfo::GetFieldHandle()")]
-pub fn intrinsic_field_info_get_field_handle<
-    'gc,
-    T: TypedStackOps<'gc> + MemoryOps<'gc> + LoaderOps,
->(
+pub fn intrinsic_field_info_get_field_handle<'gc, T: ReflectionIntrinsicHost<'gc>>(
     ctx: &mut T,
     _method: MethodDescription,
     _generics: &GenericLookup,

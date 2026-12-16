@@ -295,6 +295,31 @@ diff_test!(
 );
 
 diff_test!(
+    intrinsic_estimates_match_dotnet,
+    "tests/fixtures/arithmetic/intrinsic_estimates_42.cs"
+);
+diff_test!(
+    unsafe_copy_unbox_matches_dotnet,
+    "tests/fixtures/unsafe/unsafe_copy_unbox_42.cs"
+);
+diff_test!(
+    volatile_barriers_match_dotnet,
+    "tests/fixtures/threading/volatile_barriers_42.cs"
+);
+#[cfg(feature = "multithreading")]
+diff_test!(
+    volatile_barrier_publication_matches_dotnet,
+    "tests/fixtures/threading/volatile_barrier_publication_mt_42.cs"
+);
+
+diff_test!(flags_format_42, "tests/fixtures/enums/flags_format_42.cs");
+#[cfg(feature = "multithreading")]
+diff_test!(
+    enum_info_cache_mt_42,
+    "tests/fixtures/enums/enum_info_cache_mt_42.cs"
+);
+
+diff_test!(
     string_char_repeat_matches_dotnet,
     "tests/fixtures/strings/string_char_repeat_42.cs"
 );
@@ -1335,6 +1360,46 @@ diff_test!(
 diff_test!(
     type_names_match_dotnet,
     "tests/fixtures/reflection/type_names_42.cs"
+);
+
+diff_test!(
+    reflection_type_member_queries_42_matches_dotnet,
+    "tests/fixtures/reflection/type_member_queries_42.cs"
+);
+
+diff_test!(
+    reflection_type_guid_shapes_match_dotnet,
+    "tests/fixtures/reflection/type_guid_shapes_42.cs"
+);
+
+diff_test!(
+    reflection_interface_guids_match_dotnet,
+    "tests/fixtures/reflection/interface_guids_42.cs"
+);
+
+diff_test!(
+    reflection_method_flags_42_matches_dotnet,
+    "tests/fixtures/reflection/method_flags_42.cs"
+);
+
+diff_test!(
+    reflection_inherited_member_contract_matches_dotnet,
+    "tests/fixtures/reflection/inherited_member_contract_42.cs"
+);
+
+diff_test!(
+    reflection_return_parameter_attributes_match_dotnet,
+    "tests/fixtures/reflection/return_parameter_attributes_42.cs"
+);
+
+diff_test!(
+    reflection_invoke_member_42_matches_dotnet,
+    "tests/fixtures/reflection/invoke_member_42.cs"
+);
+
+diff_test!(
+    generics_enum_equality_comparer_42_matches_dotnet,
+    "tests/fixtures/generics/enum_equality_comparer_42.cs"
 );
 
 diff_test!(

@@ -87,114 +87,7 @@ pub(super) fn object_to_string<
     StepResult::Continue
 }
 
-fn integral_constant_as_i128(c: &dotnetdll::prelude::Constant) -> Option<i128> {
-    use dotnetdll::prelude::Constant;
-    match c {
-        Constant::Boolean(v) => Some(i128::from(u8::from(*v))),
-        Constant::Char(v) => Some(i128::from(*v)),
-        Constant::Int8(v) => Some(i128::from(*v)),
-        Constant::UInt8(v) => Some(i128::from(*v)),
-        Constant::Int16(v) => Some(i128::from(*v)),
-        Constant::UInt16(v) => Some(i128::from(*v)),
-        Constant::Int32(v) => Some(i128::from(*v)),
-        Constant::UInt32(v) => Some(i128::from(*v)),
-        Constant::Int64(v) => Some(i128::from(*v)),
-        Constant::UInt64(v) => Some(i128::from(*v)),
-        Constant::Float32(_) | Constant::Float64(_) | Constant::String(_) | Constant::Null => None,
-    }
-}
-
-fn read_enum_value(obj: &Object<'_>) -> Option<(i128, bool)> {
-    let enum_type = obj.description.clone();
-    let underlying = enum_type.is_enum()?;
-    let method_type: MethodType = underlying.clone().into();
-    let MethodType::Base(base) = method_type else {
-        return None;
-    };
-
-    match &*base {
-        // An enum's single instance field (ECMA-335 II.14.3) is read by its compiler-emitted name `value__`.
-        BaseType::Int8 => Some((
-            i128::from(
-                obj.instance_storage
-                    .field::<i8>(enum_type, "value__")?
-                    .read(),
-            ),
-            true,
-        )),
-        BaseType::UInt8 => Some((
-            i128::from(
-                obj.instance_storage
-                    .field::<u8>(enum_type, "value__")?
-                    .read(),
-            ),
-            false,
-        )),
-        BaseType::Int16 => Some((
-            i128::from(
-                obj.instance_storage
-                    .field::<i16>(enum_type, "value__")?
-                    .read(),
-            ),
-            true,
-        )),
-        BaseType::UInt16 => Some((
-            i128::from(
-                obj.instance_storage
-                    .field::<u16>(enum_type, "value__")?
-                    .read(),
-            ),
-            false,
-        )),
-        BaseType::Int32 => Some((
-            i128::from(
-                obj.instance_storage
-                    .field::<i32>(enum_type, "value__")?
-                    .read(),
-            ),
-            true,
-        )),
-        BaseType::UInt32 => Some((
-            i128::from(
-                obj.instance_storage
-                    .field::<u32>(enum_type, "value__")?
-                    .read(),
-            ),
-            false,
-        )),
-        BaseType::Int64 => Some((
-            i128::from(
-                obj.instance_storage
-                    .field::<i64>(enum_type, "value__")?
-                    .read(),
-            ),
-            true,
-        )),
-        BaseType::UInt64 => Some((
-            i128::from(
-                obj.instance_storage
-                    .field::<u64>(enum_type, "value__")?
-                    .read(),
-            ),
-            false,
-        )),
-        BaseType::IntPtr => Some((
-            obj.instance_storage
-                .field::<isize>(enum_type, "value__")?
-                .read() as i128,
-            true,
-        )),
-        BaseType::UIntPtr => Some((
-            obj.instance_storage
-                .field::<usize>(enum_type, "value__")?
-                .read() as i128,
-            false,
-        )),
-        _ => None,
-    }
-}
-
-fn read_enum_bits(obj: &Object<'_>) -> Option<(TypeDescription, u128)> {
+pub(super) fn read_enum_bits(obj: &Object<'_>) -> Option<(TypeDescription, u128)> {
     let enum_type = obj.description.clone();
     let underlying = enum_type.is_enum()?;
     let method_type: MethodType = underlying.clone().into();
@@ -264,14 +157,7 @@ fn object_from_heap_storage<'gc>(storage: &HeapStorage<'gc>) -> Option<Object<'g
     }
 }
 
-fn type_from_heap_storage(storage: &HeapStorage<'_>) -> Option<TypeDescription> {
-    match storage {
-        HeapStorage::Boxed(obj) | HeapStorage::Obj(obj) => Some(obj.description.clone()),
-        HeapStorage::Str(_) | HeapStorage::Vec(_) => None,
-    }
-}
-
-fn enum_object_from_stack<'gc, T: ExceptionOps<'gc>>(
+pub(super) fn enum_object_from_stack<'gc, T: ExceptionOps<'gc>>(
     ctx: &mut T,
     value: StackValue<'gc>,
 ) -> Result<Object<'gc>, StepResult> {
@@ -305,81 +191,6 @@ fn enum_object_from_stack<'gc, T: ExceptionOps<'gc>>(
             "Specified cast is not valid.",
         )
     })
-}
-
-pub(super) fn format_enum_value_from_type(
-    enum_type: &TypeDescription,
-    raw_value: i128,
-    signed: bool,
-) -> String {
-    for field in &enum_type.definition().fields {
-        if !field.literal {
-            continue;
-        }
-
-        let Some(constant) = field.default.as_ref() else {
-            continue;
-        };
-
-        if integral_constant_as_i128(constant) == Some(raw_value) {
-            return field.name.to_string();
-        }
-    }
-
-    if signed {
-        raw_value.to_string()
-    } else {
-        (raw_value as u128).to_string()
-    }
-}
-
-pub(super) fn scalar_enum_value_from_stack(value: StackValue<'_>) -> Option<(i128, bool)> {
-    match value.coerce_enum_to_underlying() {
-        StackValue::Int32(v) => Some((i128::from(v), true)),
-        StackValue::Int64(v) => Some((i128::from(v), true)),
-        StackValue::NativeInt(v) => Some((v as i128, true)),
-        StackValue::ValueType(vt) => read_enum_value(&vt),
-        _ => None,
-    }
-}
-
-pub(super) fn enum_type_from_stack_value(value: &StackValue<'_>) -> Option<TypeDescription> {
-    match value {
-        StackValue::ValueType(vt) => Some(vt.description.clone()),
-        StackValue::ObjectRef(obj_ref) => obj_ref.as_heap_storage(type_from_heap_storage),
-        StackValue::ManagedPtr(ptr) => ptr
-            .owner()
-            .and_then(|owner| owner.as_heap_storage(type_from_heap_storage)),
-        _ => None,
-    }
-}
-
-pub(super) fn generic_enum_type(concrete: &ConcreteType) -> Option<TypeDescription> {
-    let BaseType::Type {
-        source: TypeSource::User(UserType::Definition(index)),
-        ..
-    } = concrete.get()
-    else {
-        return None;
-    };
-
-    Some(TypeDescription::new(concrete.resolution(), *index))
-}
-
-pub(super) fn format_enum_value<'gc, T: ExceptionOps<'gc>>(
-    ctx: &mut T,
-    value: StackValue<'gc>,
-) -> Result<String, StepResult> {
-    let enum_obj = enum_object_from_stack(ctx, value)?;
-    let enum_type = enum_obj.description.clone();
-    let Some((raw_value, signed)) = read_enum_value(&enum_obj) else {
-        return Err(ctx.throw_by_name_with_message(
-            "System.InvalidCastException",
-            "Specified cast is not valid.",
-        ));
-    };
-
-    Ok(format_enum_value_from_type(&enum_type, raw_value, signed))
 }
 
 #[dotnet_intrinsic("bool System.Enum::HasFlag(System.Enum)")]
@@ -477,7 +288,10 @@ fn runtime_type_from_object(loader: &AssemblyLoader, object: &Object<'_>) -> Run
         .unwrap_or_else(|| RuntimeType::Type(object.description.clone()))
 }
 
-fn runtime_type_from_heap(loader: &AssemblyLoader, object_ref: ObjectRef<'_>) -> RuntimeType {
+pub(crate) fn runtime_type_from_heap(
+    loader: &AssemblyLoader,
+    object_ref: ObjectRef<'_>,
+) -> RuntimeType {
     object_ref.as_heap_storage(|storage| match storage {
         HeapStorage::Obj(o) => runtime_type_from_object(loader, o),
         HeapStorage::Str(_) => RuntimeType::String,

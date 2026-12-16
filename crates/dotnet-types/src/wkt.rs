@@ -82,11 +82,12 @@ pub enum WellKnown {
 
     // Appended to preserve every existing well-known discriminant.
     Span1,
+    SupportComparersEnumEqualityComparer1,
 }
 
 impl WellKnown {
     /// Number of well-known type handles.
-    pub const COUNT: usize = Self::Span1 as usize + 1;
+    pub const COUNT: usize = Self::SupportComparersEnumEqualityComparer1 as usize + 1;
 
     /// Returns the canonical metadata name for this type.
     pub const fn name(self) -> &'static str {
@@ -144,6 +145,9 @@ impl WellKnown {
             Self::RuntimeTypeHandle => "System.RuntimeTypeHandle",
             Self::SupportComparersEqualityComparer1 => {
                 "DotnetRs.Comparers.Equality/GenericEqualityComparer`1"
+            }
+            Self::SupportComparersEnumEqualityComparer1 => {
+                "DotnetRs.Comparers.Equality/EnumEqualityComparer`1"
             }
             Self::SupportComparersOrderingComparer1 => {
                 "DotnetRs.Comparers.Ordering/FallbackComparer`1"
@@ -216,6 +220,9 @@ impl WellKnown {
             "System.RuntimeTypeHandle" => Self::RuntimeTypeHandle,
             "DotnetRs.Comparers.Equality/GenericEqualityComparer`1" => {
                 Self::SupportComparersEqualityComparer1
+            }
+            "DotnetRs.Comparers.Equality/EnumEqualityComparer`1" => {
+                Self::SupportComparersEnumEqualityComparer1
             }
             "DotnetRs.Comparers.Ordering/FallbackComparer`1" => {
                 Self::SupportComparersOrderingComparer1
@@ -303,6 +310,7 @@ mod tests {
         WellKnown::SupportPropertyInfo,
         WellKnown::SupportSZArrayHelper1,
         WellKnown::Span1,
+        WellKnown::SupportComparersEnumEqualityComparer1,
     ];
 
     #[test]
@@ -326,6 +334,10 @@ mod tests {
     fn span1_is_appended_without_renumbering_existing_variants() {
         assert_eq!(WellKnown::SupportSZArrayHelper1 as usize, 58);
         assert_eq!(WellKnown::Span1 as usize, 59);
+        assert_eq!(
+            WellKnown::SupportComparersEnumEqualityComparer1 as usize,
+            60
+        );
     }
 
     #[test]

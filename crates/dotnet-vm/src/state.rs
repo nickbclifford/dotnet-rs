@@ -909,6 +909,12 @@ pub struct ArenaLocalState<'gc> {
     pub(crate) wake: Arc<crate::wake::WakeEndpoint>,
     pub heap: HeapManager<'gc>,
     pub reflection: ReflectionLocalState<'gc>,
+    pub(crate) enum_infos: RefCell<
+        HashMap<
+            (TypeDescription, dotnet_types::generics::ConcreteType),
+            crate::stack::ops::EnumInfoCacheEntry<'gc>,
+        >,
+    >,
     pub active_borrows: Cell<usize>,
     pub pinvoke_last_error: i32,
     pub(crate) managed_threads: ManagedThreadLocalState<'gc>,
@@ -924,6 +930,12 @@ unsafe impl<'gc> Collect<'gc> for ArenaLocalState<'gc> {
     fn trace<Tr: Trace<'gc>>(&self, cc: &mut Tr) {
         self.heap.trace(cc);
         self.reflection.trace(cc);
+        for entry in self.enum_infos.borrow().values() {
+            entry.info.trace(cc);
+            for name in &entry.name_objects {
+                name.trace(cc);
+            }
+        }
         self.managed_threads.trace(cc);
     }
 }
@@ -938,6 +950,7 @@ impl<'gc> ArenaLocalState<'gc> {
             wake,
             heap: HeapManager::new(),
             reflection: ReflectionLocalState::new(),
+            enum_infos: RefCell::new(HashMap::new()),
             active_borrows: Cell::new(0),
             pinvoke_last_error: 0,
             managed_threads: ManagedThreadLocalState::new(),

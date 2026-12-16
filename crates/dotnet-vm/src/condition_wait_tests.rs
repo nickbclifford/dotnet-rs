@@ -3704,25 +3704,7 @@ fn monitor_enter_aliases_validate_before_acquiring() {
             false,
         ),
         (
-            System_Threading_Monitor_ReliableEnter_21c46da698e3163c,
-            false,
-            true,
-            false,
-        ),
-        (
             System_Threading_Monitor_TryEnter_a8f16726fa8c35c7,
-            true,
-            true,
-            false,
-        ),
-        (
-            System_Threading_Monitor_ReliableEnterTimeout_f0d8c1f7af155de7,
-            true,
-            true,
-            false,
-        ),
-        (
-            System_Threading_Monitor_TryEnter_FastPath_WithTimeout_41fdc46787c8a6d2,
             true,
             true,
             false,
@@ -4005,26 +3987,68 @@ fn transient_monitor_byref_is_rejected_before_commitment() {
     use dotnet_vm_ops::effects::{NativeDispatchMode, NativeOperandView, NativeSelection};
     let mut executor = validation_executor();
     let method = validation_method(&executor, false, true, false);
-    executor.with_arena(|arena| arena.mutate_root(|gc, engine| {
-        // SAFETY: F1.GcHandleRooted — the engine is the live arena root.
-        let gc = unsafe { test_gc_handle(gc, engine) };
-        let mut ctx = engine.ves_context(gc);
-        ctx.frame_stack.current_frame_mut().state.info_handle.exceptions = vec![Arc::new(boundary_section(dotnet_vm_data::exceptions::HandlerKind::Filter { clause_offset: 1 }, 0..1, 1..2))];
-        let layout = Arc::new(FieldLayoutManager { fields: Default::default(), total_size: 1, alignment: 1, gc_desc: GcDesc::default(), has_ref_fields: false });
-        let object = Object::new(TypeDescription::NULL, GenericLookup::default(), FieldStorage::new(layout, vec![0]));
-        let address = object.with_data(|data| std::ptr::NonNull::new(data.as_ptr().cast_mut()));
-        let pointer = ManagedPtr::new_transient(address, TypeDescription::NULL, object, ByteOffset::ZERO);
-        ctx.push(StackValue::ObjectRef(ObjectRef(None)));
-        ctx.push(StackValue::ManagedPtr(pointer.into()));
-        let before = ctx.evaluation_stack.stack.clone();
-        assert!(matches!(reliable_enter_select::<VesContext<'_, '_>>(&ctx, NativeOperandView::new(&ctx), &method, &Default::default()), NativeSelection::InvalidProgram));
-        assert_eq!(ctx.evaluation_stack.stack, before);
-        let result = crate::intrinsics::dispatch_method_intrinsic(
-            crate::intrinsics::MethodIntrinsicId::System_Threading_Monitor_ReliableEnter_21c46da698e3163c,
+    executor
+        .with_arena(|arena| {
+            arena.mutate_root(|gc, engine| {
+                // SAFETY: F1.GcHandleRooted — the engine is the live arena root.
+                let gc = unsafe { test_gc_handle(gc, engine) };
+                let mut ctx = engine.ves_context(gc);
+                ctx.frame_stack
+                    .current_frame_mut()
+                    .state
+                    .info_handle
+                    .exceptions = vec![Arc::new(boundary_section(
+                    dotnet_vm_data::exceptions::HandlerKind::Filter { clause_offset: 1 },
+                    0..1,
+                    1..2,
+                ))];
+                let layout = Arc::new(FieldLayoutManager {
+                    fields: Default::default(),
+                    total_size: 1,
+                    alignment: 1,
+                    gc_desc: GcDesc::default(),
+                    has_ref_fields: false,
+                });
+                let object = Object::new(
+                    TypeDescription::NULL,
+                    GenericLookup::default(),
+                    FieldStorage::new(layout, vec![0]),
+                );
+                let address =
+                    object.with_data(|data| std::ptr::NonNull::new(data.as_ptr().cast_mut()));
+                let pointer = ManagedPtr::new_transient(
+                    address,
+                    TypeDescription::NULL,
+                    object,
+                    ByteOffset::ZERO,
+                );
+                ctx.push(StackValue::ObjectRef(ObjectRef(None)));
+                ctx.push(StackValue::ManagedPtr(pointer.into()));
+                let before = ctx.evaluation_stack.stack.clone();
+                assert!(matches!(
+                    reliable_enter_select::<VesContext<'_, '_>>(
+                        &ctx,
+                        NativeOperandView::new(&ctx),
+                        &method,
+                        &Default::default()
+                    ),
+                    NativeSelection::InvalidProgram
+                ));
+                assert_eq!(ctx.evaluation_stack.stack, before);
+                let result = crate::intrinsics::dispatch_method_intrinsic(
+            crate::intrinsics::MethodIntrinsicId::System_Threading_Monitor_Enter_cf1115d21714f8ee,
             &mut ctx, method, &Default::default(), NativeDispatchMode::Call,
         );
-        assert_validation_exception(&mut ctx, result, "System.InvalidProgramException", "Common Language Runtime detected an invalid program.", None);
-    })).unwrap();
+                assert_validation_exception(
+                    &mut ctx,
+                    result,
+                    "System.InvalidProgramException",
+                    "Common Language Runtime detected an invalid program.",
+                    None,
+                );
+            })
+        })
+        .unwrap();
 }
 
 #[test]

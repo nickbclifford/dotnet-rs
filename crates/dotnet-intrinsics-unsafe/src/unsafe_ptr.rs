@@ -774,6 +774,111 @@ pub fn intrinsic_unsafe_write_unaligned<'gc, T: UnsafeIntrinsicHost<'gc>>(
     StepResult::Continue
 }
 
+// Returns a managed reference to the payload of a box, after the same null/type validation as
+// `unbox T`. Keep the box as the pointer owner so the byref remains rooted and typed.
+#[dotnet_intrinsic("static T& System.Runtime.CompilerServices.Unsafe::Unbox<T>(object)")]
+pub fn intrinsic_unsafe_unbox<'gc, T: UnsafeIntrinsicHost<'gc>>(
+    ctx: &mut T,
+    method: MethodDescription,
+    generics: &GenericLookup,
+) -> StepResult {
+    let target_type = dotnet_vm_ops::vm_try!(method.cloned_own_method_arg(generics, 0));
+    let boxed = ctx.pop_obj();
+    if boxed.0.is_none() {
+        return ctx.throw_by_name_with_message("System.NullReferenceException", NULL_REF_MSG);
+    }
+
+    let expected_description =
+        dotnet_vm_ops::vm_try!(ctx.loader().find_concrete_type(target_type.clone()));
+    let expected_generics = match target_type.get() {
+        BaseType::Type { source, .. } => dotnet_types::comparer::decompose_type_source(source).1,
+        _ => Vec::new(),
+    };
+    let exact_box_type = boxed.as_heap_storage(|storage| match storage {
+        dotnet_value::object::HeapStorage::Boxed(value) => {
+            value.description == expected_description
+                && value.generics.type_generics.as_ref() == expected_generics.as_slice()
+        }
+        _ => false,
+    });
+    if !exact_box_type || !target_type.is_value_type(ctx.loader().as_ref()) {
+        return ctx.throw_by_name_with_message(
+            "System.InvalidCastException",
+            "Unable to cast object to the requested value type.",
+        );
+    }
+
+    let Some(pointer) = boxed.pointer() else {
+        return ctx.throw_by_name_with_message("System.NullReferenceException", NULL_REF_MSG);
+    };
+    let target_description = dotnet_vm_ops::vm_try!(ctx.loader().find_concrete_type(target_type));
+    let managed = ManagedPtr::new(
+        Some(pointer),
+        target_description,
+        Some(boxed),
+        false,
+        Some(ByteOffset::new(0)),
+    )
+    .with_origin(PointerOrigin::Heap(boxed));
+    ctx.push(StackValue::ManagedPtr(managed.into()));
+    StepResult::Continue
+}
+
+fn intrinsic_unsafe_copy_typed<'gc, T: UnsafeIntrinsicHost<'gc>>(
+    ctx: &mut T,
+    method: MethodDescription,
+    generics: &GenericLookup,
+) -> StepResult {
+    let target_type = dotnet_vm_ops::vm_try!(method.cloned_own_method_arg(generics, 0));
+    let layout = dotnet_vm_ops::vm_try!(ctx.unsafe_type_layout(target_type.clone()));
+    let resolved_type = dotnet_vm_ops::vm_try!(ctx.loader().find_concrete_type(target_type));
+
+    let source = ctx.pop();
+    let destination = ctx.pop();
+    if destination.is_null() || source.is_null() {
+        return ctx.throw_by_name_with_message("System.NullReferenceException", NULL_REF_MSG);
+    }
+
+    let (source_origin, source_offset) = match ptr_info(ctx, &source) {
+        Ok(info) => info,
+        Err(error) => return error,
+    };
+    let (destination_origin, destination_offset) = match ptr_info(ctx, &destination) {
+        Ok(info) => info,
+        Err(error) => return error,
+    };
+
+    // Use the typed memory paths, not a raw block copy: these preserve embedded managed references,
+    // write barriers, owner retention, and bounds validation for both operands.
+    // SAFETY: F10.RawMemoryAccessValid — `ptr_info` retains each managed origin, and the typed
+    // memory operations check the full resolved layout range. Unmanaged ranges follow Unsafe.Copy's
+    // guest contract; the source is read before the destination is written.
+    let value = match unsafe {
+        ctx.read_unaligned(source_origin, source_offset, &layout, Some(resolved_type))
+    } {
+        Ok(value) => value,
+        Err(error) => {
+            return StepResult::not_implemented(format!("Unsafe.Copy read failed: {error}"));
+        }
+    };
+    // SAFETY: F10.RawMemoryAccessValid — same retained and bounds-checked typed-access contract as
+    // the read above; `value` retains every traced managed reference until the write completes.
+    match unsafe { ctx.write_unaligned(destination_origin, destination_offset, value, &layout) } {
+        Ok(()) => StepResult::Continue,
+        Err(error) => StepResult::not_implemented(format!("Unsafe.Copy write failed: {error}")),
+    }
+}
+
+#[dotnet_intrinsic("static void System.Runtime.CompilerServices.Unsafe::Copy<T>(void*, T&)")]
+#[dotnet_intrinsic("static void System.Runtime.CompilerServices.Unsafe::Copy<T>(T&, void*)")]
+pub fn intrinsic_unsafe_copy<'gc, T: UnsafeIntrinsicHost<'gc>>(
+    ctx: &mut T,
+    method: MethodDescription,
+    generics: &GenericLookup,
+) -> StepResult {
+    intrinsic_unsafe_copy_typed(ctx, method, generics)
+}
+
 #[dotnet_intrinsic(
     "static void System.Runtime.CompilerServices.Unsafe::CopyBlock(void*, void*, uint)"
 )]

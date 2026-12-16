@@ -9,7 +9,7 @@ public struct RuntimeFieldHandle : IEquatable<RuntimeFieldHandle>, ISerializable
 {
     [RuntimeSlot(RuntimeSlotId.RuntimeFieldHandleValue)]
     [UsedImplicitly] private nint _value;
-    public IntPtr Value => _value;
+    public IntPtr Value => ToIntPtr(this);
     
     [MethodImpl(MethodImplOptions.InternalCall)]
     private extern RuntimeFieldHandle(nint value);

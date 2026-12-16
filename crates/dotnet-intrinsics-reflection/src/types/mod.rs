@@ -17,6 +17,7 @@ use dotnet_vm_ops::SupportSlotOps;
 use dotnet_vm_ops::ops::{LoaderOps, MemoryOps, TypedStackOps};
 use dotnetdll::prelude::{BaseType, MemberType};
 
+mod interface_guid;
 pub mod type_construction;
 pub mod type_members;
 pub mod type_queries;
@@ -75,7 +76,6 @@ pub fn intrinsic_type_get_type<'gc, T: ReflectionIntrinsicHost<'gc>>(
     StepResult::Continue
 }
 
-#[dotnet_intrinsic("string System.Type::get_Name()")]
 #[dotnet_intrinsic("string System.Type::get_Namespace()")]
 #[dotnet_intrinsic("System.Type System.Type::get_BaseType()")]
 #[dotnet_intrinsic("bool System.Type::get_IsGenericType()")]
@@ -89,28 +89,19 @@ pub fn intrinsic_type_get_type<'gc, T: ReflectionIntrinsicHost<'gc>>(
 #[dotnet_intrinsic("System.Type System.Type::MakeByRefType()")]
 #[dotnet_intrinsic("System.Type System.Type::MakeArrayType()")]
 #[dotnet_intrinsic("string System.RuntimeType::ToString()")]
-#[dotnet_intrinsic("string DotnetRs.RuntimeType::ToString()")]
 #[dotnet_intrinsic("string System.RuntimeType::get_FullName()")]
-#[dotnet_intrinsic("string DotnetRs.RuntimeType::get_FullName()")]
 #[dotnet_intrinsic("string System.RuntimeType::get_Name()")]
-#[dotnet_intrinsic("string System.RuntimeType::GetName()")]
 #[dotnet_intrinsic("string System.RuntimeType::get_Namespace()")]
-#[dotnet_intrinsic("string System.RuntimeType::GetNamespace()")]
 #[dotnet_intrinsic("System.Type System.RuntimeType::get_BaseType()")]
 #[dotnet_intrinsic("System.Type System.RuntimeType::GetBaseType()")]
 #[dotnet_intrinsic("bool System.RuntimeType::get_IsGenericType()")]
-#[dotnet_intrinsic("bool System.RuntimeType::GetIsGenericType()")]
 #[dotnet_intrinsic("bool System.RuntimeType::get_IsConstructedGenericType()")]
-#[dotnet_intrinsic("bool System.RuntimeType::GetIsConstructedGenericType()")]
-#[dotnet_intrinsic("System.Type System.RuntimeType::get_GenericTypeDefinition()")]
-#[dotnet_intrinsic("System.Type System.RuntimeType::GetGenericTypeDefinition()")]
 #[dotnet_intrinsic("System.Type[] System.RuntimeType::GetGenericArguments()")]
+#[dotnet_intrinsic("System.Type System.RuntimeType::GetGenericTypeDefinition()")]
 #[dotnet_intrinsic("System.RuntimeTypeHandle System.RuntimeType::get_TypeHandle()")]
 #[dotnet_intrinsic("System.Type System.RuntimeType::MakeGenericType(System.Type[])")]
 #[dotnet_intrinsic("System.Type System.RuntimeType::MakeByRefType()")]
 #[dotnet_intrinsic("System.Type System.RuntimeType::MakeArrayType()")]
-#[dotnet_intrinsic("System.Type DotnetRs.RuntimeType::MakeByRefType()")]
-#[dotnet_intrinsic("System.Type DotnetRs.RuntimeType::MakeArrayType()")]
 #[dotnet_intrinsic(
     "System.Reflection.MethodInfo[] System.RuntimeType::GetMethods(System.Reflection.BindingFlags)"
 )]
@@ -121,16 +112,10 @@ pub fn intrinsic_type_get_type<'gc, T: ReflectionIntrinsicHost<'gc>>(
     "System.Reflection.MemberInfo[] System.RuntimeType::GetMember(string, System.Reflection.BindingFlags)"
 )]
 #[dotnet_intrinsic(
-    "System.Reflection.MemberInfo[] DotnetRs.RuntimeType::GetMember(string, System.Reflection.BindingFlags)"
-)]
-#[dotnet_intrinsic(
     "System.Reflection.MemberInfo[] System.Type::GetMember(string, System.Reflection.MemberTypes, System.Reflection.BindingFlags)"
 )]
 #[dotnet_intrinsic(
     "System.Reflection.MemberInfo[] System.RuntimeType::GetMember(string, System.Reflection.MemberTypes, System.Reflection.BindingFlags)"
-)]
-#[dotnet_intrinsic(
-    "System.Reflection.MemberInfo[] DotnetRs.RuntimeType::GetMember(string, System.Reflection.MemberTypes, System.Reflection.BindingFlags)"
 )]
 #[dotnet_intrinsic(
     "System.Reflection.MethodInfo System.RuntimeType::GetMethodImpl(string, System.Reflection.BindingFlags, System.Reflection.Binder, System.Reflection.CallingConventions, System.Type[], System.Reflection.ParameterModifier[])"
@@ -157,13 +142,7 @@ pub fn intrinsic_type_get_type<'gc, T: ReflectionIntrinsicHost<'gc>>(
     "System.Reflection.PropertyInfo[] System.RuntimeType::GetProperties(System.Reflection.BindingFlags)"
 )]
 #[dotnet_intrinsic(
-    "System.Reflection.PropertyInfo[] DotnetRs.RuntimeType::GetProperties(System.Reflection.BindingFlags)"
-)]
-#[dotnet_intrinsic(
     "System.Reflection.PropertyInfo System.RuntimeType::GetPropertyImpl(string, System.Reflection.BindingFlags, System.Reflection.Binder, System.Type, System.Type[], System.Reflection.ParameterModifier[])"
-)]
-#[dotnet_intrinsic(
-    "System.Reflection.PropertyInfo DotnetRs.RuntimeType::GetPropertyImpl(string, System.Reflection.BindingFlags, System.Reflection.Binder, System.Type, System.Type[], System.Reflection.ParameterModifier[])"
 )]
 #[dotnet_intrinsic("bool System.RuntimeType::IsPrimitiveImpl()")]
 #[dotnet_intrinsic("bool System.RuntimeType::IsArrayImpl()")]
@@ -172,19 +151,31 @@ pub fn intrinsic_type_get_type<'gc, T: ReflectionIntrinsicHost<'gc>>(
 #[dotnet_intrinsic("bool System.RuntimeType::HasElementTypeImpl()")]
 #[dotnet_intrinsic("object[] System.RuntimeType::GetCustomAttributes(bool)")]
 #[dotnet_intrinsic("object[] System.RuntimeType::GetCustomAttributes(System.Type, bool)")]
-#[dotnet_intrinsic("object[] DotnetRs.RuntimeType::GetCustomAttributes(bool)")]
-#[dotnet_intrinsic("object[] DotnetRs.RuntimeType::GetCustomAttributes(System.Type, bool)")]
-#[dotnet_intrinsic("bool DotnetRs.RuntimeType::IsDefined(System.Type, bool)")]
 #[dotnet_intrinsic("bool System.RuntimeType::IsDefined(System.Type, bool)")]
 #[dotnet_intrinsic("bool System.RuntimeType::get_IsGenericTypeDefinition()")]
-#[dotnet_intrinsic("bool System.RuntimeType::GetIsGenericTypeDefinition()")]
-#[dotnet_intrinsic("bool DotnetRs.RuntimeType::get_IsGenericTypeDefinition()")]
 #[dotnet_intrinsic("bool System.RuntimeType::get_IsGenericParameter()")]
-#[dotnet_intrinsic("bool DotnetRs.RuntimeType::get_IsGenericParameter()")]
 #[dotnet_intrinsic("System.Type[] System.RuntimeType::GetInterfaces()")]
 #[dotnet_intrinsic("System.Type System.RuntimeType::GetInterface(string, bool)")]
 #[dotnet_intrinsic("System.Type System.RuntimeType::GetElementType()")]
 #[dotnet_intrinsic("System.Reflection.TypeAttributes System.RuntimeType::GetAttributeFlagsImpl()")]
+#[dotnet_intrinsic("string System.RuntimeType::GetQualifiedName()")]
+#[dotnet_intrinsic("byte[] System.RuntimeType::GetGuid()")]
+#[dotnet_intrinsic(
+    "System.Reflection.MemberInfo[] System.RuntimeType::GetMembers(System.Reflection.BindingFlags)"
+)]
+#[dotnet_intrinsic(
+    "System.Reflection.EventInfo System.RuntimeType::GetEvent(string, System.Reflection.BindingFlags)"
+)]
+#[dotnet_intrinsic(
+    "System.Reflection.EventInfo[] System.RuntimeType::GetEvents(System.Reflection.BindingFlags)"
+)]
+#[dotnet_intrinsic(
+    "System.Type System.RuntimeType::GetNestedType(string, System.Reflection.BindingFlags)"
+)]
+#[dotnet_intrinsic(
+    "System.Type[] System.RuntimeType::GetNestedTypes(System.Reflection.BindingFlags)"
+)]
+#[dotnet_intrinsic("bool System.RuntimeType::IsCOMObjectImpl()")]
 pub fn runtime_type_intrinsic_call<'gc, T: ReflectionIntrinsicHost<'gc>>(
     ctx: &mut T,
     method: MethodDescription,
@@ -213,8 +204,13 @@ pub fn runtime_type_intrinsic_call<'gc, T: ReflectionIntrinsicHost<'gc>>(
         ("GetMembers", 1) => handle_get_members(ctx, generics),
         ("GetMember", 2) => handle_get_member(ctx, generics, false),
         ("GetMember", 3) => handle_get_member(ctx, generics, true),
+        ("GetNestedType", 2) => handle_get_nested_type(ctx, generics),
         ("GetNestedTypes", 1) => handle_get_nested_types(ctx, generics),
-        ("InvokeMember", 8) => handle_invoke_member(ctx, generics),
+        ("GetEvent", 2) => handle_get_event(ctx, generics),
+        ("GetEvents", 1) => handle_get_events(ctx, generics),
+        ("GetQualifiedName", 0) => type_queries::handle_get_qualified_name(ctx, generics),
+        ("GetGuid", 0) => type_queries::handle_get_guid(ctx, generics),
+        ("IsCOMObjectImpl", 0) => type_queries::handle_is_com_object_impl(ctx, generics),
         ("GetName" | "get_Name", 0) => handle_get_name(ctx, generics),
         ("get_FullName", 0) => handle_get_full_name(ctx, generics),
         ("ToString", 0) => handle_type_to_string(ctx, generics),
@@ -313,9 +309,6 @@ pub(crate) fn populate_reflection_array<'gc, T: MemoryOps<'gc> + TypedStackOps<'
     StepResult::Continue
 }
 
-#[dotnet_intrinsic(
-    "static void System.RuntimeTypeHandle::GetActivationInfo(System.RuntimeTypeHandle, System.IntPtr&, System.IntPtr&, System.IntPtr&, bool&)"
-)]
 pub fn runtime_type_handle_intrinsic_call<'gc, T: ReflectionIntrinsicHost<'gc>>(
     ctx: &mut T,
     method: MethodDescription,
@@ -405,7 +398,8 @@ pub fn runtime_type_handle_intrinsic_call<'gc, T: ReflectionIntrinsicHost<'gc>>(
 
             let method_idx = crate::common::get_runtime_method_index(ctx, ctor_desc, lookup);
 
-            let method_val = StackValue::NativeInt(method_idx as isize);
+            let method_val =
+                StackValue::NativeInt(dotnet_types::runtime::managed_method_pointer(method_idx));
             let layout = LayoutManager::Scalar(Scalar::NativeInt);
             // SAFETY: F2.DescriptorMatchesEcmaLayout; F10.RawMemoryAccessValid — `pfn_ctor` is the bound signature's third `IntPtr&` argument, so its target is one `nint`, exactly this `NativeInt` write.
             unsafe {

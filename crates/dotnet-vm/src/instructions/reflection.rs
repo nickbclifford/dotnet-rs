@@ -13,7 +13,7 @@ pub fn ldftn<'gc, T: VesOps<'gc>>(ctx: &mut T, param0: &MethodSource) -> StepRes
     );
 
     let index = ctx.get_runtime_method_index(method, lookup);
-    ctx.push_isize(index as isize);
+    ctx.push_isize(dotnet_types::runtime::managed_method_pointer(index));
     StepResult::Continue
 }
 
@@ -53,7 +53,7 @@ pub fn ldvirtftn<'gc, T: VesOps<'gc>>(
     ctx.rebind_lookup_for_ldftn(&mut lookup, &obj, &resolved_method);
 
     let index = ctx.get_runtime_method_index(resolved_method, lookup);
-    ctx.push_isize(index as isize);
+    ctx.push_isize(dotnet_types::runtime::managed_method_pointer(index));
     StepResult::Continue
 }
 

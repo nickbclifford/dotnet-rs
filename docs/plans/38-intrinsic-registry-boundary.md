@@ -1,6 +1,6 @@
 # Check the intrinsic registry against the class library it intercepts
 
-**Status:** Not started
+**Status:** Complete
 **Outcome:** A test fails when an intrinsic registration names no real member, when a support
 InternalCall extern has no handler, or when a public CoreLib `[Intrinsic]` method that cannot run
 its IL has no handler and is not listed by name as a known gap. The APIs that test finds broken
@@ -8,8 +8,9 @@ today work and match `dotnet` in differential fixtures.
 
 ## Problem
 
-The [boundary survey](evidence/bcl-boundary-survey.md) found that nothing ties the registry to the
-assemblies it intercepts:
+The following failures were found before the boundary checks and fixes. The
+[boundary survey](evidence/bcl-boundary-survey.md) found that nothing tied the registry to the
+assemblies it intercepted:
 
 - 55 of 637 registrations can never fire (49 in `dotnet-intrinsics-reflection`). Registration keys
   are taken verbatim from the attribute string (`crates/dotnet-vm/build_support/codegen.rs`), while
@@ -18,7 +19,8 @@ assemblies it intercepts:
   a stub's own type (`DotnetRs.RuntimeType::...`), a base type that does not declare the member
   (`MethodInfo::get_Name`), a support member that does not exist (`DotnetRs.MethodInfo::get_ReturnType`)
   or a CoreCLR name removed before .NET 10 (`Monitor::ReliableEnter`) are inert without any signal.
-- 14 support InternalCall externs have no handler. `Type.AssemblyQualifiedName`, `GetMembers`,
+- 19 support InternalCall externs had no handler; 14 caused observed API failures.
+  `Type.AssemblyQualifiedName`, `GetMembers`,
   `GetEvent(s)`, `GetNestedType(s)`, `GUID`, `InvokeMember`, `IsCOMObject`,
   `MethodInfo`/`ConstructorInfo.GetMethodImplementationFlags`,
   `MethodInfo.ReturnTypeCustomAttributes` and `RuntimeMethodHandle.GetFunctionPointer` stop the VM
@@ -39,7 +41,7 @@ assemblies it intercepts:
 
 In:
 - Registrations, support externs and public CoreLib `[Intrinsic]` methods, checked against the
-  CoreLib the harness resolves (10.x) and, where installed, a second major.
+  CoreLib the harness resolves (10.x), and against explicit .NET 11 metadata in one CI lane.
 - Fixing every failure the check reports in the classes above, except members plan 39 replaces.
 - `Enum` formatting and parsing through the cross-runtime seam.
 
@@ -65,11 +67,10 @@ build the loader the harness uses plus the support assembly, then walk `INTRINSI
    that the entry's `select` filter accepts at least one. Library targets outside CoreLib
    (`System.Linq.Expressions`, `System.Text.Json`) are checked against those assemblies. Version
    differences are explicit: an entry may be marked as existing in one major only, and the test
-   checks that claim against each installed major.
+   checks that claim against each selected major.
 2. **Every support extern is handled.** Walk the support assembly's InternalCall methods and
    require `classify_intrinsic` to return a non-`Missing` handler under the canonical key.
-3. **Every non-runnable public `[Intrinsic]` is handled or named.** Reuse `body_calls_itself`
-   and add a "body only throws" predicate; require a handler or membership in a named known-gap
+3. **Every non-runnable public `[Intrinsic]` is handled or named.** Check for a bodiless declaration or a body whose reachable paths only self-call or throw; require a handler or membership in a named known-gap
    list in the test file.
 
 The failures are fixed as each check lands, so the test enters CI green.
@@ -81,11 +82,21 @@ builds `EnumInfo<TStorage>` from metadata and shared code does formatting, `[Fla
 shared path covers them; measure `Enum.ToString` with the plan 36 profiler before and after and
 record the cost.
 
+The [measurement](evidence/38-enum-formatting.md) found `Enum.ToString()` through shared CoreLib
+6.72× slower than before the seam. The maintainer chose to keep a direct `Enum.ToString()` handler
+on the `GetEnumInfo<TStorage>` metadata cache. It follows CoreLib's member selection, and the
+cache's member order follows the sort in CoreLib's `EnumInfo<TStorage>` constructor, so duplicate-valued members
+format as they do on `dotnet` (0.99× the original cost). `ToStringInlined` and `FormatFlagNames`
+run in CoreLib. The non-generic `Enum.Parse`, `Enum.TryParse` and `Enum.ToObject` overloads run
+CoreLib's bodies: the support `RuntimeType` supplies `IsActualEnum`, and `Enum.InternalBoxEnum` is
+intercepted. The remaining `Type` enum-reflection gaps are listed under "Enum reflection on `Type`"
+in the [plans README](README.md).
+
 ## Slices
 
 1. **Keys resolve.** Add check 1. Delete the 55 dead registrations, or re-key the ones whose
    handler is reachable under a correct name. Mark the 18 single-major entries. Exit: the check
-   passes on 10.0.14, and on 11.0.0 when installed.
+   passes on 10.0.14, and on explicitly selected 11.0.0 metadata.
 2. **Support externs are handled.** Add check 2. Register handlers for the 14 failing externs
    (several have handlers under wrong names already), with a differential fixture per API family
    (`reflection/type_member_queries_42`, `reflection/method_flags_42`,
@@ -109,6 +120,33 @@ record the cost.
 - The fixtures from slices 2–4 match `dotnet` in the no-features and multithreading lanes.
 - The known-gap list names each remaining entry with its reason.
 - `docs/plans/evidence/bcl-boundary-survey.md` findings F1, F2, F4 and F5 are closed or point here.
+
+## Verification
+
+On 2026-12-16, with .NET SDK 10.0.114 and runtime 10.0.14 selected by `DOTNET_ROOT` and
+`PATH`, `cargo fmt --check`, `scripts/check_doc_drift.sh`, `./check.sh --full` and release
+Clippy with `--all-targets --no-default-features -- -D warnings` passed, both without features and
+with `--features multithreading`. The full check ran debug Clippy and workspace nextest in all ten
+shared CI configurations, including fuzzing and the `dotnet-vm` unit tests, as well as the
+build-script probes and optional compilation guards.
+
+With `DOTNET_BOUNDARY_SECONDARY_DIR` set to the pinned 11.0.0 runtime-pack DLL directory, both
+metadata audits passed: registration checked 616 entries on each major and the public intrinsic
+audit checked 107 candidates on .NET 10 and 112 on .NET 11. With the variable unset, both passed
+on .NET 10 and explicitly reported the .NET 11 skip. The support InternalCall audit runs on .NET 10.
+
+Reflection, comparer and Enum differential fixtures passed in the no-features and multithreading
+matrix lanes. The scalar conversion/estimate, unsafe copy/unbox and volatile barrier fixtures were
+also compared directly against the .NET 10 CLR in both lanes; the publication fixture ran in the
+multithreading lane. Each CLR and VM execution returned its expected exit code 42 and matched
+stdout. The conversion fixture covers in-range and exceptional `Int128`, `UInt128` and `BigInteger` destinations;
+it does not assert platform-dependent out-of-range results for primitive destinations. No fixtures were run on .NET 11.
+
+Return-parameter attribute reads reuse the PE bytes already owned by `MetadataArena`; they do
+not retain a second PE image. The first lazy return-attribute query for an assembly temporarily
+re-parses its metadata with eager attributes but without IL bodies, then keeps only the return
+attributes. MethodDef order and raw flags have a separate per-method index created at load time.
+
 
 ## Ask the maintainer only if
 

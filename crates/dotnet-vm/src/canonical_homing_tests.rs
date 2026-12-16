@@ -630,7 +630,8 @@ fn canonical_homing_field_type_accessor_owner() {
         .runtime_type_objects
         .iter()
         .find(|entry| {
-            matches!(entry.key(), RuntimeType::Type(ty) if ty.type_name() == "GenericOwner`1")
+            matches!(entry.key(), RuntimeType::Generic(ty, args)
+                if ty.type_name() == "GenericOwner`1" && args.as_slice() == [RuntimeType::Int32])
         })
         .expect("declaring type published");
     assert_eq!(declaring.value().owner_id(), owner);
@@ -966,6 +967,10 @@ fn finalizer_startup_panic_closes_the_service() {
         .recv_timeout(Duration::from_secs(20))
         .expect("start_finalizer_thread returns after the finalizer thread panics");
 
+    // Startup may observe the published abort before the panic handler closes admission.
+    wait_until("canonical service close after finalizer panic", || {
+        state.canonical.is_settled()
+    });
     assert!(state.canonical.is_settled(), "the service is closed");
     assert!(!state.canonical.is_active());
     assert!(state.is_abort_requested());

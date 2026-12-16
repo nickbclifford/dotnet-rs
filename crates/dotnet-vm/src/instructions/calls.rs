@@ -127,7 +127,7 @@ pub fn calli<'gc, T: VesOps<'gc>>(
     let Some(StackValue::NativeInt(index)) = ctx.peek() else {
         return unsupported();
     };
-    let Ok(index) = usize::try_from(index) else {
+    let Some(index) = dotnet_types::runtime::managed_method_index(index) else {
         return unsupported();
     };
     #[cfg(feature = "multithreading")]

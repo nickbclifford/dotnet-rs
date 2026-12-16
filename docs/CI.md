@@ -146,6 +146,31 @@ console-writing multicast, nested-filter, substring and weak-reference cases, ar
 sandbox denies P/Invoke. The multicast path-selection test is disabled in that configuration
 because it runs those same fixtures.
 
+### .NET boundary metadata
+
+The test matrix uses the .NET 10 SDK and runtime for the VM, support library and fixtures. In the
+Linux no-features job only, `scripts/fetch_dotnet11_boundary.sh` downloads the NuGet
+`microsoft.netcore.app.runtime.linux-x64` 11.0.0 runtime pack, checks its pinned SHA-256, and
+extracts the `runtimes/linux-x64/lib/net11.0/` DLLs into a separate directory. The two boundary
+audits then check .NET 10 and .NET 11 metadata; their successful output identifies both directories
+and versions. The support InternalCall audit and all fixture execution remain on .NET 10. No .NET 11
+host or SDK is installed or added to `PATH`.
+
+To reproduce on Linux with .NET 10 selected by `DOTNET_ROOT` and `PATH`:
+
+```bash
+bash scripts/fetch_dotnet11_boundary.sh /tmp/dotnet-boundary-net11 # directory must be empty
+export DOTNET_BOUNDARY_SECONDARY_DIR=/tmp/dotnet-boundary-net11
+cargo nextest run -p dotnet-vm --lib --no-default-features --success-output immediate \
+  -E 'test(registration_keys_resolve) | test(non_runnable_public_intrinsics_are_handled)'
+```
+
+The audits normally use only the framework selected by `find_dotnet_app_path`. If
+`DOTNET_BOUNDARY_SECONDARY_DIR` is set (even to an empty value), it must name a readable DLL
+set with .NET 11 assembly identities for CoreLib, System.Linq.Expressions and System.Text.Json;
+missing or mismatched metadata fails the audit rather than falling back to an installed framework.
+This metadata check does not establish second-major fixture parity.
+
 ### Miri
 
 Reproduce a library job with its selector from `ci.yml`, for example:
@@ -262,6 +287,7 @@ cargo run -p xtask -- fixtures cache-key --profile debug
 | `DOTNET_FIXTURES_BASE=/path` | Fixture artifacts live at this path instead of `target/<profile>/dotnet-fixtures`. |
 | `DOTNET_TEST_FILTER=<substring>` | Generate fixture tests only for matching fixture paths. |
 | `DOTNET_TEST_TIMEOUT_SECS` | Per-fixture-test timeout used by the integration tests. |
+| `DOTNET_BOUNDARY_SECONDARY_DIR=/path` | Explicit .NET 11 runtime DLL directory for the registry and public intrinsic metadata audits only; invalid or incomplete input fails. |
 
 ### Valgrind
 

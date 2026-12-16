@@ -102,6 +102,169 @@ pub trait VmResolutionOps<'gc>: ResolutionOps<'gc> {
     fn with_generics<'b>(&self, lookup: &'b GenericLookup) -> ResolutionContext<'b>;
 }
 
+/// A cached enum-format result; named values reuse the name object held by `EnumInfo.Names`.
+pub enum CachedEnumFormat<'gc> {
+    Name(ObjectRef<'gc>),
+    Text(String),
+}
+
+/// Per-arena enum metadata retained for `Enum.GetEnumInfo<TStorage>` and `Enum.ToString()`.
+///
+/// `values` and `name_objects` mirror the `Values` and `Names` arrays of `info`, in the same
+/// unsigned-storage order.
+#[derive(Clone)]
+pub struct EnumInfoCacheEntry<'gc> {
+    pub info: ObjectRef<'gc>,
+    pub names_cached: bool,
+    pub has_flags_attribute: bool,
+    pub values_are_sequential_from_zero: bool,
+    pub storage_width: usize,
+    pub values: Vec<(u128, String)>,
+    pub name_objects: Vec<ObjectRef<'gc>>,
+}
+
+/// CoreLib's `Enum.FindDefinedIndex` switches from `IndexOf` to a binary search above this many
+/// values, which changes the member chosen among duplicate values.
+const ENUM_LINEAR_SEARCH_LIMIT: usize = 32;
+
+impl<'gc> EnumInfoCacheEntry<'gc> {
+    /// Formats `value` the way CoreLib's `Enum.ToString()` does through `ToStringInlined`:
+    /// `FormatFlagNames` for `[Flags]` enums, otherwise `GetNameInlined`, falling back to the
+    /// shared CoreLib decimal formatting for an unnamed value.
+    pub fn format_value(&self, value: u128) -> Option<CachedEnumFormat<'gc>> {
+        if !self.names_cached {
+            return None;
+        }
+        let value = value & self.storage_mask();
+        if self.has_flags_attribute {
+            self.format_flag_names(value)
+        } else {
+            self.defined_index(value)
+                .map(|index| CachedEnumFormat::Name(self.name_objects[index]))
+        }
+    }
+
+    fn storage_mask(&self) -> u128 {
+        (1u128 << self.storage_width) - 1
+    }
+
+    /// `Enum.GetNameInlined`: direct indexing for sequential values, otherwise
+    /// `Enum.FindDefinedIndex`.
+    fn defined_index(&self, value: u128) -> Option<usize> {
+        if self.values_are_sequential_from_zero {
+            return usize::try_from(value)
+                .ok()
+                .filter(|index| *index < self.name_objects.len());
+        }
+        if self.values.len() > ENUM_LINEAR_SEARCH_LIMIT {
+            // `SpanHelpers.BinarySearch`; the probe order decides which duplicate is found.
+            let (mut low, mut high) = (0isize, self.values.len() as isize - 1);
+            while low <= high {
+                let middle = ((low as usize + high as usize) >> 1) as isize;
+                match value.cmp(&self.values[middle as usize].0) {
+                    std::cmp::Ordering::Equal => return Some(middle as usize),
+                    std::cmp::Ordering::Greater => low = middle + 1,
+                    std::cmp::Ordering::Less => high = middle - 1,
+                }
+            }
+            None
+        } else {
+            self.values.iter().position(|(bits, _)| *bits == value)
+        }
+    }
+
+    /// `Enum.FormatFlagNames`, combining `GetSingleFlagsEnumNameForValue` and
+    /// `TryFindFlagsNames`.
+    fn format_flag_names(&self, value: u128) -> Option<CachedEnumFormat<'gc>> {
+        if value == 0 {
+            return match self.values.first() {
+                Some((0, _)) => Some(CachedEnumFormat::Name(self.name_objects[0])),
+                _ => Some(CachedEnumFormat::Text("0".to_string())),
+            };
+        }
+
+        // Scan down to the highest value not above `value`; an exact match is the single name.
+        let mut index = self.values.len() as isize - 1;
+        while index >= 0 {
+            let bits = self.values[index as usize].0;
+            if bits <= value {
+                if bits == value {
+                    return Some(CachedEnumFormat::Name(self.name_objects[index as usize]));
+                }
+                break;
+            }
+            index -= 1;
+        }
+
+        let mut remaining = value;
+        let mut found = Vec::new();
+        while index >= 0 {
+            let (bits, name) = &self.values[index as usize];
+            if index == 0 && *bits == 0 {
+                break;
+            }
+            if remaining & bits == *bits {
+                remaining &= !bits;
+                found.push(name.as_str());
+                if remaining == 0 {
+                    break;
+                }
+            }
+            index -= 1;
+        }
+        if remaining != 0 {
+            return None;
+        }
+        // Names were found from the highest value down and are written lowest first.
+        found.reverse();
+        Some(CachedEnumFormat::Text(found.join(", ")))
+    }
+}
+
+#[cfg(test)]
+mod enum_format_tests {
+    use super::*;
+
+    #[test]
+    fn duplicate_lookup_switches_above_32_values() {
+        let mut entry = EnumInfoCacheEntry {
+            info: ObjectRef(None),
+            names_cached: true,
+            has_flags_attribute: false,
+            values_are_sequential_from_zero: false,
+            storage_width: 32,
+            values: (0..32).map(|i| (1, format!("Alias{i}"))).collect(),
+            name_objects: Vec::new(),
+        };
+        assert_eq!(entry.defined_index(1), Some(0));
+        entry.values.push((1, "Alias32".into()));
+        assert_eq!(entry.defined_index(1), Some(16));
+        assert_eq!(entry.defined_index(0), None);
+        assert_eq!(entry.defined_index(2), None);
+    }
+}
+
+/// Per-arena roots for the CoreLib enum metadata objects built by `Enum.GetEnumInfo`.
+pub trait EnumInfoCacheOps<'gc> {
+    fn cached_enum_info(
+        &self,
+        enum_type: &TypeDescription,
+        storage_type: &ConcreteType,
+    ) -> Option<(ObjectRef<'gc>, bool)>;
+    fn cache_enum_info(
+        &mut self,
+        enum_type: TypeDescription,
+        storage_type: ConcreteType,
+        entry: EnumInfoCacheEntry<'gc>,
+    );
+    fn format_cached_enum_type(
+        &self,
+        enum_type: &TypeDescription,
+        storage_type: &ConcreteType,
+        value: u128,
+    ) -> Option<CachedEnumFormat<'gc>>;
+}
+
 /// The input to unified method dispatch.
 ///
 /// Most instruction handlers begin with a metadata [`MethodSource`] and let unified dispatch
@@ -337,6 +500,7 @@ pub trait VesOps<'gc>:
     + VmManagedPtrDecodeCacheOps<'gc>
     + VmResolutionOps<'gc>
     + VmReflectionOps<'gc>
+    + EnumInfoCacheOps<'gc>
     + VmLoaderOps
     + VmStaticsOps<'gc>
     + ThreadOps

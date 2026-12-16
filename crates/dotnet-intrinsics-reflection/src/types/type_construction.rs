@@ -82,7 +82,6 @@ pub fn activator_default_select<'gc, T: ReflectionIntrinsicHost<'gc>>(
 
 #[dotnet_intrinsic("static object System.Activator::CreateInstance()", select = activator_default_select)]
 #[dotnet_intrinsic("object System.RuntimeType::CreateInstanceDefaultCtor(bool, bool)", select = activator_default_select)]
-#[dotnet_intrinsic("object DotnetRs.RuntimeType::CreateInstanceDefaultCtor(bool, bool)", select = activator_default_select)]
 pub async fn activator_default_async(fx: VmEffects) -> NativeResult {
     crate::methods::run_reflection_call(fx).await
 }

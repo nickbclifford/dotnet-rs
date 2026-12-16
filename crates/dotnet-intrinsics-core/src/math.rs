@@ -60,11 +60,15 @@ pub fn intrinsic_equality_comparer_get_default<
     generics: &GenericLookup,
 ) -> StepResult {
     let target_type = dotnet_vm_ops::vm_try!(method.cloned_own_type_arg(generics, 0));
-    let instance = dotnet_vm_ops::vm_try!(instantiate_comparer(
-        ctx,
-        target_type,
-        WellKnown::SupportComparersEqualityComparer1,
-    ));
+    let target_definition =
+        dotnet_vm_ops::vm_try!(ctx.loader().find_concrete_type(target_type.clone()));
+    // Enum.Equals(object) depends on a CLR method table pointer; compare the enum storage directly.
+    let comparer_type = if target_definition.is_enum().is_some() {
+        WellKnown::SupportComparersEnumEqualityComparer1
+    } else {
+        WellKnown::SupportComparersEqualityComparer1
+    };
+    let instance = dotnet_vm_ops::vm_try!(instantiate_comparer(ctx, target_type, comparer_type));
     ctx.push_obj(instance);
     StepResult::Continue
 }
@@ -790,6 +794,83 @@ pub fn intrinsic_mathf_fused_multiply_add<'gc, T: TypedStackOps<'gc>>(
     let right = ctx.pop_f64() as f32;
     let left = ctx.pop_f64() as f32;
     ctx.push_f64(left.mul_add(right, addend) as f64);
+    StepResult::Continue
+}
+
+#[dotnet_intrinsic("static double System.Math::ReciprocalEstimate(double)")]
+#[dotnet_intrinsic("static float System.MathF::ReciprocalEstimate(float)")]
+#[dotnet_intrinsic("static double System.Math::ReciprocalSqrtEstimate(double)")]
+#[dotnet_intrinsic("static float System.MathF::ReciprocalSqrtEstimate(float)")]
+pub fn intrinsic_numeric_reciprocal_estimate<'gc, T: TypedStackOps<'gc>>(
+    ctx: &mut T,
+    method: MethodDescription,
+    _generics: &GenericLookup,
+) -> StepResult {
+    let value = ctx.pop_f64();
+    let is_float = method.parent.type_name() == "System.MathF";
+    let result = if method.method().name == "ReciprocalSqrtEstimate" {
+        if is_float {
+            (value as f32).sqrt().recip() as f64
+        } else {
+            value.sqrt().recip()
+        }
+    } else if is_float {
+        (value as f32).recip() as f64
+    } else {
+        value.recip()
+    };
+    ctx.push_f64(result);
+    StepResult::Continue
+}
+
+#[dotnet_intrinsic("static double System.Double::MultiplyAddEstimate(double, double, double)")]
+#[dotnet_intrinsic("static float System.Single::MultiplyAddEstimate(float, float, float)")]
+pub fn intrinsic_numeric_multiply_add_estimate<'gc, T: TypedStackOps<'gc>>(
+    ctx: &mut T,
+    method: MethodDescription,
+    _generics: &GenericLookup,
+) -> StepResult {
+    let addend = ctx.pop_f64();
+    let right = ctx.pop_f64();
+    let left = ctx.pop_f64();
+    if method.parent.type_name() == "System.Single" {
+        ctx.push_f64(((left as f32).mul_add(right as f32, addend as f32)) as f64);
+    } else {
+        ctx.push_f64(left.mul_add(right, addend));
+    }
+    StepResult::Continue
+}
+
+pub fn intrinsic_numeric_convert_to_integer_native<'gc, T: TypedStackOps<'gc>>(
+    ctx: &mut T,
+    method: MethodDescription,
+    generics: &GenericLookup,
+) -> StepResult {
+    let value = ctx.pop_f64();
+    let value = if method.parent.type_name() == "System.Single" {
+        (value as f32) as f64
+    } else {
+        value
+    };
+    let target = dotnet_vm_ops::vm_try!(method.cloned_own_method_arg(generics, 0));
+    use BaseType::*;
+    match target.get() {
+        Int8 => ctx.push_i32(value as i8 as i32),
+        UInt8 => ctx.push_i32(value as u8 as i32),
+        Int16 => ctx.push_i32(value as i16 as i32),
+        UInt16 => ctx.push_i32(value as u16 as i32),
+        Int32 => ctx.push_i32(value as i32),
+        UInt32 => ctx.push_i32(value as u32 as i32),
+        Int64 => ctx.push_i64(value as i64),
+        UInt64 => ctx.push_i64(value as u64 as i64),
+        IntPtr => ctx.push_isize(value as isize),
+        UIntPtr => ctx.push_isize(value as usize as isize),
+        unsupported => {
+            return StepResult::not_implemented(format!(
+                "ConvertToIntegerNative unsupported destination: {unsupported:?}"
+            ));
+        }
+    }
     StepResult::Continue
 }
 

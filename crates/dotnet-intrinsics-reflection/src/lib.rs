@@ -156,9 +156,13 @@ pub trait ReflectionRegistryHost<'gc> {
         object: ObjectRef<'gc>,
     ) -> ObjectRef<'gc>;
 
+    fn reflection_heap_object_type(&self, object: ObjectRef<'gc>) -> RuntimeType;
+
     fn reflection_runtime_type_index_get_or_insert(&self, target: RuntimeType) -> usize;
 
     fn reflection_runtime_type_by_index(&self, index: usize) -> RuntimeType;
+
+    fn reflection_runtime_type_try_by_index(&self, index: usize) -> Option<RuntimeType>;
 
     fn reflection_runtime_method_index_get_or_insert(
         &self,
@@ -178,6 +182,11 @@ pub trait ReflectionRegistryHost<'gc> {
     ) -> usize;
 
     fn reflection_runtime_field_by_index(&self, index: usize) -> (FieldDescription, GenericLookup);
+
+    fn reflection_runtime_field_try_by_index(
+        &self,
+        index: usize,
+    ) -> Option<(FieldDescription, GenericLookup)>;
 
     fn reflection_cached_runtime_method_obj(
         &self,

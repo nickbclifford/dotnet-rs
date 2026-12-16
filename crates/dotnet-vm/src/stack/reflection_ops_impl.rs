@@ -471,6 +471,10 @@ impl<'a, 'gc> dotnet_intrinsics_reflection::ReflectionRegistryHost<'gc> for VesC
         object
     }
 
+    fn reflection_heap_object_type(&self, object: ObjectRef<'gc>) -> RuntimeType {
+        crate::intrinsics::object_ops::runtime_type_from_heap(self.loader().as_ref(), object)
+    }
+
     fn reflection_runtime_type_index_get_or_insert(&self, target: RuntimeType) -> usize {
         #[cfg(feature = "multithreading")]
         {
@@ -516,6 +520,22 @@ impl<'a, 'gc> dotnet_intrinsics_reflection::ReflectionRegistryHost<'gc> for VesC
         #[cfg(not(feature = "multithreading"))]
         {
             self.reflection().types_list_read()[index].clone()
+        }
+    }
+
+    fn reflection_runtime_type_try_by_index(&self, index: usize) -> Option<RuntimeType> {
+        #[cfg(feature = "multithreading")]
+        {
+            self.shared()
+                .reflection_registry
+                .runtime_types_rev
+                .get(&index)
+                .map(|entry| entry.clone())
+        }
+
+        #[cfg(not(feature = "multithreading"))]
+        {
+            self.reflection().types_list_read().get(index).cloned()
         }
     }
 
@@ -629,6 +649,25 @@ impl<'a, 'gc> dotnet_intrinsics_reflection::ReflectionRegistryHost<'gc> for VesC
         {
             let fields = self.reflection().fields_read();
             local_reflection_by_index(&fields, index)
+        }
+    }
+
+    fn reflection_runtime_field_try_by_index(
+        &self,
+        index: usize,
+    ) -> Option<(FieldDescription, GenericLookup)> {
+        #[cfg(feature = "multithreading")]
+        {
+            self.shared()
+                .reflection_registry
+                .runtime_fields_rev
+                .get(&index)
+                .map(|entry| entry.clone())
+        }
+
+        #[cfg(not(feature = "multithreading"))]
+        {
+            self.reflection().fields_read().get(index).cloned()
         }
     }
 

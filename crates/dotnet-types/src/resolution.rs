@@ -2,6 +2,7 @@ use dotnet_utils::sync::Mutex;
 use dotnetdll::prelude::*;
 use gc_arena::static_collect;
 use std::{
+    collections::HashMap,
     fmt::{Debug, Formatter},
     hash::Hash,
     ops::Deref,
@@ -12,12 +13,106 @@ use std::{
 #[cfg(feature = "fuzzing")]
 use arbitrary::Arbitrary;
 
+/// MethodDef details needed after accessors have been moved out of the method list.
+pub struct RawMethodDetails {
+    pub impl_flags: u16,
+    pub row: usize,
+    /// Parameter flag bytes when metadata order or reserved bits differ from the decoded form.
+    pub parameter_flags: Option<Box<[u8]>>,
+}
+
+/// Raw method details indexed by their resolved type and method member.
+pub type RawMethodMetadata = HashMap<(TypeIndex, MethodMemberIndex), RawMethodDetails>;
+type RawMethodMetadataByResolution = HashMap<usize, RawMethodMetadata>;
+
+/// Custom attributes on the return parameter of every method that declares any.
+type ReturnParameterAttributes = HashMap<MethodIndex, Vec<Attribute<'static>>>;
+
+/// Metadata input retained for resolutions whose custom attributes are decoded lazily. Return
+/// parameter attributes are not covered by that lazy path, so the first query for a resolution
+/// parses the same input once with eager attributes and keeps only the return-parameter entries.
+struct ReturnParameterSource {
+    bytes: &'static [u8],
+    options: ReadOptions,
+    attributes: Option<ReturnParameterAttributes>,
+}
+
+impl ReturnParameterSource {
+    fn attributes(&mut self) -> dotnetdll::dll::Result<&ReturnParameterAttributes> {
+        if self.attributes.is_none() {
+            self.attributes = Some(parse_return_parameter_attributes(self.bytes, self.options)?);
+        }
+        Ok(self.attributes.get_or_insert_default())
+    }
+}
+
+fn parse_return_parameter_attributes(
+    bytes: &'static [u8],
+    options: ReadOptions,
+) -> dotnetdll::dll::Result<ReturnParameterAttributes> {
+    // Everything that shapes member indices stays as it was in the original parse; only the
+    // attribute distribution and the unused method bodies differ.
+    let resolution = Resolution::parse(
+        bytes,
+        options
+            .with_lazy_attributes(false)
+            .with_lazy_method_bodies(false)
+            .with_skip_method_bodies(true),
+    )?;
+    let mut attributes = ReturnParameterAttributes::new();
+    let mut record = |index: MethodIndex, method: &Method<'static>| {
+        if let Some(metadata) = &method.return_type_metadata
+            && !metadata.attributes.is_empty()
+        {
+            attributes.insert(index, metadata.attributes.clone());
+        }
+    };
+    for (ty, _) in resolution.enumerate_type_definitions() {
+        for (index, method) in resolution.enumerate_methods(ty) {
+            record(index, method);
+        }
+        for (property, definition) in resolution.enumerate_properties(ty) {
+            if let Some(index) = resolution.property_getter_index(property) {
+                record(index, &resolution[index]);
+            }
+            if let Some(index) = resolution.property_setter_index(property) {
+                record(index, &resolution[index]);
+            }
+            for other in 0..definition.other.len() {
+                if let Some(index) = resolution.property_other_index(property, other) {
+                    record(index, &resolution[index]);
+                }
+            }
+        }
+        for (event, definition) in resolution.enumerate_events(ty) {
+            for index in [
+                Some(resolution.event_add_index(event)),
+                Some(resolution.event_remove_index(event)),
+                resolution.event_raise_index(event),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                record(index, &resolution[index]);
+            }
+            for other in 0..definition.other.len() {
+                if let Some(index) = resolution.event_other_index(event, other) {
+                    record(index, &resolution[index]);
+                }
+            }
+        }
+    }
+    Ok(attributes)
+}
+
 /// Metadata arena that owns leaked metadata and byte slices.
 /// Shared via Arc to keep metadata alive as long as any descriptor references it.
 pub struct MetadataArena {
     dynamic_method: bool,
     resolutions: Mutex<Vec<*mut Resolution<'static>>>,
     u64_slices: Mutex<Vec<*mut [u64]>>,
+    method_metadata: Mutex<RawMethodMetadataByResolution>,
+    return_parameter_sources: Mutex<HashMap<usize, ReturnParameterSource>>,
 }
 
 impl MetadataArena {
@@ -26,6 +121,8 @@ impl MetadataArena {
             dynamic_method: false,
             resolutions: Mutex::new(Vec::new()),
             u64_slices: Mutex::new(Vec::new()),
+            method_metadata: Mutex::new(HashMap::new()),
+            return_parameter_sources: Mutex::new(HashMap::new()),
         }
     }
 
@@ -35,6 +132,8 @@ impl MetadataArena {
             dynamic_method: true,
             resolutions: Mutex::new(Vec::new()),
             u64_slices: Mutex::new(Vec::new()),
+            method_metadata: Mutex::new(HashMap::new()),
+            return_parameter_sources: Mutex::new(HashMap::new()),
         }
     }
 
@@ -54,6 +153,68 @@ impl MetadataArena {
     /// The pointer must have been obtained from `Box::into_raw(vec.into_boxed_slice())`.
     pub unsafe fn add_u64_slice(self: &Arc<Self>, slice: *mut [u64]) {
         self.u64_slices.lock().push(slice);
+    }
+
+    /// Retains MethodDef ordering, implementation flags, and exceptional parameter flag bytes.
+    pub fn set_raw_method_metadata(
+        &self,
+        resolution: *const Resolution<'static>,
+        metadata: RawMethodMetadata,
+    ) {
+        self.method_metadata
+            .lock()
+            .insert(resolution as usize, metadata);
+    }
+
+    /// Retains the metadata input of a resolution parsed with lazy custom attributes, so return
+    /// parameter attributes can be read on demand.
+    pub fn set_return_parameter_source(
+        &self,
+        resolution: *const Resolution<'static>,
+        bytes: &'static [u8],
+        options: ReadOptions,
+    ) {
+        if !options.lazy_attributes {
+            return;
+        }
+        self.return_parameter_sources.lock().insert(
+            resolution as usize,
+            ReturnParameterSource {
+                bytes,
+                options,
+                attributes: None,
+            },
+        );
+    }
+
+    /// Reads the return-parameter attributes of `method` from the input retained for
+    /// `resolution`, or `None` when no input was retained. The first read of a resolution parses
+    /// it; the parse runs under the source table's lock, so concurrent first reads share it.
+    fn return_parameter_attributes(
+        &self,
+        resolution: *const Resolution<'static>,
+        method: MethodIndex,
+    ) -> Option<dotnetdll::dll::Result<Vec<Attribute<'static>>>> {
+        let mut sources = self.return_parameter_sources.lock();
+        let source = sources.get_mut(&(resolution as usize))?;
+        Some(
+            source
+                .attributes()
+                .map(|attributes| attributes.get(&method).cloned().unwrap_or_default()),
+        )
+    }
+
+    fn raw_method_impl_flags(
+        &self,
+        resolution: *const Resolution<'static>,
+        type_index: TypeIndex,
+        member_index: MethodMemberIndex,
+    ) -> Option<u16> {
+        self.method_metadata
+            .lock()
+            .get(&(resolution as usize))?
+            .get(&(type_index, member_index))
+            .map(|details| details.impl_flags)
     }
 }
 
@@ -162,6 +323,67 @@ impl ResolutionS {
                 panic!("ResolutionS NULL");
             }
         }
+    }
+
+    /// Returns the custom attributes declared on the return parameter of `method`.
+    ///
+    /// Lazily decoded resolutions parse their retained input once on the first call; resolutions
+    /// with eagerly distributed attributes read them directly.
+    pub fn return_parameter_attributes(
+        &self,
+        method: MethodIndex,
+    ) -> dotnetdll::dll::Result<Vec<Attribute<'static>>> {
+        if let Some((arena, resolution)) = &self.0
+            && let Some(attributes) = arena.return_parameter_attributes(resolution.as_ptr(), method)
+        {
+            return attributes;
+        }
+        Ok(self.definition()[method]
+            .return_type_metadata
+            .as_ref()
+            .map(|metadata| metadata.attributes.clone())
+            .unwrap_or_default())
+    }
+
+    /// Returns the original zero-based MethodDef row for a method, if available.
+    pub fn raw_method_row(
+        &self,
+        type_index: TypeIndex,
+        member_index: MethodMemberIndex,
+    ) -> Option<usize> {
+        let (arena, resolution) = self.0.as_ref()?;
+        let metadata = arena.method_metadata.lock();
+        metadata
+            .get(&(resolution.as_ptr() as usize))?
+            .get(&(type_index, member_index))
+            .map(|details| details.row)
+    }
+
+    /// Returns raw parameter flag bytes when their metadata representation cannot be reconstructed
+    /// from the decoded parameters. The return parameter is excluded.
+    pub fn raw_parameter_flags(
+        &self,
+        type_index: TypeIndex,
+        member_index: MethodMemberIndex,
+    ) -> Option<Box<[u8]>> {
+        let (arena, resolution) = self.0.as_ref()?;
+        let metadata = arena.method_metadata.lock();
+        metadata
+            .get(&(resolution.as_ptr() as usize))?
+            .get(&(type_index, member_index))?
+            .parameter_flags
+            .clone()
+    }
+
+    /// Returns the original MethodImpl flags for a defined method, when its metadata was loaded
+    /// from a PE image that retained the raw metadata table values.
+    pub fn raw_method_impl_flags(
+        &self,
+        type_index: TypeIndex,
+        member_index: MethodMemberIndex,
+    ) -> Option<u16> {
+        let (arena, resolution) = self.0.as_ref()?;
+        arena.raw_method_impl_flags(resolution.as_ptr(), type_index, member_index)
     }
 }
 

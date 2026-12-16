@@ -18,17 +18,17 @@ public class Equality
 
         Type comparerType;
 
-        if (type.IsAssignableTo(typeof(IEquatable<>).MakeGenericType(type)))
-        {
-            comparerType = typeof(GenericEqualityComparer<>).MakeGenericType(type);
-        }
-        else if (type.IsGenericType && type.GetGenericTypeDefinition() == typeof(Nullable<>))
+        if (type.IsGenericType && type.GetGenericTypeDefinition() == typeof(Nullable<>))
         {
             comparerType = typeof(NullableEqualityComparer<>).MakeGenericType(type.GenericTypeArguments[0]);
         }
         else if (type.IsEnum)
         {
             comparerType = typeof(EnumEqualityComparer<>).MakeGenericType(type);
+        }
+        else if (type.IsAssignableTo(typeof(IEquatable<>).MakeGenericType(type)))
+        {
+            comparerType = typeof(GenericEqualityComparer<>).MakeGenericType(type);
         }
         else
         {

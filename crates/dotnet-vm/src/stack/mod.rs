@@ -68,6 +68,7 @@ use std::cell::Cell;
 mod call_ops_impl;
 pub mod context;
 mod context_ops;
+mod enum_info_cache_ops;
 mod exception_ops_impl;
 mod managed_ptr_decode_cache;
 mod memory_ops_impl;

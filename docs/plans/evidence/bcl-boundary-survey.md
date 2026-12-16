@@ -3,8 +3,8 @@
 Survey of 2026-12-15, on `main` at 046dd96e. It measures where dotnet-rs cuts into the shared
 class library: every `#[dotnet_intrinsic]` registration, every InternalCall extern in the support
 assembly, and the BCL's own runtime-facing seams (InternalCall, QCall, `[Intrinsic]`, and the
-public abstract types each runtime subclasses privately). Findings are leads; nothing here has been
-changed in the tree.
+public abstract types each runtime subclasses privately). The inventories and probes below are historical;
+current dispositions follow the relevant findings.
 
 ## Sources and method
 
@@ -114,6 +114,11 @@ Those are layout facts the three runtimes share, apart from `typeImpl` (see F3).
 
 ### F1. 55 registrations can never fire, and nothing checks keys
 
+**Disposition:** Closed by [the registry boundary work](../38-intrinsic-registry-boundary.md).
+Dead aliases were removed and `registration_keys_resolve` checks each generated candidate, selector
+and handler against .NET 10 metadata; one CI lane also checks the pinned .NET 11 metadata. A local
+rehearsal with .NET 10.0.14 and the extracted 11.0.0 pack checked 616 registrations on each major.
+
 | Cause | Count | Examples |
 |---|---|---|
 | `System.RuntimeType` or `RuntimeTypeHandle` member that exists neither in CoreLib nor in the stub | 16 | `RuntimeType::GetIsValueType`, `get_IsInterface`, `GetName`, `GetAssembly`, `RuntimeTypeHandle::GetActivationInfo/5` |
@@ -134,6 +139,13 @@ virtual resolution (`crates/dotnet-runtime-resolver/src/methods.rs:426`) runs fi
 registry is consulted on the resolved method.
 
 ### F2. Support-assembly externs with no handler
+
+**Disposition:** The support InternalCall audit requires handlers and the missing handlers were
+implemented. `EventInfo`-backed queries and event invocation are explicitly deferred to
+[reflection object modeling](../39-reflection-object-model.md); other supported query and invocation
+paths have differential fixtures. Method implementation flags use raw MethodDef bits for application
+and support metadata, retaining the decoded fallback for synthetic methods; the fixture checks the
+`AggressiveInlining | AggressiveOptimization` value.
 
 Of the 113 InternalCall externs in `support.dll`, 19 have no registration under the key lookup would
 build. Probing each on the VM, 5 are harmless because an intercepted caller never reaches them
@@ -187,18 +199,38 @@ objects only.
 
 ### F4. `[Intrinsic]` and fallback gaps
 
-The VM correctly refuses to run `[Intrinsic]` bodies that only call themselves
-(`metadata.rs:188`). Six public .NET 10 APIs in that class have no handler, so they fail with
-`Missing intrinsic implementation`:
+**Disposition:** The public intrinsic audit checks .NET 10 and, in one CI lane, .NET 11 metadata.
+The local pack rehearsal checked 107 and 112 candidates respectively, including property accessors.
+C# extension-block grouping types carry throw-only declaration markers; their callable
+implementations on the outer type are audited. Exactly four .NET 11 ISA gaps are listed by name.
+`ConvertToIntegerNative<T>` routes non-primitive destinations through CoreLib
+`ConvertToInteger<T>`, which calls the destination's `CreateSaturating`. Fixtures cover in-range
+`Int128`, `UInt128` and `BigInteger` inputs for both precisions and selected non-primitive
+exceptional inputs. No .NET 11 fixture execution is implied.
 
-- `Math.ReciprocalEstimate`, `MathF.ReciprocalSqrtEstimate` (and their siblings)
-- `double.ConvertToIntegerNative<T>`, `double.MultiplyAddEstimate` (and the `float` versions)
-- `Volatile.ReadBarrier`, `Volatile.WriteBarrier`
+The VM correctly refuses to run `[Intrinsic]` bodies that only call themselves. The public gaps
+listed here are now handled by registered reciprocal/reciprocal-sqrt estimate and `MultiplyAddEstimate`
+handlers for both precisions, generic `ConvertToIntegerNative<T>` handlers, and Acquire/Release
+`Volatile` barriers. `Unsafe.Unbox<T>` returns a typed, rooted managed reference after box validation;
+both `Unsafe.Copy` directions use typed memory reads/writes so embedded references retain GC tracing
+and write barriers. Differential fixtures cover approximation tolerances, defined conversions,
+alias mutation, invalid boxes, typed copies and publication with `Thread.Join` synchronization. The
+metadata audit exercises .NET 10 and explicitly selected .NET 11 metadata, and distinguishes these
+gaps from managed fallbacks and conditional validation throws.
 
-Three more `[Intrinsic]` methods have IL that throws `PlatformNotSupportedException` and no
-handler: `Unsafe.Unbox<T>` and both `Unsafe.Copy` overloads. All three throw on the VM.
+The remaining named non-runnable public candidates are four .NET 11
+`AvxVnni.V512.MultiplyWideningAndAdd` and `MultiplyWideningAndAddSaturate` overloads. They are listed by exact signature in the
+metadata audit because the VM does not implement architecture-specific vector ISA expansion; they
+are outside this slice's scalar math/numeric boundary.
 
 ### F5. Intercept altitude: public API reimplemented above a cross-runtime seam
+
+**Disposition:** `Enum.GetEnumInfo<TStorage>` now supplies typed, cached metadata to shared
+CoreLib formatting and parsing. The retained direct `Enum.ToString()` handler uses that cache and
+matches CoreLib's alias selection; its cost and the maintainer's decision are in the
+[measurement](38-enum-formatting.md). Non-generic parsing and boxing use the shared paths with
+support for `IsActualEnum` and `Enum.InternalBoxEnum`. Remaining `Type` enum-reflection gaps are
+listed in the [plans README](../README.md). The following description is the original finding.
 
 `Enum.ToString()` is intercepted and reimplemented in Rust
 (`crates/dotnet-vm/src/intrinsics/text_ops.rs:152`). The reimplementation does not do `[Flags]`

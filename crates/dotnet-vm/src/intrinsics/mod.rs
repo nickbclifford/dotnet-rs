@@ -135,10 +135,12 @@ pub mod app_context;
 pub mod constants;
 pub mod cpu_intrinsics;
 pub mod diagnostics;
+mod enum_ops;
 pub mod exceptions;
 pub mod gc;
 pub mod linq_expressions;
 pub mod metadata;
+pub mod numeric;
 pub mod object_ops;
 pub mod static_registry;
 
@@ -290,6 +292,27 @@ impl IntrinsicRegistry {
             }
         }
         None
+    }
+
+    #[cfg(test)]
+    pub(super) fn method_key_for_test<'a>(
+        &self,
+        method: &MethodDescription,
+        loader: &AssemblyLoader,
+        signature: &dotnetdll::prelude::ManagedMethod<dotnetdll::prelude::MethodType>,
+        buf: &'a mut [u8],
+    ) -> Option<&'a str> {
+        self.build_method_key(method, loader, signature, buf)
+    }
+
+    #[cfg(test)]
+    pub(super) fn field_key_for_test<'a>(
+        &self,
+        field: &FieldDescription,
+        loader: &AssemblyLoader,
+        buf: &'a mut [u8],
+    ) -> Option<&'a str> {
+        self.build_field_key(field, loader, buf)
     }
 
     fn build_method_key<'a>(
@@ -545,10 +568,8 @@ mod async_registry_tests {
             ("System.GC", "Collect"),
             ("System.Threading.Thread", "Join"),
             ("System.Threading.LowLevelLock", "Acquire"),
-            ("System.Threading.Monitor", "ReliableEnter"),
             ("System.Threading.Monitor", "Enter"),
             ("System.Threading.Monitor", "TryEnter"),
-            ("System.Threading.Monitor", "ReliableEnterTimeout"),
             ("System.Threading.Monitor", "TryEnter_FastPath"),
             ("System.Threading.Monitor", "TryEnter_FastPath_WithTimeout"),
         ];
@@ -623,13 +644,6 @@ mod async_registry_tests {
             ),
             (
                 "System.Threading.Monitor",
-                "ReliableEnter",
-                true,
-                "Void",
-                &["Object", "Boolean&"][..],
-            ),
-            (
-                "System.Threading.Monitor",
                 "Enter",
                 true,
                 "Void",
@@ -652,13 +666,6 @@ mod async_registry_tests {
             (
                 "System.Threading.Monitor",
                 "TryEnter",
-                true,
-                "Void",
-                &["Object", "Int32", "Boolean&"][..],
-            ),
-            (
-                "System.Threading.Monitor",
-                "ReliableEnterTimeout",
                 true,
                 "Void",
                 &["Object", "Int32", "Boolean&"][..],
@@ -676,13 +683,6 @@ mod async_registry_tests {
                 true,
                 "Boolean",
                 &["Object", "Int32"][..],
-            ),
-            (
-                "System.Threading.Monitor",
-                "TryEnter_FastPath_WithTimeout",
-                true,
-                "Void",
-                &["Object", "Int32", "Boolean&"][..],
             ),
         ] {
             assert!(

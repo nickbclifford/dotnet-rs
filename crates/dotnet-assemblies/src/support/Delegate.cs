@@ -15,7 +15,8 @@ public abstract class Delegate : ICloneable, ISerializable
     protected Delegate(object target, nint method)
     {
         _target = target;
-        _method = method;
+        // Guest method pointers reserve zero for null; this slot stores the registry index.
+        _method = method - 1;
     }
 
     public extern object? Target { [MethodImpl(MethodImplOptions.InternalCall)] get; }

@@ -252,7 +252,6 @@ pub(crate) async fn enter_effect(
 pub async fn monitor_enter(fx: VmEffects) -> NativeResult {
     enter_effect(fx, false, false, false).await
 }
-#[dotnet_intrinsic("static void System.Threading.Monitor::ReliableEnter(object, bool&)", select = reliable_enter_select)]
 #[dotnet_intrinsic("static void System.Threading.Monitor::Enter(object, bool&)", select = reliable_enter_select)]
 pub async fn monitor_reliable_enter(fx: VmEffects) -> NativeResult {
     enter_effect(fx, false, true, false).await
@@ -260,8 +259,6 @@ pub async fn monitor_reliable_enter(fx: VmEffects) -> NativeResult {
 // These private CoreLib helpers are also called by public TryEnter overloads; route them through
 // the same argument gate so helper dispatch cannot bypass validation.
 #[dotnet_intrinsic("static void System.Threading.Monitor::TryEnter(object, int, bool&)", select = try_enter_ref_select)]
-#[dotnet_intrinsic("static void System.Threading.Monitor::ReliableEnterTimeout(object, int, bool&)", select = try_enter_ref_select)]
-#[dotnet_intrinsic("static void System.Threading.Monitor::TryEnter_FastPath_WithTimeout(object, int, bool&)", select = try_enter_ref_select)]
 pub async fn monitor_try_enter_ref(fx: VmEffects) -> NativeResult {
     enter_effect(fx, true, true, false).await
 }

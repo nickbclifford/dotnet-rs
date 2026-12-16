@@ -23,7 +23,7 @@ use dotnet_vm_ops::SupportSlotOps;
 use dotnet_vm_ops::effects::{
     CanonicalKey, NativeInvocation, NativeOperandView, NativeResult, NativeSelection, VmEffects,
 };
-use dotnet_vm_ops::ops::{EvalStackOps, ExceptionOps, LoaderOps, MemoryOps, TypedStackOps};
+use dotnet_vm_ops::ops::{LoaderOps, MemoryOps, TypedStackOps};
 use dotnetdll::prelude::{
     Accessibility, AlwaysFailsResolver, BaseType, FixedArg, IntegralParam, MemberAccessibility,
     MemberType, MethodMemberIndex, MethodReferenceParent, ParameterType, TypeSource, UserMethod,
@@ -227,7 +227,6 @@ pub fn assembly_fallback<'gc, T: ReflectionIntrinsicHost<'gc>>(
 
 #[dotnet_intrinsic("System.Reflection.Assembly System.Type::get_Assembly()", select = assembly_select, fallback = assembly_fallback)]
 #[dotnet_intrinsic("System.Reflection.Assembly System.RuntimeType::get_Assembly()", select = assembly_select, fallback = assembly_fallback)]
-#[dotnet_intrinsic("System.Reflection.Assembly System.RuntimeType::GetAssembly()", select = assembly_select, fallback = assembly_fallback)]
 pub async fn assembly_async(mut fx: VmEffects) -> NativeResult {
     let (receiver, resolution) = {
         let mut vm = fx.vm().await?;
@@ -627,6 +626,34 @@ pub(crate) fn collect_method_custom_attributes<'gc, T: ReflectionIntrinsicHost<'
     Ok(attributes)
 }
 
+/// Collects the materialized custom attributes declared on the return parameter of `method`.
+/// They resolve against the declaring type's metadata like the method's own attributes.
+pub(crate) fn collect_return_parameter_custom_attributes<'gc, T: ReflectionIntrinsicHost<'gc>>(
+    ctx: &mut T,
+    method: MethodDescription,
+    attribute_filter: Option<TypeDescription>,
+) -> Result<Vec<ObjectRef<'gc>>, VmError> {
+    let owner_type = method.parent.clone();
+    let return_attributes = method
+        .resolution()
+        .return_parameter_attributes(method.method_index())
+        .map_err(|error| {
+            dotnet_types::error::ExecutionError::InternalError(
+                format!("failed to read return parameter attributes: {error}").into(),
+            )
+        })?;
+
+    let mut attributes = Vec::new();
+    for attribute in &return_attributes {
+        if let Some(attr_obj) =
+            materialize_custom_attribute(ctx, &owner_type, attribute, &attribute_filter)?
+        {
+            attributes.push(attr_obj);
+        }
+    }
+    Ok(attributes)
+}
+
 /// Collects the materialized custom attributes declared directly on `field`,
 /// mirroring [`collect_method_custom_attributes`] for the field-level metadata
 /// table.
@@ -754,35 +781,18 @@ pub fn handle_get_methods<'gc, T: ReflectionIntrinsicHost<'gc>>(
     let obj = ctx.pop_obj();
     let target_type = dotnet_vm_ops::vm_try!(crate::common::resolve_runtime_type(ctx, obj));
 
-    const BINDING_FLAGS_INSTANCE: i32 = 4;
-    const BINDING_FLAGS_STATIC: i32 = 8;
-    const BINDING_FLAGS_PUBLIC: i32 = 16;
-    const BINDING_FLAGS_NON_PUBLIC: i32 = 32;
-
     let mut methods_objs = Vec::new();
     if let Some((td, lookup)) = member_lookup_target(ctx, &target_type) {
-        for (idx, m) in td.definition().methods.iter().enumerate() {
-            let is_public = m.accessibility == MemberAccessibility::Access(Accessibility::Public);
-            let is_static = !m.signature.instance;
+        for desc in declared_method_descriptions(&td, &lookup) {
+            let method = desc.method();
+            let is_public =
+                method.accessibility == MemberAccessibility::Access(Accessibility::Public);
+            let is_static = !desc.signature().instance;
 
-            let match_public = if is_public {
-                (flags & BINDING_FLAGS_PUBLIC) != 0
-            } else {
-                (flags & BINDING_FLAGS_NON_PUBLIC) != 0
-            };
-            let match_static = if is_static {
-                (flags & BINDING_FLAGS_STATIC) != 0
-            } else {
-                (flags & BINDING_FLAGS_INSTANCE) != 0
-            };
-
-            if match_public && match_static && m.name != ".ctor" && m.name != ".cctor" {
-                let desc = MethodDescription::new(
-                    td.clone(),
-                    lookup.clone(),
-                    td.resolution.clone(),
-                    MethodMemberIndex::Method(idx),
-                );
+            if method.name != ".ctor"
+                && method.name != ".cctor"
+                && member_matches_binding_flags(is_public, is_static, flags)
+            {
                 methods_objs.push(crate::common::get_runtime_method_obj(
                     ctx,
                     desc,
@@ -850,6 +860,7 @@ pub(crate) fn preflight_type_member_objects<'gc, T: ReflectionIntrinsicHost<'gc>
         "GetFields" => WellKnown::ReflectionFieldInfo,
         "GetProperties" => WellKnown::ReflectionPropertyInfo,
         "GetMembers" | "GetMember" => WellKnown::ReflectionMemberInfo,
+        "GetNestedTypes" => WellKnown::Type,
         _ => return None,
     };
     if !method.signature().instance {
@@ -868,6 +879,17 @@ pub(crate) fn preflight_type_member_objects<'gc, T: ReflectionIntrinsicHost<'gc>
     let StackValue::Int32(flags) = ctx.peek_stack_at(0) else {
         return None;
     };
+    if name == "GetMembers" {
+        let (members, has_event) = select_members(ctx, &target_type, flags);
+        if has_event {
+            return None;
+        }
+        let keys = members
+            .into_iter()
+            .map(|member| member.canonical_key())
+            .collect();
+        return ctx.reflection_push_canonical_array_on_miss(keys, parameter_count + 1, element);
+    }
     let ignore_case = flags & BINDING_FLAGS_IGNORE_CASE != 0;
     let name_filter = if name == "GetMember" {
         let StackValue::ObjectRef(name_object) = ctx.peek_stack_at(parameter_count - 1) else {
@@ -892,6 +914,7 @@ pub(crate) fn preflight_type_member_objects<'gc, T: ReflectionIntrinsicHost<'gc>
             "GetConstructors" | "GetConstructorImpl" => MEMBER_TYPES_CONSTRUCTOR,
             "GetFields" | "GetField" => MEMBER_TYPES_FIELD,
             "GetProperties" | "GetPropertyImpl" => MEMBER_TYPES_PROPERTY,
+            "GetNestedTypes" => MEMBER_TYPES_NESTED_TYPE,
             _ => MEMBER_TYPES_ALL,
         }
     };
@@ -916,27 +939,28 @@ pub(crate) fn preflight_type_member_objects<'gc, T: ReflectionIntrinsicHost<'gc>
         if member_types & kind == 0 {
             continue;
         }
-        for (index, member) in td.definition().methods.iter().enumerate() {
+        for description in declared_method_descriptions(&td, &lookup) {
+            let method = description.method();
             let selected = if constructor {
-                member.name == ".ctor"
+                method.name == ".ctor" || (name != "GetConstructors" && method.name == ".cctor")
             } else {
-                member.name != ".ctor" && member.name != ".cctor"
+                method.name != ".ctor" && method.name != ".cctor"
             };
-            if !selected || !member_name_matches(&member.name) {
+            if !selected || !member_name_matches(&method.name) {
                 continue;
             }
             let is_public =
-                member.accessibility == MemberAccessibility::Access(Accessibility::Public);
-            if !binding_matches(is_public, !member.signature.instance) {
+                method.accessibility == MemberAccessibility::Access(Accessibility::Public);
+            if !binding_matches(is_public, !description.signature().instance) {
                 continue;
             }
-            let description = MethodDescription::new(
-                td.clone(),
-                lookup.clone(),
-                td.resolution.clone(),
-                MethodMemberIndex::Method(index),
-            );
             keys.push(CanonicalKey::Method(description, lookup.clone()));
+        }
+    }
+
+    if member_types & MEMBER_TYPES_NESTED_TYPE != 0 {
+        for nested in nested_type_descriptions(&td, flags, None) {
+            keys.push(CanonicalKey::Type(RuntimeType::Type(nested)));
         }
     }
 
@@ -1304,6 +1328,79 @@ fn member_matches_binding_flags(is_public: bool, is_static: bool, flags: i32) ->
     match_public && match_static
 }
 
+fn declared_method_descriptions(
+    td: &TypeDescription,
+    lookup: &GenericLookup,
+) -> Vec<MethodDescription> {
+    let mut methods = (0..td.definition().methods.len())
+        .map(|index| {
+            MethodDescription::new(
+                td.clone(),
+                lookup.clone(),
+                td.resolution.clone(),
+                MethodMemberIndex::Method(index),
+            )
+        })
+        .collect::<Vec<_>>();
+    for (property, definition) in td.definition().properties.iter().enumerate() {
+        if definition.getter.is_some() {
+            methods.push(MethodDescription::new(
+                td.clone(),
+                lookup.clone(),
+                td.resolution.clone(),
+                MethodMemberIndex::PropertyGetter(property),
+            ));
+        }
+        if definition.setter.is_some() {
+            methods.push(MethodDescription::new(
+                td.clone(),
+                lookup.clone(),
+                td.resolution.clone(),
+                MethodMemberIndex::PropertySetter(property),
+            ));
+        }
+        for other in 0..definition.other.len() {
+            methods.push(MethodDescription::new(
+                td.clone(),
+                lookup.clone(),
+                td.resolution.clone(),
+                MethodMemberIndex::PropertyOther { property, other },
+            ));
+        }
+    }
+    for (event, definition) in td.definition().events.iter().enumerate() {
+        methods.push(MethodDescription::new(
+            td.clone(),
+            lookup.clone(),
+            td.resolution.clone(),
+            MethodMemberIndex::EventAdd(event),
+        ));
+        methods.push(MethodDescription::new(
+            td.clone(),
+            lookup.clone(),
+            td.resolution.clone(),
+            MethodMemberIndex::EventRemove(event),
+        ));
+        if definition.raise_event.is_some() {
+            methods.push(MethodDescription::new(
+                td.clone(),
+                lookup.clone(),
+                td.resolution.clone(),
+                MethodMemberIndex::EventRaise(event),
+            ));
+        }
+        for other in 0..definition.other.len() {
+            methods.push(MethodDescription::new(
+                td.clone(),
+                lookup.clone(),
+                td.resolution.clone(),
+                MethodMemberIndex::EventOther { event, other },
+            ));
+        }
+    }
+    methods
+}
+
 fn push_method_members_if_match<'gc, T: ReflectionIntrinsicHost<'gc>>(
     ctx: &mut T,
     td: &TypeDescription,
@@ -1315,9 +1412,10 @@ fn push_method_members_if_match<'gc, T: ReflectionIntrinsicHost<'gc>>(
 ) {
     let ignore_case = (flags & BINDING_FLAGS_IGNORE_CASE) != 0;
 
-    for (idx, method) in td.definition().methods.iter().enumerate() {
+    for desc in declared_method_descriptions(td, lookup) {
+        let method = desc.method();
         let matches_member_type = if require_ctor {
-            method.name == ".ctor"
+            method.name == ".ctor" || method.name == ".cctor"
         } else {
             method.name != ".ctor" && method.name != ".cctor"
         };
@@ -1326,16 +1424,10 @@ fn push_method_members_if_match<'gc, T: ReflectionIntrinsicHost<'gc>>(
         }
 
         let is_public = method.accessibility == MemberAccessibility::Access(Accessibility::Public);
-        let is_static = !method.signature.instance;
+        let is_static = !desc.signature().instance;
         if member_name_matches(name_filter, &method.name, ignore_case)
             && member_matches_binding_flags(is_public, is_static, flags)
         {
-            let desc = MethodDescription::new(
-                td.clone(),
-                lookup.clone(),
-                td.resolution.clone(),
-                MethodMemberIndex::Method(idx),
-            );
             member_objs.push(crate::common::get_runtime_method_obj(
                 ctx,
                 desc,
@@ -1343,6 +1435,79 @@ fn push_method_members_if_match<'gc, T: ReflectionIntrinsicHost<'gc>>(
             ));
         }
     }
+}
+
+fn nested_type_matches_flags(td: &TypeDescription, flags: i32) -> bool {
+    use dotnetdll::resolved::types::Accessibility as TypeAccessibility;
+
+    let public = matches!(
+        td.definition().flags.accessibility,
+        TypeAccessibility::Nested(dotnetdll::prelude::Accessibility::Public)
+    );
+    if public {
+        (flags & BINDING_FLAGS_PUBLIC) != 0
+    } else {
+        (flags & BINDING_FLAGS_NON_PUBLIC) != 0
+    }
+}
+
+fn nested_type_descriptions(
+    td: &TypeDescription,
+    flags: i32,
+    name: Option<&str>,
+) -> Vec<TypeDescription> {
+    let ignore_case = (flags & BINDING_FLAGS_IGNORE_CASE) != 0;
+    td.resolution
+        .definition()
+        .enumerate_type_definitions()
+        .filter_map(|(index, _)| {
+            let nested = TypeDescription::new(td.resolution.clone(), index);
+            let definition = nested.definition();
+            (definition.encloser == Some(td.index)
+                && nested_type_matches_flags(&nested, flags)
+                && name.is_none_or(|name| {
+                    member_name_matches(Some(name), &definition.name, ignore_case)
+                }))
+            .then_some(nested)
+        })
+        .collect()
+}
+
+fn type_has_matching_event(
+    td: &TypeDescription,
+    name_filter: Option<&str>,
+    member_types: i32,
+    flags: i32,
+) -> bool {
+    if member_types & MEMBER_TYPES_EVENT == 0 {
+        return false;
+    }
+    let ignore_case = (flags & BINDING_FLAGS_IGNORE_CASE) != 0;
+    td.definition().events.iter().any(|event| {
+        member_name_matches(name_filter, &event.name, ignore_case)
+            && event_matches_binding_flags(event, flags)
+    })
+}
+
+fn event_matches_binding_flags(
+    event: &dotnetdll::resolved::members::Event<'_>,
+    flags: i32,
+) -> bool {
+    use dotnetdll::prelude::{Accessibility, MemberAccessibility};
+
+    let accessors = [&event.add_listener, &event.remove_listener];
+    let public = accessors
+        .iter()
+        .any(|method| method.accessibility == MemberAccessibility::Access(Accessibility::Public));
+    let non_public = accessors
+        .iter()
+        .any(|method| method.accessibility != MemberAccessibility::Access(Accessibility::Public));
+    let instance = accessors.iter().any(|method| method.signature.instance);
+    let static_member = accessors.iter().any(|method| !method.signature.instance);
+    ((public && flags & BINDING_FLAGS_PUBLIC != 0)
+        || (non_public && flags & BINDING_FLAGS_NON_PUBLIC != 0))
+        && ((instance && flags & BINDING_FLAGS_INSTANCE != 0)
+            || (static_member && flags & BINDING_FLAGS_STATIC != 0))
 }
 
 fn collect_type_member_infos<'gc, T: ReflectionIntrinsicHost<'gc>>(
@@ -1402,6 +1567,15 @@ fn collect_type_member_infos<'gc, T: ReflectionIntrinsicHost<'gc>>(
             }
         }
 
+        if (member_types & MEMBER_TYPES_NESTED_TYPE) != 0 {
+            for nested in nested_type_descriptions(&td, flags, None) {
+                member_objs.push(crate::common::get_runtime_type(
+                    ctx,
+                    RuntimeType::Type(nested),
+                ));
+            }
+        }
+
         if (member_types & MEMBER_TYPES_PROPERTY) != 0 {
             let properties = collect_property_candidates(&td, &lookup);
             for property in &properties {
@@ -1439,6 +1613,14 @@ pub fn handle_get_member<'gc, T: ReflectionIntrinsicHost<'gc>>(
 
     let name = dotnet_vm_ops::vm_try!(string_from_heap_obj(name_obj));
     let target_type = dotnet_vm_ops::vm_try!(crate::common::resolve_runtime_type(ctx, obj));
+    if let Some((td, _)) = member_lookup_target(ctx, &target_type)
+        && type_has_matching_event(&td, Some(&name), member_types, flags)
+    {
+        return ctx.throw_by_name_with_message(
+            "System.NotSupportedException",
+            "EventInfo results for GetMember are not supported.",
+        );
+    }
     let member_objs = dotnet_vm_ops::vm_try!(collect_type_member_infos(
         ctx,
         &target_type,
@@ -1452,6 +1634,203 @@ pub fn handle_get_member<'gc, T: ReflectionIntrinsicHost<'gc>>(
     populate_reflection_array(ctx, member_objs, ConcreteType::from(member_info_type))
 }
 
+// Keep the preflight and synchronous paths on the same ordered selection.
+enum SelectedMember {
+    Method(MethodDescription, GenericLookup),
+    Field(dotnet_types::members::FieldDescription, GenericLookup),
+    Nested(RuntimeType),
+    Property(RuntimeType, Box<PropertyCandidate>, GenericLookup),
+}
+
+#[cfg(feature = "multithreading")]
+impl SelectedMember {
+    fn canonical_key(self) -> CanonicalKey {
+        match self {
+            Self::Method(desc, lookup) => CanonicalKey::Method(desc, lookup),
+            Self::Field(desc, lookup) => CanonicalKey::Field(desc, lookup),
+            Self::Nested(ty) => CanonicalKey::Type(ty),
+            Self::Property(_, property, lookup) => CanonicalKey::Property(
+                property
+                    .getter
+                    .or(property.setter)
+                    .expect("selected property has an accessor"),
+                lookup,
+            ),
+        }
+    }
+}
+
+fn inherited_member_accessible(access: MemberAccessibility) -> bool {
+    !matches!(
+        access,
+        MemberAccessibility::CompilerControlled
+            | MemberAccessibility::Access(Accessibility::Private)
+    )
+}
+
+fn select_members<'gc, T: ReflectionIntrinsicHost<'gc>>(
+    ctx: &mut T,
+    target: &RuntimeType,
+    flags: i32,
+) -> (Vec<SelectedMember>, bool) {
+    let mut result = Vec::new();
+    let mut seen_methods: Vec<MethodDescription> = Vec::new();
+    let mut seen_properties: Vec<(String, RuntimeType, Vec<RuntimeType>)> = Vec::new();
+    let mut current = Some(target.clone());
+    let mut inherited = false;
+    let mut has_event = false;
+    while let Some(ty) = current {
+        let Some((td, lookup)) = member_lookup_target(ctx, &ty) else {
+            break;
+        };
+        // Inherited statics require FlattenHierarchy; private members are filtered below.
+        let level_flags = if inherited && flags & BINDING_FLAGS_FLATTEN_HIERARCHY == 0 {
+            flags & !BINDING_FLAGS_STATIC
+        } else {
+            flags
+        };
+        has_event |= td.definition().events.iter().any(|event| {
+            (!inherited
+                || inherited_member_accessible(event.add_listener.accessibility)
+                || inherited_member_accessible(event.remove_listener.accessibility))
+                && event_matches_binding_flags(event, level_flags)
+        });
+        for desc in declared_method_descriptions(&td, &lookup) {
+            let method = desc.method();
+            let constructor = method.name == ".ctor" || method.name == ".cctor";
+            if inherited
+                && (constructor
+                    || (!method.virtual_member
+                        && !inherited_member_accessible(method.accessibility)))
+            {
+                continue;
+            }
+            if !constructor && method.virtual_member {
+                use dotnetdll::resolved::members::VtableLayout;
+                let loader = ctx.loader();
+                let comparer = loader.comparer();
+                let signature = desc.signature();
+                let overridden = seen_methods.iter().position(|derived| {
+                    let candidate = derived.signature();
+                    derived.parent != desc.parent
+                        && derived.method().name == method.name
+                        && derived.method().generic_parameters.len()
+                            == method.generic_parameters.len()
+                        && candidate.instance == signature.instance
+                        && candidate.parameters.len() == signature.parameters.len()
+                        && candidate.parameters.iter().zip(&signature.parameters).all(
+                            |(left, right)| {
+                                comparer.param_types_equal(
+                                    &derived.resolution(),
+                                    &left.1,
+                                    Some(&derived.parent_generics),
+                                    &desc.resolution(),
+                                    &right.1,
+                                    Some(&lookup),
+                                )
+                            },
+                        )
+                });
+                if let Some(index) = overridden {
+                    // The override chain ends at the introduction of the slot. A still older
+                    // slot with the same signature can be visible alongside the override.
+                    if matches!(method.vtable_layout, VtableLayout::NewSlot) {
+                        seen_methods.remove(index);
+                    }
+                    continue;
+                }
+                if matches!(method.vtable_layout, VtableLayout::ReuseSlot) {
+                    seen_methods.push(desc.clone());
+                }
+            }
+            let is_public =
+                method.accessibility == MemberAccessibility::Access(Accessibility::Public);
+            if !member_matches_binding_flags(is_public, !desc.signature().instance, level_flags) {
+                continue;
+            }
+            result.push(SelectedMember::Method(desc, lookup.clone()));
+        }
+        for (index, field) in td.definition().fields.iter().enumerate() {
+            let is_public =
+                field.accessibility == MemberAccessibility::Access(Accessibility::Public);
+            if (!inherited || inherited_member_accessible(field.accessibility))
+                && member_matches_binding_flags(is_public, field.static_member, level_flags)
+            {
+                result.push(SelectedMember::Field(
+                    dotnet_types::members::FieldDescription::new(
+                        td.clone(),
+                        td.resolution.clone(),
+                        index,
+                    ),
+                    lookup.clone(),
+                ));
+            }
+        }
+        if !inherited {
+            for nested in nested_type_descriptions(&td, flags, None) {
+                result.push(SelectedMember::Nested(RuntimeType::Type(nested)));
+            }
+        }
+        for property in collect_property_candidates(&td, &lookup) {
+            let mut accessors = [&property.getter, &property.setter].into_iter().flatten();
+            let Some(first_accessor) = accessors.next() else {
+                continue;
+            };
+            if inherited
+                && ![&property.getter, &property.setter]
+                    .into_iter()
+                    .flatten()
+                    .any(|accessor| inherited_member_accessible(accessor.method().accessibility))
+            {
+                continue;
+            }
+            let is_public = std::iter::once(first_accessor)
+                .chain(accessors)
+                .any(|accessor| {
+                    accessor.method().accessibility
+                        == MemberAccessibility::Access(Accessibility::Public)
+                });
+            let is_static = !first_accessor.signature().instance;
+            if let Some((property_type, index_types)) = property_signature_runtime_types(
+                ctx,
+                property.getter.as_ref(),
+                property.setter.as_ref(),
+                &lookup,
+            ) {
+                let signature = (property.name.clone(), property_type, index_types);
+                if inherited && seen_properties.contains(&signature) {
+                    continue;
+                }
+                seen_properties.push(signature);
+            }
+            if !member_matches_binding_flags(is_public, is_static, level_flags) {
+                continue;
+            }
+            result.push(SelectedMember::Property(
+                ty.clone(),
+                Box::new(property),
+                lookup.clone(),
+            ));
+        }
+        if flags & BINDING_FLAGS_DECLARED_ONLY != 0 {
+            break;
+        }
+        current =
+            super::type_queries::resolve_base_runtime_type(ctx.loader().as_ref(), &td, &lookup);
+        inherited = true;
+    }
+    // CoreLib concatenates the independently collected member kinds in this order.
+    result.sort_by_key(|member| match member {
+        SelectedMember::Method(desc, _) => {
+            u8::from(matches!(desc.method().name.as_ref(), ".ctor" | ".cctor"))
+        }
+        SelectedMember::Property(..) => 2,
+        SelectedMember::Field(..) => 3,
+        SelectedMember::Nested(_) => 4,
+    });
+    (result, has_event)
+}
+
 pub fn handle_get_members<'gc, T: ReflectionIntrinsicHost<'gc>>(
     ctx: &mut T,
     _generics: &GenericLookup,
@@ -1460,50 +1839,114 @@ pub fn handle_get_members<'gc, T: ReflectionIntrinsicHost<'gc>>(
     let obj = ctx.pop_obj();
 
     let target_type = dotnet_vm_ops::vm_try!(crate::common::resolve_runtime_type(ctx, obj));
-    let member_objs = dotnet_vm_ops::vm_try!(collect_type_member_infos(
-        ctx,
-        &target_type,
-        None,
-        MEMBER_TYPES_ALL,
-        flags,
-    ));
+    let (members, has_event) = select_members(ctx, &target_type, flags);
+    if has_event {
+        return ctx.throw_by_name_with_message(
+            "System.NotSupportedException",
+            "EventInfo results for GetMembers are not supported.",
+        );
+    }
+    let mut member_objs = Vec::with_capacity(members.len());
+    for member in members {
+        let object = match member {
+            SelectedMember::Method(desc, lookup) => {
+                crate::common::get_runtime_method_obj(ctx, desc, lookup)
+            }
+            SelectedMember::Field(desc, lookup) => {
+                crate::common::get_runtime_field_obj(ctx, desc, lookup)
+            }
+            SelectedMember::Nested(ty) => crate::common::get_runtime_type(ctx, ty),
+            SelectedMember::Property(ty, property, lookup) => dotnet_vm_ops::vm_try!(
+                create_runtime_property_obj(ctx, &ty, &property, &lookup, false)
+            ),
+        };
+        member_objs.push(object);
+    }
 
     let member_info_type =
         dotnet_vm_ops::vm_try!(ctx.loader().corlib_wkt(WellKnown::ReflectionMemberInfo));
     populate_reflection_array(ctx, member_objs, ConcreteType::from(member_info_type))
 }
 
-pub fn handle_get_nested_types<
-    'gc,
-    T: TypedStackOps<'gc> + LoaderOps + MemoryOps<'gc> + ExceptionOps<'gc>,
->(
+pub fn handle_get_nested_types<'gc, T: ReflectionIntrinsicHost<'gc>>(
     ctx: &mut T,
     _generics: &GenericLookup,
 ) -> StepResult {
-    let _flags = ctx.pop_i32();
-    let _obj = ctx.pop_obj();
+    let flags = ctx.pop_i32();
+    let obj = ctx.pop_obj();
+    let target_type = dotnet_vm_ops::vm_try!(crate::common::resolve_runtime_type(ctx, obj));
+    let nested = member_lookup_target(ctx, &target_type)
+        .map(|(td, _)| nested_type_descriptions(&td, flags, None))
+        .unwrap_or_default()
+        .into_iter()
+        .map(|td| crate::common::get_runtime_type(ctx, RuntimeType::Type(td)))
+        .collect();
     let type_type = dotnet_vm_ops::vm_try!(ctx.loader().corlib_wkt(WellKnown::Type));
-    populate_reflection_array(ctx, vec![], type_type.into())
+    populate_reflection_array(ctx, nested, type_type.into())
 }
 
-pub fn handle_invoke_member<'gc, T: ExceptionOps<'gc> + EvalStackOps<'gc> + TypedStackOps<'gc>>(
+pub fn handle_get_nested_type<'gc, T: ReflectionIntrinsicHost<'gc>>(
     ctx: &mut T,
     _generics: &GenericLookup,
 ) -> StepResult {
-    let _named_params = ctx.pop();
-    let _culture = ctx.pop();
-    let _modifiers = ctx.pop();
-    let _args = ctx.pop();
-    let _target = ctx.pop();
-    let _binder = ctx.pop();
-    let _invoke_attr = ctx.pop();
-    let _name = ctx.pop();
-    let _obj = ctx.pop_obj();
+    let flags = ctx.pop_i32();
+    let name_obj = ctx.pop_obj();
+    let obj = ctx.pop_obj();
+    let name = dotnet_vm_ops::vm_try!(string_from_heap_obj(name_obj));
+    let target_type = dotnet_vm_ops::vm_try!(crate::common::resolve_runtime_type(ctx, obj));
+    let found = member_lookup_target(ctx, &target_type).and_then(|(td, _)| {
+        nested_type_descriptions(&td, flags, Some(&name))
+            .into_iter()
+            .next()
+    });
+    if let Some(td) = found {
+        let type_obj = crate::common::get_runtime_type(ctx, RuntimeType::Type(td));
+        ctx.push_obj(type_obj);
+    } else {
+        ctx.push(StackValue::null());
+    }
+    StepResult::Continue
+}
 
-    ctx.throw_by_name_with_message(
-        "System.NotSupportedException",
-        "InvokeMember is not supported.",
-    )
+pub fn handle_get_event<'gc, T: ReflectionIntrinsicHost<'gc>>(
+    ctx: &mut T,
+    _generics: &GenericLookup,
+) -> StepResult {
+    let flags = ctx.pop_i32();
+    let name_obj = ctx.pop_obj();
+    let obj = ctx.pop_obj();
+    let name = dotnet_vm_ops::vm_try!(string_from_heap_obj(name_obj));
+    let target_type = dotnet_vm_ops::vm_try!(crate::common::resolve_runtime_type(ctx, obj));
+    if let Some((td, _)) = member_lookup_target(ctx, &target_type)
+        && type_has_matching_event(&td, Some(&name), MEMBER_TYPES_EVENT, flags)
+    {
+        return ctx.throw_by_name_with_message(
+            "System.NotSupportedException",
+            "EventInfo results for GetEvent are not supported.",
+        );
+    }
+    ctx.push(StackValue::null());
+    StepResult::Continue
+}
+
+pub fn handle_get_events<'gc, T: ReflectionIntrinsicHost<'gc>>(
+    ctx: &mut T,
+    _generics: &GenericLookup,
+) -> StepResult {
+    let flags = ctx.pop_i32();
+    let obj = ctx.pop_obj();
+    let target_type = dotnet_vm_ops::vm_try!(crate::common::resolve_runtime_type(ctx, obj));
+    if let Some((td, _)) = member_lookup_target(ctx, &target_type)
+        && type_has_matching_event(&td, None, MEMBER_TYPES_EVENT, flags)
+    {
+        return ctx.throw_by_name_with_message(
+            "System.NotSupportedException",
+            "EventInfo results for GetEvents are not supported.",
+        );
+    }
+    let event_info =
+        dotnet_vm_ops::vm_try!(ctx.loader().corlib_type("System.Reflection.EventInfo"));
+    populate_reflection_array(ctx, Vec::new(), ConcreteType::from(event_info))
 }
 
 pub fn handle_get_fields<'gc, T: ReflectionIntrinsicHost<'gc>>(
@@ -1626,15 +2069,19 @@ pub fn handle_get_field<'gc, T: ReflectionIntrinsicHost<'gc>>(
 }
 
 const BINDING_FLAGS_IGNORE_CASE: i32 = 1;
+const BINDING_FLAGS_DECLARED_ONLY: i32 = 2;
+const BINDING_FLAGS_FLATTEN_HIERARCHY: i32 = 64;
 const BINDING_FLAGS_INSTANCE: i32 = 4;
 const BINDING_FLAGS_STATIC: i32 = 8;
 const BINDING_FLAGS_PUBLIC: i32 = 16;
 const BINDING_FLAGS_NON_PUBLIC: i32 = 32;
 
 const MEMBER_TYPES_CONSTRUCTOR: i32 = 0x01;
+const MEMBER_TYPES_EVENT: i32 = 0x02;
 const MEMBER_TYPES_FIELD: i32 = 0x04;
 const MEMBER_TYPES_METHOD: i32 = 0x08;
 const MEMBER_TYPES_PROPERTY: i32 = 0x10;
+const MEMBER_TYPES_NESTED_TYPE: i32 = 0x80;
 const MEMBER_TYPES_ALL: i32 = 0xBF;
 
 #[derive(Clone)]

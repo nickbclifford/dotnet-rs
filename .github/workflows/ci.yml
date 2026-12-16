@@ -415,6 +415,14 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libffi-dev
 
+      - name: Audit .NET 10 and 11 metadata boundaries
+        if: ${{ matrix.features == '' }}
+        run: |
+          bash scripts/fetch_dotnet11_boundary.sh "$RUNNER_TEMP/dotnet-boundary-net11"
+          export DOTNET_BOUNDARY_SECONDARY_DIR="$RUNNER_TEMP/dotnet-boundary-net11"
+          cargo test -p dotnet-vm --lib --no-default-features registration_keys_resolve -- --nocapture
+          cargo test -p dotnet-vm --lib --no-default-features non_runnable_public_intrinsics_are_handled -- --nocapture
+
       - name: Check native contract compile-fail doctests
         if: ${{ matrix.features == '' || matrix.features == 'multithreading' }}
         run: |

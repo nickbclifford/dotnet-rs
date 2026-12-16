@@ -19,8 +19,7 @@ public class MethodInfo : System.Reflection.MethodInfo
     public override IList<CustomAttributeData> GetCustomAttributesData() =>
         new List<CustomAttributeData>();
 
-    [MethodImpl(MethodImplOptions.InternalCall)]
-    private extern ICustomAttributeProvider GetReturnTypeAttributes();
+    private ICustomAttributeProvider GetReturnTypeAttributes() => ReturnParameter;
     public override ICustomAttributeProvider ReturnTypeCustomAttributes => GetReturnTypeAttributes();
 
     public override ParameterInfo ReturnParameter => new ReturnParameterStub(this);
@@ -34,15 +33,23 @@ public class MethodInfo : System.Reflection.MethodInfo
             this.owner = owner;
         }
 
-        public override object[] GetCustomAttributes(bool inherit) => System.Array.Empty<object>();
+        public override object[] GetCustomAttributes(bool inherit) =>
+            owner.GetReturnCustomAttributes(null);
 
-        public override object[] GetCustomAttributes(Type attributeType, bool inherit) =>
-            System.Array.Empty<object>();
+        public override object[] GetCustomAttributes(Type attributeType, bool inherit)
+        {
+            ArgumentNullException.ThrowIfNull(attributeType);
+            return owner.GetReturnCustomAttributes(attributeType);
+        }
 
         public override IList<CustomAttributeData> GetCustomAttributesData() =>
             new List<CustomAttributeData>();
 
-        public override bool IsDefined(Type attributeType, bool inherit) => false;
+        public override bool IsDefined(Type attributeType, bool inherit)
+        {
+            ArgumentNullException.ThrowIfNull(attributeType);
+            return owner.IsReturnDefined(attributeType);
+        }
 
         public override MemberInfo Member => owner;
 
@@ -55,6 +62,12 @@ public class MethodInfo : System.Reflection.MethodInfo
 
     [MethodImpl(MethodImplOptions.InternalCall)]
     public override extern bool IsDefined(Type attributeType, bool inherit);
+
+    [MethodImpl(MethodImplOptions.InternalCall)]
+    private extern object[] GetReturnCustomAttributes(Type? attributeType);
+
+    [MethodImpl(MethodImplOptions.InternalCall)]
+    private extern bool IsReturnDefined(Type attributeType);
 
     [MethodImpl(MethodImplOptions.InternalCall)]
     private extern Type? GetDeclaringType();
