@@ -228,6 +228,13 @@ Evidence and IDs (p01…, R01…) are defined in the
   ([plan 11](11-exception-control-flow.md#remaining-limit)).
 - **No Loom model for the intern or canonical tables:** the shared-table models avoid strings
   because the interner is global ([plan 22](22-string-interning.md)).
+- **No Loom model for the managed threading intrinsics:** the `loom` CI job models the worker
+  registry (`crates/dotnet-vm/tests/loom_workers.rs`), stop-the-world (`loom_stw.rs`) and the
+  shared runtime tables (`crates/dotnet-runtime-memory/tests/loom_shared_tables.rs`), but nothing
+  in `crates/dotnet-intrinsics-threading` (`monitor.rs`, `low_level_lock.rs`, `events.rs`,
+  `pool.rs`, `thread.rs`): Monitor wait/pulse against parking, event signalling and thread-pool
+  wakeups are covered only by fixtures, which find an interleaving bug as an intermittent CI
+  timeout rather than a reproducible failing schedule.
 - **Per-call resolution contexts and type names:** `VesContext::current_context` clones the
   resolution state, source resolution, owner type and method on every call (5.7% of
   `linq_pipeline` and 4.1% of `ef_inmemory` CPU, inclusive; the largest source of 28a's Arc/Weak
