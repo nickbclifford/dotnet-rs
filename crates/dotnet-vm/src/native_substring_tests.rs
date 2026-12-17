@@ -1434,7 +1434,9 @@ fn foreign_source_survives_coordinated_collections_between_chunks() {
         }
     });
     let owner = Worker::new(owner, command);
-    let (owner_id, storage) = receive.recv_timeout(Duration::from_secs(30)).unwrap();
+    let (owner_id, storage) = receive
+        .recv_timeout(crate::test_utils::reply_wait(Duration::from_secs(30)))
+        .unwrap();
     assert_ne!(owner_id, executor.thread_id);
     let result = executor
         .with_arena(|arena| {
@@ -1473,7 +1475,9 @@ fn foreign_source_survives_coordinated_collections_between_chunks() {
         cycle.collect_all_arenas(executor.thread_id);
         drop(cycle);
         owner.resources().send(()).unwrap();
-        let alive = observations.recv_timeout(Duration::from_secs(30)).unwrap();
+        let alive = observations
+            .recv_timeout(crate::test_utils::reply_wait(Duration::from_secs(30)))
+            .unwrap();
         if !alive {
             executor
                 .with_arena(|arena| {
@@ -1620,7 +1624,9 @@ fn foreign_byref_owner_survives_collection_and_child_call(cross_origin: bool) {
         }
     });
     let owner = Worker::new(owner, command);
-    let (owner_id, storage) = receive.recv_timeout(Duration::from_secs(30)).unwrap();
+    let (owner_id, storage) = receive
+        .recv_timeout(crate::test_utils::reply_wait(Duration::from_secs(30)))
+        .unwrap();
     let result = executor
         .with_arena(|arena| {
             arena.mutate_root(|gc, engine| {
@@ -1696,7 +1702,11 @@ fn foreign_byref_owner_survives_collection_and_child_call(cross_origin: bool) {
     cycle.collect_all_arenas(executor.thread_id);
     drop(cycle);
     owner.resources().send(()).unwrap();
-    assert!(observations.recv_timeout(Duration::from_secs(30)).unwrap());
+    assert!(
+        observations
+            .recv_timeout(crate::test_utils::reply_wait(Duration::from_secs(30)))
+            .unwrap()
+    );
     let mut done = false;
     for _ in 0..20 {
         let result = executor
@@ -6557,7 +6567,9 @@ fn native_activation_foreign_child_return_survives_collection() {
         }
     });
     let owner = Worker::new(worker, command);
-    let encoded = receive.recv_timeout(Duration::from_secs(30)).unwrap();
+    let encoded = receive
+        .recv_timeout(crate::test_utils::reply_wait(Duration::from_secs(30)))
+        .unwrap();
     let first = executor
         .with_arena(|arena| {
             arena.mutate_root(|gc, engine| {
@@ -6628,7 +6640,11 @@ fn native_activation_foreign_child_return_survives_collection() {
         .unwrap();
     executor.perform_full_gc().unwrap();
     owner.resources().send(()).unwrap();
-    assert!(observations.recv_timeout(Duration::from_secs(30)).unwrap());
+    assert!(
+        observations
+            .recv_timeout(crate::test_utils::reply_wait(Duration::from_secs(30)))
+            .unwrap()
+    );
     for _ in 0..8 {
         let active = executor
             .with_arena(|arena| {
@@ -6671,7 +6687,11 @@ fn native_activation_foreign_child_return_survives_collection() {
         .unwrap();
     executor.perform_full_gc().unwrap();
     owner.resources().send(()).unwrap();
-    assert!(!observations.recv_timeout(Duration::from_secs(30)).unwrap());
+    assert!(
+        !observations
+            .recv_timeout(crate::test_utils::reply_wait(Duration::from_secs(30)))
+            .unwrap()
+    );
     CALL_TARGET.with(|slot| *slot.borrow_mut() = None);
     owner.finish().unwrap();
 }
@@ -8523,7 +8543,10 @@ fn native_initializer_executor_wait_wakes_after_registration() {
     let manager = executor.shared.statics.clone();
     let worker = Worker::new(
         std::thread::spawn(move || {
-            if receive.recv_timeout(Duration::from_secs(10)).is_ok() {
+            if receive
+                .recv_timeout(crate::test_utils::reply_wait(Duration::from_secs(10)))
+                .is_ok()
+            {
                 manager.mark_initialized(subject, &GenericLookup::default());
                 true
             } else {
@@ -8636,11 +8659,15 @@ fn native_initializer_failure_survives_owner_retirement_and_collection() {
             .unwrap();
         owner.serve_retired(running.complete(ExecutorResult::Exited(0)));
     });
-    started.recv_timeout(Duration::from_secs(30)).unwrap();
+    started
+        .recv_timeout(crate::test_utils::reply_wait(Duration::from_secs(30)))
+        .unwrap();
     assert_eq!(start_initializer_test(&mut executor), StepResult::Yield);
     release.send(()).unwrap();
-    let reference = receive.recv_timeout(Duration::from_secs(30)).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let reference = receive
+        .recv_timeout(crate::test_utils::reply_wait(Duration::from_secs(30)))
+        .unwrap();
+    let deadline = Instant::now() + crate::test_utils::reply_wait(Duration::from_secs(30));
     while completion.phase() != "retired" {
         assert!(Instant::now() < deadline, "worker failed to retire");
         std::thread::yield_now();
@@ -9877,7 +9904,9 @@ fn foreign_short_weak_handle_clears_before_the_owner_finalizes() {
         }
     });
     let owner = Worker::new(owner, stop_tx);
-    let (b_id, b_thread, storage) = ptr_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+    let (b_id, b_thread, storage) = ptr_rx
+        .recv_timeout(crate::test_utils::reply_wait(Duration::from_secs(30)))
+        .unwrap();
     assert_ne!(a.thread_id, b_id);
 
     a.with_arena(|arena| {
@@ -9906,7 +9935,8 @@ fn foreign_short_weak_handle_clears_before_the_owner_finalizes() {
             if me == b_thread && stage == FinalizeStage::After {
                 owner_finalized.store(true, Ordering::Release);
             } else if me == a_thread && stage == FinalizeStage::Before {
-                let deadline = Instant::now() + Duration::from_secs(30);
+                let deadline =
+                    Instant::now() + crate::test_utils::reply_wait(Duration::from_secs(30));
                 while !owner_finalized.load(Ordering::Acquire) {
                     assert!(Instant::now() < deadline, "the owner never finalized");
                     thread::sleep(Duration::from_millis(1));
@@ -10700,7 +10730,9 @@ fn managed_join_returns_before_native_worker_exits() {
             let _ = held.recv_timeout(Duration::from_secs(5));
         },
     );
-    published.recv_timeout(Duration::from_secs(5)).unwrap();
+    published
+        .recv_timeout(crate::test_utils::reply_wait(Duration::from_secs(5)))
+        .unwrap();
     let start = Instant::now();
     let result = executor
         .with_arena(|arena| {
@@ -10809,7 +10841,8 @@ fn managed_join_resolves_completion_published_after_start() {
         held.recv().unwrap();
         running.complete(ExecutorResult::Exited(0)).retire();
     });
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let deadline =
+        std::time::Instant::now() + crate::test_utils::reply_wait(Duration::from_secs(5));
     wake.wait(token_gap_sequence, Some(deadline));
     let published = shared
         .workers
@@ -11188,7 +11221,8 @@ fn worker_teardown_cleans_native_before_retiring_caller() {
         });
         Executor::run_thread_start(worker_state, method, GenericLookup::default(), running);
     });
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let deadline =
+        std::time::Instant::now() + crate::test_utils::reply_wait(Duration::from_secs(30));
     while !completion.is_finished() && std::time::Instant::now() < deadline {
         std::thread::yield_now();
     }
@@ -11276,7 +11310,9 @@ fn trigger_initializer_host_error_releases_waiter() {
                     })
                     .unwrap();
                 send.send(subject).unwrap();
-                released.recv_timeout(Duration::from_secs(30)).unwrap();
+                released
+                    .recv_timeout(crate::test_utils::reply_wait(Duration::from_secs(30)))
+                    .unwrap();
                 ExecutorResult::Error(
                     ExecutionError::InternalError("injected worker failure".into()).into(),
                 )
@@ -11288,14 +11324,14 @@ fn trigger_initializer_host_error_releases_waiter() {
         release: Some(release),
         state: state.clone(),
     };
-    let subject = receive.recv_timeout(Duration::from_secs(30));
+    let subject = receive.recv_timeout(crate::test_utils::reply_wait(Duration::from_secs(30)));
     let waiting = subject.as_ref().ok().map(|subject| {
         CALL_TARGET.with(|slot| *slot.borrow_mut() = subject.static_initializer());
         start_initializer_test(&mut executor)
     });
     // Always release and join the owner before asserting, including setup failure paths.
     let _ = owner_cleanup.release.take().unwrap().send(());
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + crate::test_utils::reply_wait(Duration::from_secs(30));
     while !completion.is_finished() && Instant::now() < deadline {
         std::thread::yield_now();
     }
@@ -12967,7 +13003,7 @@ fn operation_thread_static_byref_rejects_retired_owner_and_lease() {
                     .unwrap();
                 send.send((owner_id, encoded)).unwrap();
                 wait_for_release
-                    .recv_timeout(Duration::from_secs(30))
+                    .recv_timeout(crate::test_utils::reply_wait(Duration::from_secs(30)))
                     .expect("main thread releases static byref owner");
                 ExecutorResult::Exited(0)
             }));
@@ -12975,12 +13011,14 @@ fn operation_thread_static_byref_rejects_retired_owner_and_lease() {
         Executor::run_thread_start(worker_state, caller, GenericLookup::default(), running);
     });
 
-    let (owner_id, encoded) = receive.recv_timeout(Duration::from_secs(30)).unwrap();
+    let (owner_id, encoded) = receive
+        .recv_timeout(crate::test_utils::reply_wait(Duration::from_secs(30)))
+        .unwrap();
     let live_lease = dotnet_utils::gc::try_acquire_lease(owner_id.into())
         .expect("operation byref owner remains lease-registered while running");
     drop(live_lease);
     release.send(()).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + crate::test_utils::reply_wait(Duration::from_secs(30));
     while completion.phase() != "retired" {
         assert!(
             Instant::now() < deadline,
@@ -13015,7 +13053,7 @@ fn operation_thread_static_byref_rejects_retired_owner_and_lease() {
     ));
     executor.start_finalizer_thread();
     collect(&mut executor);
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + crate::test_utils::reply_wait(Duration::from_secs(30));
     while !matches!(completion.phase(), "released" | "drained") {
         assert!(
             Instant::now() < deadline,
@@ -13154,7 +13192,9 @@ fn thread_static_gc_on_worker_exit() {
         });
         Executor::run_thread_start(worker_shared, method, GenericLookup::default(), running);
     });
-    let id = ready_rx.recv_timeout(Duration::from_secs(60)).unwrap();
+    let id = ready_rx
+        .recv_timeout(crate::test_utils::reply_wait(Duration::from_secs(60)))
+        .unwrap();
     collect(&mut executor);
     assert_eq!(shared.finalizers.snapshot(), 0);
     executor
@@ -13167,7 +13207,7 @@ fn thread_static_gc_on_worker_exit() {
         })
         .unwrap();
     release_tx.send(()).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = Instant::now() + crate::test_utils::reply_wait(Duration::from_secs(60));
     while !completion.is_finished() && Instant::now() < deadline {
         std::thread::yield_now();
     }
@@ -13191,7 +13231,7 @@ fn thread_static_gc_on_worker_exit() {
             })
         })
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = Instant::now() + crate::test_utils::reply_wait(Duration::from_secs(60));
     while !shared.finalizers.completed(generation) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(1));
     }
@@ -13268,8 +13308,10 @@ fn thread_static_cleanup_on_worker_error_and_unwind() {
             });
             Executor::run_thread_start(state, method, GenericLookup::default(), running);
         });
-        let id = receive.recv_timeout(Duration::from_secs(30)).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let id = receive
+            .recv_timeout(crate::test_utils::reply_wait(Duration::from_secs(30)))
+            .unwrap();
+        let deadline = Instant::now() + crate::test_utils::reply_wait(Duration::from_secs(30));
         while !completion.is_finished() && Instant::now() < deadline {
             std::thread::yield_now();
         }

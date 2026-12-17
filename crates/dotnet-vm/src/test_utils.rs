@@ -20,6 +20,17 @@ pub(crate) mod foreign_reference;
 #[cfg(feature = "multithreading")]
 pub(crate) mod worker;
 
+/// Bounds a test's wait for a reply that should arrive, such as a worker's handshake or a wake.
+///
+/// The bound only decides how long a missing reply takes to fail the test, so it is stretched
+/// under Miri, where setting up a second executor alone can take longer than a native run's
+/// whole budget on a two-core runner. Waits whose length is part of what the test asserts (a
+/// hold that must outlast a timing assertion) must not use this.
+#[cfg(feature = "multithreading")]
+pub(crate) fn reply_wait(native: std::time::Duration) -> std::time::Duration {
+    if cfg!(miri) { native * 20 } else { native }
+}
+
 /// Constructs a handle for a test arena's rooted engine.
 ///
 /// # Safety
