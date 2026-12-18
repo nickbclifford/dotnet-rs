@@ -84,7 +84,8 @@ observations, not runtime guarantees.
 | `loom`, `clippy`, `miri-value`, `miri-frame-blocks`, `miri-owner-retention`, `fuzz-corpus-replay` | 15 min | Small library suites or `-runs=0` replays |
 | `build-script-regression` | 20 min | Several clean builds |
 | `clippy-release` | 20 min | Release-profile workspace build per configuration |
-| `provenance-lints`, `test` | 30 min | Whole-workspace builds per configuration |
+| `provenance-lints` | 30 min | Whole-workspace builds per configuration |
+| `test` | 45 min, test step 30 min | Whole-workspace build per configuration; multithreading test steps took 8–20 min on hosted runners for the same code (2026-12-17) |
 | `miri-cross-arena` | 30 min library, 45 min VM and native bridge | Exact guarded singletons, 1800 s per VM or bridge invocation |
 | `miri-pointer-controls` | 45 min | One VM Miri process per control |
 | `miri-pointer-batches` | 60 min | One support-library parse plus one batch of controls in sequence |

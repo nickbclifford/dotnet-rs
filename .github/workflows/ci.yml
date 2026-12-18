@@ -380,7 +380,7 @@ jobs:
     name: Test Suite
     runs-on: ubuntu-latest
     needs: [matrix-definitions, build-fixtures]
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       RUST_TEST_THREADS: "1"
       DOTNET_TEST_TIMEOUT_SECS: "180"
@@ -453,7 +453,7 @@ jobs:
           echo "DOTNET_TRACE_CULTUREDATA_WRITES=1" >> "$GITHUB_ENV"
 
       - name: Run tests (${{ matrix.features || 'no features' }})
-        timeout-minutes: 20
+        timeout-minutes: 30
         run: |
           if [ -z "${{ matrix.features }}" ]; then
             cargo test --verbose --no-default-features -- --nocapture
