@@ -152,12 +152,14 @@ impl AssemblyLoader {
             // with exactly 'len' bytes from SUPPORT_LIBRARY.
             unsafe { std::slice::from_raw_parts(aligned_slice.as_ptr() as *const u8, len) };
 
-        // Attributes are accessed below through `type_attributes()` and `field_attributes()`, so
-        // they can remain lazy. Attribute instantiation reads constructor signatures directly,
-        // however, so support-library method signatures must be decoded eagerly. Preserve the
-        // loader's body/attribute choices while enforcing that signature requirement.
-        let support_options = self.read_options.with_lazy_method_signatures(false);
-        let support_res_raw = {
+        // Schema validation visits support type and field attributes; distribute them at load
+        // time instead of building a separate lazy index. Attribute decoding in dotnetdll accesses
+        // constructor signatures directly, so retain those signatures while leaving others lazy.
+        let support_options = self
+            .read_options
+            .with_lazy_method_signatures(true)
+            .with_lazy_attributes(false);
+        let mut support_res_raw = {
             let _profile = dotnet_profiler::activity(
                 dotnet_profiler::Activity::MetadataParse,
                 dotnet_profiler::static_text("support library"),
@@ -166,6 +168,32 @@ impl AssemblyLoader {
             dll.resolve(support_options)
                 .map_err(AssemblyLoadError::from)?
         };
+        let mut constructors = Vec::new();
+        for (ty, _) in support_res_raw.enumerate_type_definitions() {
+            constructors.extend(
+                support_res_raw
+                    .enumerate_methods(ty)
+                    .filter_map(|(index, method)| (method.name == ".ctor").then_some(index)),
+            );
+        }
+        for index in constructors {
+            let signature = support_res_raw
+                .method_signature(index)
+                .map_err(AssemblyLoadError::from)?
+                .clone();
+            support_res_raw[index].signature = signature;
+        }
+        let constructor_refs: Vec<_> = support_res_raw
+            .enumerate_method_references()
+            .filter_map(|(index, method)| (method.name == ".ctor").then_some(index))
+            .collect();
+        for index in constructor_refs {
+            let signature = support_res_raw
+                .method_ref_signature(index)
+                .map_err(AssemblyLoadError::from)?
+                .clone();
+            support_res_raw[index].signature = signature;
+        }
         let support_res_box = Box::new(support_res_raw);
         let support_res_ptr = Box::into_raw(support_res_box);
         self.metadata
@@ -203,9 +231,10 @@ impl AssemblyLoader {
         &self,
         support_res: &Resolution<'_>,
     ) -> Result<Vec<StubCandidate>, AssemblyLoadError> {
-        let mut stub_attribute_types = support_res
-            .enumerate_type_definitions()
-            .filter(|(_, ty)| ty.type_name() == "DotnetRs.StubAttribute");
+        let mut stub_attribute_types =
+            support_res.enumerate_type_definitions().filter(|(_, ty)| {
+                ty.namespace.as_deref() == Some("DotnetRs") && ty.name == "StubAttribute"
+            });
         let Some((stub_attribute_index, _)) = stub_attribute_types.next() else {
             return Err(AssemblyLoadError::InvalidFormat(
                 "invalid StubAttribute schema: missing DotnetRs.StubAttribute".into(),
@@ -233,10 +262,9 @@ impl AssemblyLoader {
 
         let mut candidates = Vec::new();
         for (type_index, ty) in support_res.enumerate_type_definitions() {
-            let type_name = ty.type_name();
             let attrs = support_res.type_attributes(type_index).map_err(|e| {
                 AssemblyLoadError::InvalidFormat(
-                    format!("failed to read [Stub] metadata on {type_name}: {e}").into(),
+                    format!("failed to read [Stub] metadata on {}: {e}", ty.type_name()).into(),
                 )
             })?;
             for attribute in attrs {
@@ -251,6 +279,7 @@ impl AssemblyLoader {
                     continue;
                 }
 
+                let type_name = ty.type_name();
                 let data = attribute
                     .instantiation_data(&self, support_res)
                     .map_err(|e| {
@@ -400,32 +429,15 @@ impl AssemblyLoader {
             std::array::from_fn(|_| None);
 
         for (type_index, t) in support_res.enumerate_type_definitions() {
-            let raw_type_name = t.type_name();
-            let type_name = self.canonical_type_name(&raw_type_name);
+            let mut canonical_type_name: Option<String> = None;
             for (field_index, field) in support_res.enumerate_fields(type_index) {
                 let attrs = support_res.field_attributes(field_index).map_err(|e| {
                     AssemblyLoadError::InvalidFormat(
                         format!("failed to read support field attributes: {e}").into(),
                     )
                 })?;
-                let mut used_implicitly = false;
                 let mut has_runtime_slot = false;
-                for a in attrs {
-                    used_implicitly |= match a.constructor {
-                        UserMethod::Definition(d) => {
-                            support_res[d.parent_type()].type_name()
-                                == "JetBrains.Annotations.UsedImplicitlyAttribute"
-                        }
-                        UserMethod::Reference(r) => {
-                            matches!(
-                                &support_res[r].parent,
-                                MethodReferenceParent::Type(parent)
-                                    if parent
-                                        .show(support_res)
-                                        .ends_with("JetBrains.Annotations.UsedImplicitlyAttribute")
-                            )
-                        }
-                    };
+                for a in &attrs {
                     // RuntimeSlotAttribute is defined by the support assembly, so a valid use
                     // must refer to its local constructor definition.
                     let constructor = match a.constructor {
@@ -433,10 +445,15 @@ impl AssemblyLoader {
                         UserMethod::Reference(_) => continue,
                     };
                     let parent = &support_res[constructor.parent_type()];
-                    if parent.type_name() != "DotnetRs.RuntimeSlotAttribute" {
+                    if parent.namespace.as_deref() != Some("DotnetRs")
+                        || parent.name != "RuntimeSlotAttribute"
+                    {
                         continue;
                     }
                     has_runtime_slot = true;
+                    let type_name = canonical_type_name
+                        .get_or_insert_with(|| self.canonical_type_name(&t.type_name()).to_owned())
+                        .as_str();
 
                     let field_name = field.name.as_ref();
                     if !runtime_slot_constructor_uses_generated_id(
@@ -532,9 +549,26 @@ impl AssemblyLoader {
                     }
                     scanned_slots[id as usize - 1] = Some((type_name.into(), field_name.into()));
                 }
+                let used_implicitly = has_runtime_slot && attrs.iter().any(|attribute| {
+                    match attribute.constructor {
+                        UserMethod::Definition(d) => {
+                            let parent = &support_res[d.parent_type()];
+                            parent.namespace.as_deref() == Some("JetBrains.Annotations")
+                                && parent.name == "UsedImplicitlyAttribute"
+                        }
+                        UserMethod::Reference(r) => matches!(
+                            &support_res[r].parent,
+                            MethodReferenceParent::Type(parent)
+                                if parent.show(support_res).ends_with("JetBrains.Annotations.UsedImplicitlyAttribute")
+                        ),
+                    }
+                });
                 if has_runtime_slot && !used_implicitly {
                     return Err(AssemblyLoadError::SupportContractViolation {
-                        type_name: type_name.into(),
+                        type_name: canonical_type_name
+                            .as_deref()
+                            .expect("slot type name")
+                            .into(),
                         field_name: field.name.clone().into(),
                         reason: "fields marked [RuntimeSlot(...)] must carry [UsedImplicitly]"
                             .into(),

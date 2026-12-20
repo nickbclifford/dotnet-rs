@@ -171,6 +171,9 @@ ordinary public API:
 
 ### F3. The reflection object model does not match the runtimes' class shapes
 
+**Disposition:** [Plan 39](../39-reflection-object-model.md) addresses these shapes and dispatch
+boundaries. The table and registration inventory below record the original survey observations.
+
 All three runtimes implement the reflection abstractions with private subclasses:
 `RuntimeType : TypeInfo`, `RuntimeMethodInfo`, `RuntimeConstructorInfo`,
 `RuntimeFieldInfo`/`RtFieldInfo`, `RuntimePropertyInfo`, `RuntimeEventInfo`,

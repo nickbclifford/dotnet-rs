@@ -10,16 +10,25 @@ public class FieldInfo : System.Reflection.FieldInfo
     [UsedImplicitly] private nint index;
 
     [MethodImpl(MethodImplOptions.InternalCall)]
-    public override extern object[] GetCustomAttributes(bool inherit);
+    private extern object[] GetMetadataAttributes(bool inherit);
 
     [MethodImpl(MethodImplOptions.InternalCall)]
-    public override extern object[] GetCustomAttributes(Type attributeType, bool inherit);
+    private extern object[] GetMetadataAttributes(Type attributeType, bool inherit);
+
+    [MethodImpl(MethodImplOptions.InternalCall)]
+    private extern bool IsMetadataDefined(Type attributeType, bool inherit);
+
+    public override object[] GetCustomAttributes(bool inherit) =>
+        AttributeDataReader.WithPseudo(this, false, null, GetMetadataAttributes(inherit));
+
+    public override object[] GetCustomAttributes(Type attributeType, bool inherit) =>
+        AttributeDataReader.WithPseudo(this, false, attributeType, GetMetadataAttributes(attributeType, inherit));
 
     public override IList<CustomAttributeData> GetCustomAttributesData() =>
-        new List<CustomAttributeData>();
+        AttributeDataReader.ReadAll(this, false);
 
-    [MethodImpl(MethodImplOptions.InternalCall)]
-    public override extern bool IsDefined(Type attributeType, bool inherit);
+    public override bool IsDefined(Type attributeType, bool inherit) =>
+        IsMetadataDefined(attributeType, inherit) || AttributeDataReader.IsPseudoDefined(this, false, attributeType);
 
     [MethodImpl(MethodImplOptions.InternalCall)]
     private extern Type GetDeclaringType();

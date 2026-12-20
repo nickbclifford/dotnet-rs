@@ -10,7 +10,7 @@ Newest first. Each plan's own `Status:` line is the only record of its status.
 
 | ID | Plan | Note |
 |---|---|---|
-| 39 | [Reflection objects shaped like the runtimes' own](39-reflection-object-model.md) | Not started; `RuntimeType : TypeInfo`, events, custom attribute data and method bodies, overrides instead of base-virtual intercepts |
+| 39 | [Reflection objects shaped like the runtimes' own](39-reflection-object-model.md) | Complete; reflection overrides, events, attributes, method bodies and string members |
 | 38 | [Check the intrinsic registry against the class library](38-intrinsic-registry-boundary.md) | Complete; boundary audits, .NET 11 metadata in CI, and Enum formatting/parsing seam with an accepted direct `ToString()` handler; from the [boundary survey](evidence/bcl-boundary-survey.md) |
 | 37 | [Compact benchmark and profiling artifacts](37-compact-artifacts.md) | Complete; streamed and compressed perf post-processing, run directories packed by rule with an integrity manifest; build-tree options left to the maintainer |
 | 36 | [VM-semantic profiler](36-vm-profiler.md) | Complete; guest stacks with sampled Rust frames in a separate profiler lane, exported to Firefox Profiler by `dnprof`; [closeout review](evidence/36-closeout-review.md) ranks optimization leads |
@@ -117,16 +117,6 @@ Evidence and IDs (p01…, R01…) are defined in the
   - `Type.GetType(string)` resolves only CoreLib names (`intrinsic_type_get_type`; other names
     return null), and `Assembly.GetType(string)` still reaches the `QCall` DLL error
     (unconfirmed).
-- **Generic field declaring type:** `DeclaringType` on a field obtained from a constructed
-  generic type returns the generic type definition rather than the constructed type. For example,
-  `typeof(G<int>).GetField("Value").DeclaringType` is not reference-equal to `typeof(G<int>)`,
-  unlike the CLR.
-- **Delegate creation gaps:** `MethodInfo.CreateDelegate<T>(object target)` (a closed delegate)
-  stops with "Reflection runtime type object missing index field", so the target appears to be read
-  where the delegate type is expected; the static `Delegate.CreateDelegate(Type, MethodInfo)` and
-  `(Type, object, MethodInfo)` overloads are missing from `DotnetRs.Delegate`. Open delegates via
-  `MethodInfo.CreateDelegate(Type)` work. (The closed-delegate failure is unconfirmed; the missing
-  static overloads are verified.)
 - **SQLite connection-string keywords:** `new SqliteConnection("Data Source=:memory:")` throws
   `ArgumentException: Connection string keyword 'data source' is not supported` on the VM
   (`SqliteConnectionStringBuilder.GetIndex`); `dotnet` accepts it. This is the first wall for an EF Core
@@ -135,35 +125,22 @@ Evidence and IDs (p01…, R01…) are defined in the
 - **Reflection member identity:** a property accessor is not the same object `GetMethod`
   returns for that method, and the CLR's `ReflectedType` behavior (distinct `MethodInfo`s for one
   method reached through different types) is not modeled
-  ([plan 14](14-canonical-reflection-objects.md#remaining-limit)).
-- **Reflection binding gaps:** `GetConstructor` pops and ignores its `Binder`,
-  `CallingConventions` and `ParameterModifier` arguments ([plan 19](19-reflection-invoke-clr-parity.md)).
-  `Type.InvokeMember` supports method invocation, constructor creation, and field/property get/set via
-  the existing binder and reflection-invocation paths; event invocation is deferred. `Type.GetEvent`,
-  `Type.GetEvents`, and event results from `Type.GetMember`/`Type.GetMembers` are also deferred until
-  the `EventInfo` reflection shape is modeled; non-event member queries remain supported.
-- **Enum reflection on `Type`:** `DotnetRs.RuntimeType` inherits `Type`'s base enum members
-  instead of CoreLib's `RuntimeType` overrides, which sit on `Enum.GetEnumInfo<TStorage>`.
-  `Type.GetEnumName` and `Enum.IsDefined(Type, value)` with an enum or integer value stop in
-  `RuntimeTypeHandle.get_Value` (`m_handle`); `Enum.GetValues(Type)` throws
-  `NotImplementedException`; `Enum.GetNames(Type)` sorts by signed value through
-  `Type.GetEnumData` (`HighBit,Negative,Zero,Positive` where `dotnet` gives
-  `Zero,Positive,HighBit,Negative`); and the `GetEnumValuesAsUnderlyingType` intercept returns
-  declaration order rather than unsigned-sorted order. Moving these onto the shared seam changes
-  live `Type` base-virtual intercepts, which [plan 39](39-reflection-object-model.md) owns. The
-  public `RuntimeHelpers.Box(ref byte, RuntimeTypeHandle)` also reaches `RuntimeType`'s native box
-  cache; the non-generic `Enum.Parse`/`TryParse`/`ToObject` overloads avoid it through the
-  `Enum.InternalBoxEnum` intercept. The generic `Enum` APIs, formatting and parsing match `dotnet`
-  (`enums/flags_format_42`).
+  ([plan 14](14-canonical-reflection-objects.md#remaining-limit)). A user-defined type named
+  `System.String` is also normalized to CoreLib's string type; this predates plan 39's string-member
+  lookup changes.
+- **`RuntimeHelpers.Box`:** the public `RuntimeHelpers.Box(ref byte, RuntimeTypeHandle)` reaches
+  `RuntimeType`'s native box cache. The non-generic `Enum.Parse`/`TryParse`/`ToObject` overloads
+  avoid it through the `Enum.InternalBoxEnum` intercept. `Type` enum-reflection overrides are
+  covered by [plan 39](39-reflection-object-model.md).
+- **Array value boxing:** `Array.GetValue` on a primitive array returns an unboxed stack value,
+  so using the result as an object (for example `((Array)new int[] { 42 }).GetValue(0).GetType()`)
+  fails instead of returning `System.Int32`. This also affects consumers of enum underlying-value
+  arrays; the limitation predates the enum-reflection overrides.
 - **Array store checks:** `stelem` never throws `ArrayTypeMismatchException` for an incompatible
   reference element ([plan 18](18-managed-api-clr-gaps.md)).
-- **ParameterInfo custom attributes:** `DotnetRs.ParameterInfo` returns no custom attributes
-  (`GetCustomAttributes`, `IsDefined`, `GetCustomAttributesData` are hard-coded empty), so
-  `ParamArrayAttribute` and other parameter attributes are invisible to reflection. This is why
-  `Activator.CreateInstance` with `BindingFlags.CreateInstance` can't bind a `params` constructor
-  ([plan 24](24-reflection-emit-investigation.md), slice 2).
-  Return-parameter attributes (`MethodInfo.ReturnTypeCustomAttributes`, `ReturnParameter`) are
-  read from metadata; ordinary parameters still are not.
+- **Activator params overload:** `Activator.CreateInstance(Type, object[])` does not expand a
+  `params` constructor in its native constructor selector. The `BindingFlags.CreateInstance`
+  overload does expand it through the managed binder.
 - **Userland breadth is untracked:** the only real-application rungs are the Newtonsoft
   roundtrip (`crates/dotnet-cli/tests/host_projects/newtonsoft_roundtrip`) and the EF Core
   InMemory smoke test
@@ -295,7 +272,7 @@ Evidence and IDs (p01…, R01…) are defined in the
   to take the newest installed major, so from 2026-11-13 CI ran on the .NET 11 that its ubuntu-26.04
   image ships and failed in `Unsafe.BitCast` on a 32-byte struct. A sweep on 2026-12-15 ran the 427
   fixtures that pass on 10.0.14 against 11.0.0 with the CLI's `-a` option; 27 failed, from runtime
-  boundaries that .NET 11 moved. Each now has an intercept next to the .NET 10 name: `Monitor`
+  boundaries that .NET 11 moved. Those boundaries are now handled: `Monitor`
   became managed code over `System.Threading.ObjectHeader`, a thin lock in the CLR object header 4
   bytes before the method-table pointer, which VM objects do not have (`Monitor.IsEntered` on `new
   object()` segfaulted); `Lock` calls the `Environment.GetProcessorCount()` QCall and reads
@@ -307,7 +284,8 @@ Evidence and IDs (p01…, R01…) are defined in the
   unmanaged address for the byref (`ref *p`, here in `LowLevelThreadBlocker`), now covered by
   `threading/interlocked_native_memory_42`. After these, the same 428 fixtures pass on 10.0.14 and
   11.0.0. What remains for .NET 11 support: `DotnetRs.RuntimeType` still compiles against net10.0,
-  so .NET 11 virtuals are answered at the `System.Type` base; .NET 11 also replaced QCalls these
+  so new .NET 11 virtuals generally need a support-side implementation; the nullable query is
+  dispatched to a matching support method. .NET 11 also replaced QCalls these
   fixtures did not reach (`SpanHelpers` `memmove`/`memset` behind `Buffer.Memmove`, `Array_Ctor`,
   `Delegate_Construct` and the other delegate-binding QCalls, the managed wait subsystem's
   `SystemNative_LowLevelFutex_*`). CI checks registry keys and non-runnable public intrinsic

@@ -73,7 +73,10 @@ build the loader the harness uses plus the support assembly, then walk `INTRINSI
 3. **Every non-runnable public `[Intrinsic]` is handled or named.** Check for a bodiless declaration or a body whose reachable paths only self-call or throw; require a handler or membership in a named known-gap
    list in the test file.
 
-The failures are fixed as each check lands, so the test enters CI green.
+The failures are fixed as each check lands, so the test enters CI green. The three `Type`
+virtuals whose base bodies deliberately throw are recognized by exact name and throw-only body;
+the audit separately checks their support overrides and handlers rather than intercepting those
+base calls. Other throw-only intrinsic placeholders remain subject to the audit.
 
 `Enum` moves down to the seam every runtime supplies: `Enum.GetEnumInfo<TStorage>(RuntimeType,
 bool)` (CoreCLR and Mono through a `GetEnumValuesAndNames` QCall, NativeAOT from metadata). The VM
@@ -89,8 +92,8 @@ cache's member order follows the sort in CoreLib's `EnumInfo<TStorage>` construc
 format as they do on `dotnet` (0.99× the original cost). `ToStringInlined` and `FormatFlagNames`
 run in CoreLib. The non-generic `Enum.Parse`, `Enum.TryParse` and `Enum.ToObject` overloads run
 CoreLib's bodies: the support `RuntimeType` supplies `IsActualEnum`, and `Enum.InternalBoxEnum` is
-intercepted. The remaining `Type` enum-reflection gaps are listed under "Enum reflection on `Type`"
-in the [plans README](README.md).
+intercepted. `Type` enum-reflection overrides are covered by
+[plan 39](39-reflection-object-model.md).
 
 ## Slices
 

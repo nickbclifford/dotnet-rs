@@ -134,8 +134,9 @@ pub struct AssemblyLoader {
 }
 
 /// The default parse options. A VM run typically executes only a fraction of the
-/// methods in a loaded assembly, so deferring body/attribute decode work to first use avoids
-/// parsing metadata that is never touched.
+/// methods in a loaded assembly, so deferring body, property-signature and attribute decoding
+/// avoids parsing metadata that is never touched. Property signatures can be read through
+/// `Resolution::property_signature`; the VM's reflection paths use accessor signatures.
 ///
 /// Under Miri, metadata heap strings and blobs are copied into owned values. Thousands of live
 /// borrows into one input buffer make Tree Borrows checks super-linear (dotnetdll 0.4.0
@@ -144,6 +145,7 @@ pub fn default_read_options() -> ReadOptions {
     ReadOptions::new()
         .with_lazy_method_bodies(true)
         .with_lazy_method_signatures(false)
+        .with_lazy_property_signatures(true)
         .with_lazy_attributes(true)
         .with_own_heap_values(cfg!(miri))
 }
@@ -166,16 +168,17 @@ impl AssemblyLoader {
     /// Creates a loader with initial parse options applied before the embedded support assembly
     /// and any assemblies loaded during initialization are parsed.
     ///
-    /// Support-library method signatures remain eager because support-contract validation reads
-    /// their signatures directly. All other options are applied to the support assembly and to
-    /// every subsequently loaded assembly. [`Self::new`] retains the production defaults.
+    /// Support-library method signatures are lazy except constructors, which are retained for
+    /// attribute decoding; its attributes are distributed eagerly for schema validation. Other
+    /// options apply to support and later assemblies. [`Self::new`] uses production defaults.
     pub fn new_with_read_options(
         assembly_root: String,
         read_options: ReadOptions,
     ) -> Result<Self, AssemblyLoadError> {
         let resolutions: HashMap<_, _> = fs::read_dir(&assembly_root)?
             .filter_map(|e| {
-                let path = e.ok()?.path();
+                let name = e.ok()?.file_name();
+                let path = Path::new(&name);
                 if path.extension()? == "dll" {
                     Some((path.file_stem()?.to_string_lossy().into_owned(), None))
                 } else {
@@ -445,21 +448,25 @@ impl AssemblyLoader {
 
         let resolution = self.load_resolution_from_file(file)?;
         match &resolution.assembly {
-            None => {
-                return Err(AssemblyLoadError::InvalidFormat(
-                    "no assembly present in external module".into(),
-                ));
-            }
+            None => Err(AssemblyLoadError::InvalidFormat(
+                "no assembly present in external module".into(),
+            )),
             Some(a) => {
                 let mut external = self.external.write();
-                external.insert(a.name.to_string(), Some(resolution.clone()));
+                // Multiple threads may have parsed the same assembly concurrently. Publish and
+                // return one resolution so types from all callers share metadata identity.
+                let winner = external
+                    .get(a.name.as_ref())
+                    .and_then(Clone::clone)
+                    .or_else(|| external.get(name).and_then(Clone::clone))
+                    .unwrap_or(resolution.clone());
+                external.insert(a.name.to_string(), Some(winner.clone()));
                 if a.name.as_ref() != name {
-                    external.insert(name.to_string(), Some(resolution.clone()));
+                    external.insert(name.to_string(), Some(winner.clone()));
                 }
+                Ok(winner)
             }
         }
-
-        Ok(resolution)
     }
 
     pub fn get_assembly(&self, name: &str) -> Result<ResolutionS, AssemblyLoadError> {
@@ -695,6 +702,10 @@ mod tests {
             options.lazy_method_signatures,
             defaults.lazy_method_signatures
         );
+        assert_eq!(
+            options.lazy_property_signatures,
+            defaults.lazy_property_signatures
+        );
         assert_eq!(options.lazy_attributes, defaults.lazy_attributes);
         assert_eq!(options.own_heap_values, defaults.own_heap_values);
     }
@@ -726,15 +737,34 @@ mod tests {
                 })
                 .expect("support assembly should be registered");
             assert_body_decode_mode(&support, eager_bodies);
+            let resolution = support.definition();
+            let methods: Vec<_> = resolution
+                .enumerate_type_definitions()
+                .flat_map(|(index, _)| resolution.enumerate_methods(index))
+                .collect();
             assert!(
-                support
-                    .definition()
-                    .type_definitions
-                    .iter()
-                    .flat_map(|ty| &ty.methods)
-                    .any(|method| method.signature != Default::default()),
-                "support method signatures remain eager for contract validation"
+                methods.iter().any(|(_, method)| {
+                    method.name != ".ctor" && method.signature == Default::default()
+                }),
+                "support non-constructor signatures should be lazy"
             );
+            for (index, method) in methods.iter().filter(|(_, method)| method.name == ".ctor") {
+                assert_eq!(
+                    &method.signature,
+                    resolution.method_signature(*index).unwrap()
+                );
+                assert!(method.signature.instance);
+            }
+            for (index, method) in resolution
+                .enumerate_method_references()
+                .filter(|(_, method)| method.name == ".ctor")
+            {
+                assert_eq!(
+                    &method.signature,
+                    resolution.method_ref_signature(index).unwrap()
+                );
+                assert!(method.signature.instance);
+            }
 
             let corelib = loader
                 .get_assembly("System.Private.CoreLib")

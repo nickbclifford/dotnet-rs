@@ -188,7 +188,7 @@ pub(crate) fn classify_intrinsic_with_signature(
             // shapes and bodiless concrete declarations stay missing; managed fallbacks, including
             // conditional validation throws, continue to run.
             if let Some(body) = method.body()
-                && !body_is_placeholder(method, body)
+                && (type_virtual_throw_fallback(method, body) || !body_is_placeholder(method, body))
             {
                 return None;
             }
@@ -228,6 +228,25 @@ pub(crate) fn may_intercept_cctor(method: &MethodDescription, loader: &AssemblyL
             .definition()
             .method_attributes(method.method_index())
             .is_ok_and(|attrs| !attrs.is_empty())
+}
+
+/// These `Type` virtuals deliberately throw when a subclass does not override them.
+fn type_virtual_throw_fallback(
+    method: &MethodDescription,
+    body: &dotnetdll::prelude::body::Method,
+) -> bool {
+    use dotnetdll::prelude::Instruction;
+
+    method.parent.type_name() == "System.Type"
+        && method.method().virtual_member
+        && method.signature().parameters.is_empty()
+        && matches!(
+            &*method.method().name,
+            "GetGenericTypeDefinition" | "get_IsByRefLike" | "get_TypeHandle"
+        )
+        && all_paths_end_at_placeholder(body, |instruction| {
+            matches!(instruction, Instruction::Throw | Instruction::Rethrow)
+        })
 }
 
 /// Recognize JIT placeholders: every reachable path must terminate in a direct self-call or
@@ -683,6 +702,53 @@ mod tests {
 
     #[test]
     #[cfg(not(miri))]
+    fn type_virtual_throw_fallbacks_have_runtime_overrides() {
+        use dotnet_types::{WellKnown, generics::GenericLookup};
+
+        let runtime = dotnet_assemblies::find_dotnet_app_path().unwrap();
+        let loader = AssemblyLoader::new(runtime.to_string_lossy().into_owned()).unwrap();
+        let registry = IntrinsicRegistry::initialize();
+        let base = loader.corlib_type("System.Type").unwrap();
+        let runtime_type = loader.corlib_wkt(WellKnown::RuntimeType).unwrap();
+        for name in [
+            "GetGenericTypeDefinition",
+            "get_IsByRefLike",
+            "get_TypeHandle",
+        ] {
+            let find = |parent: &dotnet_types::TypeDescription| {
+                declared_method_indices(parent)
+                    .into_iter()
+                    .map(|index| {
+                        MethodDescription::new(
+                            parent.clone(),
+                            GenericLookup::default(),
+                            parent.resolution.clone(),
+                            index,
+                        )
+                    })
+                    .find(|method| {
+                        method.method().name == name && method.signature().parameters.is_empty()
+                    })
+                    .expect("virtual method exists")
+            };
+            let fallback = find(&base);
+            assert!(
+                type_virtual_throw_fallback(&fallback, fallback.body().unwrap()),
+                "{name}"
+            );
+            assert!(
+                classify_intrinsic(&fallback, &loader, Some(&registry)).is_none(),
+                "{name}"
+            );
+            let implementation = find(&runtime_type);
+            assert!(implementation.method().virtual_member, "{name}");
+            assert!(implementation.method().internal_call, "{name}");
+            assert!(registry.get(&implementation, &loader).is_some(), "{name}");
+        }
+    }
+
+    #[test]
+    #[cfg(not(miri))]
     fn math_and_mathf_bodiless_methods_have_intrinsic_handlers() {
         use dotnet_types::generics::GenericLookup;
         use dotnetdll::prelude::MethodMemberIndex;
@@ -893,7 +959,10 @@ mod tests {
                     }
                     let non_runnable = match method.body() {
                         None => true,
-                        Some(body) => body_is_placeholder(&method, body),
+                        Some(body) => {
+                            body_is_placeholder(&method, body)
+                                && !type_virtual_throw_fallback(&method, body)
+                        }
                     };
                     if !non_runnable {
                         continue;
@@ -1004,12 +1073,6 @@ mod tests {
                 None,
             ),
             (
-                "M:System.RuntimeType::GetNullableUnderlyingType#1:I",
-                "method:System_RuntimeType_GetNullableUnderlyingType_98cc602bd54f083d",
-                Major::Net11,
-                None,
-            ),
-            (
                 "M:System.Threading.ManagedThreadId::get_Current#0:S",
                 "method:System_Threading_ManagedThreadId_get_Current_aa4529a454b0cda7",
                 Major::Net11,
@@ -1102,12 +1165,6 @@ mod tests {
             (
                 "M:System.Threading.ThreadPool::YieldFromDispatchLoop#1:S",
                 "method:System_Threading_ThreadPool_YieldFromDispatchLoop_5677d4a7877fab6d",
-                Major::Net11,
-                None,
-            ),
-            (
-                "M:System.Type::GetNullableUnderlyingType#1:I",
-                "method:System_Type_GetNullableUnderlyingType_7d1c45bef2bb8714",
                 Major::Net11,
                 None,
             ),

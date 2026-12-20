@@ -6,7 +6,7 @@ using JetBrains.Annotations;
 namespace DotnetRs;
 
 [Stub(InPlaceOf = "System.RuntimeType")]
-internal class RuntimeType : Type
+internal class RuntimeType : TypeInfo
 {
     [RuntimeSlot(RuntimeSlotId.RuntimeTypeIndex)]
     [UsedImplicitly] private nint index;
@@ -93,6 +93,170 @@ internal class RuntimeType : Type
 
     public override extern string? Namespace { [MethodImpl(MethodImplOptions.InternalCall)] get; }
 
+    public override extern bool IsConstructedGenericType { [MethodImpl(MethodImplOptions.InternalCall)] get; }
+
+    public override extern bool IsEnum { [MethodImpl(MethodImplOptions.InternalCall)] get; }
+
+    public override extern bool IsByRefLike { [MethodImpl(MethodImplOptions.InternalCall)] get; }
+
+    [MethodImpl(MethodImplOptions.InternalCall)]
+    protected override extern bool IsValueTypeImpl();
+
+    [MethodImpl(MethodImplOptions.InternalCall)]
+    public override extern Type GetEnumUnderlyingType();
+
+    // net10.0 does not declare this virtual; .NET 11 dispatch resolves the matching
+    // support method when its CoreLib adds Type.GetNullableUnderlyingType.
+    [MethodImpl(MethodImplOptions.InternalCall)]
+    public virtual extern Type? GetNullableUnderlyingType();
+
+    [MethodImpl(MethodImplOptions.InternalCall)]
+    private extern string[] GetEnumInfoNames();
+
+    [MethodImpl(MethodImplOptions.InternalCall)]
+    private extern System.Array GetEnumInfoValues();
+
+    private void CheckEnum()
+    {
+        if (!IsActualEnum)
+            throw new ArgumentException("Type provided must be an Enum.", "enumType");
+    }
+
+    public override string[] GetEnumNames()
+    {
+        CheckEnum();
+        var names = GetEnumInfoNames();
+        var copy = new string[names.Length];
+        System.Array.Copy(names, copy, names.Length);
+        return copy;
+    }
+
+    public override System.Array GetEnumValues()
+    {
+        CheckEnum();
+        var values = GetEnumValuesAsUnderlyingType();
+        var result = System.Array.CreateInstance(this, values.Length);
+        System.Array.Copy(values, result, values.Length);
+        return result;
+    }
+
+    public override System.Array GetEnumValuesAsUnderlyingType()
+    {
+        CheckEnum();
+        var values = GetEnumInfoValues();
+        var underlying = GetEnumUnderlyingType();
+        var result = System.Array.CreateInstance(underlying, values.Length);
+        for (var i = 0; i < values.Length; i++)
+        {
+            if (underlying == typeof(sbyte)) ((sbyte[])result)[i] = unchecked((sbyte)((byte[])values)[i]);
+            else if (underlying == typeof(byte)) ((byte[])result)[i] = ((byte[])values)[i];
+            else if (underlying == typeof(short)) ((short[])result)[i] = unchecked((short)((ushort[])values)[i]);
+            else if (underlying == typeof(ushort)) ((ushort[])result)[i] = ((ushort[])values)[i];
+            else if (underlying == typeof(int)) ((int[])result)[i] = unchecked((int)((uint[])values)[i]);
+            else if (underlying == typeof(uint)) ((uint[])result)[i] = ((uint[])values)[i];
+            else if (underlying == typeof(long)) ((long[])result)[i] = unchecked((long)((ulong[])values)[i]);
+            else if (underlying == typeof(ulong)) ((ulong[])result)[i] = ((ulong[])values)[i];
+            else throw new InvalidOperationException("Unknown enum underlying type.");
+        }
+        return result;
+    }
+
+    private static bool IntegerType(Type t) => t == typeof(sbyte) || t == typeof(byte) ||
+        t == typeof(short) || t == typeof(ushort) || t == typeof(int) || t == typeof(uint) ||
+        t == typeof(long) || t == typeof(ulong);
+
+    private static ulong EnumBits(object value, Type valueType)
+    {
+        if (valueType.IsEnum) valueType = valueType.GetEnumUnderlyingType();
+        if (valueType == typeof(sbyte)) return unchecked((ulong)(sbyte)value);
+        if (valueType == typeof(byte)) return (byte)value;
+        if (valueType == typeof(short)) return unchecked((ulong)(short)value);
+        if (valueType == typeof(ushort)) return (ushort)value;
+        if (valueType == typeof(int)) return unchecked((ulong)(int)value);
+        if (valueType == typeof(uint)) return (uint)value;
+        if (valueType == typeof(long)) return unchecked((ulong)(long)value);
+        if (valueType == typeof(ulong)) return (ulong)value;
+        throw new ArgumentException("Value must be an enum or an integer.", nameof(value));
+    }
+
+    private static ulong BitsAt(System.Array values, int index)
+    {
+        if (values is byte[] b) return b[index];
+        if (values is ushort[] s) return s[index];
+        if (values is uint[] i) return i[index];
+        return ((ulong[])values)[index];
+    }
+
+    private int EnumValueIndex(ulong value)
+    {
+        var values = GetEnumInfoValues();
+        if (values.Length <= 32)
+        {
+            for (var i = 0; i < values.Length; i++)
+                if (BitsAt(values, i) == value) return i;
+            return -1;
+        }
+        var low = 0;
+        var high = values.Length - 1;
+        while (low <= high)
+        {
+            var middle = (low + high) >> 1;
+            var current = BitsAt(values, middle);
+            if (current == value) return middle;
+            if (current < value) low = middle + 1;
+            else high = middle - 1;
+        }
+        return -1;
+    }
+
+    public override string? GetEnumName(object value)
+    {
+        ArgumentNullException.ThrowIfNull(value);
+        var valueType = value.GetType();
+        if (!valueType.IsEnum && !IntegerType(valueType))
+            throw new ArgumentException("Value must be an enum or an integer.", nameof(value));
+        CheckEnum();
+        var bits = EnumBits(value, valueType);
+        var t = GetEnumUnderlyingType();
+        long signed = unchecked((long)bits);
+        if (t == typeof(sbyte) && (signed < sbyte.MinValue || signed > sbyte.MaxValue)) return null;
+        if (t == typeof(byte) && bits > byte.MaxValue) return null;
+        if (t == typeof(short) && (signed < short.MinValue || signed > short.MaxValue)) return null;
+        if (t == typeof(ushort) && bits > ushort.MaxValue) return null;
+        if (t == typeof(int) && (signed < int.MinValue || signed > int.MaxValue)) return null;
+        if (t == typeof(uint) && bits > uint.MaxValue) return null;
+        if (t == typeof(sbyte) || t == typeof(byte)) bits &= byte.MaxValue;
+        else if (t == typeof(short) || t == typeof(ushort)) bits &= ushort.MaxValue;
+        else if (t == typeof(int) || t == typeof(uint)) bits &= uint.MaxValue;
+        var index = EnumValueIndex(bits);
+        return index < 0 ? null : GetEnumInfoNames()[index];
+    }
+
+    public override bool IsEnumDefined(object value)
+    {
+        ArgumentNullException.ThrowIfNull(value);
+        CheckEnum();
+        var valueType = value.GetType();
+        if (valueType.IsEnum)
+        {
+            if (valueType != this) throw new ArgumentException("Enum type does not match.");
+            valueType = valueType.GetEnumUnderlyingType();
+        }
+        if (valueType == typeof(string))
+        {
+            var names = GetEnumInfoNames();
+            foreach (var name in names) if (name == (string)value) return true;
+            return false;
+        }
+        if (!IntegerType(valueType)) throw new InvalidOperationException("Unknown enum type.");
+        if (valueType != GetEnumUnderlyingType()) throw new ArgumentException("Enum underlying type does not match.");
+        var bits = EnumBits(value, valueType);
+        if (valueType == typeof(sbyte) || valueType == typeof(byte)) bits &= byte.MaxValue;
+        else if (valueType == typeof(short) || valueType == typeof(ushort)) bits &= ushort.MaxValue;
+        else if (valueType == typeof(int) || valueType == typeof(uint)) bits &= uint.MaxValue;
+        return EnumValueIndex(bits) >= 0;
+    }
+
     public override extern bool IsGenericType { [MethodImpl(MethodImplOptions.InternalCall)] get; }
 
     public override extern bool IsGenericTypeDefinition { [MethodImpl(MethodImplOptions.InternalCall)] get; }
@@ -111,7 +275,8 @@ internal class RuntimeType : Type
     // Replaces CoreLib's `RuntimeType.IsActualInterface`, which reads the method table through
     // `GetNativeTypeHandle` (`m_handle`). `DynamicMethod.Init` checks it for an owner type; that
     // read raised AccessViolationException before this override existed (plan 24 slice 2).
-    internal bool IsActualInterface => IsInterface;
+    internal bool IsActualInterface =>
+        (Attributes & TypeAttributes.ClassSemanticsMask) == TypeAttributes.Interface;
 
     // Replaces CoreLib's `RuntimeType.IsActualEnum`, which compares the method table's parent with
     // `Enum` through `GetNativeTypeHandle` (`m_handle`). The non-generic `Enum.Parse`,
@@ -240,14 +405,27 @@ internal class RuntimeType : Type
     [MethodImpl(MethodImplOptions.InternalCall)]
     protected override extern TypeAttributes GetAttributeFlagsImpl();
 
+    protected override ConstructorInfo? GetConstructorImpl(
+        BindingFlags bindingAttr, Binder? binder, CallingConventions callConvention,
+        Type[] types, ParameterModifier[]? modifiers)
+    {
+        // CoreLib uses exact matching before consulting a binder and ignores callConvention here.
+        if (binder == null || (bindingAttr & BindingFlags.ExactBinding) != 0)
+            return GetConstructorDefault(bindingAttr, types);
+
+        var candidates = new List<MethodBase>();
+        foreach (var constructor in GetConstructors(bindingAttr))
+        {
+            if (constructor.GetParameters().Length == types.Length)
+                candidates.Add(constructor);
+        }
+        if (candidates.Count == 0) return null;
+        if (types.Length == 0 && candidates.Count == 1) return (ConstructorInfo)candidates[0];
+        return binder.SelectMethod(bindingAttr, candidates.ToArray(), types, modifiers) as ConstructorInfo;
+    }
+
     [MethodImpl(MethodImplOptions.InternalCall)]
-    protected override extern ConstructorInfo? GetConstructorImpl(
-        BindingFlags bindingAttr,
-        Binder? binder,
-        CallingConventions callConvention,
-        Type[] types,
-        ParameterModifier[]? modifiers
-    );
+    private extern ConstructorInfo? GetConstructorDefault(BindingFlags bindingAttr, Type[] types);
 
     [MethodImpl(MethodImplOptions.InternalCall)]
     public override extern ConstructorInfo[] GetConstructors(BindingFlags bindingAttr);
@@ -544,16 +722,25 @@ internal class RuntimeType : Type
     protected override extern bool HasElementTypeImpl();
 
     [MethodImpl(MethodImplOptions.InternalCall)]    
-    public override extern object[] GetCustomAttributes(bool inherit);
-
-    [MethodImpl(MethodImplOptions.InternalCall)]    
-    public override extern object[] GetCustomAttributes(Type attributeType, bool inherit);
-
-    public override IList<CustomAttributeData> GetCustomAttributesData() =>
-        new List<CustomAttributeData>();
+    private extern object[] GetMetadataAttributes(bool inherit);
 
     [MethodImpl(MethodImplOptions.InternalCall)]
-    public override extern bool IsDefined(Type attributeType, bool inherit);
+    private extern object[] GetMetadataAttributes(Type attributeType, bool inherit);
+
+    [MethodImpl(MethodImplOptions.InternalCall)]
+    private extern bool IsMetadataDefined(Type attributeType, bool inherit);
+
+    public override object[] GetCustomAttributes(bool inherit) =>
+        AttributeDataReader.WithPseudo(this, false, null, GetMetadataAttributes(inherit));
+
+    public override object[] GetCustomAttributes(Type attributeType, bool inherit) =>
+        AttributeDataReader.WithPseudo(this, false, attributeType, GetMetadataAttributes(attributeType, inherit));
+
+    public override IList<CustomAttributeData> GetCustomAttributesData() =>
+        AttributeDataReader.ReadAll(this, false);
+
+    public override bool IsDefined(Type attributeType, bool inherit) =>
+        IsMetadataDefined(attributeType, inherit) || AttributeDataReader.IsPseudoDefined(this, false, attributeType);
 
     // The base `Type.GetTypeCodeImpl` returns `TypeCode.Object` for everything because
     // `UnderlyingSystemType` is `this`. The real runtime `RuntimeType` overrides this to

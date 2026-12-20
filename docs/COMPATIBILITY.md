@@ -32,6 +32,12 @@ The enabled CLR differential fixtures also validate these runtime behaviors:
   value, reference and native-pointer fields, including generic and thread statics and
   `initonly` checks (`reflection_static_fields_match_dotnet`,
   `pointer_static_fields_match_dotnet`, and `reflection_thread_static_match_dotnet`).
+- Event enumeration supports declared and inherited events, visibility and static binding flags,
+  accessor methods and `InvokeMember` binding by `add_`/`remove_` names. Attribute-data and
+  instantiated event attributes are covered by the reflection fixtures.
+- Method bodies expose retained IL bytes, local signatures and exception clauses, including generic,
+  pinned and by-reference locals. String fields and properties are visible to reflection
+  (`reflection_method_body_matches_dotnet`).
 - Registered handlers cover bodiless methods in the loaded `System.Math` and
   `System.MathF` definitions. `math_extern_42` checks deterministic rounding and
   special-value behavior; its `Stopwatch` check is a sanity comparison rather than

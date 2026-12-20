@@ -242,7 +242,7 @@ impl AssemblyLoader {
         }
     }
 
-    fn try_find_in_assembly(
+    pub fn try_find_in_assembly(
         &self,
         resolution: ResolutionS,
         full_name: &str,
@@ -272,6 +272,18 @@ impl AssemblyLoader {
                 .type_definition_index(index)
                 .expect("index came from type_definition_index lookup on this same definition");
             return Some(TypeDescription::new(resolution, type_index));
+        }
+
+        // A facade can forward the enclosing type while the nested definition lives in the
+        // destination assembly. Resolve the enclosing type first, then look up its nested name.
+        if let Some((enclosing, nested)) = full_name.split_once('+') {
+            let parent = self.try_find_in_assembly(resolution.clone(), enclosing)?;
+            if parent.resolution != resolution {
+                return self.try_find_in_assembly(
+                    parent.resolution.clone(),
+                    &format!("{}+{}", parent.type_name().replace('/', "+"), nested),
+                );
+            }
         }
 
         None
@@ -939,11 +951,10 @@ pub(crate) fn load_resolution_core(
         // from the file.
         unsafe { std::slice::from_raw_parts(aligned_slice.as_ptr() as *const u8, len) };
 
-    // `options` controls lazy vs eager decoding. The default (see `AssemblyLoader::read_options`)
-    // is fully lazy: a VM run typically executes only a fraction of the methods in a loaded
-    // assembly (especially System.Private.CoreLib), so deferring IL decoding to first execution
-    // via `Resolution::method_body` (see `MethodDescription::body`) avoids decoding bodies that
-    // are never run.
+    // `options` controls lazy vs eager decoding. The default defers method bodies: a VM run
+    // typically executes only a fraction of the methods in a loaded assembly (especially
+    // System.Private.CoreLib), so `Resolution::method_body` (see `MethodDescription::body`)
+    // decodes only bodies that are actually needed.
     let res = {
         let _profile = dotnet_profiler::activity(
             dotnet_profiler::Activity::MetadataParse,

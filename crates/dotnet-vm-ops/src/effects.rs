@@ -341,9 +341,9 @@ pub enum CanonicalKey {
         dotnet_types::members::FieldDescription,
         dotnet_types::generics::GenericLookup,
     ),
-    /// Runtime property wrapper, identified by its accessor and generic lookup.
+    /// Runtime property or event wrapper, identified by its accessor and generic lookup.
     #[cfg(feature = "multithreading")]
-    Property(
+    AccessorMember(
         dotnet_types::members::MethodDescription,
         dotnet_types::generics::GenericLookup,
     ),

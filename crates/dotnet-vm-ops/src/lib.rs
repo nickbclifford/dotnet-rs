@@ -23,3 +23,5 @@ pub use ops::{
     StaticsOps, StringIntrinsicHost, SupportSlotOps, ThreadOps, ThreadingBaseOps, TypeLayoutOps,
     TypedStackOps, UnsafeBaseOps, VariableOps, VesBaseOps, VesInternals,
 };
+
+pub mod primitive_widening;

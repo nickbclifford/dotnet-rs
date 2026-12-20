@@ -83,11 +83,15 @@ pub enum WellKnown {
     // Appended to preserve every existing well-known discriminant.
     Span1,
     SupportComparersEnumEqualityComparer1,
+    ReflectionEventInfo,
+    SupportEventInfo,
+    ReflectionCustomAttributeData,
+    SupportCustomAttributeData,
 }
 
 impl WellKnown {
     /// Number of well-known type handles.
-    pub const COUNT: usize = Self::SupportComparersEnumEqualityComparer1 as usize + 1;
+    pub const COUNT: usize = Self::SupportCustomAttributeData as usize + 1;
 
     /// Returns the canonical metadata name for this type.
     pub const fn name(self) -> &'static str {
@@ -136,6 +140,10 @@ impl WellKnown {
             Self::ReflectionMemberInfo => "System.Reflection.MemberInfo",
             Self::ReflectionMethodInfo => "System.Reflection.MethodInfo",
             Self::ReflectionParameterInfo => "System.Reflection.ParameterInfo",
+            Self::ReflectionEventInfo => "System.Reflection.EventInfo",
+            Self::SupportEventInfo => "DotnetRs.EventInfo",
+            Self::ReflectionCustomAttributeData => "System.Reflection.CustomAttributeData",
+            Self::SupportCustomAttributeData => "DotnetRs.RuntimeCustomAttributeData",
             Self::ReflectionPropertyInfo => "System.Reflection.PropertyInfo",
             Self::ReflectionRuntimeAssembly => "System.Reflection.RuntimeAssembly",
             Self::ReflectionTypeDelegator => "System.Reflection.TypeDelegator",
@@ -211,6 +219,10 @@ impl WellKnown {
             "System.Reflection.MemberInfo" => Self::ReflectionMemberInfo,
             "System.Reflection.MethodInfo" => Self::ReflectionMethodInfo,
             "System.Reflection.ParameterInfo" => Self::ReflectionParameterInfo,
+            "System.Reflection.EventInfo" => Self::ReflectionEventInfo,
+            "DotnetRs.EventInfo" => Self::SupportEventInfo,
+            "System.Reflection.CustomAttributeData" => Self::ReflectionCustomAttributeData,
+            "DotnetRs.RuntimeCustomAttributeData" => Self::SupportCustomAttributeData,
             "System.Reflection.PropertyInfo" => Self::ReflectionPropertyInfo,
             "System.Reflection.RuntimeAssembly" => Self::ReflectionRuntimeAssembly,
             "System.Reflection.TypeDelegator" => Self::ReflectionTypeDelegator,
@@ -311,6 +323,10 @@ mod tests {
         WellKnown::SupportSZArrayHelper1,
         WellKnown::Span1,
         WellKnown::SupportComparersEnumEqualityComparer1,
+        WellKnown::ReflectionEventInfo,
+        WellKnown::SupportEventInfo,
+        WellKnown::ReflectionCustomAttributeData,
+        WellKnown::SupportCustomAttributeData,
     ];
 
     #[test]

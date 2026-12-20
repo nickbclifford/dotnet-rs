@@ -749,29 +749,39 @@ impl<'a, 'gc> dotnet_intrinsics_reflection::ReflectionRegistryHost<'gc> for VesC
         object
     }
 
-    fn reflection_cached_runtime_property_obj(
+    fn reflection_cached_accessor_member_obj(
         &self,
         accessor: &MethodDescription,
         lookup: &GenericLookup,
     ) -> Option<ObjectRef<'gc>> {
         let key = (accessor.clone(), lookup.clone());
-        if let Some(object) = self.reflection().property_objs_read().get(&key).copied() {
+        if let Some(object) = self
+            .reflection()
+            .accessor_member_objs_read()
+            .get(&key)
+            .copied()
+        {
             return Some(object);
         }
         #[cfg(feature = "multithreading")]
         {
             let object = shared_reflection_object_get(
-                &self.shared().reflection_registry.runtime_property_objects,
+                &self
+                    .shared()
+                    .reflection_registry
+                    .runtime_accessor_member_objects,
                 &key,
             )?;
-            self.reflection().property_objs_write().insert(key, object);
+            self.reflection()
+                .accessor_member_objs_write()
+                .insert(key, object);
             Some(object)
         }
         #[cfg(not(feature = "multithreading"))]
         None
     }
 
-    fn reflection_cache_runtime_property_obj(
+    fn reflection_cache_accessor_member_obj(
         &self,
         accessor: MethodDescription,
         lookup: GenericLookup,
@@ -780,11 +790,16 @@ impl<'a, 'gc> dotnet_intrinsics_reflection::ReflectionRegistryHost<'gc> for VesC
         let key = (accessor, lookup);
         #[cfg(feature = "multithreading")]
         let object = shared_reflection_object_publish(
-            &self.shared().reflection_registry.runtime_property_objects,
+            &self
+                .shared()
+                .reflection_registry
+                .runtime_accessor_member_objects,
             key.clone(),
             object,
         );
-        self.reflection().property_objs_write().insert(key, object);
+        self.reflection()
+            .accessor_member_objs_write()
+            .insert(key, object);
         object
     }
 
@@ -1021,8 +1036,8 @@ impl VesContext<'_, '_> {
             CanonicalKey::Type(ty) => ReflectionObjectKey::Type(ty),
             CanonicalKey::Method(method, lookup) => ReflectionObjectKey::Method(method, lookup),
             CanonicalKey::Field(field, lookup) => ReflectionObjectKey::Field(field, lookup),
-            CanonicalKey::Property(accessor, lookup) => {
-                ReflectionObjectKey::Property(accessor, lookup)
+            CanonicalKey::AccessorMember(accessor, lookup) => {
+                ReflectionObjectKey::AccessorMember(accessor, lookup)
             }
             _ => return false,
         };
@@ -1044,8 +1059,8 @@ impl VesContext<'_, '_> {
             ReflectionObjectKey::Field(field, lookup) => registry
                 .runtime_field_objects
                 .contains_key(&((*field).clone(), (*lookup).clone())),
-            ReflectionObjectKey::Property(accessor, lookup) => registry
-                .runtime_property_objects
+            ReflectionObjectKey::AccessorMember(accessor, lookup) => registry
+                .runtime_accessor_member_objects
                 .contains_key(&((*accessor).clone(), (*lookup).clone())),
         };
         if present || !self.shared.canonical.must_queue(self.thread_id.get()) {
@@ -1059,8 +1074,8 @@ impl VesContext<'_, '_> {
             ReflectionObjectKey::Field(field, lookup) => {
                 CanonicalKey::Field(field.clone(), lookup.clone())
             }
-            ReflectionObjectKey::Property(accessor, lookup) => {
-                CanonicalKey::Property(accessor.clone(), lookup.clone())
+            ReflectionObjectKey::AccessorMember(accessor, lookup) => {
+                CanonicalKey::AccessorMember(accessor.clone(), lookup.clone())
             }
         };
         Some(owned)

@@ -519,6 +519,59 @@ pub(super) fn enum_get_enum_info<
     StepResult::Continue
 }
 
+/// Return the cached metadata arrays used by CoreLib's Enum.GetEnumInfo<TStorage>.
+#[dotnet_intrinsic("string[] System.RuntimeType::GetEnumInfoNames()")]
+#[dotnet_intrinsic("System.Array System.RuntimeType::GetEnumInfoValues()")]
+pub(super) fn runtime_type_enum_info<'gc, T: VesOps<'gc>>(
+    ctx: &mut T,
+    method: MethodDescription,
+    _generics: &GenericLookup,
+) -> StepResult {
+    let want_names = &*method.method().name == "GetEnumInfoNames";
+    let receiver = ctx.pop_obj();
+    let runtime_type = dotnet_vm_ops::vm_try!(resolve_runtime_type(ctx, receiver));
+    let enum_type = match runtime_type {
+        RuntimeType::Type(enum_type) | RuntimeType::Generic(enum_type, _) => enum_type,
+        other => return type_mismatch("a runtime enum type", other),
+    };
+    let Some(storage) = enum_unsigned_storage_type(&enum_type) else {
+        return ctx.throw_by_name_with_message(
+            "System.ArgumentException",
+            "Type provided must be an Enum.",
+        );
+    };
+    if !ctx
+        .cached_enum_info(&enum_type, &storage)
+        .is_some_and(|(_, has_names)| !want_names || has_names)
+    {
+        let Some(layout) = enum_storage_layout(&storage) else {
+            return type_mismatch("an integral enum storage type", storage);
+        };
+        let entry = match create_enum_info(ctx, &enum_type, &storage, layout, want_names) {
+            Ok(entry) => entry,
+            Err(step) => return step,
+        };
+        ctx.cache_enum_info(enum_type.clone(), storage.clone(), entry);
+    }
+    let (info, _) = ctx
+        .cached_enum_info(&enum_type, &storage)
+        .expect("cached enum info");
+    let info_type = dotnet_vm_ops::vm_try!(ctx.loader().corlib_type("System.Enum+EnumInfo`1"));
+    let field = if want_names { "Names" } else { "Values" };
+    let array = info
+        .try_as_heap_storage(|storage| match storage {
+            dotnet_value::object::HeapStorage::Obj(object) => object
+                .instance_storage
+                .field::<ObjectRef<'gc>>(info_type, field)
+                .expect("EnumInfo array field")
+                .read(),
+            _ => unreachable!("EnumInfo is an object"),
+        })
+        .expect("EnumInfo is accessible");
+    ctx.push_obj(array);
+    StepResult::Continue
+}
+
 /// `Enum.ToString()` over the same per-arena metadata `GetEnumInfo<TStorage>` returns.
 ///
 /// Every other format and parse path runs CoreLib's shared code. This one stays direct because

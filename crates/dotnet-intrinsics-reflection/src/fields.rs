@@ -106,7 +106,7 @@ pub fn intrinsic_runtime_field_handle_to_int_ptr<'gc, T: ReflectionIntrinsicHost
     StepResult::Continue
 }
 
-#[dotnet_intrinsic("bool DotnetRs.FieldInfo::IsDefined(System.Type, bool)")]
+#[dotnet_intrinsic("bool DotnetRs.FieldInfo::IsMetadataDefined(System.Type, bool)")]
 pub fn intrinsic_field_info_is_defined<'gc, T: ReflectionIntrinsicHost<'gc>>(
     ctx: &mut T,
     _method: MethodDescription,
@@ -129,7 +129,7 @@ pub fn intrinsic_field_info_is_defined<'gc, T: ReflectionIntrinsicHost<'gc>>(
     StepResult::Continue
 }
 
-#[dotnet_intrinsic("object[] DotnetRs.FieldInfo::GetCustomAttributes(bool)")]
+#[dotnet_intrinsic("object[] DotnetRs.FieldInfo::GetMetadataAttributes(bool)")]
 pub fn intrinsic_field_info_get_custom_attributes_bool<'gc, T: ReflectionIntrinsicHost<'gc>>(
     ctx: &mut T,
     _method: MethodDescription,
@@ -145,7 +145,7 @@ pub fn intrinsic_field_info_get_custom_attributes_bool<'gc, T: ReflectionIntrins
     crate::types::populate_reflection_array(ctx, attrs, ConcreteType::from(object_type))
 }
 
-#[dotnet_intrinsic("object[] DotnetRs.FieldInfo::GetCustomAttributes(System.Type, bool)")]
+#[dotnet_intrinsic("object[] DotnetRs.FieldInfo::GetMetadataAttributes(System.Type, bool)")]
 pub fn intrinsic_field_info_get_custom_attributes_typed<'gc, T: ReflectionIntrinsicHost<'gc>>(
     ctx: &mut T,
     _method: MethodDescription,
@@ -198,7 +198,10 @@ pub fn runtime_field_type<'gc, T: ReflectionIntrinsicHost<'gc>>(
         {
             return Ok(RuntimeType::Generic(field.parent, args));
         }
-        return Ok(RuntimeType::Type(field.parent));
+        return Ok(crate::common::declaring_type_for_definition(
+            ctx,
+            field.parent,
+        ));
     }
     let field_type: dotnetdll::prelude::MethodType = field.field().return_type.clone().into();
     Ok(lookup
@@ -361,6 +364,13 @@ pub fn intrinsic_field_info_get_raw_constant_value<'gc, T: ReflectionIntrinsicHo
         );
     };
 
+    push_raw_constant(ctx, constant)
+}
+
+pub(crate) fn push_raw_constant<'gc, T: ReflectionIntrinsicHost<'gc>>(
+    ctx: &mut T,
+    constant: &Constant,
+) -> StepResult {
     match constant {
         Constant::Boolean(v) => {
             push_boxed_constant(ctx, WellKnown::Boolean, StackValue::Int32(i32::from(*v)))
@@ -517,6 +527,14 @@ pub fn complete_static_field<'gc, T: ReflectionIntrinsicHost<'gc>>(
         };
         dotnet_vm_ops::vm_try!(ctx.reflection_static_write(field, lookup, value));
     } else {
+        // String.Empty is supplied by the same canonical-string seam as ldsfld, not by
+        // CoreLib's static storage.
+        if field.field().name == "Empty"
+            && ctx.loader().corlib_wkt(WellKnown::String).ok().as_ref() == Some(&field.parent)
+        {
+            ctx.push_empty_string();
+            return StepResult::Continue;
+        }
         let value = dotnet_vm_ops::vm_try!(ctx.reflection_static_read(field, lookup));
         if matches!(
             concrete.get(),
@@ -948,6 +966,9 @@ pub fn intrinsic_field_info_get_field_attributes<'gc, T: ReflectionIntrinsicHost
     }
     if field_def.special_name {
         flags |= 0x0200; // FieldAttributes.SpecialName
+    }
+    if field_def.not_serialized {
+        flags |= 0x0080; // FieldAttributes.NotSerialized
     }
 
     ctx.push_i32(flags);

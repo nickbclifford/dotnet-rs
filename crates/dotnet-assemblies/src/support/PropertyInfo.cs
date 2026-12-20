@@ -90,15 +90,16 @@ public class PropertyInfo : System.Reflection.PropertyInfo
         return indexParameters;
     }
 
-    public override object[] GetCustomAttributes(bool inherit) => System.Array.Empty<object>();
+    public override object[] GetCustomAttributes(bool inherit) => AttributeDataReader.Instantiate(this, null);
 
     public override object[] GetCustomAttributes(Type attributeType, bool inherit) =>
-        System.Array.Empty<object>();
+        AttributeDataReader.Instantiate(this, attributeType ?? throw new ArgumentNullException(nameof(attributeType)));
 
     public override IList<System.Reflection.CustomAttributeData> GetCustomAttributesData() =>
-        new List<System.Reflection.CustomAttributeData>();
+        AttributeDataReader.ReadAll(this, false);
 
-    public override bool IsDefined(Type attributeType, bool inherit) => false;
+    public override bool IsDefined(Type attributeType, bool inherit) =>
+        AttributeDataReader.IsDefined(this, attributeType ?? throw new ArgumentNullException(nameof(attributeType)));
 
     public override object? GetValue(
         object? obj,

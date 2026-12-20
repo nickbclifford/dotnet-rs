@@ -78,7 +78,6 @@ pub fn intrinsic_runtime_assembly_get_name<'gc, T: ReflectionIntrinsicHost<'gc>>
     StepResult::Continue
 }
 
-#[dotnet_intrinsic("object[] System.Reflection.Assembly::GetCustomAttributes(System.Type, bool)")]
 #[dotnet_intrinsic(
     "object[] System.Reflection.RuntimeAssembly::GetCustomAttributes(System.Type, bool)"
 )]
@@ -225,7 +224,6 @@ pub fn assembly_fallback<'gc, T: ReflectionIntrinsicHost<'gc>>(
     handle_get_assembly(ctx, generics)
 }
 
-#[dotnet_intrinsic("System.Reflection.Assembly System.Type::get_Assembly()", select = assembly_select, fallback = assembly_fallback)]
 #[dotnet_intrinsic("System.Reflection.Assembly System.RuntimeType::get_Assembly()", select = assembly_select, fallback = assembly_fallback)]
 pub async fn assembly_async(mut fx: VmEffects) -> NativeResult {
     let (receiver, resolution) = {
@@ -859,6 +857,7 @@ pub(crate) fn preflight_type_member_objects<'gc, T: ReflectionIntrinsicHost<'gc>
         "GetConstructors" => WellKnown::ReflectionConstructorInfo,
         "GetFields" => WellKnown::ReflectionFieldInfo,
         "GetProperties" => WellKnown::ReflectionPropertyInfo,
+        "GetEvents" => WellKnown::ReflectionEventInfo,
         "GetMembers" | "GetMember" => WellKnown::ReflectionMemberInfo,
         "GetNestedTypes" => WellKnown::Type,
         _ => return None,
@@ -870,7 +869,7 @@ pub(crate) fn preflight_type_member_objects<'gc, T: ReflectionIntrinsicHost<'gc>
         return None;
     };
     let target_type = crate::common::resolve_runtime_type(ctx, receiver).ok()?;
-    if matches!(name, "GetConstructors" | "GetFields" | "GetProperties")
+    if name == "GetConstructors"
         && !matches!(target_type, RuntimeType::Type(_) | RuntimeType::Generic(..))
     {
         return None;
@@ -880,13 +879,17 @@ pub(crate) fn preflight_type_member_objects<'gc, T: ReflectionIntrinsicHost<'gc>
         return None;
     };
     if name == "GetMembers" {
-        let (members, has_event) = select_members(ctx, &target_type, flags);
-        if has_event {
-            return None;
-        }
+        let members = select_members(ctx, &target_type, flags);
         let keys = members
             .into_iter()
             .map(|member| member.canonical_key())
+            .collect();
+        return ctx.reflection_push_canonical_array_on_miss(keys, parameter_count + 1, element);
+    }
+    if name == "GetEvents" {
+        let keys = select_events(ctx, &target_type, flags, None, false)
+            .into_iter()
+            .map(|(accessor, lookup)| CanonicalKey::AccessorMember(accessor, lookup))
             .collect();
         return ctx.reflection_push_canonical_array_on_miss(keys, parameter_count + 1, element);
     }
@@ -958,12 +961,26 @@ pub(crate) fn preflight_type_member_objects<'gc, T: ReflectionIntrinsicHost<'gc>
         }
     }
 
-    if member_types & MEMBER_TYPES_NESTED_TYPE != 0 {
-        for nested in nested_type_descriptions(&td, flags, None) {
-            keys.push(CanonicalKey::Type(RuntimeType::Type(nested)));
+    if member_types & MEMBER_TYPES_PROPERTY != 0 {
+        for property in collect_property_candidates(&td, &lookup) {
+            if !member_name_matches(&property.name)
+                || !property_matches_binding_flags(&property, flags)
+            {
+                continue;
+            }
+            let Some(accessor) = property.getter.clone().or(property.setter.clone()) else {
+                continue;
+            };
+            keys.push(CanonicalKey::AccessorMember(accessor, lookup.clone()));
         }
     }
-
+    if name == "GetMember" && member_types & MEMBER_TYPES_EVENT != 0 {
+        keys.extend(
+            select_events(ctx, &target_type, flags, name_filter.as_deref(), true)
+                .into_iter()
+                .map(|(accessor, lookup)| CanonicalKey::AccessorMember(accessor, lookup)),
+        );
+    }
     if member_types & MEMBER_TYPES_FIELD != 0 {
         for (index, field) in td.definition().fields.iter().enumerate() {
             let is_public =
@@ -981,19 +998,12 @@ pub(crate) fn preflight_type_member_objects<'gc, T: ReflectionIntrinsicHost<'gc>
         }
     }
 
-    if member_types & MEMBER_TYPES_PROPERTY != 0 {
-        for property in collect_property_candidates(&td, &lookup) {
-            if !member_name_matches(&property.name)
-                || !property_matches_binding_flags(&property, flags)
-            {
-                continue;
-            }
-            let Some(accessor) = property.getter.clone().or(property.setter.clone()) else {
-                continue;
-            };
-            keys.push(CanonicalKey::Property(accessor, lookup.clone()));
+    if member_types & MEMBER_TYPES_NESTED_TYPE != 0 {
+        for nested in nested_type_descriptions(&td, flags, None) {
+            keys.push(CanonicalKey::Type(RuntimeType::Type(nested)));
         }
     }
+
     ctx.reflection_push_canonical_array_on_miss(keys, parameter_count + 1, element)
 }
 
@@ -1058,7 +1068,13 @@ pub fn handle_get_method_impl<'gc, T: ReflectionIntrinsicHost<'gc>>(
             }
 
             let is_public = m.accessibility == MemberAccessibility::Access(Accessibility::Public);
-            let is_static = !m.signature.instance;
+            let desc = MethodDescription::new(
+                td.clone(),
+                lookup.clone(),
+                td.resolution.clone(),
+                MethodMemberIndex::Method(idx),
+            );
+            let is_static = !desc.signature().instance;
 
             let match_public = if is_public {
                 (flags & BINDING_FLAGS_PUBLIC) != 0
@@ -1075,12 +1091,6 @@ pub fn handle_get_method_impl<'gc, T: ReflectionIntrinsicHost<'gc>>(
                 continue;
             }
 
-            let desc = MethodDescription::new(
-                td.clone(),
-                lookup.clone(),
-                td.resolution.clone(),
-                MethodMemberIndex::Method(idx),
-            );
             if let Some(expected) = expected_parameter_types.as_ref() {
                 let actual = method_parameter_runtime_types(ctx, &desc, &lookup);
                 if expected != &actual {
@@ -1117,10 +1127,7 @@ pub fn handle_get_constructor_impl<'gc, T: ReflectionIntrinsicHost<'gc>>(
     _generics: &GenericLookup,
 ) -> StepResult {
     let gc = ctx.gc_with_token(&ctx.no_active_borrows_token());
-    let _modifiers = ctx.pop();
     let types = ctx.pop_obj();
-    let _call_convention = ctx.pop();
-    let _binder = ctx.pop();
     let flags = ctx.pop_i32();
     let obj = ctx.pop_obj();
 
@@ -1165,7 +1172,13 @@ pub fn handle_get_constructor_impl<'gc, T: ReflectionIntrinsicHost<'gc>>(
                 continue;
             }
             let is_public = m.accessibility == MemberAccessibility::Access(Accessibility::Public);
-            let is_static = !m.signature.instance;
+            let desc = MethodDescription::new(
+                td.clone(),
+                lookup.clone(),
+                td.resolution.clone(),
+                MethodMemberIndex::Method(idx),
+            );
+            let is_static = !desc.signature().instance;
 
             let match_public = if is_public {
                 (flags & BINDING_FLAGS_PUBLIC) != 0
@@ -1196,7 +1209,7 @@ pub fn handle_get_constructor_impl<'gc, T: ReflectionIntrinsicHost<'gc>>(
                     }
                 }
             };
-            if fit != TypeFit::No {
+            if fit != TypeFit::No && (flags & 0x10000 == 0 || fit == TypeFit::Exact) {
                 match found_constructor {
                     None => found_constructor = Some((fit, idx)),
                     Some((best, _)) if fit < best => {
@@ -1473,41 +1486,228 @@ fn nested_type_descriptions(
         .collect()
 }
 
-fn type_has_matching_event(
-    td: &TypeDescription,
-    name_filter: Option<&str>,
-    member_types: i32,
-    flags: i32,
-) -> bool {
-    if member_types & MEMBER_TYPES_EVENT == 0 {
-        return false;
-    }
-    let ignore_case = (flags & BINDING_FLAGS_IGNORE_CASE) != 0;
-    td.definition().events.iter().any(|event| {
-        member_name_matches(name_filter, &event.name, ignore_case)
-            && event_matches_binding_flags(event, flags)
-    })
-}
-
 fn event_matches_binding_flags(
-    event: &dotnetdll::resolved::members::Event<'_>,
+    td: &TypeDescription,
+    lookup: &GenericLookup,
+    index: usize,
     flags: i32,
 ) -> bool {
+    let event = &td.definition().events[index];
     use dotnetdll::prelude::{Accessibility, MemberAccessibility};
 
     let accessors = [&event.add_listener, &event.remove_listener];
     let public = accessors
         .iter()
         .any(|method| method.accessibility == MemberAccessibility::Access(Accessibility::Public));
-    let non_public = accessors
-        .iter()
-        .any(|method| method.accessibility != MemberAccessibility::Access(Accessibility::Public));
-    let instance = accessors.iter().any(|method| method.signature.instance);
-    let static_member = accessors.iter().any(|method| !method.signature.instance);
+    let non_public = !public;
+    let signatures = [
+        MethodMemberIndex::EventAdd(index),
+        MethodMemberIndex::EventRemove(index),
+    ]
+    .map(|member| {
+        MethodDescription::new(td.clone(), lookup.clone(), td.resolution.clone(), member)
+    });
+    let instance = signatures.iter().any(|method| method.signature().instance);
+    let static_member = signatures.iter().any(|method| !method.signature().instance);
     ((public && flags & BINDING_FLAGS_PUBLIC != 0)
         || (non_public && flags & BINDING_FLAGS_NON_PUBLIC != 0))
         && ((instance && flags & BINDING_FLAGS_INSTANCE != 0)
             || (static_member && flags & BINDING_FLAGS_STATIC != 0))
+}
+
+// CoreLib's ordinal ignore-case comparison never folds a non-ASCII character into ASCII.
+fn event_name_matches(
+    pattern: Option<&str>,
+    candidate: &str,
+    ignore_case: bool,
+    prefix: bool,
+) -> bool {
+    let Some(pattern) = pattern else { return true };
+    let mut candidate = candidate.chars();
+    for expected in pattern.chars() {
+        let Some(actual) = candidate.next() else {
+            return false;
+        };
+        if actual == expected {
+            continue;
+        }
+        if !ignore_case {
+            return false;
+        }
+        if actual.is_ascii() || expected.is_ascii() {
+            if !actual.eq_ignore_ascii_case(&expected) {
+                return false;
+            }
+            continue;
+        }
+        let mut left = actual.to_uppercase();
+        let mut right = expected.to_uppercase();
+        if left.next() != right.next() || left.next().is_some() || right.next().is_some() {
+            return false;
+        }
+    }
+    prefix || candidate.next().is_none()
+}
+
+fn select_events<'gc, T: ReflectionIntrinsicHost<'gc>>(
+    ctx: &mut T,
+    target: &RuntimeType,
+    flags: i32,
+    name: Option<&str>,
+    allow_prefix: bool,
+) -> Vec<(MethodDescription, GenericLookup)> {
+    let mut events = Vec::new();
+    let mut seen_names = Vec::<String>::new();
+    let mut current = Some(target.clone());
+    let mut inherited = false;
+    while let Some(ty) = current {
+        let Some((td, lookup)) = member_lookup_target(ctx, &ty) else {
+            break;
+        };
+        let level_flags = if inherited && flags & BINDING_FLAGS_FLATTEN_HIERARCHY == 0 {
+            flags & !BINDING_FLAGS_STATIC
+        } else {
+            flags
+        };
+        for (index, event) in td.definition().events.iter().enumerate() {
+            if inherited
+                && (!inherited_member_accessible(event.add_listener.accessibility)
+                    && !inherited_member_accessible(event.remove_listener.accessibility))
+            {
+                continue;
+            }
+            if inherited && seen_names.iter().any(|seen| seen == event.name.as_ref()) {
+                continue;
+            }
+            seen_names.push(event.name.to_string());
+            if !event_matches_binding_flags(&td, &lookup, index, level_flags) {
+                continue;
+            }
+            let ignore_case = flags & BINDING_FLAGS_IGNORE_CASE != 0;
+            let prefix = name.and_then(|name| {
+                if allow_prefix {
+                    name.strip_suffix('*')
+                } else {
+                    None
+                }
+            });
+            if !event_name_matches(prefix.or(name), &event.name, ignore_case, prefix.is_some()) {
+                continue;
+            }
+            let accessor = MethodDescription::new(
+                td.clone(),
+                lookup.clone(),
+                td.resolution.clone(),
+                MethodMemberIndex::EventAdd(index),
+            );
+            events.push((accessor, lookup.clone()));
+        }
+        if flags & BINDING_FLAGS_DECLARED_ONLY != 0 {
+            break;
+        }
+        current =
+            super::type_queries::resolve_base_runtime_type(ctx.loader().as_ref(), &td, &lookup);
+        inherited = true;
+    }
+    events
+}
+
+fn create_runtime_event_obj<'gc, T: ReflectionIntrinsicHost<'gc>>(
+    ctx: &mut T,
+    accessor: &MethodDescription,
+    lookup: &GenericLookup,
+    owner_materialization: bool,
+) -> Result<ObjectRef<'gc>, VmError> {
+    #[cfg(not(feature = "multithreading"))]
+    let _ = owner_materialization;
+    if let Some(obj) = ctx.reflection_cached_accessor_member_obj(accessor, lookup) {
+        return Ok(obj);
+    }
+    let MethodMemberIndex::EventAdd(index) = accessor.method_member_index else {
+        return Err(dotnet_types::error::ExecutionError::InternalError(
+            "invalid event accessor".into(),
+        )
+        .into());
+    };
+    let td = &accessor.parent;
+    let event = &td.definition().events[index];
+    let method_obj = |ctx: &mut T, index| -> Result<ObjectRef<'gc>, VmError> {
+        let desc = MethodDescription::new(td.clone(), lookup.clone(), td.resolution.clone(), index);
+        #[cfg(feature = "multithreading")]
+        if owner_materialization {
+            return crate::common::materialize_runtime_method_obj(ctx, desc, lookup.clone())
+                .map_err(VmError::from);
+        }
+        Ok(crate::common::get_runtime_method_obj(
+            ctx,
+            desc,
+            lookup.clone(),
+        ))
+    };
+    let add = method_obj(ctx, MethodMemberIndex::EventAdd(index))?;
+    let remove = method_obj(ctx, MethodMemberIndex::EventRemove(index))?;
+    let raise = if event.raise_event.is_some() {
+        method_obj(ctx, MethodMemberIndex::EventRaise(index))?
+    } else {
+        ObjectRef(None)
+    };
+    let others = (0..event.other.len())
+        .map(|other| {
+            method_obj(
+                ctx,
+                MethodMemberIndex::EventOther {
+                    event: index,
+                    other,
+                },
+            )
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let element = ctx.loader().corlib_wkt(WellKnown::ReflectionMethodInfo)?;
+    let mut vector = ctx.new_vector(element.into(), others.len())?;
+    vector.write_object_ref_elements_mut(&others);
+    let gc = ctx.gc_with_token(&ctx.no_active_borrows_token());
+    let others = ctx.alloc_vec_ref(gc, vector);
+    let ty = ctx.loader().corlib_wkt(WellKnown::SupportEventInfo)?;
+    let instance = ctx.new_object(ty.clone())?;
+    let gc = ctx.gc_with_token(&ctx.no_active_borrows_token());
+    let obj = ObjectRef::new(gc, HeapStorage::Obj(Box::new(instance)));
+    ctx.register_new_object(&obj);
+    #[cfg(all(feature = "multithreading", debug_assertions))]
+    if owner_materialization {
+        ctx.reflection_assert_canonical_owner(obj);
+    }
+    let name = ObjectRef::new(gc, HeapStorage::Str(event.name.to_string().into()));
+    ctx.register_new_object(&name);
+    let attributes = (if event.special_name { 0x200 } else { 0 })
+        | (if event.runtime_special_name { 0x400 } else { 0 });
+    obj.as_object_mut(gc, |instance| {
+        let storage = &instance.instance_storage;
+        ctx.loader()
+            .event_info_name_field(storage, ty.clone())
+            .expect("validated event name slot")
+            .write(name);
+        ctx.loader()
+            .event_info_add_field(storage, ty.clone())
+            .expect("validated event add slot")
+            .write(add);
+        ctx.loader()
+            .event_info_remove_field(storage, ty.clone())
+            .expect("validated event remove slot")
+            .write(remove);
+        ctx.loader()
+            .event_info_raise_field(storage, ty.clone())
+            .expect("validated event raise slot")
+            .write(raise);
+        ctx.loader()
+            .event_info_other_field(storage, ty.clone())
+            .expect("validated event other slot")
+            .write(others);
+        ctx.loader()
+            .event_info_attributes_field(storage, ty.clone())
+            .expect("validated event attributes slot")
+            .write(attributes);
+    });
+    Ok(ctx.reflection_cache_accessor_member_obj(accessor.clone(), lookup.clone(), obj))
 }
 
 fn collect_type_member_infos<'gc, T: ReflectionIntrinsicHost<'gc>>(
@@ -1545,6 +1745,35 @@ fn collect_type_member_infos<'gc, T: ReflectionIntrinsicHost<'gc>>(
             );
         }
 
+        if (member_types & MEMBER_TYPES_PROPERTY) != 0 {
+            let properties = collect_property_candidates(&td, &lookup);
+            for property in &properties {
+                if member_name_matches(name_filter, &property.name, ignore_case)
+                    && property_matches_binding_flags(property, flags)
+                {
+                    member_objs.push(create_runtime_property_obj(
+                        ctx,
+                        target_type,
+                        property,
+                        &lookup,
+                        false,
+                    )?);
+                }
+            }
+        }
+        if member_types & MEMBER_TYPES_EVENT != 0 {
+            for (accessor, event_lookup) in
+                select_events(ctx, target_type, flags, name_filter, true)
+            {
+                member_objs.push(create_runtime_event_obj(
+                    ctx,
+                    &accessor,
+                    &event_lookup,
+                    false,
+                )?);
+            }
+        }
+
         if (member_types & MEMBER_TYPES_FIELD) != 0 {
             for (index, field) in td.definition().fields.iter().enumerate() {
                 let is_public =
@@ -1575,23 +1804,6 @@ fn collect_type_member_infos<'gc, T: ReflectionIntrinsicHost<'gc>>(
                 ));
             }
         }
-
-        if (member_types & MEMBER_TYPES_PROPERTY) != 0 {
-            let properties = collect_property_candidates(&td, &lookup);
-            for property in &properties {
-                if member_name_matches(name_filter, &property.name, ignore_case)
-                    && property_matches_binding_flags(property, flags)
-                {
-                    member_objs.push(create_runtime_property_obj(
-                        ctx,
-                        target_type,
-                        property,
-                        &lookup,
-                        false,
-                    )?);
-                }
-            }
-        }
     }
 
     Ok(member_objs)
@@ -1613,14 +1825,6 @@ pub fn handle_get_member<'gc, T: ReflectionIntrinsicHost<'gc>>(
 
     let name = dotnet_vm_ops::vm_try!(string_from_heap_obj(name_obj));
     let target_type = dotnet_vm_ops::vm_try!(crate::common::resolve_runtime_type(ctx, obj));
-    if let Some((td, _)) = member_lookup_target(ctx, &target_type)
-        && type_has_matching_event(&td, Some(&name), member_types, flags)
-    {
-        return ctx.throw_by_name_with_message(
-            "System.NotSupportedException",
-            "EventInfo results for GetMember are not supported.",
-        );
-    }
     let member_objs = dotnet_vm_ops::vm_try!(collect_type_member_infos(
         ctx,
         &target_type,
@@ -1640,6 +1844,7 @@ enum SelectedMember {
     Field(dotnet_types::members::FieldDescription, GenericLookup),
     Nested(RuntimeType),
     Property(RuntimeType, Box<PropertyCandidate>, GenericLookup),
+    Event(MethodDescription, GenericLookup),
 }
 
 #[cfg(feature = "multithreading")]
@@ -1649,7 +1854,8 @@ impl SelectedMember {
             Self::Method(desc, lookup) => CanonicalKey::Method(desc, lookup),
             Self::Field(desc, lookup) => CanonicalKey::Field(desc, lookup),
             Self::Nested(ty) => CanonicalKey::Type(ty),
-            Self::Property(_, property, lookup) => CanonicalKey::Property(
+            Self::Event(accessor, lookup) => CanonicalKey::AccessorMember(accessor, lookup),
+            Self::Property(_, property, lookup) => CanonicalKey::AccessorMember(
                 property
                     .getter
                     .or(property.setter)
@@ -1672,13 +1878,12 @@ fn select_members<'gc, T: ReflectionIntrinsicHost<'gc>>(
     ctx: &mut T,
     target: &RuntimeType,
     flags: i32,
-) -> (Vec<SelectedMember>, bool) {
+) -> Vec<SelectedMember> {
     let mut result = Vec::new();
     let mut seen_methods: Vec<MethodDescription> = Vec::new();
     let mut seen_properties: Vec<(String, RuntimeType, Vec<RuntimeType>)> = Vec::new();
     let mut current = Some(target.clone());
     let mut inherited = false;
-    let mut has_event = false;
     while let Some(ty) = current {
         let Some((td, lookup)) = member_lookup_target(ctx, &ty) else {
             break;
@@ -1689,12 +1894,6 @@ fn select_members<'gc, T: ReflectionIntrinsicHost<'gc>>(
         } else {
             flags
         };
-        has_event |= td.definition().events.iter().any(|event| {
-            (!inherited
-                || inherited_member_accessible(event.add_listener.accessibility)
-                || inherited_member_accessible(event.remove_listener.accessibility))
-                && event_matches_binding_flags(event, level_flags)
-        });
         for desc in declared_method_descriptions(&td, &lookup) {
             let method = desc.method();
             let constructor = method.name == ".ctor" || method.name == ".cctor";
@@ -1819,16 +2018,22 @@ fn select_members<'gc, T: ReflectionIntrinsicHost<'gc>>(
             super::type_queries::resolve_base_runtime_type(ctx.loader().as_ref(), &td, &lookup);
         inherited = true;
     }
+    result.extend(
+        select_events(ctx, target, flags, None, false)
+            .into_iter()
+            .map(|(a, l)| SelectedMember::Event(a, l)),
+    );
     // CoreLib concatenates the independently collected member kinds in this order.
     result.sort_by_key(|member| match member {
         SelectedMember::Method(desc, _) => {
             u8::from(matches!(desc.method().name.as_ref(), ".ctor" | ".cctor"))
         }
         SelectedMember::Property(..) => 2,
-        SelectedMember::Field(..) => 3,
-        SelectedMember::Nested(_) => 4,
+        SelectedMember::Event(..) => 3,
+        SelectedMember::Field(..) => 4,
+        SelectedMember::Nested(_) => 5,
     });
-    (result, has_event)
+    result
 }
 
 pub fn handle_get_members<'gc, T: ReflectionIntrinsicHost<'gc>>(
@@ -1839,13 +2044,7 @@ pub fn handle_get_members<'gc, T: ReflectionIntrinsicHost<'gc>>(
     let obj = ctx.pop_obj();
 
     let target_type = dotnet_vm_ops::vm_try!(crate::common::resolve_runtime_type(ctx, obj));
-    let (members, has_event) = select_members(ctx, &target_type, flags);
-    if has_event {
-        return ctx.throw_by_name_with_message(
-            "System.NotSupportedException",
-            "EventInfo results for GetMembers are not supported.",
-        );
-    }
+    let members = select_members(ctx, &target_type, flags);
     let mut member_objs = Vec::with_capacity(members.len());
     for member in members {
         let object = match member {
@@ -1856,6 +2055,9 @@ pub fn handle_get_members<'gc, T: ReflectionIntrinsicHost<'gc>>(
                 crate::common::get_runtime_field_obj(ctx, desc, lookup)
             }
             SelectedMember::Nested(ty) => crate::common::get_runtime_type(ctx, ty),
+            SelectedMember::Event(accessor, lookup) => {
+                dotnet_vm_ops::vm_try!(create_runtime_event_obj(ctx, &accessor, &lookup, false))
+            }
             SelectedMember::Property(ty, property, lookup) => dotnet_vm_ops::vm_try!(
                 create_runtime_property_obj(ctx, &ty, &property, &lookup, false)
             ),
@@ -1915,17 +2117,34 @@ pub fn handle_get_event<'gc, T: ReflectionIntrinsicHost<'gc>>(
     let flags = ctx.pop_i32();
     let name_obj = ctx.pop_obj();
     let obj = ctx.pop_obj();
-    let name = dotnet_vm_ops::vm_try!(string_from_heap_obj(name_obj));
-    let target_type = dotnet_vm_ops::vm_try!(crate::common::resolve_runtime_type(ctx, obj));
-    if let Some((td, _)) = member_lookup_target(ctx, &target_type)
-        && type_has_matching_event(&td, Some(&name), MEMBER_TYPES_EVENT, flags)
-    {
+    if name_obj.0.is_none() {
         return ctx.throw_by_name_with_message(
-            "System.NotSupportedException",
-            "EventInfo results for GetEvent are not supported.",
+            "System.ArgumentNullException",
+            "Value cannot be null. (Parameter 'name')",
         );
     }
-    ctx.push(StackValue::null());
+    let name = dotnet_vm_ops::vm_try!(string_from_heap_obj(name_obj));
+    let target = dotnet_vm_ops::vm_try!(crate::common::resolve_runtime_type(ctx, obj));
+    let events = select_events(ctx, &target, flags, Some(&name), false);
+    if events.len() > 1 {
+        return ctx.throw_by_name_with_message(
+            "System.Reflection.AmbiguousMatchException",
+            "Ambiguous match found.",
+        );
+    }
+    if let Some((accessor, lookup)) = events.into_iter().next() {
+        #[cfg(feature = "multithreading")]
+        if let Some(step) = ctx.reflection_push_canonical_on_miss(
+            CanonicalKey::AccessorMember(accessor.clone(), lookup.clone()),
+            0,
+        ) {
+            return step;
+        }
+        let obj = dotnet_vm_ops::vm_try!(create_runtime_event_obj(ctx, &accessor, &lookup, false));
+        ctx.push_obj(obj);
+    } else {
+        ctx.push(StackValue::null());
+    }
     StepResult::Continue
 }
 
@@ -1935,18 +2154,15 @@ pub fn handle_get_events<'gc, T: ReflectionIntrinsicHost<'gc>>(
 ) -> StepResult {
     let flags = ctx.pop_i32();
     let obj = ctx.pop_obj();
-    let target_type = dotnet_vm_ops::vm_try!(crate::common::resolve_runtime_type(ctx, obj));
-    if let Some((td, _)) = member_lookup_target(ctx, &target_type)
-        && type_has_matching_event(&td, None, MEMBER_TYPES_EVENT, flags)
-    {
-        return ctx.throw_by_name_with_message(
-            "System.NotSupportedException",
-            "EventInfo results for GetEvents are not supported.",
-        );
+    let target = dotnet_vm_ops::vm_try!(crate::common::resolve_runtime_type(ctx, obj));
+    let mut objects = Vec::new();
+    for (accessor, lookup) in select_events(ctx, &target, flags, None, false) {
+        objects.push(dotnet_vm_ops::vm_try!(create_runtime_event_obj(
+            ctx, &accessor, &lookup, false
+        )));
     }
-    let event_info =
-        dotnet_vm_ops::vm_try!(ctx.loader().corlib_type("System.Reflection.EventInfo"));
-    populate_reflection_array(ctx, Vec::new(), ConcreteType::from(event_info))
+    let element = dotnet_vm_ops::vm_try!(ctx.loader().corlib_wkt(WellKnown::ReflectionEventInfo));
+    populate_reflection_array(ctx, objects, element.into())
 }
 
 pub fn handle_get_fields<'gc, T: ReflectionIntrinsicHost<'gc>>(
@@ -1963,8 +2179,7 @@ pub fn handle_get_fields<'gc, T: ReflectionIntrinsicHost<'gc>>(
     const BINDING_FLAGS_NON_PUBLIC: i32 = 32;
 
     let mut fields_objs = Vec::new();
-    if let RuntimeType::Type(ref td) | RuntimeType::Generic(ref td, _) = target_type {
-        let lookup = build_generic_lookup_from_runtime_type(ctx, &target_type);
+    if let Some((td, lookup)) = member_lookup_target(ctx, &target_type) {
         for (index, f) in td.definition().fields.iter().enumerate() {
             let is_public = f.accessibility == MemberAccessibility::Access(Accessibility::Public);
             let is_static = f.static_member;
@@ -2017,8 +2232,7 @@ pub fn handle_get_field<'gc, T: ReflectionIntrinsicHost<'gc>>(
     const BINDING_FLAGS_NON_PUBLIC: i32 = 32;
 
     let mut found_field = None;
-    if let RuntimeType::Type(ref td) | RuntimeType::Generic(ref td, _) = target_type {
-        let lookup = build_generic_lookup_from_runtime_type(ctx, &target_type);
+    if let Some((td, lookup)) = member_lookup_target(ctx, &target_type) {
         for (index, f) in td.definition().fields.iter().enumerate() {
             if f.name != name {
                 continue;
@@ -2309,7 +2523,7 @@ fn create_runtime_property_obj<'gc, T: ReflectionIntrinsicHost<'gc>>(
     let _ = owner_materialization;
     let accessor = property.getter.clone().or_else(|| property.setter.clone());
     if let Some(accessor) = accessor.as_ref()
-        && let Some(obj) = ctx.reflection_cached_runtime_property_obj(accessor, lookup)
+        && let Some(obj) = ctx.reflection_cached_accessor_member_obj(accessor, lookup)
     {
         return Ok(obj);
     }
@@ -2402,7 +2616,7 @@ fn create_runtime_property_obj<'gc, T: ReflectionIntrinsicHost<'gc>>(
     });
 
     Ok(if let Some(accessor) = accessor {
-        ctx.reflection_cache_runtime_property_obj(accessor, lookup.clone(), property_info_obj)
+        ctx.reflection_cache_accessor_member_obj(accessor, lookup.clone(), property_info_obj)
     } else {
         property_info_obj
     })
@@ -2411,17 +2625,17 @@ fn create_runtime_property_obj<'gc, T: ReflectionIntrinsicHost<'gc>>(
 /// Materialize a complete property wrapper and its reflection-object dependencies in the
 /// canonical service arena, without managed execution or recursive service requests.
 #[cfg(feature = "multithreading")]
-pub fn materialize_runtime_property_obj<'gc, T: ReflectionIntrinsicHost<'gc>>(
+fn materialize_runtime_property_obj<'gc, T: ReflectionIntrinsicHost<'gc>>(
     ctx: &mut T,
     accessor: MethodDescription,
     lookup: GenericLookup,
 ) -> Result<ObjectRef<'gc>, VmError> {
-    if let Some(object) = ctx.reflection_cached_runtime_property_obj(&accessor, &lookup) {
+    if let Some(object) = ctx.reflection_cached_accessor_member_obj(&accessor, &lookup) {
         return Ok(object);
     }
     let declaring_type = accessor.parent.clone();
     let declaring_runtime_type = if lookup.type_generics.is_empty() {
-        RuntimeType::Type(declaring_type.clone())
+        crate::common::declaring_type_for_definition(ctx, declaring_type.clone())
     } else {
         let arguments = lookup
             .type_generics
@@ -2453,6 +2667,19 @@ pub fn materialize_runtime_property_obj<'gc, T: ReflectionIntrinsicHost<'gc>>(
     create_runtime_property_obj(ctx, &declaring_runtime_type, &property, &lookup, true)
 }
 
+#[cfg(feature = "multithreading")]
+pub fn materialize_runtime_accessor_member_obj<'gc, T: ReflectionIntrinsicHost<'gc>>(
+    ctx: &mut T,
+    accessor: MethodDescription,
+    lookup: GenericLookup,
+) -> Result<ObjectRef<'gc>, VmError> {
+    if matches!(accessor.method_member_index, MethodMemberIndex::EventAdd(_)) {
+        create_runtime_event_obj(ctx, &accessor, &lookup, true)
+    } else {
+        materialize_runtime_property_obj(ctx, accessor, lookup)
+    }
+}
+
 pub fn handle_get_properties<'gc, T: ReflectionIntrinsicHost<'gc>>(
     ctx: &mut T,
     _generics: &GenericLookup,
@@ -2462,9 +2689,8 @@ pub fn handle_get_properties<'gc, T: ReflectionIntrinsicHost<'gc>>(
     let target_type = dotnet_vm_ops::vm_try!(crate::common::resolve_runtime_type(ctx, obj));
 
     let mut property_objs = Vec::new();
-    if let RuntimeType::Type(ref td) | RuntimeType::Generic(ref td, _) = target_type {
-        let lookup = build_generic_lookup_from_runtime_type(ctx, &target_type);
-        let properties = collect_property_candidates(td, &lookup);
+    if let Some((td, lookup)) = member_lookup_target(ctx, &target_type) {
+        let properties = collect_property_candidates(&td, &lookup);
 
         for property in &properties {
             if !property_matches_binding_flags(property, flags) {
@@ -2521,9 +2747,8 @@ pub fn handle_get_property_impl<'gc, T: ReflectionIntrinsicHost<'gc>>(
     let target_type = dotnet_vm_ops::vm_try!(crate::common::resolve_runtime_type(ctx, obj));
 
     let mut found_property = None;
-    if let RuntimeType::Type(ref td) | RuntimeType::Generic(ref td, _) = target_type {
-        let lookup = build_generic_lookup_from_runtime_type(ctx, &target_type);
-        let properties = collect_property_candidates(td, &lookup);
+    if let Some((td, lookup)) = member_lookup_target(ctx, &target_type) {
+        let properties = collect_property_candidates(&td, &lookup);
 
         for property in &properties {
             let name_matches = if ignore_case {
@@ -2562,7 +2787,7 @@ pub fn handle_get_property_impl<'gc, T: ReflectionIntrinsicHost<'gc>>(
             #[cfg(feature = "multithreading")]
             if let Some(accessor) = property.getter.clone().or(property.setter.clone())
                 && let Some(step) = ctx.reflection_push_canonical_on_miss(
-                    dotnet_vm_ops::effects::CanonicalKey::Property(accessor, lookup.clone()),
+                    dotnet_vm_ops::effects::CanonicalKey::AccessorMember(accessor, lookup.clone()),
                     0,
                 )
             {
@@ -2608,7 +2833,13 @@ pub fn handle_get_constructors<'gc, T: ReflectionIntrinsicHost<'gc>>(
                 continue;
             }
             let is_public = m.accessibility == MemberAccessibility::Access(Accessibility::Public);
-            let is_static = !m.signature.instance;
+            let desc = MethodDescription::new(
+                td.clone(),
+                lookup.clone(),
+                td.resolution.clone(),
+                MethodMemberIndex::Method(idx),
+            );
+            let is_static = !desc.signature().instance;
 
             let match_public = if is_public {
                 (flags & BINDING_FLAGS_PUBLIC) != 0
@@ -2622,12 +2853,6 @@ pub fn handle_get_constructors<'gc, T: ReflectionIntrinsicHost<'gc>>(
             };
 
             if match_public && match_static {
-                let desc = MethodDescription::new(
-                    td.clone(),
-                    lookup.clone(),
-                    td.resolution.clone(),
-                    MethodMemberIndex::Method(idx),
-                );
                 constructors_objs.push(crate::common::get_runtime_method_obj(
                     ctx,
                     desc,

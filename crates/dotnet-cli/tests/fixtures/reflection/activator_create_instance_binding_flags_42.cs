@@ -63,10 +63,10 @@ public static class Program
         Check(7, made is Hidden<string> h && h.Value == "v");
         Check(8, Throws<MissingMethodException>(() => Create(hidden, PublicInstance, "v")));
 
-        // params arrays bind only when CreateInstance (or InvokeMethod etc.) is in the flags. The
-        // positive cases need ParamArrayAttribute on ParameterInfo, which the VM doesn't report
-        // yet (plans README "Not yet planned").
+        // Expanded params require an invocation flag; without it the arity filter rejects them.
         Check(11, Throws<MissingMethodException>(() => Create(typeof(Params), PublicInstance, "h", 1, 2)));
+        Check(17, ((Params)Create(typeof(Params), PublicInstance | BindingFlags.CreateInstance, "h", 1, 2)!).Count == 2);
+        Check(18, ((Params)Create(typeof(Params), PublicInstance | BindingFlags.CreateInstance, "h")!).Count == 0);
 
         // Value types: no arguments gives the default value; arguments bind a constructor.
         Check(12, ((Point)Create(typeof(Point), PublicInstance)!).X == 0);

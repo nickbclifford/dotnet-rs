@@ -11,20 +11,28 @@ public class MethodInfo : System.Reflection.MethodInfo
     [UsedImplicitly] private nint index;
 
     [MethodImpl(MethodImplOptions.InternalCall)]
-    public override extern object[] GetCustomAttributes(bool inherit);
+    private extern object[] GetMetadataAttributes(bool inherit);
 
     [MethodImpl(MethodImplOptions.InternalCall)]
-    public override extern object[] GetCustomAttributes(Type attributeType, bool inherit);
+    private extern object[] GetMetadataAttributes(Type attributeType, bool inherit);
+
+    public override object[] GetCustomAttributes(bool inherit) =>
+        AttributeDataReader.WithPseudo(this, false, null, GetMetadataAttributes(inherit));
+
+    public override object[] GetCustomAttributes(Type attributeType, bool inherit) =>
+        AttributeDataReader.WithPseudo(this, false, attributeType, GetMetadataAttributes(attributeType, inherit));
 
     public override IList<CustomAttributeData> GetCustomAttributesData() =>
-        new List<CustomAttributeData>();
+        AttributeDataReader.ReadAll(this, false);
+
+    public override System.Reflection.MethodBody? GetMethodBody() => MethodBodyReader.Create(this);
 
     private ICustomAttributeProvider GetReturnTypeAttributes() => ReturnParameter;
     public override ICustomAttributeProvider ReturnTypeCustomAttributes => GetReturnTypeAttributes();
 
-    public override ParameterInfo ReturnParameter => new ReturnParameterStub(this);
+    public override System.Reflection.ParameterInfo ReturnParameter => new ReturnParameterStub(this);
 
-    private sealed class ReturnParameterStub : ParameterInfo
+    private sealed class ReturnParameterStub : System.Reflection.ParameterInfo
     {
         private readonly MethodInfo owner;
 
@@ -43,7 +51,7 @@ public class MethodInfo : System.Reflection.MethodInfo
         }
 
         public override IList<CustomAttributeData> GetCustomAttributesData() =>
-            new List<CustomAttributeData>();
+            AttributeDataReader.ReadAll(owner, true);
 
         public override bool IsDefined(Type attributeType, bool inherit)
         {
@@ -53,6 +61,8 @@ public class MethodInfo : System.Reflection.MethodInfo
 
         public override MemberInfo Member => owner;
 
+        public override ParameterAttributes Attributes => owner.GetReturnParameterAttributes();
+
         public override int Position => -1;
 
         public override Type ParameterType => owner.ReturnType;
@@ -61,22 +71,30 @@ public class MethodInfo : System.Reflection.MethodInfo
     }
 
     [MethodImpl(MethodImplOptions.InternalCall)]
-    public override extern bool IsDefined(Type attributeType, bool inherit);
+    private extern bool IsMetadataDefined(Type attributeType, bool inherit);
+
+    public override bool IsDefined(Type attributeType, bool inherit) =>
+        IsMetadataDefined(attributeType, inherit) || AttributeDataReader.IsPseudoDefined(this, false, attributeType);
 
     [MethodImpl(MethodImplOptions.InternalCall)]
-    private extern object[] GetReturnCustomAttributes(Type? attributeType);
+    private extern object[] GetReturnMetadataAttributes(Type? attributeType);
 
     [MethodImpl(MethodImplOptions.InternalCall)]
-    private extern bool IsReturnDefined(Type attributeType);
+    private extern bool IsReturnMetadataDefined(Type attributeType);
 
     [MethodImpl(MethodImplOptions.InternalCall)]
-    private extern Type? GetDeclaringType();
-    public override Type? DeclaringType => GetDeclaringType();
-    public override Type? ReflectedType => GetDeclaringType();
+    private extern ParameterAttributes GetReturnParameterAttributes();
+
+    private object[] GetReturnCustomAttributes(Type? attributeType) =>
+        AttributeDataReader.WithPseudo(this, true, attributeType, GetReturnMetadataAttributes(attributeType));
+
+    private bool IsReturnDefined(Type attributeType) =>
+        IsReturnMetadataDefined(attributeType) || AttributeDataReader.IsPseudoDefined(this, true, attributeType);
+
+    public override extern Type? DeclaringType { [MethodImpl(MethodImplOptions.InternalCall)] get; }
+    public override Type? ReflectedType => DeclaringType;
     
-    [MethodImpl(MethodImplOptions.InternalCall)]
-    private extern string GetName();
-    public override string Name => GetName();
+    public override extern string Name { [MethodImpl(MethodImplOptions.InternalCall)] get; }
 
     [MethodImpl(MethodImplOptions.InternalCall)]
     public override extern MethodImplAttributes GetMethodImplementationFlags();
@@ -88,13 +106,9 @@ public class MethodInfo : System.Reflection.MethodInfo
     public override extern object? Invoke(object? obj, BindingFlags invokeAttr, Binder? binder, object?[]? parameters,
         CultureInfo? culture);
 
-    [MethodImpl(MethodImplOptions.InternalCall)]
-    private extern MethodAttributes GetMethodFlags();
-    public override MethodAttributes Attributes => GetMethodFlags();
+    public override extern MethodAttributes Attributes { [MethodImpl(MethodImplOptions.InternalCall)] get; }
     
-    [MethodImpl(MethodImplOptions.InternalCall)]
-    private extern System.RuntimeMethodHandle GetMethodHandle();
-    public override System.RuntimeMethodHandle MethodHandle => GetMethodHandle();
+    public override extern System.RuntimeMethodHandle MethodHandle { [MethodImpl(MethodImplOptions.InternalCall)] get; }
 
     [MethodImpl(MethodImplOptions.InternalCall)]
     public override extern System.Reflection.MethodInfo GetBaseDefinition();
@@ -104,4 +118,29 @@ public class MethodInfo : System.Reflection.MethodInfo
 
     [MethodImpl(MethodImplOptions.InternalCall)]
     public override extern System.Reflection.MethodInfo GetGenericMethodDefinition();
+    public override extern Type ReturnType { [MethodImpl(MethodImplOptions.InternalCall)] get; }
+    public override extern CallingConventions CallingConvention { [MethodImpl(MethodImplOptions.InternalCall)] get; }
+    public override extern bool IsGenericMethod { [MethodImpl(MethodImplOptions.InternalCall)] get; }
+    public override extern bool IsGenericMethodDefinition { [MethodImpl(MethodImplOptions.InternalCall)] get; }
+
+    public override bool ContainsGenericParameters
+    {
+        get
+        {
+            if (DeclaringType?.ContainsGenericParameters ?? false) return true;
+            if (IsGenericMethod)
+                foreach (var type in GetGenericArguments())
+                    if (type.ContainsGenericParameters) return true;
+            return false;
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.InternalCall)]
+    public override extern System.Reflection.MethodInfo MakeGenericMethod(params Type[] typeArguments);
+
+    [MethodImpl(MethodImplOptions.InternalCall)]
+    public override extern System.Delegate CreateDelegate(Type delegateType);
+
+    [MethodImpl(MethodImplOptions.InternalCall)]
+    public override extern System.Delegate CreateDelegate(Type delegateType, object? target);
 }

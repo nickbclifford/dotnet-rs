@@ -76,18 +76,7 @@ pub fn intrinsic_type_get_type<'gc, T: ReflectionIntrinsicHost<'gc>>(
     StepResult::Continue
 }
 
-#[dotnet_intrinsic("string System.Type::get_Namespace()")]
-#[dotnet_intrinsic("System.Type System.Type::get_BaseType()")]
-#[dotnet_intrinsic("bool System.Type::get_IsGenericType()")]
-#[dotnet_intrinsic("bool System.Type::get_IsConstructedGenericType()")]
-#[dotnet_intrinsic("System.Type System.Type::GetGenericTypeDefinition()")]
-#[dotnet_intrinsic("System.Type[] System.Type::GetGenericArguments()")]
-#[dotnet_intrinsic("System.Type System.Type::GetNullableUnderlyingType()")]
 #[dotnet_intrinsic("System.Type System.RuntimeType::GetNullableUnderlyingType()")]
-#[dotnet_intrinsic("System.RuntimeTypeHandle System.Type::get_TypeHandle()")]
-#[dotnet_intrinsic("System.Type System.Type::MakeGenericType(System.Type[])")]
-#[dotnet_intrinsic("System.Type System.Type::MakeByRefType()")]
-#[dotnet_intrinsic("System.Type System.Type::MakeArrayType()")]
 #[dotnet_intrinsic("string System.RuntimeType::ToString()")]
 #[dotnet_intrinsic("string System.RuntimeType::get_FullName()")]
 #[dotnet_intrinsic("string System.RuntimeType::get_Name()")]
@@ -106,13 +95,7 @@ pub fn intrinsic_type_get_type<'gc, T: ReflectionIntrinsicHost<'gc>>(
     "System.Reflection.MethodInfo[] System.RuntimeType::GetMethods(System.Reflection.BindingFlags)"
 )]
 #[dotnet_intrinsic(
-    "System.Reflection.MemberInfo[] System.Type::GetMember(string, System.Reflection.BindingFlags)"
-)]
-#[dotnet_intrinsic(
     "System.Reflection.MemberInfo[] System.RuntimeType::GetMember(string, System.Reflection.BindingFlags)"
-)]
-#[dotnet_intrinsic(
-    "System.Reflection.MemberInfo[] System.Type::GetMember(string, System.Reflection.MemberTypes, System.Reflection.BindingFlags)"
 )]
 #[dotnet_intrinsic(
     "System.Reflection.MemberInfo[] System.RuntimeType::GetMember(string, System.Reflection.MemberTypes, System.Reflection.BindingFlags)"
@@ -121,16 +104,13 @@ pub fn intrinsic_type_get_type<'gc, T: ReflectionIntrinsicHost<'gc>>(
     "System.Reflection.MethodInfo System.RuntimeType::GetMethodImpl(string, System.Reflection.BindingFlags, System.Reflection.Binder, System.Reflection.CallingConventions, System.Type[], System.Reflection.ParameterModifier[])"
 )]
 #[dotnet_intrinsic(
-    "System.Reflection.MethodInfo System.Type::GetMethodImpl(string, int, System.Reflection.BindingFlags, System.Reflection.Binder, System.Reflection.CallingConventions, System.Type[], System.Reflection.ParameterModifier[])"
-)]
-#[dotnet_intrinsic(
     "System.Reflection.MethodInfo System.RuntimeType::GetMethodImpl(string, int, System.Reflection.BindingFlags, System.Reflection.Binder, System.Reflection.CallingConventions, System.Type[], System.Reflection.ParameterModifier[])"
 )]
 #[dotnet_intrinsic(
     "System.Reflection.ConstructorInfo[] System.RuntimeType::GetConstructors(System.Reflection.BindingFlags)"
 )]
 #[dotnet_intrinsic(
-    "System.Reflection.ConstructorInfo System.RuntimeType::GetConstructorImpl(System.Reflection.BindingFlags, System.Reflection.Binder, System.Reflection.CallingConventions, System.Type[], System.Reflection.ParameterModifier[])"
+    "System.Reflection.ConstructorInfo System.RuntimeType::GetConstructorDefault(System.Reflection.BindingFlags, System.Type[])"
 )]
 #[dotnet_intrinsic(
     "System.Reflection.FieldInfo[] System.RuntimeType::GetFields(System.Reflection.BindingFlags)"
@@ -149,9 +129,9 @@ pub fn intrinsic_type_get_type<'gc, T: ReflectionIntrinsicHost<'gc>>(
 #[dotnet_intrinsic("bool System.RuntimeType::IsByRefImpl()")]
 #[dotnet_intrinsic("bool System.RuntimeType::IsPointerImpl()")]
 #[dotnet_intrinsic("bool System.RuntimeType::HasElementTypeImpl()")]
-#[dotnet_intrinsic("object[] System.RuntimeType::GetCustomAttributes(bool)")]
-#[dotnet_intrinsic("object[] System.RuntimeType::GetCustomAttributes(System.Type, bool)")]
-#[dotnet_intrinsic("bool System.RuntimeType::IsDefined(System.Type, bool)")]
+#[dotnet_intrinsic("object[] System.RuntimeType::GetMetadataAttributes(bool)")]
+#[dotnet_intrinsic("object[] System.RuntimeType::GetMetadataAttributes(System.Type, bool)")]
+#[dotnet_intrinsic("bool System.RuntimeType::IsMetadataDefined(System.Type, bool)")]
 #[dotnet_intrinsic("bool System.RuntimeType::get_IsGenericTypeDefinition()")]
 #[dotnet_intrinsic("bool System.RuntimeType::get_IsGenericParameter()")]
 #[dotnet_intrinsic("System.Type[] System.RuntimeType::GetInterfaces()")]
@@ -200,7 +180,7 @@ pub fn runtime_type_intrinsic_call<'gc, T: ReflectionIntrinsicHost<'gc>>(
         ("GetMethodImpl", 6) => handle_get_method_impl(ctx, generics, false),
         ("GetMethodImpl", 7) => handle_get_method_impl(ctx, generics, true),
         ("GetConstructors", 1) => handle_get_constructors(ctx, generics),
-        ("GetConstructorImpl", 5) => handle_get_constructor_impl(ctx, generics),
+        ("GetConstructorDefault", 2) => handle_get_constructor_impl(ctx, generics),
         ("GetMembers", 1) => handle_get_members(ctx, generics),
         ("GetMember", 2) => handle_get_member(ctx, generics, false),
         ("GetMember", 3) => handle_get_member(ctx, generics, true),
@@ -243,9 +223,9 @@ pub fn runtime_type_intrinsic_call<'gc, T: ReflectionIntrinsicHost<'gc>>(
         ("IsByRefImpl", 0) => handle_is_by_ref_impl(ctx, generics),
         ("IsPointerImpl", 0) => handle_is_pointer_impl(ctx, generics),
         ("HasElementTypeImpl", 0) => handle_has_element_type_impl(ctx, generics),
-        ("GetCustomAttributes", 1) => handle_get_custom_attributes_bool(ctx, generics),
-        ("GetCustomAttributes", 2) => handle_get_custom_attributes_typed(ctx, generics),
-        ("IsDefined", 2) => handle_is_defined(ctx, generics),
+        ("GetMetadataAttributes", 1) => handle_get_custom_attributes_bool(ctx, generics),
+        ("GetMetadataAttributes", 2) => handle_get_custom_attributes_typed(ctx, generics),
+        ("IsMetadataDefined", 2) => handle_is_defined(ctx, generics),
         ("GetInterfaces", 0) => handle_get_interfaces(ctx, generics),
         ("GetInterface", 2) => handle_get_interface(ctx, generics),
         ("GetElementType", 0) => handle_get_element_type(ctx, generics),
@@ -267,7 +247,14 @@ pub(crate) fn build_generic_lookup_from_runtime_type<T: LoaderOps>(
     target_type: &RuntimeType,
 ) -> GenericLookup {
     let mut lookup = GenericLookup::default();
-    if let RuntimeType::Generic(_, args) = target_type {
+    // An open definition has no concrete instantiation; converting its type parameters to
+    // ConcreteType would replace them with object and lose the declaring type's identity.
+    if let RuntimeType::Generic(owner, args) = target_type
+        && !args.iter().enumerate().all(|(index, arg)| {
+            matches!(arg, RuntimeType::TypeParameter { owner: parameter_owner, index: parameter_index }
+                if parameter_owner == owner && *parameter_index as usize == index)
+        })
+    {
         lookup.set_type_generics(
             args.iter()
                 .map(|a| a.to_concrete(ctx.loader().as_ref()))

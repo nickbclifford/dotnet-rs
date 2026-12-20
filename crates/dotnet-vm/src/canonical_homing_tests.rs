@@ -293,6 +293,7 @@ fn run_token_homing(fail: bool, close: bool, array: bool) {
     let mut object = TypeDefinition::new(None, "Object");
     object.namespace = Some("System".into());
     let object = core.push_type_definition(object);
+    let mut system_type = None;
     for (namespace, name) in [
         ("System", "ValueType"),
         ("System", "Enum"),
@@ -309,7 +310,16 @@ fn run_token_homing(fail: bool, close: bool, array: bool) {
         let mut ty = TypeDefinition::new(None, name);
         ty.namespace = Some(namespace.into());
         ty.extends = Some(UserType::Definition(object).into());
-        core.push_type_definition(ty);
+        let index = core.push_type_definition(ty);
+        if name == "Type" {
+            system_type = Some(index);
+        }
+    }
+    if let Some(system_type) = system_type {
+        let mut type_info = TypeDefinition::new(None, "TypeInfo");
+        type_info.namespace = Some("System.Reflection".into());
+        type_info.extends = Some(UserType::Definition(system_type).into());
+        core.push_type_definition(type_info);
     }
     let subject = core.push_type_definition(TypeDefinition::new(None, "Subject"));
     core[subject].extends = Some(UserType::Definition(object).into());
@@ -412,7 +422,8 @@ fn run_token_homing(fail: bool, close: bool, array: bool) {
         assert!(
             !state
                 .collect_between_canonical_lookups
-                .swap(false, std::sync::atomic::Ordering::Relaxed)
+                .swap(false, std::sync::atomic::Ordering::Relaxed),
+            "canonical array collection was not reached: {result:?}"
         );
     }
     if close {
@@ -801,7 +812,11 @@ fn canonical_homing_reflection_owner_and_reverse_caches() {
             object.key()
         );
     }
-    for object in state.reflection_registry.runtime_property_objects.iter() {
+    for object in state
+        .reflection_registry
+        .runtime_accessor_member_objects
+        .iter()
+    {
         assert_eq!(
             object.value().owner_id(),
             owner,
@@ -842,7 +857,11 @@ fn canonical_homing_finalizer_wait_and_join_race() {
     assert!(matches!(main.run_entrypoint(), ExecutorResult::Exited(42)));
     main.wait_for_foreground_workers();
     let owner = state.canonical.owner().expect("service owner");
-    for entry in state.reflection_registry.runtime_property_objects.iter() {
+    for entry in state
+        .reflection_registry
+        .runtime_accessor_member_objects
+        .iter()
+    {
         assert_eq!(
             entry.value().owner_id(),
             owner,
@@ -928,7 +947,7 @@ fn canonical_homing_nested_failure() {
     assert!(matches!(main.run_entrypoint(), ExecutorResult::Exited(42)));
     main.wait_for_foreground_workers();
 
-    let key = CanonicalKey::Property(accessor.clone(), GenericLookup::default());
+    let key = CanonicalKey::AccessorMember(accessor.clone(), GenericLookup::default());
     let wait = state
         .canonical
         .request(&key)
@@ -941,7 +960,7 @@ fn canonical_homing_nested_failure() {
     assert!(
         !state
             .reflection_registry
-            .runtime_property_objects
+            .runtime_accessor_member_objects
             .contains_key(&(accessor.clone(), GenericLookup::default())),
         "a failing nested method must not publish the parent property"
     );

@@ -251,7 +251,12 @@ runtime_type_impls! {
             .get(*index as usize)
             .map(|p| p.name.to_string())
             .unwrap_or_else(|| format!("!{}", index)),
-        MethodParameter { index, .. } => format!("!!{}", index),
+        MethodParameter { owner, index } => owner
+            .method()
+            .generic_parameters
+            .get(*index as usize)
+            .map(|p| p.name.to_string())
+            .unwrap_or_else(|| format!("!!{}", index)),
         FunctionPointer(sig) => {
             let mut name = "method* ".to_string();
             name.push_str(&sig.return_type.get_name());

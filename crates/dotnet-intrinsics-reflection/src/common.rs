@@ -167,6 +167,27 @@ fn alloc_reflection_obj<'gc>(
     obj_ref
 }
 
+/// Resolve the canonical runtime type for a nongeneric CoreLib definition without
+/// collapsing same-named types from another assembly.
+pub fn declaring_type_for_definition<'gc>(
+    ctx: &impl ReflectionIntrinsicHost<'gc>,
+    definition: TypeDescription,
+) -> RuntimeType {
+    let is_corelib = ctx
+        .loader()
+        .corlib_wkt(WellKnown::Object)
+        .is_ok_and(|object| object.resolution == definition.resolution);
+    if is_corelib && definition.definition().generic_parameters.is_empty() {
+        let concrete = dotnet_types::generics::ConcreteType::from(definition.clone());
+        if let Some(target) =
+            dotnet_types::runtime::runtime_type_from_concrete(ctx.loader().as_ref(), &concrete)
+        {
+            return target;
+        }
+    }
+    RuntimeType::Type(definition)
+}
+
 pub fn get_runtime_type<'gc>(
     ctx: &mut impl ReflectionIntrinsicHost<'gc>,
     target: RuntimeType,

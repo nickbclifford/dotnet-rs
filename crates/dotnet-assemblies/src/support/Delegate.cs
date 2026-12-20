@@ -67,6 +67,20 @@ public abstract class Delegate : ICloneable, ISerializable
         return method.Invoke(null, closed);
     }
 
+    public static System.Delegate CreateDelegate(Type type, System.Reflection.MethodInfo method)
+    {
+        ArgumentNullException.ThrowIfNull(type);
+        ArgumentNullException.ThrowIfNull(method);
+        return method.CreateDelegate(type);
+    }
+
+    public static System.Delegate CreateDelegate(Type type, object? firstArgument, System.Reflection.MethodInfo method)
+    {
+        ArgumentNullException.ThrowIfNull(type);
+        ArgumentNullException.ThrowIfNull(method);
+        return method.CreateDelegate(type, firstArgument);
+    }
+
     [MethodImpl(MethodImplOptions.InternalCall)]
     public static extern Delegate? Combine(Delegate? a, Delegate? b);
 

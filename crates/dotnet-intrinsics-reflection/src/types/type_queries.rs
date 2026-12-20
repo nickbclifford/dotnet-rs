@@ -13,7 +13,6 @@ use dotnet_types::{
 };
 use dotnet_value::{
     StackValue,
-    layout::HasLayout,
     object::{HeapStorage, ObjectRef},
 };
 use dotnet_vm_data::StepResult;
@@ -507,7 +506,7 @@ pub fn intrinsic_json_converter_get_type<'gc, T: ReflectionIntrinsicHost<'gc>>(
     StepResult::Continue
 }
 
-#[dotnet_intrinsic("bool System.Type::get_IsValueType()")]
+#[dotnet_intrinsic("bool System.RuntimeType::IsValueTypeImpl()")]
 pub fn intrinsic_type_get_is_value_type<'gc, T: ReflectionIntrinsicHost<'gc>>(
     ctx: &mut T,
     _method: MethodDescription,
@@ -528,20 +527,6 @@ pub fn intrinsic_type_get_is_value_type<'gc, T: ReflectionIntrinsicHost<'gc>>(
     StepResult::Continue
 }
 
-#[dotnet_intrinsic("bool System.Type::get_IsGenericTypeDefinition()")]
-pub fn intrinsic_type_get_is_generic_type_definition<'gc, T: ReflectionIntrinsicHost<'gc>>(
-    ctx: &mut T,
-    _method: MethodDescription,
-    _generics: &GenericLookup,
-) -> StepResult {
-    let o = ctx.pop_obj();
-    let target_type = dotnet_vm_ops::vm_try!(crate::common::resolve_runtime_type(ctx, o));
-    let is_def = is_generic_type_definition(&target_type);
-    ctx.push_i32(if is_def { 1 } else { 0 });
-    StepResult::Continue
-}
-
-#[dotnet_intrinsic("bool System.Type::get_IsEnum()")]
 #[dotnet_intrinsic("bool System.RuntimeType::get_IsEnum()")]
 pub fn intrinsic_type_get_is_enum<'gc, T: ReflectionIntrinsicHost<'gc>>(
     ctx: &mut T,
@@ -580,7 +565,6 @@ fn resolve_enum_td<'gc, T: ReflectionIntrinsicHost<'gc>>(
     Ok((td, member))
 }
 
-#[dotnet_intrinsic("System.Type System.Type::GetEnumUnderlyingType()")]
 #[dotnet_intrinsic("System.Type System.RuntimeType::GetEnumUnderlyingType()")]
 pub fn intrinsic_type_get_enum_underlying_type<'gc, T: ReflectionIntrinsicHost<'gc>>(
     ctx: &mut T,
@@ -613,80 +597,6 @@ pub fn intrinsic_type_get_enum_underlying_type<'gc, T: ReflectionIntrinsicHost<'
     StepResult::Continue
 }
 
-#[dotnet_intrinsic("System.Array System.Type::GetEnumValuesAsUnderlyingType()")]
-#[dotnet_intrinsic("System.Array System.RuntimeType::GetEnumValuesAsUnderlyingType()")]
-pub fn intrinsic_type_get_enum_values_as_underlying_type<'gc, T: ReflectionIntrinsicHost<'gc>>(
-    ctx: &mut T,
-    _method: MethodDescription,
-    _generics: &GenericLookup,
-) -> StepResult {
-    let o = ctx.pop_obj();
-    let target = dotnet_vm_ops::vm_try!(crate::common::resolve_runtime_type(ctx, o));
-    let (td, member) = match resolve_enum_td(ctx, &target) {
-        Ok(enum_info) => enum_info,
-        Err(result) => return result,
-    };
-
-    let method_type: MethodType = member.into();
-    let lookup = ctx.reflection_empty_generics();
-    let underlying = dotnet_vm_ops::vm_try!(lookup.make_concrete(
-        td.resolution.clone(),
-        method_type,
-        ctx.loader().as_ref(),
-    ));
-    let values = td
-        .definition()
-        .fields
-        .iter()
-        .filter(|field| field.literal && field.static_member)
-        .filter_map(|field| field.default.as_ref())
-        .filter_map(crate::common::constant_to_stack_value)
-        .collect::<Vec<_>>();
-
-    let gc = ctx.gc_with_token(&ctx.no_active_borrows_token());
-    let mut vector = dotnet_vm_ops::vm_try!(ctx.new_vector(underlying.clone(), values.len()));
-    let element_size = vector.layout.element_layout.size().as_usize();
-    for (index, value) in values.into_iter().enumerate() {
-        let cts_value = dotnet_vm_ops::vm_try!(ctx.new_cts_value(&underlying, value));
-        let start = element_size * index;
-        let end = start + element_size;
-        cts_value.write(&mut vector.get_mut()[start..end]);
-    }
-
-    let obj = ObjectRef::new(gc, HeapStorage::Vec(Box::new(vector)));
-    ctx.register_new_object(&obj);
-    ctx.push_obj(obj);
-    StepResult::Continue
-}
-
-#[dotnet_intrinsic("bool System.Type::get_IsInterface()")]
-pub fn intrinsic_type_get_is_interface<'gc, T: ReflectionIntrinsicHost<'gc>>(
-    ctx: &mut T,
-    _method: MethodDescription,
-    _generics: &GenericLookup,
-) -> StepResult {
-    let o = ctx.pop_obj();
-    let target = dotnet_vm_ops::vm_try!(crate::common::resolve_runtime_type(ctx, o));
-    let value = match target {
-        RuntimeType::Type(td) | RuntimeType::Generic(td, _) => {
-            matches!(td.definition().flags.kind, Kind::Interface)
-        }
-        _ => false,
-    };
-    ctx.push_i32(value as i32);
-    StepResult::Continue
-}
-
-#[dotnet_intrinsic("bool System.Type::get_IsPrimitive()")]
-pub fn intrinsic_type_get_is_primitive<'gc, T: ReflectionIntrinsicHost<'gc>>(
-    ctx: &mut T,
-    _method: MethodDescription,
-    generics: &GenericLookup,
-) -> StepResult {
-    handle_is_primitive_impl(ctx, generics)
-}
-
-#[dotnet_intrinsic("bool System.Type::get_IsByRefLike()")]
 #[dotnet_intrinsic("bool System.RuntimeType::get_IsByRefLike()")]
 pub fn intrinsic_type_get_is_by_ref_like<'gc, T: ReflectionIntrinsicHost<'gc>>(
     ctx: &mut T,

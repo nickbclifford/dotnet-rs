@@ -2,13 +2,13 @@ use dotnet_macros::dotnet_intrinsic;
 use dotnet_types::{generics::GenericLookup, members::MethodDescription};
 use dotnet_value::{
     StackValue,
-    layout::HasLayout,
+    layout::{HasLayout, LayoutManager, Scalar},
     object::{HeapStorage, ObjectRef, Vector},
 };
 use dotnet_vm_data::StepResult;
 use dotnet_vm_ops::{
     intrinsic_args::{ArgPolicy, apply_object_policy, expect_stack_object, pop_object_ref},
-    ops::{EvalStackOps, ExceptionOps, MemoryOps, TypedStackOps},
+    ops::{EvalStackOps, ExceptionOps, LoaderOps, MemoryOps, TypedStackOps},
 };
 const INDEX_OUT_OF_RANGE_MSG: &str = "Index was outside the bounds of the array.";
 const NOT_ARRAY_MSG: &str = "Object must be of type Array.";
@@ -327,7 +327,10 @@ pub fn intrinsic_array_get_value<'gc, T: EvalStackOps<'gc> + ExceptionOps<'gc> +
 #[dotnet_intrinsic("void System.Array::SetValue(object, int)")]
 #[dotnet_intrinsic("void System.Array::SetValue(object, long)")]
 #[dotnet_intrinsic("void System.Array::SetValue(object, int[])")]
-pub fn intrinsic_array_set_value<'gc, T: EvalStackOps<'gc> + ExceptionOps<'gc> + MemoryOps<'gc>>(
+pub fn intrinsic_array_set_value<
+    'gc,
+    T: EvalStackOps<'gc> + ExceptionOps<'gc> + MemoryOps<'gc> + LoaderOps,
+>(
     ctx: &mut T,
     _method: MethodDescription,
     _generics: &GenericLookup,
@@ -353,9 +356,10 @@ pub fn intrinsic_array_set_value<'gc, T: EvalStackOps<'gc> + ExceptionOps<'gc> +
         Err(step) => return step,
     };
 
-    {
+    let (element, reference_elements, elem_size) = {
         let heap = handle.borrow();
         let HeapStorage::Vec(v) = &heap.storage else {
+            drop(heap);
             return ctx.throw_by_name_with_message("System.ArgumentException", NOT_ARRAY_MSG);
         };
 
@@ -366,20 +370,77 @@ pub fn intrinsic_array_set_value<'gc, T: EvalStackOps<'gc> + ExceptionOps<'gc> +
                 INDEX_OUT_OF_RANGE_MSG,
             );
         }
-    }
+        (
+            v.element.clone(),
+            matches!(
+                v.layout.element_layout.as_ref(),
+                LayoutManager::Scalar(Scalar::ObjectRef)
+            ),
+            v.layout.element_layout.size(),
+        )
+    };
+
+    // Convert before locking the destination for writing: the source can itself be an array.
+    // Two stores with reversed source and destination must not acquire locks in opposite order.
+    let invalid_cast = |ctx: &mut T| {
+        ctx.throw_by_name_with_message(
+            "System.InvalidCastException",
+            "Object cannot be stored in this array.",
+        )
+    };
+    let converted = match value {
+        StackValue::ObjectRef(ObjectRef(None)) if !reference_elements => None,
+        StackValue::ObjectRef(value) if !reference_elements => {
+            use dotnet_vm_ops::primitive_widening::{Prim, widen_boxed};
+            let expected = dotnet_vm_ops::vm_try!(ctx.loader().find_concrete_type(element.clone()));
+            let Some(handle) = value.0 else {
+                unreachable!("null handled above")
+            };
+            let boxed = handle.borrow();
+            let HeapStorage::Boxed(object) = &boxed.storage else {
+                drop(boxed);
+                return invalid_cast(ctx);
+            };
+            if object.description == expected && object.generics == element.make_lookup() {
+                let decoded = object
+                    .instance_storage
+                    .with_data(|bytes| ctx.read_cts_value(&element, bytes));
+                Some(dotnet_vm_ops::vm_try!(decoded))
+            } else {
+                let from = Prim::of_type(&object.description);
+                drop(boxed);
+                // Only an exact enum box may be stored into an enum array.
+                let Some(to) = Prim::of_type(&expected).filter(|_| expected.is_enum().is_none())
+                else {
+                    return invalid_cast(ctx);
+                };
+                let Some(from) = from.filter(|from| from.can_widen_to(to)) else {
+                    return invalid_cast(ctx);
+                };
+                let Some(widened) = widen_boxed(value, from, to) else {
+                    return invalid_cast(ctx);
+                };
+                Some(dotnet_vm_ops::vm_try!(ctx.new_cts_value(&element, widened)))
+            }
+        }
+        value => Some(dotnet_vm_ops::vm_try!(ctx.new_cts_value(&element, value))),
+    };
+
     let mut heap = dotnet_value::ThreadSafeLock::borrow_mut(
         handle,
         &ctx.gc_with_token(&ctx.no_active_borrows_token()),
     );
     let HeapStorage::Vec(v) = &mut heap.storage else {
-        return ctx.throw_by_name_with_message("System.ArgumentException", NOT_ARRAY_MSG);
+        unreachable!("array storage already checked")
     };
-
-    let elem_size = v.layout.element_layout.size();
     let start = (elem_size * index).as_usize();
     let end = (elem_size * (index + 1)).as_usize();
-    dotnet_vm_ops::vm_try!(ctx.new_cts_value(&v.element, value))
-        .write(&mut v.get_mut()[start..end]);
+    let bytes = &mut v.get_mut()[start..end];
+    if let Some(converted) = converted {
+        converted.write(bytes);
+    } else {
+        bytes.fill(0);
+    }
 
     StepResult::Continue
 }

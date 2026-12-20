@@ -320,6 +320,32 @@ fn every_generated_id_and_typed_accessor_resolves_its_prescribed_owner() {
         property_info_property_type_field,
         ObjectRef<'_>
     );
+    assert_primary_accessor!(loader, EventInfoName, event_info_name_field, ObjectRef<'_>);
+    assert_primary_accessor!(loader, EventInfoAdd, event_info_add_field, ObjectRef<'_>);
+    assert_primary_accessor!(
+        loader,
+        EventInfoRemove,
+        event_info_remove_field,
+        ObjectRef<'_>
+    );
+    assert_primary_accessor!(
+        loader,
+        EventInfoRaise,
+        event_info_raise_field,
+        ObjectRef<'_>
+    );
+    assert_primary_accessor!(
+        loader,
+        EventInfoOther,
+        event_info_other_field,
+        ObjectRef<'_>
+    );
+    assert_primary_accessor!(
+        loader,
+        EventInfoAttributes,
+        event_info_attributes_field,
+        i32
+    );
     assert_primary_accessor!(loader, DelegateTarget, delegate_target_field, ObjectRef<'_>);
     assert_primary_accessor!(
         loader,

@@ -21,17 +21,37 @@ public class ParameterInfo : System.Reflection.ParameterInfo
 
     public override int Position => position;
 
+    public override ParameterAttributes Attributes => GetParameterAttributes();
+    [MethodImpl(MethodImplOptions.InternalCall)]
+    private extern ParameterAttributes GetParameterAttributes();
+
+    public override bool HasDefaultValue => (Attributes & ParameterAttributes.HasDefault) != 0;
+    [MethodImpl(MethodImplOptions.InternalCall)]
+    private extern object? GetDefaultConstant();
+    public override object? RawDefaultValue => HasDefaultValue ? GetDefaultConstant() :
+        IsOptional ? Missing.Value : DBNull.Value;
+    public override object? DefaultValue
+    {
+        get
+        {
+            var value = RawDefaultValue;
+            return HasDefaultValue && value != null && ParameterType.IsEnum
+                ? Enum.ToObject(ParameterType, value) : value;
+        }
+    }
+
     [MethodImpl(MethodImplOptions.InternalCall)]
     private extern MemberInfo GetMember();
     public override MemberInfo Member => GetMember();
 
-    public override object[] GetCustomAttributes(bool inherit) => System.Array.Empty<object>();
+    public override object[] GetCustomAttributes(bool inherit) => AttributeDataReader.Instantiate(this, null);
 
     public override object[] GetCustomAttributes(Type attributeType, bool inherit) =>
-        System.Array.Empty<object>();
+        AttributeDataReader.Instantiate(this, attributeType ?? throw new ArgumentNullException(nameof(attributeType)));
 
     public override IList<CustomAttributeData> GetCustomAttributesData() =>
-        new List<CustomAttributeData>();
+        AttributeDataReader.ReadAll(this, false);
 
-    public override bool IsDefined(Type attributeType, bool inherit) => false;
+    public override bool IsDefined(Type attributeType, bool inherit) =>
+        AttributeDataReader.IsDefined(this, attributeType ?? throw new ArgumentNullException(nameof(attributeType)));
 }

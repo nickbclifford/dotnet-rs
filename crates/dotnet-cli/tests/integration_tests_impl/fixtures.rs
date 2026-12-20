@@ -93,6 +93,143 @@ fn arithmetic_operations_fixture_contains_the_expected_il() {
 }
 
 #[test]
+fn lazy_method_body_retains_original_il_and_signature_token() {
+    use dotnet_types::resolution::{MetadataArena, ResolutionS};
+    use dotnetdll::{binary::cli::RVASize, prelude::MethodMemberIndex};
+
+    let harness = TestHarness::get();
+    let dll_path = harness.ensure_dll(Path::new("tests/fixtures/reflection/method_body_42.cs"));
+    let resolution = harness.loader.load_resolution_from_file(&dll_path).unwrap();
+    let metadata = resolution.definition();
+    let (ty, definition) = metadata
+        .enumerate_type_definitions()
+        .find(|(_, ty)| ty.name == "BodyFixture`1")
+        .unwrap();
+    let bytes = std::fs::read(dll_path).unwrap();
+    let dll = dotnetdll::dll::DLL::parse(&bytes).unwrap();
+    let (_, _, _, _, tables) = dll.get_all_streams().unwrap();
+    for name in ["Tiny", "FatWithoutLocals", "Work", "Filter", "Generic"] {
+        let index = definition
+            .methods
+            .iter()
+            .position(|method| method.name == name)
+            .unwrap();
+        assert!(
+            definition.methods[index].body.is_none(),
+            "fixture must use lazy bodies"
+        );
+        let member = MethodMemberIndex::Method(index);
+        let row = resolution.raw_method_row(ty, member).unwrap();
+        let def = &tables.tables.method_def[row];
+        let first = dll
+            .at_rva(&RVASize {
+                rva: def.rva,
+                size: 1,
+            })
+            .unwrap()[0];
+        let (header_len, length, token) = if first & 3 == 2 {
+            (1, u32::from(first >> 2), 0)
+        } else {
+            let header = dll
+                .at_rva(&RVASize {
+                    rva: def.rva,
+                    size: 12,
+                })
+                .unwrap();
+            (
+                u32::from(header[1] >> 4) * 4,
+                u32::from_le_bytes(header[4..8].try_into().unwrap()),
+                u32::from_le_bytes(header[8..12].try_into().unwrap()),
+            )
+        };
+        let expected = dll
+            .at_rva(&RVASize {
+                rva: def.rva + header_len,
+                size: length,
+            })
+            .unwrap();
+        let original = resolution
+            .raw_method_body(ty, member)
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let repeated = resolution
+            .raw_method_body(ty, member)
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(Arc::ptr_eq(&original, &repeated));
+        assert_eq!(original.il, expected);
+        assert_eq!(original.local_signature_token, token);
+        if name == "Tiny" {
+            assert_eq!(header_len, 1);
+            assert_eq!(token, 0);
+        }
+        if name == "FatWithoutLocals" {
+            assert!(header_len >= 12);
+            assert_eq!(token, 0);
+            assert_eq!(original.clauses.len(), 1);
+        }
+        if name == "Work" {
+            assert_ne!(token, 0);
+            assert_eq!(original.clauses.len(), 2);
+        }
+        let no_source = ResolutionS::new(resolution.as_raw(), Arc::new(MetadataArena::new()));
+        assert!(no_source.raw_method_body(ty, member).is_none());
+    }
+    let (interface, definition) = metadata
+        .enumerate_type_definitions()
+        .find(|(_, ty)| ty.name == "IBody")
+        .unwrap();
+    let index = definition
+        .methods
+        .iter()
+        .position(|method| method.name == "Missing")
+        .unwrap();
+    assert!(
+        resolution
+            .raw_method_body(interface, MethodMemberIndex::Method(index))
+            .unwrap()
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn lazy_property_signatures_match_eager_metadata() {
+    use dotnetdll::prelude::{ReadOptions, Resolution};
+
+    let harness = TestHarness::get();
+    let path = harness.ensure_dll(Path::new("tests/fixtures/reflection/method_body_42.cs"));
+    let lazy = harness.loader.load_resolution_from_file(&path).unwrap();
+    let bytes = std::fs::read(path).unwrap();
+    let eager = Resolution::parse(&bytes, ReadOptions::default()).unwrap();
+    let find_type = |res: &Resolution<'_>| {
+        res.enumerate_type_definitions()
+            .find(|(_, ty)| ty.name == "BodyFixture`1")
+            .unwrap()
+            .0
+    };
+    let lazy_type = find_type(lazy.definition());
+    let eager_type = find_type(&eager);
+    assert!(harness.loader.read_options().lazy_property_signatures);
+    for name in ["Number", "Static", "Item"] {
+        let (lazy_index, _) = lazy
+            .enumerate_properties(lazy_type)
+            .find(|(_, property)| property.name == name)
+            .unwrap();
+        let (eager_index, _) = eager
+            .enumerate_properties(eager_type)
+            .find(|(_, property)| property.name == name)
+            .unwrap();
+        assert_eq!(
+            lazy.property_signature(lazy_index).unwrap(),
+            eager.property_signature(eager_index).unwrap()
+        );
+    }
+}
+
+#[test]
 fn delegate_dispatch_classification_is_cached_by_resolved_method() {
     let harness = TestHarness::get();
     let dll_path = harness.ensure_dll(Path::new(

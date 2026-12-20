@@ -120,3 +120,42 @@ pub(crate) fn resolve_runtime_parameter<'gc>(
         (m_desc, lookup, position as usize)
     })
 }
+
+#[dotnet_intrinsic(
+    "System.Reflection.ParameterAttributes DotnetRs.ParameterInfo::GetParameterAttributes()"
+)]
+#[dotnet_intrinsic("object DotnetRs.ParameterInfo::GetDefaultConstant()")]
+pub fn runtime_parameter_metadata<'gc, T: ReflectionIntrinsicHost<'gc>>(
+    ctx: &mut T,
+    intrinsic: MethodDescription,
+    _generics: &GenericLookup,
+) -> StepResult {
+    let receiver = ctx.pop_obj();
+    let (method, _, position) = dotnet_vm_ops::vm_try!(resolve_runtime_parameter(ctx, receiver));
+    let metadata = method
+        .method()
+        .parameter_metadata
+        .get(position)
+        .and_then(Option::as_ref);
+    if intrinsic.method().name == "GetParameterAttributes" {
+        ctx.push_i32(parameter_attributes(metadata));
+        StepResult::Continue
+    } else if let Some(value) = metadata.and_then(|metadata| metadata.default.as_ref()) {
+        crate::fields::push_raw_constant(ctx, value)
+    } else {
+        ctx.push_obj(ObjectRef(None));
+        StepResult::Continue
+    }
+}
+
+pub(crate) fn parameter_attributes(
+    metadata: Option<&dotnetdll::prelude::ParameterMetadata<'_>>,
+) -> i32 {
+    metadata.map_or(0, |metadata| {
+        i32::from(metadata.is_in)
+            | (i32::from(metadata.is_out) << 1)
+            | (i32::from(metadata.optional) << 4)
+            | (i32::from(metadata.default.is_some()) << 12)
+            | (i32::from(metadata.marshal.is_some()) << 13)
+    })
+}

@@ -24,8 +24,41 @@ pub struct RawMethodDetails {
 /// Raw method details indexed by their resolved type and method member.
 type RawMethodMetadata = HashMap<(TypeIndex, MethodMemberIndex), RawMethodDetails>;
 
-/// Custom attributes on the return parameter of every method that declares any.
-type ReturnParameterAttributes = HashMap<MethodIndex, Vec<Attribute<'static>>>;
+/// Only reflected bodies are cached; an absent RVA is cached as `None`.
+type RawMethodBodies = HashMap<(TypeIndex, MethodMemberIndex), Option<Arc<RawMethodBody>>>;
+
+/// Original IL and physical header and exception sections of a method body.
+pub struct RawMethodBody {
+    pub il: Vec<u8>,
+    pub local_signature_token: u32,
+    pub clauses: Vec<dotnetdll::binary::method::Exception>,
+}
+
+/// Attributes missing from dotnetdll's lazy per-owner attribute accessors.
+#[derive(Default)]
+struct DeferredAttributes {
+    parameters: HashMap<(MethodIndex, Option<usize>), Vec<Attribute<'static>>>,
+    type_generics: HashMap<(TypeIndex, usize), Vec<Attribute<'static>>>,
+    method_generics: HashMap<(MethodIndex, usize), Vec<Attribute<'static>>>,
+    properties: HashMap<PropertyIndex, Vec<Attribute<'static>>>,
+    events: HashMap<EventIndex, Vec<Attribute<'static>>>,
+}
+
+/// Metadata owner used for raw custom-attribute blob lookup.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum AttributeOwner {
+    Type(TypeIndex),
+    TypeGeneric(TypeIndex, usize),
+    MethodGeneric(TypeIndex, MethodMemberIndex, usize),
+    Field(TypeIndex, usize),
+    Method(TypeIndex, MethodMemberIndex),
+    Parameter(TypeIndex, MethodMemberIndex, Option<usize>),
+    Property(TypeIndex, usize),
+    Event(TypeIndex, usize),
+    Assembly,
+}
+
+type RawAttributeBlobs = HashMap<AttributeOwner, Vec<&'static [u8]>>;
 
 /// The PE image a resolution was read from, kept so metadata the decoded form does not carry can
 /// be read on demand. Only reflection asks for it, so loading an assembly does no work for it:
@@ -34,7 +67,18 @@ struct MetadataSource {
     bytes: &'static [u8],
     options: ReadOptions,
     method_metadata: Option<RawMethodMetadata>,
-    return_attributes: Option<ReturnParameterAttributes>,
+    method_bodies: Option<RawMethodBodies>,
+    attribute_blobs: Option<RawAttributeBlobs>,
+    interop_metadata: Option<RawInteropMetadata>,
+    deferred_attributes: Option<DeferredAttributes>,
+}
+
+/// Interop rows that dotnetdll decodes lossily: marshalling descriptors are kept as the original
+/// blobs, and ImplMap rows keep their original mapping flags.
+#[derive(Default)]
+struct RawInteropMetadata {
+    marshal: HashMap<AttributeOwner, &'static [u8]>,
+    pinvoke_flags: HashMap<(TypeIndex, MethodMemberIndex), u16>,
 }
 
 impl MetadataSource {
@@ -52,28 +96,26 @@ impl MetadataSource {
         Ok(self.method_metadata.get_or_insert_default())
     }
 
-    /// Return-parameter attributes, for resolutions whose custom attributes are decoded lazily:
-    /// that lazy path does not cover return parameters, so the first query parses the image once
-    /// with eager attributes and keeps only the return-parameter entries. `None` when attributes
-    /// were distributed eagerly and the decoded methods already carry them.
-    fn return_attributes(&mut self) -> Option<dotnetdll::dll::Result<&ReturnParameterAttributes>> {
+    /// Reparse only on first access when lazy distribution omitted these owners.
+    fn deferred_attributes(&mut self) -> Option<dotnetdll::dll::Result<&DeferredAttributes>> {
         if !self.options.lazy_attributes {
             return None;
         }
-        if self.return_attributes.is_none() {
-            match parse_return_parameter_attributes(self.bytes, self.options) {
-                Ok(attributes) => self.return_attributes = Some(attributes),
+        if self.deferred_attributes.is_none() {
+            match parse_deferred_attributes(self.bytes, self.options) {
+                Ok(attributes) => self.deferred_attributes = Some(attributes),
                 Err(error) => return Some(Err(error)),
             }
         }
-        Some(Ok(self.return_attributes.get_or_insert_default()))
+        Some(Ok(self.deferred_attributes.get_or_insert_default()))
     }
 }
 
-fn parse_return_parameter_attributes(
+#[cold]
+fn parse_deferred_attributes(
     bytes: &'static [u8],
     options: ReadOptions,
-) -> dotnetdll::dll::Result<ReturnParameterAttributes> {
+) -> dotnetdll::dll::Result<DeferredAttributes> {
     // Everything that shapes member indices stays as it was in the original parse; only the
     // attribute distribution and the unused method bodies differ.
     let resolution = Resolution::parse(
@@ -83,12 +125,30 @@ fn parse_return_parameter_attributes(
             .with_lazy_method_bodies(false)
             .with_skip_method_bodies(true),
     )?;
-    let mut attributes = ReturnParameterAttributes::new();
+    let mut attributes = DeferredAttributes::default();
     let mut record = |index: MethodIndex, method: &Method<'static>| {
         if let Some(metadata) = &method.return_type_metadata
             && !metadata.attributes.is_empty()
         {
-            attributes.insert(index, metadata.attributes.clone());
+            attributes
+                .parameters
+                .insert((index, None), metadata.attributes.clone());
+        }
+        for (position, generic) in method.generic_parameters.iter().enumerate() {
+            if !generic.attributes.is_empty() {
+                attributes
+                    .method_generics
+                    .insert((index, position), generic.attributes.clone());
+            }
+        }
+        for (position, metadata) in method.parameter_metadata.iter().enumerate() {
+            if let Some(metadata) = metadata
+                && !metadata.attributes.is_empty()
+            {
+                attributes
+                    .parameters
+                    .insert((index, Some(position)), metadata.attributes.clone());
+            }
         }
     };
     for (ty, _) in resolution.enumerate_type_definitions() {
@@ -123,6 +183,27 @@ fn parse_return_parameter_attributes(
                 if let Some(index) = resolution.event_other_index(event, other) {
                     record(index, &resolution[index]);
                 }
+            }
+        }
+    }
+    for (ty, definition) in resolution.enumerate_type_definitions() {
+        for (position, generic) in definition.generic_parameters.iter().enumerate() {
+            if !generic.attributes.is_empty() {
+                attributes
+                    .type_generics
+                    .insert((ty, position), generic.attributes.clone());
+            }
+        }
+        for (index, property) in resolution.enumerate_properties(ty) {
+            if !property.attributes.is_empty() {
+                attributes
+                    .properties
+                    .insert(index, property.attributes.clone());
+            }
+        }
+        for (index, event) in resolution.enumerate_events(ty) {
+            if !event.attributes.is_empty() {
+                attributes.events.insert(index, event.attributes.clone());
             }
         }
     }
@@ -190,27 +271,61 @@ impl MetadataArena {
                 bytes,
                 options,
                 method_metadata: None,
-                return_attributes: None,
+                method_bodies: None,
+                attribute_blobs: None,
+                interop_metadata: None,
+                deferred_attributes: None,
             },
         );
     }
 
-    /// Reads the return-parameter attributes of `method` from the image retained for
-    /// `resolution`, or `None` when none was retained or its attributes were decoded eagerly. The
-    /// first read of a resolution parses it under the source table's lock, so concurrent first
-    /// reads share one parse.
-    fn return_parameter_attributes(
+    /// Reads an owner from the cached eager attribute distribution when needed.
+    fn deferred_attributes<R>(
         &self,
         resolution: *const Resolution<'static>,
-        method: MethodIndex,
-    ) -> Option<dotnetdll::dll::Result<Vec<Attribute<'static>>>> {
+        read: impl FnOnce(&DeferredAttributes) -> R,
+    ) -> Option<dotnetdll::dll::Result<R>> {
         let mut sources = self.sources.lock();
         let source = sources.get_mut(&resolution.addr())?;
-        Some(
-            source
-                .return_attributes()?
-                .map(|attributes| attributes.get(&method).cloned().unwrap_or_default()),
-        )
+        Some(source.deferred_attributes()?.map(read))
+    }
+
+    fn raw_attribute_blobs(
+        &self,
+        resolution: &'static Resolution<'static>,
+        owner: AttributeOwner,
+    ) -> Option<dotnetdll::dll::Result<Vec<Vec<u8>>>> {
+        let mut sources = self.sources.lock();
+        let source = sources.get_mut(&ptr::from_ref(resolution).addr())?;
+        if source.attribute_blobs.is_none() {
+            match build_raw_attribute_blobs(source.bytes, resolution) {
+                Ok(blobs) => source.attribute_blobs = Some(blobs),
+                Err(error) => return Some(Err(error)),
+            }
+        }
+        Some(Ok(source
+            .attribute_blobs
+            .as_ref()
+            .unwrap()
+            .get(&owner)
+            .map(|blobs| blobs.iter().map(|blob| blob.to_vec()).collect())
+            .unwrap_or_default()))
+    }
+
+    fn raw_interop_metadata<R>(
+        &self,
+        resolution: &'static Resolution<'static>,
+        read: impl FnOnce(&RawInteropMetadata) -> R,
+    ) -> Option<dotnetdll::dll::Result<R>> {
+        let mut sources = self.sources.lock();
+        let source = sources.get_mut(&ptr::from_ref(resolution).addr())?;
+        if source.interop_metadata.is_none() {
+            match build_raw_interop_metadata(source.bytes, resolution) {
+                Ok(metadata) => source.interop_metadata = Some(metadata),
+                Err(error) => return Some(Err(error)),
+            }
+        }
+        Some(Ok(read(source.interop_metadata.as_ref().unwrap())))
     }
 
     /// Looks up the raw MethodDef details of one method, building the resolution's table on the
@@ -334,24 +449,236 @@ impl ResolutionS {
         }
     }
 
-    /// Returns the custom attributes declared on the return parameter of `method`.
-    ///
-    /// Lazily decoded resolutions parse their retained input once on the first call; resolutions
-    /// with eagerly distributed attributes read them directly.
+    /// Returns attributes on a method parameter, or its return parameter for `None`.
+    pub fn parameter_attributes(
+        &self,
+        method: MethodIndex,
+        position: Option<usize>,
+    ) -> dotnetdll::dll::Result<Vec<Attribute<'static>>> {
+        if let Some((arena, resolution)) = &self.0
+            && let Some(attributes) = arena.deferred_attributes(resolution.as_ptr(), |data| {
+                data.parameters
+                    .get(&(method, position))
+                    .cloned()
+                    .unwrap_or_default()
+            })
+        {
+            return attributes;
+        }
+        let method = &self.definition()[method];
+        Ok(match position {
+            None => method.return_type_metadata.as_ref(),
+            Some(position) => method
+                .parameter_metadata
+                .get(position)
+                .and_then(Option::as_ref),
+        }
+        .map(|metadata| metadata.attributes.clone())
+        .unwrap_or_default())
+    }
+
+    /// Returns the attributes declared on a method's return parameter.
     pub fn return_parameter_attributes(
         &self,
         method: MethodIndex,
     ) -> dotnetdll::dll::Result<Vec<Attribute<'static>>> {
+        self.parameter_attributes(method, None)
+    }
+
+    /// Returns custom attributes on a generic type parameter.
+    pub fn type_generic_attributes(
+        &self,
+        ty: TypeIndex,
+        position: usize,
+    ) -> dotnetdll::dll::Result<Vec<Attribute<'static>>> {
         if let Some((arena, resolution)) = &self.0
-            && let Some(attributes) = arena.return_parameter_attributes(resolution.as_ptr(), method)
+            && let Some(attributes) = arena.deferred_attributes(resolution.as_ptr(), |data| {
+                data.type_generics
+                    .get(&(ty, position))
+                    .cloned()
+                    .unwrap_or_default()
+            })
+        {
+            return attributes;
+        }
+        Ok(self.definition()[ty]
+            .generic_parameters
+            .get(position)
+            .map(|generic| generic.attributes.clone())
+            .unwrap_or_default())
+    }
+
+    /// Returns custom attributes on a generic method parameter.
+    pub fn method_generic_attributes(
+        &self,
+        method: MethodIndex,
+        position: usize,
+    ) -> dotnetdll::dll::Result<Vec<Attribute<'static>>> {
+        if let Some((arena, resolution)) = &self.0
+            && let Some(attributes) = arena.deferred_attributes(resolution.as_ptr(), |data| {
+                data.method_generics
+                    .get(&(method, position))
+                    .cloned()
+                    .unwrap_or_default()
+            })
         {
             return attributes;
         }
         Ok(self.definition()[method]
-            .return_type_metadata
-            .as_ref()
-            .map(|metadata| metadata.attributes.clone())
+            .generic_parameters
+            .get(position)
+            .map(|generic| generic.attributes.clone())
             .unwrap_or_default())
+    }
+
+    /// Returns custom attributes on a property, including lazily loaded metadata.
+    pub fn property_attributes(
+        &self,
+        index: PropertyIndex,
+    ) -> dotnetdll::dll::Result<Vec<Attribute<'static>>> {
+        if let Some((arena, resolution)) = &self.0
+            && let Some(attributes) = arena.deferred_attributes(resolution.as_ptr(), |data| {
+                data.properties.get(&index).cloned().unwrap_or_default()
+            })
+        {
+            return attributes;
+        }
+        Ok(self.definition()[index].attributes.clone())
+    }
+
+    /// Returns custom attributes on an event, including lazily loaded metadata.
+    pub fn event_attributes(
+        &self,
+        index: EventIndex,
+    ) -> dotnetdll::dll::Result<Vec<Attribute<'static>>> {
+        if let Some((arena, resolution)) = &self.0
+            && let Some(attributes) = arena.deferred_attributes(resolution.as_ptr(), |data| {
+                data.events.get(&index).cloned().unwrap_or_default()
+            })
+        {
+            return attributes;
+        }
+        Ok(self.definition()[index].attributes.clone())
+    }
+
+    /// Returns the original serialized custom-attribute blobs for an owner, in metadata order.
+    /// Synthetic resolutions have no retained image and return `None`.
+    pub fn raw_attribute_blobs(
+        &self,
+        owner: AttributeOwner,
+    ) -> Option<dotnetdll::dll::Result<Vec<Vec<u8>>>> {
+        let (arena, _) = self.0.as_ref()?;
+        arena.raw_attribute_blobs(self.definition(), owner)
+    }
+
+    /// Returns the original FieldMarshal native-type blob of a field or parameter. The return
+    /// parameter is `Parameter(.., None)`. Synthetic resolutions have no retained image and
+    /// return `None`; `Ok(None)` means the owner has no marshalling descriptor.
+    pub fn raw_marshal_descriptor(
+        &self,
+        owner: AttributeOwner,
+    ) -> Option<dotnetdll::dll::Result<Option<Vec<u8>>>> {
+        let (arena, _) = self.0.as_ref()?;
+        arena.raw_interop_metadata(self.definition(), |metadata| {
+            metadata.marshal.get(&owner).map(|blob| blob.to_vec())
+        })
+    }
+
+    /// Returns the original ImplMap mapping flags of a method. Synthetic resolutions have no
+    /// retained image and return `None`; `Ok(None)` means the method is not a P/Invoke.
+    pub fn raw_pinvoke_flags(
+        &self,
+        type_index: TypeIndex,
+        member_index: MethodMemberIndex,
+    ) -> Option<dotnetdll::dll::Result<Option<u16>>> {
+        let (arena, _) = self.0.as_ref()?;
+        arena.raw_interop_metadata(self.definition(), |metadata| {
+            metadata
+                .pinvoke_flags
+                .get(&(type_index, member_index))
+                .copied()
+        })
+    }
+
+    /// Reads and caches the original body on demand from the retained image. `None` means that
+    /// this resolution has no source image; `Ok(None)` means the MethodDef has no body.
+    pub fn raw_method_body(
+        &self,
+        type_index: TypeIndex,
+        member_index: MethodMemberIndex,
+    ) -> Option<dotnetdll::dll::Result<Option<Arc<RawMethodBody>>>> {
+        use dotnetdll::binary::{
+            cli::RVASize,
+            method::{Header, SectionKind},
+        };
+        use dotnetdll::dll::ParseError;
+
+        let (arena, _) = self.0.as_ref()?;
+        let mut sources = arena.sources.lock();
+        let source = sources.get_mut(&ptr::from_ref(self.definition()).addr())?;
+        let key = (type_index, member_index);
+        if let Some(body) = source
+            .method_bodies
+            .as_ref()
+            .and_then(|bodies| bodies.get(&key))
+        {
+            return Some(Ok(body.clone()));
+        }
+        let body = (|| {
+            let row = source
+                .method_metadata(self.definition())?
+                .get(&key)
+                .ok_or(ParseError::BadStructure("method has no MethodDef row"))?
+                .row;
+            let dll = dotnetdll::dll::DLL::parse(source.bytes)?;
+            let (_, _, _, _, metadata) = dll.get_all_streams()?;
+            let def = &metadata.tables.method_def[row];
+            if def.rva == 0 {
+                return Ok(None);
+            }
+            let raw = dll.get_method(def)?;
+            let (size, token, header_size) = match raw.header {
+                Header::Tiny { size } => (size, 0, 1),
+                Header::Fat {
+                    size,
+                    local_var_sig_tok,
+                    ..
+                } => {
+                    let header = dll.at_rva(&RVASize {
+                        rva: def.rva,
+                        size: 2,
+                    })?;
+                    (size, local_var_sig_tok, u32::from(header[1] >> 4) * 4)
+                }
+            };
+            let rva = def
+                .rva
+                .checked_add(header_size)
+                .ok_or(ParseError::BadStructure("method body RVA overflow"))?;
+            let size = u32::try_from(size)
+                .map_err(|_| ParseError::BadStructure("method body size overflow"))?;
+            let il = dll.at_rva(&RVASize { rva, size })?.to_vec();
+            let clauses = raw
+                .data_sections
+                .into_iter()
+                .flat_map(|section| match section.section {
+                    SectionKind::Exceptions(clauses) => clauses,
+                    SectionKind::Unrecognized { .. } => Vec::new(),
+                })
+                .collect();
+            Ok(Some(Arc::new(RawMethodBody {
+                il,
+                local_signature_token: token,
+                clauses,
+            })))
+        })();
+        if let Ok(body) = &body {
+            source
+                .method_bodies
+                .get_or_insert_default()
+                .insert(key, body.clone());
+        }
+        Some(body)
     }
 
     /// Returns the original zero-based MethodDef row for a method, if available.
@@ -508,6 +835,163 @@ impl Hash for ResolutionS {
             Some((_, p)) => p.hash(state),
         }
     }
+}
+
+/// Metadata table rows (`(table kind, one-based row)`) that can own attributes or interop
+/// descriptors. Kinds are 0 TypeDef, 1 Field, 2 MethodDef, 3 Param, 4 Property, 5 Event,
+/// 6 Assembly and 7 GenericParam.
+type OwnerRows = HashMap<(u8, usize), AttributeOwner>;
+
+fn build_attribute_owners(
+    resolution: &Resolution<'static>,
+    header: &dotnetdll::binary::metadata::header::Header,
+) -> OwnerRows {
+    use dotnetdll::binary::metadata::index::TypeOrMethodDef;
+    let tables = &header.tables;
+    let mut owners = OwnerRows::new();
+    for (row, (ty, _)) in resolution.enumerate_type_definitions().enumerate() {
+        owners.insert((0u8, row + 1), AttributeOwner::Type(ty));
+        let start = tables.type_def[row].field_list.0;
+        let end = tables
+            .type_def
+            .get(row + 1)
+            .map_or(tables.field.len() + 1, |t| t.field_list.0);
+        for (i, field_row) in (start..end).enumerate() {
+            owners.insert((1, field_row), AttributeOwner::Field(ty, i));
+        }
+    }
+    for ((ty, member), details) in build_raw_method_metadata(resolution, header) {
+        let row = details.row;
+        owners.insert((2, row + 1), AttributeOwner::Method(ty, member));
+        let start = tables.method_def[row].param_list.0;
+        let end = tables
+            .method_def
+            .get(row + 1)
+            .map_or(tables.param.len() + 1, |m| m.param_list.0);
+        for param_row in start..end {
+            let sequence = tables.param[param_row - 1].sequence as usize;
+            owners.insert(
+                (3, param_row),
+                AttributeOwner::Parameter(ty, member, sequence.checked_sub(1)),
+            );
+        }
+    }
+    for (i, map) in tables.property_map.iter().enumerate() {
+        let Some(ty) = resolution.type_definition_index(map.parent.0 - 1) else {
+            continue;
+        };
+        let end = tables
+            .property_map
+            .get(i + 1)
+            .map_or(tables.property.len() + 1, |m| m.property_list.0);
+        for (index, row) in (map.property_list.0..end).enumerate() {
+            owners.insert((4, row), AttributeOwner::Property(ty, index));
+        }
+    }
+    for (i, map) in tables.event_map.iter().enumerate() {
+        let Some(ty) = resolution.type_definition_index(map.parent.0 - 1) else {
+            continue;
+        };
+        let end = tables
+            .event_map
+            .get(i + 1)
+            .map_or(tables.event.len() + 1, |m| m.event_list.0);
+        for (index, row) in (map.event_list.0..end).enumerate() {
+            owners.insert((5, row), AttributeOwner::Event(ty, index));
+        }
+    }
+    owners.insert((6, 1), AttributeOwner::Assembly);
+    for (row, parameter) in tables.generic_param.iter().enumerate() {
+        let position = parameter.number as usize;
+        let owner = match parameter.owner {
+            TypeOrMethodDef::TypeDef(row) => match owners.get(&(0, row)) {
+                Some(AttributeOwner::Type(ty)) => Some(AttributeOwner::TypeGeneric(*ty, position)),
+                _ => None,
+            },
+            TypeOrMethodDef::MethodDef(row) => match owners.get(&(2, row)) {
+                Some(AttributeOwner::Method(ty, member)) => {
+                    Some(AttributeOwner::MethodGeneric(*ty, *member, position))
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(owner) = owner {
+            owners.insert((7, row + 1), owner);
+        }
+    }
+    owners
+}
+
+#[cold]
+fn build_raw_attribute_blobs(
+    bytes: &'static [u8],
+    resolution: &Resolution<'static>,
+) -> dotnetdll::dll::Result<RawAttributeBlobs> {
+    use dotnetdll::binary::{heap::Reader, metadata::index::HasCustomAttribute};
+    let dll = dotnetdll::dll::DLL::parse(bytes)?;
+    let (_, blobs, _, _, header) = dll.get_all_streams()?;
+    let tables = &header.tables;
+    let owners = build_attribute_owners(resolution, &header);
+    let mut result: RawAttributeBlobs = HashMap::new();
+    for attribute in &tables.custom_attribute {
+        let key = match attribute.parent {
+            HasCustomAttribute::TypeDef(row) => (0, row),
+            HasCustomAttribute::Field(row) => (1, row),
+            HasCustomAttribute::MethodDef(row) => (2, row),
+            HasCustomAttribute::Param(row) => (3, row),
+            HasCustomAttribute::Property(row) => (4, row),
+            HasCustomAttribute::Event(row) => (5, row),
+            HasCustomAttribute::Assembly(row) => (6, row),
+            HasCustomAttribute::GenericParam(row) => (7, row),
+            _ => continue,
+        };
+        if let Some(owner) = owners.get(&key) {
+            result
+                .entry(*owner)
+                .or_default()
+                .push(blobs.at_index(attribute.value)?);
+        }
+    }
+    Ok(result)
+}
+
+#[cold]
+fn build_raw_interop_metadata(
+    bytes: &'static [u8],
+    resolution: &Resolution<'static>,
+) -> dotnetdll::dll::Result<RawInteropMetadata> {
+    use dotnetdll::binary::{
+        heap::Reader,
+        metadata::index::{HasFieldMarshal, MemberForwarded},
+    };
+    let dll = dotnetdll::dll::DLL::parse(bytes)?;
+    let (_, blobs, _, _, header) = dll.get_all_streams()?;
+    let tables = &header.tables;
+    let owners = build_attribute_owners(resolution, &header);
+    let mut metadata = RawInteropMetadata::default();
+    for marshal in &tables.field_marshal {
+        let key = match marshal.parent {
+            HasFieldMarshal::Field(row) => (1, row),
+            HasFieldMarshal::Param(row) => (3, row),
+            _ => continue,
+        };
+        if let Some(owner) = owners.get(&key) {
+            metadata
+                .marshal
+                .insert(*owner, blobs.at_index(marshal.native_type)?);
+        }
+    }
+    for map in &tables.impl_map {
+        if let MemberForwarded::MethodDef(row) = map.member_forwarded
+            && let Some(AttributeOwner::Method(ty, member)) = owners.get(&(2, row))
+        {
+            metadata
+                .pinvoke_flags
+                .insert((*ty, *member), map.mapping_flags);
+        }
+    }
+    Ok(metadata)
 }
 
 fn build_raw_method_metadata(

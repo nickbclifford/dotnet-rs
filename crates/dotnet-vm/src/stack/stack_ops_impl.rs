@@ -133,10 +133,10 @@ impl<'gc> VesContext<'_, 'gc> {
                     .reflection_registry
                     .runtime_field_objects
                     .contains_key(&(field.clone(), lookup.clone())),
-                CanonicalKey::Property(accessor, lookup) => self
+                CanonicalKey::AccessorMember(accessor, lookup) => self
                     .shared
                     .reflection_registry
-                    .runtime_property_objects
+                    .runtime_accessor_member_objects
                     .contains_key(&(accessor.clone(), lookup.clone())),
                 CanonicalKey::Assembly(resolution) => self
                     .shared
@@ -198,8 +198,12 @@ impl<'gc> VesContext<'_, 'gc> {
                 common::materialize_runtime_field_obj(self, field.clone(), lookup.clone())?
             }
             #[cfg(feature = "multithreading")]
-            CanonicalKey::Property(accessor, lookup) => {
-                types::materialize_runtime_property_obj(self, accessor.clone(), lookup.clone())?
+            CanonicalKey::AccessorMember(accessor, lookup) => {
+                types::materialize_runtime_accessor_member_obj(
+                    self,
+                    accessor.clone(),
+                    lookup.clone(),
+                )?
             }
             CanonicalKey::Assembly(resolution) => {
                 types::materialize_runtime_assembly(self, resolution.clone())?

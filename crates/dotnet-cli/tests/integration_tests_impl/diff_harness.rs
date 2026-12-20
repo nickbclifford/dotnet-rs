@@ -1358,8 +1358,91 @@ diff_test!(
 );
 
 diff_test!(
+    enum_type_reflection_matches_dotnet,
+    "tests/fixtures/enums/enum_type_reflection_42.cs"
+);
+
+diff_test!(
+    reflection_method_assembly_dispatch_matches_dotnet,
+    "tests/fixtures/reflection/method_assembly_dispatch_42.cs"
+);
+
+diff_test!(
+    reflection_constructor_binder_matches_dotnet,
+    "tests/fixtures/reflection/constructor_binder_42.cs"
+);
+
+diff_test!(
+    reflection_typeinfo_identity_matches_dotnet,
+    "tests/fixtures/reflection/typeinfo_identity_42.cs"
+);
+
+diff_test!(
+    reflection_type_delegator_matches_dotnet,
+    "tests/fixtures/reflection/type_delegator_42.cs"
+);
+
+diff_test!(
     type_names_match_dotnet,
     "tests/fixtures/reflection/type_names_42.cs"
+);
+
+diff_test!(
+    reflection_events_matches_dotnet,
+    "tests/fixtures/reflection/events_42.cs"
+);
+
+#[cfg(not(feature = "fuzzing"))]
+#[test]
+fn reflection_event_raise_matches_dotnet() {
+    use crate::integration_tests_impl::harness::TestHarness;
+    use std::{path::PathBuf, process::Command};
+
+    let project = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/reflection/event_raise/EventRaise.vbproj");
+    let output = std::env::temp_dir().join(format!("dotnet-rs-event-raise-{}", std::process::id()));
+    std::fs::create_dir_all(&output).expect("create event fixture directory");
+    let intermediate = output.join("obj");
+    let build = Command::new("dotnet")
+        .arg("build")
+        .arg(project)
+        .arg("-o")
+        .arg(&output)
+        .arg(format!(
+            "-p:BaseIntermediateOutputPath={}/",
+            intermediate.display()
+        ))
+        .arg("--nologo")
+        .output()
+        .expect("build event raise fixture");
+    assert!(
+        build.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build.stdout)
+    );
+    let dll = output.join("EventRaise.dll");
+    let clr = fixture_output(Command::new("dotnet").arg(&dll), "CLR");
+    let vm = fixture_output(&mut TestHarness::get().cli_command(&dll), "VM");
+    assert_eq!(
+        clr.status.code(),
+        Some(42),
+        "{}",
+        String::from_utf8_lossy(&clr.stderr)
+    );
+    assert_eq!(
+        vm.status.code(),
+        clr.status.code(),
+        "{}",
+        String::from_utf8_lossy(&vm.stderr)
+    );
+    assert_eq!(vm.stdout, clr.stdout);
+    std::fs::remove_dir_all(output).expect("remove event fixture directory");
+}
+
+#[cfg(feature = "multithreading")]
+diff_test!(
+    reflection_events_threads_matches_dotnet,
+    "tests/fixtures/reflection/events_threads_42.cs"
 );
 
 diff_test!(
@@ -1385,6 +1468,49 @@ diff_test!(
 diff_test!(
     reflection_inherited_member_contract_matches_dotnet,
     "tests/fixtures/reflection/inherited_member_contract_42.cs"
+);
+
+#[cfg(feature = "multithreading")]
+diff_test!(
+    reflection_custom_attribute_threads_matches_dotnet,
+    "tests/fixtures/reflection/custom_attribute_threads_42.cs"
+);
+
+diff_test!(
+    array_set_value_boxed_matches_dotnet,
+    "tests/fixtures/arrays/set_value_boxed_42.cs"
+);
+
+diff_test!(
+    reflection_custom_attribute_data_matches_dotnet,
+    "tests/fixtures/reflection/custom_attribute_data_42.cs"
+);
+
+diff_test!(
+    reflection_custom_attribute_pseudo_matches_dotnet,
+    "tests/fixtures/reflection/custom_attribute_pseudo_42.cs"
+);
+
+diff_test!(
+    reflection_custom_attribute_types_matches_dotnet,
+    "tests/fixtures/reflection/custom_attribute_types_42.cs"
+);
+
+#[cfg(feature = "multithreading")]
+diff_test!(
+    reflection_custom_attribute_types_threads_matches_dotnet,
+    "tests/fixtures/reflection/custom_attribute_types_threads_42.cs"
+);
+
+diff_test!(
+    reflection_method_body_matches_dotnet,
+    "tests/fixtures/reflection/method_body_42.cs"
+);
+
+#[cfg(feature = "multithreading")]
+diff_test!(
+    reflection_method_body_threads_matches_dotnet,
+    "tests/fixtures/reflection/method_body_threads_42.cs"
 );
 
 diff_test!(

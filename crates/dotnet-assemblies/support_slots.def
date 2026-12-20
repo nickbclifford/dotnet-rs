@@ -30,3 +30,12 @@
 19 | SpanLength | Span1 | _length | instance | int32 | i32 | span_length_field:i32 | layout:span_length_layout
 20 | ReadOnlySpanReference | ReadOnlySpan1 | _reference | instance | byref-generic(0) | managed-ptr | readonly_span_reference_field:managed-ptr | layout:readonly_span_reference_layout
 21 | ReadOnlySpanLength | ReadOnlySpan1 | _length | instance | int32 | i32 | readonly_span_length_field:i32 | layout:readonly_span_length_layout
+22 | EventInfoName | SupportEventInfo | name | instance | string | object-ref | event_info_name_field:object-ref | none
+23 | EventInfoAdd | SupportEventInfo | add | instance | class(ReflectionMethodInfo) | object-ref | event_info_add_field:object-ref | none
+24 | EventInfoRemove | SupportEventInfo | remove | instance | class(ReflectionMethodInfo) | object-ref | event_info_remove_field:object-ref | none
+25 | EventInfoRaise | SupportEventInfo | raise | instance | class(ReflectionMethodInfo) | object-ref | event_info_raise_field:object-ref | none
+26 | EventInfoAttributes | SupportEventInfo | attributes | instance | int32 | i32 | event_info_attributes_field:i32 | none
+27 | EventInfoOther | SupportEventInfo | other | instance | szarray(ReflectionMethodInfo) | object-ref | event_info_other_field:object-ref | none
+28 | CustomAttributeDataConstructorIndex | SupportCustomAttributeData | constructorIndex | instance | intptr | usize | custom_attribute_data_constructor_index_field:usize | none
+29 | CustomAttributeDataBlob | SupportCustomAttributeData | blob | instance | object | object-ref | custom_attribute_data_blob_field:object-ref | none
+30 | CustomAttributeDataOwnerIndex | SupportCustomAttributeData | ownerIndex | instance | intptr | usize | custom_attribute_data_owner_index_field:usize | none

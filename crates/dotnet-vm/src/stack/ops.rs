@@ -300,7 +300,7 @@ pub enum ReflectionObjectKey<'a> {
     Type(&'a RuntimeType),
     Method(&'a MethodDescription, &'a GenericLookup),
     Field(&'a FieldDescription, &'a GenericLookup),
-    Property(&'a MethodDescription, &'a GenericLookup),
+    AccessorMember(&'a MethodDescription, &'a GenericLookup),
 }
 
 pub trait ReflectionLookupOps<'gc> {

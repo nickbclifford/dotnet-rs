@@ -281,7 +281,7 @@ pub struct SharedReflectionRegistry {
         DashMap<(MethodDescription, GenericLookup), dotnet_value::object::ObjectPtr>,
     pub(crate) runtime_field_objects:
         DashMap<(FieldDescription, GenericLookup), dotnet_value::object::ObjectPtr>,
-    pub(crate) runtime_property_objects:
+    pub(crate) runtime_accessor_member_objects:
         DashMap<(MethodDescription, GenericLookup), dotnet_value::object::ObjectPtr>,
     pub(crate) runtime_assembly_objects: DashMap<ResolutionS, dotnet_value::object::ObjectPtr>,
     pub(crate) runtime_assembly_resolutions: DashMap<dotnet_value::object::ObjectPtr, ResolutionS>,
@@ -303,7 +303,7 @@ impl SharedReflectionRegistry {
             runtime_type_objects: DashMap::new(),
             runtime_method_objects: DashMap::new(),
             runtime_field_objects: DashMap::new(),
-            runtime_property_objects: DashMap::new(),
+            runtime_accessor_member_objects: DashMap::new(),
             runtime_assembly_objects: DashMap::new(),
             runtime_assembly_resolutions: DashMap::new(),
             runtime_methods: DashMap::new(),
@@ -818,7 +818,7 @@ unsafe impl<'gc> Collect<'gc> for SharedReflectionRegistry {
         trace_objects(&self.runtime_type_objects, cc);
         trace_objects(&self.runtime_method_objects, cc);
         trace_objects(&self.runtime_field_objects, cc);
-        trace_objects(&self.runtime_property_objects, cc);
+        trace_objects(&self.runtime_accessor_member_objects, cc);
         trace_objects(&self.runtime_assembly_objects, cc);
     }
 }
@@ -841,7 +841,8 @@ pub struct ReflectionLocalState<'gc> {
     pub runtime_method_objs: RefCell<HashMap<(MethodDescription, GenericLookup), ObjectRef<'gc>>>,
     pub runtime_fields: RefCell<Vec<(FieldDescription, GenericLookup)>>,
     pub runtime_field_objs: RefCell<HashMap<(FieldDescription, GenericLookup), ObjectRef<'gc>>>,
-    pub runtime_property_objs: RefCell<HashMap<(MethodDescription, GenericLookup), ObjectRef<'gc>>>,
+    pub runtime_accessor_member_objs:
+        RefCell<HashMap<(MethodDescription, GenericLookup), ObjectRef<'gc>>>,
 }
 
 impl<'gc> ReflectionLocalState<'gc> {
@@ -854,7 +855,7 @@ impl<'gc> ReflectionLocalState<'gc> {
         self.runtime_types.get_mut().clear();
         self.runtime_method_objs.get_mut().clear();
         self.runtime_field_objs.get_mut().clear();
-        self.runtime_property_objs.get_mut().clear();
+        self.runtime_accessor_member_objs.get_mut().clear();
     }
 
     pub fn new() -> Self {
@@ -867,7 +868,7 @@ impl<'gc> ReflectionLocalState<'gc> {
             runtime_method_objs: RefCell::new(HashMap::new()),
             runtime_fields: RefCell::new(vec![]),
             runtime_field_objs: RefCell::new(HashMap::new()),
-            runtime_property_objs: RefCell::new(HashMap::new()),
+            runtime_accessor_member_objs: RefCell::new(HashMap::new()),
         }
     }
 }
@@ -898,7 +899,7 @@ unsafe impl<'gc> Collect<'gc> for ReflectionLocalState<'gc> {
         for o in self.runtime_field_objs.borrow().values() {
             o.trace(cc);
         }
-        for o in self.runtime_property_objs.borrow().values() {
+        for o in self.runtime_accessor_member_objs.borrow().values() {
             o.trace(cc);
         }
     }
@@ -1045,16 +1046,16 @@ impl<'a, 'gc> ReflectionRegistry<'a, 'gc> {
         self.local.runtime_field_objs.borrow_mut()
     }
 
-    pub fn property_objs_read(
+    pub fn accessor_member_objs_read(
         &self,
     ) -> Ref<'a, HashMap<(MethodDescription, GenericLookup), ObjectRef<'gc>>> {
-        self.local.runtime_property_objs.borrow()
+        self.local.runtime_accessor_member_objs.borrow()
     }
 
-    pub fn property_objs_write(
+    pub fn accessor_member_objs_write(
         &self,
     ) -> RefMut<'a, HashMap<(MethodDescription, GenericLookup), ObjectRef<'gc>>> {
-        self.local.runtime_property_objs.borrow_mut()
+        self.local.runtime_accessor_member_objs.borrow_mut()
     }
 }
 

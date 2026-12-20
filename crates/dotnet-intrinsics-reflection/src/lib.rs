@@ -46,13 +46,17 @@ use dotnet_vm_ops::{
 use dotnetdll::prelude::{MethodType, UserType};
 use std::sync::Arc;
 
+pub mod attribute_data;
 pub mod common;
 pub mod dynamic_method;
 pub mod fields;
 mod invoke_args;
+pub mod method_body;
 pub mod methods;
 pub mod parameters;
+pub mod pseudo_attributes;
 pub mod resources;
+mod serialized_type;
 pub mod types;
 
 pub trait RuntimeTypeContext {
@@ -214,13 +218,13 @@ pub trait ReflectionRegistryHost<'gc> {
         object: ObjectRef<'gc>,
     ) -> ObjectRef<'gc>;
 
-    fn reflection_cached_runtime_property_obj(
+    fn reflection_cached_accessor_member_obj(
         &self,
         accessor: &MethodDescription,
         lookup: &GenericLookup,
     ) -> Option<ObjectRef<'gc>>;
 
-    fn reflection_cache_runtime_property_obj(
+    fn reflection_cache_accessor_member_obj(
         &self,
         accessor: MethodDescription,
         lookup: GenericLookup,

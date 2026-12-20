@@ -11,25 +11,32 @@ public class ConstructorInfo : System.Reflection.ConstructorInfo
     [UsedImplicitly] private nint index;
 
     [MethodImpl(MethodImplOptions.InternalCall)]
-    public override extern object[] GetCustomAttributes(bool inherit);
+    private extern object[] GetMetadataAttributes(bool inherit);
 
     [MethodImpl(MethodImplOptions.InternalCall)]
-    public override extern object[] GetCustomAttributes(Type attributeType, bool inherit);
+    private extern object[] GetMetadataAttributes(Type attributeType, bool inherit);
+
+    [MethodImpl(MethodImplOptions.InternalCall)]
+    private extern bool IsMetadataDefined(Type attributeType, bool inherit);
+
+    public override object[] GetCustomAttributes(bool inherit) =>
+        AttributeDataReader.WithPseudo(this, false, null, GetMetadataAttributes(inherit));
+
+    public override object[] GetCustomAttributes(Type attributeType, bool inherit) =>
+        AttributeDataReader.WithPseudo(this, false, attributeType, GetMetadataAttributes(attributeType, inherit));
 
     public override IList<CustomAttributeData> GetCustomAttributesData() =>
-        new List<CustomAttributeData>();
+        AttributeDataReader.ReadAll(this, false);
 
-    [MethodImpl(MethodImplOptions.InternalCall)]
-    public override extern bool IsDefined(Type attributeType, bool inherit);
+    public override System.Reflection.MethodBody? GetMethodBody() => MethodBodyReader.Create(this);
 
-    [MethodImpl(MethodImplOptions.InternalCall)]
-    private extern Type? GetDeclaringType();
-    public override Type? DeclaringType => GetDeclaringType();
-    public override Type? ReflectedType => GetDeclaringType();
+    public override bool IsDefined(Type attributeType, bool inherit) =>
+        IsMetadataDefined(attributeType, inherit) || AttributeDataReader.IsPseudoDefined(this, false, attributeType);
 
-    [MethodImpl(MethodImplOptions.InternalCall)]
-    private extern string GetName();
-    public override string Name => GetName();
+    public override extern Type? DeclaringType { [MethodImpl(MethodImplOptions.InternalCall)] get; }
+    public override Type? ReflectedType => DeclaringType;
+
+    public override extern string Name { [MethodImpl(MethodImplOptions.InternalCall)] get; }
 
     [MethodImpl(MethodImplOptions.InternalCall)]
     public override extern MethodImplAttributes GetMethodImplementationFlags();
@@ -43,11 +50,10 @@ public class ConstructorInfo : System.Reflection.ConstructorInfo
     [MethodImpl(MethodImplOptions.InternalCall)]
     public override extern object Invoke(BindingFlags invokeAttr, Binder? binder, object?[]? parameters, CultureInfo? culture);
 
-    [MethodImpl(MethodImplOptions.InternalCall)]
-    private extern MethodAttributes GetMethodFlags();
-    public override MethodAttributes Attributes => GetMethodFlags();
+    public override extern MethodAttributes Attributes { [MethodImpl(MethodImplOptions.InternalCall)] get; }
 
-    [MethodImpl(MethodImplOptions.InternalCall)]
-    private extern System.RuntimeMethodHandle GetMethodHandle();
-    public override System.RuntimeMethodHandle MethodHandle => GetMethodHandle();
+    public override extern System.RuntimeMethodHandle MethodHandle { [MethodImpl(MethodImplOptions.InternalCall)] get; }
+    public override extern CallingConventions CallingConvention { [MethodImpl(MethodImplOptions.InternalCall)] get; }
+
+    public override bool ContainsGenericParameters => DeclaringType?.ContainsGenericParameters ?? false;
 }

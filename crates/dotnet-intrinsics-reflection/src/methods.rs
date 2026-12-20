@@ -197,9 +197,7 @@ fn preflight_runtime_method_objects<'gc, T: ReflectionIntrinsicHost<'gc>>(
     let count = method.signature().parameters.len();
     if !matches!(
         name,
-        "GetDeclaringType"
-            | "get_DeclaringType"
-            | "GetReturnType"
+        "get_DeclaringType"
             | "get_ReturnType"
             | "GetBaseDefinition"
             | "GetGenericArguments"
@@ -214,7 +212,7 @@ fn preflight_runtime_method_objects<'gc, T: ReflectionIntrinsicHost<'gc>>(
     let (target_method, lookup) = crate::common::resolve_runtime_method(ctx, receiver).ok()?;
     let mut keys = Vec::new();
     match name {
-        "GetDeclaringType" | "get_DeclaringType" => {
+        "get_DeclaringType" => {
             if !target_method.resolution().is_dynamic_method() {
                 keys.push(CanonicalKey::Type(declaring_runtime_type(
                     ctx,
@@ -223,7 +221,7 @@ fn preflight_runtime_method_objects<'gc, T: ReflectionIntrinsicHost<'gc>>(
                 )));
             }
         }
-        "GetReturnType" | "get_ReturnType" => {
+        "get_ReturnType" => {
             keys.push(CanonicalKey::Type(resolve_return_type(
                 ctx,
                 &target_method,
@@ -294,59 +292,46 @@ fn preflight_runtime_method_objects<'gc, T: ReflectionIntrinsicHost<'gc>>(
     }
 }
 
-#[dotnet_intrinsic("System.Type System.Reflection.MethodInfo::get_ReturnType()")]
+#[dotnet_intrinsic("System.Type DotnetRs.MethodInfo::get_ReturnType()")]
 #[dotnet_intrinsic(
-    "System.Reflection.MethodAttributes System.Reflection.MethodBase::get_Attributes()"
+    "System.Reflection.CallingConventions DotnetRs.MethodInfo::get_CallingConvention()"
 )]
 #[dotnet_intrinsic(
-    "System.Reflection.CallingConventions System.Reflection.MethodBase::get_CallingConvention()"
+    "System.Reflection.CallingConventions DotnetRs.ConstructorInfo::get_CallingConvention()"
 )]
-#[dotnet_intrinsic("bool System.Reflection.MethodBase::get_IsGenericMethod()")]
-#[dotnet_intrinsic("bool System.Reflection.MethodBase::get_IsGenericMethodDefinition()")]
-#[dotnet_intrinsic("bool System.Reflection.MethodBase::get_ContainsGenericParameters()")]
-#[dotnet_intrinsic("System.Type[] System.Reflection.MethodBase::GetGenericArguments()")]
-#[dotnet_intrinsic("System.RuntimeMethodHandle System.Reflection.MethodBase::get_MethodHandle()")]
+#[dotnet_intrinsic("bool DotnetRs.MethodInfo::get_IsGenericMethod()")]
+#[dotnet_intrinsic("bool DotnetRs.MethodInfo::get_IsGenericMethodDefinition()")]
 #[dotnet_intrinsic(
-    "System.Reflection.MethodInfo System.Reflection.MethodInfo::MakeGenericMethod(System.Type[])"
+    "System.Reflection.MethodInfo DotnetRs.MethodInfo::MakeGenericMethod(System.Type[])"
 )]
-#[dotnet_intrinsic("System.Delegate System.Reflection.MethodInfo::CreateDelegate(System.Type)")]
-#[dotnet_intrinsic(
-    "System.Delegate System.Reflection.MethodInfo::CreateDelegate(System.Type, object)"
-)]
+#[dotnet_intrinsic("System.Delegate DotnetRs.MethodInfo::CreateDelegate(System.Type)")]
+#[dotnet_intrinsic("System.Delegate DotnetRs.MethodInfo::CreateDelegate(System.Type, object)")]
 #[dotnet_intrinsic("string DotnetRs.MethodInfo::get_Name()")]
-#[dotnet_intrinsic("string DotnetRs.MethodInfo::GetName()")]
 #[dotnet_intrinsic("System.Type DotnetRs.MethodInfo::get_DeclaringType()")]
-#[dotnet_intrinsic("System.Type DotnetRs.MethodInfo::GetDeclaringType()")]
-#[dotnet_intrinsic("System.Reflection.MethodAttributes DotnetRs.MethodInfo::get_Attributes()")]
 #[dotnet_intrinsic("System.Type[] DotnetRs.MethodInfo::GetGenericArguments()")]
 #[dotnet_intrinsic("System.RuntimeMethodHandle DotnetRs.MethodInfo::get_MethodHandle()")]
-#[dotnet_intrinsic("System.RuntimeMethodHandle DotnetRs.MethodInfo::GetMethodHandle()")]
 #[dotnet_intrinsic("System.Reflection.MethodInfo DotnetRs.MethodInfo::GetBaseDefinition()")]
 #[dotnet_intrinsic(
     "System.Reflection.MethodInfo DotnetRs.MethodInfo::GetGenericMethodDefinition()"
 )]
 #[dotnet_intrinsic("string DotnetRs.ConstructorInfo::get_Name()")]
-#[dotnet_intrinsic("string DotnetRs.ConstructorInfo::GetName()")]
 #[dotnet_intrinsic("System.Type DotnetRs.ConstructorInfo::get_DeclaringType()")]
-#[dotnet_intrinsic("System.Type DotnetRs.ConstructorInfo::GetDeclaringType()")]
-#[dotnet_intrinsic("System.Reflection.MethodAttributes DotnetRs.ConstructorInfo::get_Attributes()")]
 #[dotnet_intrinsic("System.RuntimeMethodHandle DotnetRs.ConstructorInfo::get_MethodHandle()")]
-#[dotnet_intrinsic("System.RuntimeMethodHandle DotnetRs.ConstructorInfo::GetMethodHandle()")]
-#[dotnet_intrinsic(
-    "System.Reflection.ParameterInfo[] System.Reflection.MethodBase::GetParameters()"
-)]
 #[dotnet_intrinsic("System.Reflection.ParameterInfo[] DotnetRs.MethodInfo::GetParameters()")]
 #[dotnet_intrinsic("System.Reflection.ParameterInfo[] DotnetRs.ConstructorInfo::GetParameters()")]
-#[dotnet_intrinsic("object[] DotnetRs.MethodInfo::GetCustomAttributes(bool)")]
-#[dotnet_intrinsic("object[] DotnetRs.MethodInfo::GetCustomAttributes(System.Type, bool)")]
-#[dotnet_intrinsic("object[] DotnetRs.ConstructorInfo::GetCustomAttributes(bool)")]
-#[dotnet_intrinsic("object[] DotnetRs.ConstructorInfo::GetCustomAttributes(System.Type, bool)")]
-#[dotnet_intrinsic("bool DotnetRs.MethodInfo::IsDefined(System.Type, bool)")]
-#[dotnet_intrinsic("bool DotnetRs.ConstructorInfo::IsDefined(System.Type, bool)")]
-#[dotnet_intrinsic("object[] DotnetRs.MethodInfo::GetReturnCustomAttributes(System.Type)")]
-#[dotnet_intrinsic("bool DotnetRs.MethodInfo::IsReturnDefined(System.Type)")]
-#[dotnet_intrinsic("System.Reflection.MethodAttributes DotnetRs.MethodInfo::GetMethodFlags()")]
-#[dotnet_intrinsic("System.Reflection.MethodAttributes DotnetRs.ConstructorInfo::GetMethodFlags()")]
+#[dotnet_intrinsic("object[] DotnetRs.MethodInfo::GetMetadataAttributes(bool)")]
+#[dotnet_intrinsic("object[] DotnetRs.MethodInfo::GetMetadataAttributes(System.Type, bool)")]
+#[dotnet_intrinsic("object[] DotnetRs.ConstructorInfo::GetMetadataAttributes(bool)")]
+#[dotnet_intrinsic("object[] DotnetRs.ConstructorInfo::GetMetadataAttributes(System.Type, bool)")]
+#[dotnet_intrinsic("bool DotnetRs.MethodInfo::IsMetadataDefined(System.Type, bool)")]
+#[dotnet_intrinsic("bool DotnetRs.ConstructorInfo::IsMetadataDefined(System.Type, bool)")]
+#[dotnet_intrinsic("object[] DotnetRs.MethodInfo::GetReturnMetadataAttributes(System.Type)")]
+#[dotnet_intrinsic("bool DotnetRs.MethodInfo::IsReturnMetadataDefined(System.Type)")]
+#[dotnet_intrinsic(
+    "System.Reflection.ParameterAttributes DotnetRs.MethodInfo::GetReturnParameterAttributes()"
+)]
+#[dotnet_intrinsic("System.Reflection.MethodAttributes DotnetRs.MethodInfo::get_Attributes()")]
+#[dotnet_intrinsic("System.Reflection.MethodAttributes DotnetRs.ConstructorInfo::get_Attributes()")]
 #[dotnet_intrinsic(
     "System.Reflection.MethodImplAttributes DotnetRs.MethodInfo::GetMethodImplementationFlags()"
 )]
@@ -367,13 +352,7 @@ pub fn runtime_method_info_intrinsic_call<'gc, T: ReflectionIntrinsicHost<'gc>>(
     let param_count = method.signature().parameters.len();
 
     let result = match (method_name, param_count) {
-        ("get_ContainsGenericParameters", 0) => {
-            // Every dispatched method is fully resolved, so report no unresolved type params.
-            let _obj = ctx.pop_obj();
-            ctx.push_i32(0);
-            Some(StepResult::Continue)
-        }
-        ("GetIsGenericMethod" | "get_IsGenericMethod", 0) => {
+        ("get_IsGenericMethod", 0) => {
             let method_obj = ctx.pop_obj();
             let (method, _) =
                 dotnet_vm_ops::vm_try!(crate::common::resolve_runtime_method(ctx, method_obj));
@@ -384,7 +363,7 @@ pub fn runtime_method_info_intrinsic_call<'gc, T: ReflectionIntrinsicHost<'gc>>(
             });
             Some(StepResult::Continue)
         }
-        ("GetIsGenericMethodDefinition" | "get_IsGenericMethodDefinition", 0) => {
+        ("get_IsGenericMethodDefinition", 0) => {
             let method_obj = ctx.pop_obj();
             let (method, lookup) =
                 dotnet_vm_ops::vm_try!(crate::common::resolve_runtime_method(ctx, method_obj));
@@ -393,7 +372,7 @@ pub fn runtime_method_info_intrinsic_call<'gc, T: ReflectionIntrinsicHost<'gc>>(
             ctx.push_i32(if is_definition { 1 } else { 0 });
             Some(StepResult::Continue)
         }
-        ("IsDefined", 2) => {
+        ("IsMetadataDefined", 2) => {
             let _inherit = ctx.pop_i32();
             let attribute_type_obj = ctx.pop_obj();
             let method_obj = ctx.pop_obj();
@@ -411,7 +390,16 @@ pub fn runtime_method_info_intrinsic_call<'gc, T: ReflectionIntrinsicHost<'gc>>(
             ctx.push_i32(if attrs.is_empty() { 0 } else { 1 });
             Some(StepResult::Continue)
         }
-        ("GetReturnCustomAttributes", 1) => {
+        ("GetReturnParameterAttributes", 0) => {
+            let receiver = ctx.pop_obj();
+            let (method, _) =
+                dotnet_vm_ops::vm_try!(crate::common::resolve_runtime_method(ctx, receiver));
+            ctx.push_i32(crate::parameters::parameter_attributes(
+                method.method().return_type_metadata.as_ref(),
+            ));
+            Some(StepResult::Continue)
+        }
+        ("GetReturnMetadataAttributes", 1) => {
             let attribute_type_obj = ctx.pop_obj();
             let method_obj = ctx.pop_obj();
             let attribute_filter = dotnet_vm_ops::vm_try!(crate::common::resolve_attribute_filter(
@@ -433,7 +421,7 @@ pub fn runtime_method_info_intrinsic_call<'gc, T: ReflectionIntrinsicHost<'gc>>(
                 ConcreteType::from(object_type),
             );
         }
-        ("IsReturnDefined", 1) => {
+        ("IsReturnMetadataDefined", 1) => {
             let attribute_type_obj = ctx.pop_obj();
             let method_obj = ctx.pop_obj();
             let attribute_filter = dotnet_vm_ops::vm_try!(crate::common::resolve_attribute_filter(
@@ -451,14 +439,14 @@ pub fn runtime_method_info_intrinsic_call<'gc, T: ReflectionIntrinsicHost<'gc>>(
             ctx.push_i32(if attrs.is_empty() { 0 } else { 1 });
             Some(StepResult::Continue)
         }
-        ("GetName" | "get_Name", 0) => {
+        ("get_Name", 0) => {
             let obj = ctx.pop_obj();
             let (method, _) =
                 dotnet_vm_ops::vm_try!(crate::common::resolve_runtime_method(ctx, obj));
             ctx.push_string(method.method().name.clone().into());
             Some(StepResult::Continue)
         }
-        ("GetDeclaringType" | "get_DeclaringType", 0) => {
+        ("get_DeclaringType", 0) => {
             let obj = ctx.pop_obj();
             let (method, lookup) =
                 dotnet_vm_ops::vm_try!(crate::common::resolve_runtime_method(ctx, obj));
@@ -471,7 +459,7 @@ pub fn runtime_method_info_intrinsic_call<'gc, T: ReflectionIntrinsicHost<'gc>>(
             }
             Some(StepResult::Continue)
         }
-        ("GetMethodHandle" | "get_MethodHandle", 0) => {
+        ("get_MethodHandle", 0) => {
             let obj = ctx.pop_obj();
 
             let rmh = ctx
@@ -487,7 +475,7 @@ pub fn runtime_method_info_intrinsic_call<'gc, T: ReflectionIntrinsicHost<'gc>>(
             ctx.push(StackValue::ValueType(instance));
             Some(StepResult::Continue)
         }
-        ("get_ReturnType" | "GetReturnType", 0) => {
+        ("get_ReturnType", 0) => {
             let obj = ctx.pop_obj();
             let (method, lookup) =
                 dotnet_vm_ops::vm_try!(crate::common::resolve_runtime_method(ctx, obj));
@@ -496,14 +484,14 @@ pub fn runtime_method_info_intrinsic_call<'gc, T: ReflectionIntrinsicHost<'gc>>(
             ctx.push_obj(rt_obj);
             Some(StepResult::Continue)
         }
-        ("get_CallingConvention" | "GetCallingConvention", 0) => {
+        ("get_CallingConvention", 0) => {
             let obj = ctx.pop_obj();
             let (method, _) =
                 dotnet_vm_ops::vm_try!(crate::common::resolve_runtime_method(ctx, obj));
             ctx.push_i32(calling_conventions_flags(&method));
             Some(StepResult::Continue)
         }
-        ("GetAttributes" | "get_Attributes" | "GetMethodFlags", 0) => {
+        ("get_Attributes", 0) => {
             let obj = ctx.pop_obj();
             let (method, _) =
                 dotnet_vm_ops::vm_try!(crate::common::resolve_runtime_method(ctx, obj));
@@ -697,7 +685,7 @@ pub fn runtime_method_info_intrinsic_call<'gc, T: ReflectionIntrinsicHost<'gc>>(
             let method_obj = ctx.pop_obj();
             return create_method_info_delegate(ctx, method_obj, delegate_type_obj, target_obj);
         }
-        ("GetCustomAttributes", 1) => {
+        ("GetMetadataAttributes", 1) => {
             let _inherit = ctx.pop_i32();
             let method_obj = ctx.pop_obj();
             let (method, _) =
@@ -712,7 +700,7 @@ pub fn runtime_method_info_intrinsic_call<'gc, T: ReflectionIntrinsicHost<'gc>>(
                 ConcreteType::from(object_type),
             );
         }
-        ("GetCustomAttributes", 2) => {
+        ("GetMetadataAttributes", 2) => {
             let _inherit = ctx.pop_i32();
             let attribute_type_obj = ctx.pop_obj();
             let method_obj = ctx.pop_obj();

@@ -5235,9 +5235,13 @@ fn committed_type_get_generic_arguments_fixture(
     system_type.namespace = Some("System".into());
     system_type.extends = Some(redirect_base_index.into());
     let type_index = core.push_type_definition(system_type);
+    let mut type_info = TypeDefinition::new(None, "TypeInfo");
+    type_info.namespace = Some("System.Reflection".into());
+    type_info.extends = Some(type_index.into());
+    let type_info_index = core.push_type_definition(type_info);
     let mut runtime_type = TypeDefinition::new(None, "RuntimeType");
     runtime_type.namespace = Some("System".into());
-    runtime_type.extends = Some(type_index.into());
+    runtime_type.extends = Some(type_info_index.into());
     let runtime_type_index = core.push_type_definition(runtime_type);
     core.push_field(
         runtime_type_index,
@@ -5275,18 +5279,9 @@ fn committed_type_get_generic_arguments_fixture(
         None,
     );
     implementation.virtual_member = true;
-    core.push_method(runtime_type_index, implementation);
-    let get_arguments = core.push_method(
-        type_index,
-        Method::new(
-            Accessibility::Public,
-            signature,
-            "GetGenericArguments",
-            None,
-        ),
-    );
+    let get_arguments = core.push_method(runtime_type_index, implementation);
     core.push_method(
-        type_index,
+        runtime_type_index,
         Method::new(
             Accessibility::Public,
             parameterless_i32_signature(),
@@ -5303,7 +5298,7 @@ fn committed_type_get_generic_arguments_fixture(
         ),
     );
     core.push_method(
-        type_index,
+        runtime_type_index,
         Method::new(
             Accessibility::Public,
             parameterless_i32_signature(),
@@ -5329,7 +5324,7 @@ fn committed_type_get_generic_arguments_fixture(
     ));
     make_signature.return_type = ReturnType(vec![], Some(ParameterType::Value(type_element)));
     let make_generic = core.push_method(
-        type_index,
+        runtime_type_index,
         Method::new(
             Accessibility::Public,
             make_signature,
@@ -5338,7 +5333,7 @@ fn committed_type_get_generic_arguments_fixture(
         ),
     );
     core.push_method(
-        type_index,
+        runtime_type_index,
         Method::new(
             Accessibility::Public,
             parameterless_i32_signature(),
@@ -5361,7 +5356,7 @@ fn committed_type_get_generic_arguments_fixture(
     mscorlib.assembly = Some(Assembly::new("mscorlib"));
     loader.register_owned_assembly(mscorlib);
     let core = loader.register_owned_assembly(core);
-    let type_description = TypeDescription::new(core.clone(), type_index);
+    let type_description = TypeDescription::new(core.clone(), runtime_type_index);
     let method_index = type_description
         .definition()
         .methods
