@@ -229,10 +229,6 @@ Evidence and IDs (p01…, R01…) are defined in the
   layout-sensitive MT `string` slowdown (see String layout above). Cutting clones on hot paths is
   incremental; `Copy` handles need the metadata arena's lifetime guaranteed another way, which is
   a soundness design ([plan 36 closeout lead 1](evidence/36-closeout-review.md#1-reference-counted-metadata-handles)).
-- **Unread VMT cache inserts for non-virtual `callvirt`:** `resolve_virtual_method` inserts an
-  entry for every non-virtual `callvirt` and returns before the cache's only lookup
-  (`crates/dotnet-runtime-resolver/src/methods.rs:366–377`): 12.7% of `json`, 13.5% of
-  `substring_empty_small` ([lead 3](evidence/36-closeout-review.md#3-non-virtual-callvirt-inserts-into-the-vmt-cache)).
 - **Per-execution token resolution and intrinsic classification:** `call`, `callvirt` and the
   field instructions resolve their token on every execution (`find_generic_method` 5.8% mean
   inclusive, up to 18%; `locate_field` 3.1%, up to 19%), and `dispatch_resolved_method`

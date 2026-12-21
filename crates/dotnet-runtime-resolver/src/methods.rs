@@ -346,6 +346,14 @@ where
         generics: &GenericLookup,
         _ctx: &Ctx,
     ) -> Result<MethodDescription, TypeResolutionError> {
+        // `callvirt` is used for both virtual and non-virtual instance calls.
+        // For non-virtual members, dispatch target is the referenced method itself.
+        // Nothing is cached for them: the only VMT lookup below is reached only for
+        // virtual members, so an entry keyed by a non-virtual method would never be read.
+        if !base_method.method().virtual_member {
+            return Ok(base_method);
+        }
+
         // Strip method generics that exceed the base method's declared arity.
         // Callers in generic contexts (e.g. a callvirt inside a generic method) pass
         // the full calling-context lookup, which may contain spurious method generics
@@ -362,19 +370,6 @@ where
         } else {
             generics
         };
-
-        // `callvirt` is used for both virtual and non-virtual instance calls.
-        // For non-virtual members, dispatch target is the referenced method itself.
-        if !base_method.method().virtual_member {
-            self.caches.record_vmt_key_clones(3);
-            self.caches.set_vmt_cached(
-                base_method.clone(),
-                this_type.clone(),
-                generics.clone(),
-                base_method.clone(),
-            );
-            return Ok(base_method);
-        }
 
         if let Some(cached) = self
             .caches

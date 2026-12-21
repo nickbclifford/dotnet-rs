@@ -180,6 +180,16 @@ of change 28a's [finding 1](../../TRACING_FINDINGS.md#1-descriptor-and-ownership
 for, one specific redundant clone, and it cannot change a cache key or a dispatch result because
 nothing reads the entries.
 
+**Fixed after the review.** `resolve_virtual_method` now returns a non-virtual target before it
+trims the lookup or touches the cache. Per fixture body on `bench-fat`, pinned (instructions from
+`perf stat` over 1 and 11 bodies, 101 for `substring_empty_small`): `json` 2.08 → 1.85 G
+instructions on ST and 2.11 → 1.88 G on MT (−11%), `substring_empty_small` 1.31 → 1.16 G on both
+lanes (−12%); `dispatch` and `string` within 0.1%. Criterion medians, two interleaved runs per
+side on a shared host: `json` 173–176 → 141 ms ST, 179–180 → 145 ms MT; `substring_empty_small`
+113 → 93 ms ST, 114–116 → 94–95 ms MT; `string` ST 353–355 → 351–357 ms, MT 363–369 → 361–362
+ms; `dispatch` ST 358–361 → 361–371 ms, MT 385–395 → 393–397 ms, inside the spread of its own
+baseline repeats.
+
 ### 4. Intrinsic classification on every resolved call
 
 `dispatch_resolved_method` classifies the callee on every call

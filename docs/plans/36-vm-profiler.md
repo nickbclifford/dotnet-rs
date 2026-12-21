@@ -1073,14 +1073,14 @@ Profiler. Scope it from that question.
 
 The profiler recorded all 47 benchmark cases that run guest code, pinned to one CPU beside a fresh
 timing baseline. The [closeout review](evidence/36-closeout-review.md) has the method, the
-cross-benchmark tables and eleven leads with code locations; none is implemented, and each needs a
-matched A/B before a change is kept. In brief:
+cross-benchmark tables and eleven leads with code locations; none was implemented at closeout, and
+each needs a matched A/B before a change is kept. In brief:
 
 - Reference counting of metadata handles (`ResolutionS` holds an `Arc<MetadataArena>`) is 32–45%
   of CPU in `json`, `linq_pipeline`, `ef_inmemory` and `generics`; a `perf` capture of `json`
   agrees (44.5%).
-- `call` and `callvirt` resolve their token, classify intrinsics and (for non-virtual `callvirt`)
-  insert an unread VMT cache entry on every execution.
+- `call` and `callvirt` resolve their token and classify intrinsics on every execution; non-virtual
+  `callvirt` also inserted an unread VMT cache entry, removed after the review (lead 3).
 - Building a VM calls `available_parallelism` and allocates DashMap shards each time; on MT each
   VM also starts its own finalizer thread, which is most of what MT `static_fields_cold`
   `cold_first_use_*` measures.
