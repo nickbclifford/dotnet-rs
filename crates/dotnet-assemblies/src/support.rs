@@ -202,10 +202,10 @@ impl AssemblyLoader {
         let support_res = res_s.definition();
         {
             let mut external = self.external.write();
-            external.insert(SUPPORT_ASSEMBLY.to_string(), Some(res_s.clone()));
+            external.insert(SUPPORT_ASSEMBLY.to_string(), Some(res_s));
         }
 
-        let (stubs, reverse_stubs) = self.validate_stub_schema(support_res, res_s.clone())?;
+        let (stubs, reverse_stubs) = self.validate_stub_schema(support_res, res_s)?;
 
         // The schema validator builds both maps before this point, so malformed metadata cannot
         // leave partially registered stubs behind.
@@ -353,7 +353,7 @@ impl AssemblyLoader {
 
         for candidate in &candidates {
             let annotated_support_type =
-                TypeDescription::new(support_resolution.clone(), candidate.type_index);
+                TypeDescription::new(support_resolution, candidate.type_index);
             if let Some(previous) = stubs.insert(candidate.target.clone(), annotated_support_type) {
                 return Err(AssemblyLoadError::InvalidFormat(
                     format!(
@@ -382,7 +382,7 @@ impl AssemblyLoader {
 
         for candidate in &candidates {
             let annotated_support_type =
-                TypeDescription::new(support_resolution.clone(), candidate.type_index);
+                TypeDescription::new(support_resolution, candidate.type_index);
             match stubs.get(&candidate.target) {
                 Some(resolved) if resolved == &annotated_support_type => {}
                 _ => {

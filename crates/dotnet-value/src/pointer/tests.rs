@@ -1543,7 +1543,7 @@ fn test_static_registry_deduplication() {
     let ptr1 = ManagedPtr::new_static(
         NonNull::new(std::ptr::without_provenance_mut(0x1000)),
         TypeDescription::NULL,
-        type_desc.clone(),
+        type_desc,
         generics.clone(),
         false,
         ByteOffset::new(0),

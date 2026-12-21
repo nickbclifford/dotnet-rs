@@ -75,19 +75,19 @@ mod tests {
         let empty = GenericLookup::default();
 
         let nullable_td = loader.corlib_wkt(WellKnown::Nullable1).unwrap();
-        let int_ct = ConcreteType::new(nullable_td.resolution.clone(), BaseType::Int32);
+        let int_ct = ConcreteType::new(nullable_td.resolution, BaseType::Int32);
         let lookup = GenericLookup::new(vec![int_ct.clone()]);
 
         let ctx = ResolutionContext::new(
             &empty,
             loader.clone(),
-            nullable_td.resolution.clone(),
+            nullable_td.resolution,
             shared.caches.clone(),
             Some(Arc::downgrade(&shared)),
         );
-        let typed_ctx = ctx.for_type_with_generics(nullable_td.clone(), &lookup);
+        let typed_ctx = ctx.for_type_with_generics(nullable_td, &lookup);
 
-        let layout = instance_field_layout_cached(nullable_td.clone(), &typed_ctx).unwrap();
+        let layout = instance_field_layout_cached(nullable_td, &typed_ctx).unwrap();
 
         assert_eq!(layout.total_size, 8, "Nullable<int> should be 8 bytes");
         assert!(
@@ -100,7 +100,7 @@ mod tests {
         );
 
         let nullable_int = ConcreteType::new(
-            nullable_td.resolution.clone(),
+            nullable_td.resolution,
             BaseType::Type {
                 source: TypeSource::Generic {
                     base: UserType::Definition(nullable_td.index),
@@ -141,13 +141,13 @@ mod tests {
             let ctx = ResolutionContext::new(
                 &empty,
                 loader.clone(),
-                handle_type.resolution.clone(),
+                handle_type.resolution,
                 shared.caches.clone(),
                 Some(Arc::downgrade(&shared)),
             );
-            let layout = instance_field_layout_cached(handle_type.clone(), &ctx).unwrap();
+            let layout = instance_field_layout_cached(handle_type, &ctx).unwrap();
             let value_field = layout
-                .get_field(handle_type.clone(), "_value")
+                .get_field(handle_type, "_value")
                 .expect("validated runtime-handle value slot has a layout entry");
 
             assert!(

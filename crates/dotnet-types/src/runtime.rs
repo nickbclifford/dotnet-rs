@@ -105,22 +105,19 @@ pub fn runtime_type_from_concrete(
                         .corlib_wkt(WellKnown::Delegate)
                         .ok()
                         .map(RuntimeType::Type)
-                        .unwrap_or_else(|| RuntimeType::Type(td.clone())),
+                        .unwrap_or_else(|| RuntimeType::Type(td)),
                     (Some("System"), "MulticastDelegate") => loader
                         .corlib_wkt(WellKnown::MulticastDelegate)
                         .ok()
                         .map(RuntimeType::Type)
-                        .unwrap_or_else(|| RuntimeType::Type(td.clone())),
+                        .unwrap_or_else(|| RuntimeType::Type(td)),
                     _ => {
                         // If the type has generic parameters but no args were supplied, this is
                         // a generic type definition (e.g. `typeof(IDictionary<,>)`).
                         let n_params = td.definition().generic_parameters.len();
                         if n_params > 0 {
                             let params = (0..n_params as u16)
-                                .map(|index| RuntimeType::TypeParameter {
-                                    owner: td.clone(),
-                                    index,
-                                })
+                                .map(|index| RuntimeType::TypeParameter { owner: td, index })
                                 .collect();
                             RuntimeType::Generic(td, params)
                         } else {
@@ -212,11 +209,10 @@ runtime_type_impls! {
         Void | TypedReference => loader
             .corlib_wkt(WellKnown::Object)
             .expect("System.Object must exist")
-            .resolution
-            .clone(),
-        Type(td) => td.resolution.clone(),
-        Generic(td, _) => td.resolution.clone(),
-        TypeParameter { owner, .. } => owner.resolution.clone(),
+            .resolution,
+        Type(td) => td.resolution,
+        Generic(td, _) => td.resolution,
+        TypeParameter { owner, .. } => owner.resolution,
         MethodParameter { owner, .. } => owner.resolution(),
 
         Vector(_)
@@ -282,14 +278,14 @@ runtime_type_impls! {
                 .corlib_wkt(WellKnown::TypedReference)
                 .expect("System.TypedReference must exist"),
         ),
-        Type(td) => ConcreteType::from(td.clone()),
+        Type(td) => ConcreteType::from(*td),
         Generic(td, args) => {
             let source = TypeSource::Generic {
                 base: UserType::Definition(td.index),
                 parameters: args.iter().map(|a| a.to_concrete(loader)).collect(),
             };
             ConcreteType::new(
-                td.resolution.clone(),
+                td.resolution,
                 BaseType::Type {
                     source,
                     value_kind: None,
@@ -297,10 +293,10 @@ runtime_type_impls! {
             )
         },
         Vector(t) => {
-            ConcreteType::new(corlib_res.clone(), BaseType::Vector(vec![], t.to_concrete(loader)))
+            ConcreteType::new(corlib_res, BaseType::Vector(vec![], t.to_concrete(loader)))
         },
         Array(t, rank) => ConcreteType::new(
-            corlib_res.clone(),
+            corlib_res,
             BaseType::Array(
                 t.to_concrete(loader),
                 dotnetdll::binary::signature::encoded::ArrayShape {
@@ -312,7 +308,7 @@ runtime_type_impls! {
         ),
         Pointer(t) | ValuePointer(t, _) => {
             ConcreteType::new(
-                corlib_res.clone(),
+                corlib_res,
                 BaseType::ValuePointer(vec![], Some(t.to_concrete(loader))),
             )
         },
@@ -321,7 +317,7 @@ runtime_type_impls! {
                 .corlib_wkt(WellKnown::ByRef1)
                 .expect("System.ByReference`1 not found");
             ConcreteType::new(
-                by_ref_type.resolution.clone(),
+                by_ref_type.resolution,
                 BaseType::Type {
                     source: TypeSource::Generic {
                         base: UserType::Definition(by_ref_type.index),
@@ -332,7 +328,7 @@ runtime_type_impls! {
             )
         },
         TypeParameter { .. } | MethodParameter { .. } => {
-            ConcreteType::new(corlib_res.clone(), BaseType::Object)
+            ConcreteType::new(corlib_res, BaseType::Object)
         },
         FunctionPointer(sig) => {
             let parameters = sig.parameters.iter().map(|p| {
@@ -355,7 +351,7 @@ runtime_type_impls! {
                 return_type,
                 varargs: None,
             };
-            ConcreteType::new(corlib_res.clone(), BaseType::FunctionPointer(managed_method))
+            ConcreteType::new(corlib_res, BaseType::FunctionPointer(managed_method))
         },
     }
 }

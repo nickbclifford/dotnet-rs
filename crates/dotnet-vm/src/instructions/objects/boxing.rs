@@ -85,7 +85,7 @@ pub fn unbox_any<'gc, T: VesOps<'gc>>(ctx: &mut T, param0: &MethodType) -> StepR
                 };
                 let (_, generics) = decompose_type_source(source);
                 let lookup = GenericLookup::new(generics);
-                let ctx_with_generics = res_ctx.for_type_with_generics(td.clone(), &lookup);
+                let ctx_with_generics = res_ctx.for_type_with_generics(td, &lookup);
                 let instance = dotnet_vm_ops::vm_try!(ctx_with_generics.new_object(td));
 
                 ctx.push(StackValue::ValueType(instance));
@@ -101,7 +101,7 @@ pub fn unbox_any<'gc, T: VesOps<'gc>>(ctx: &mut T, param0: &MethodType) -> StepR
                 match storage {
                     HeapStorage::Boxed(o) | HeapStorage::Obj(o) => {
                         // Boxed value or struct is an Object.
-                        let td = o.description.clone();
+                        let td = o.description;
 
                         if is_nullable {
                             // ECMA-335 §III.4.33: unbox.any Nullable<T> on boxed T.
@@ -139,7 +139,7 @@ pub fn unbox_any<'gc, T: VesOps<'gc>>(ctx: &mut T, param0: &MethodType) -> StepR
                             // Reuse the generics vec from the extract-T step above.
                             let lookup = GenericLookup::new(generics);
                             let ctx_with_generics =
-                                res_ctx.for_type_with_generics(target_td.clone(), &lookup);
+                                res_ctx.for_type_with_generics(target_td, &lookup);
 
                             let nullable_instance =
                                 ctx_with_generics.new_object(target_td).map_err(|_| ())?;
@@ -269,7 +269,7 @@ pub fn unbox<'gc, T: VesOps<'gc>>(ctx: &mut T, param0: &MethodType) -> StepResul
         };
         let (_, generics) = decompose_type_source(source);
         let lookup = GenericLookup::new(generics);
-        let res_ctx_with_generics = res_ctx.for_type_with_generics(td.clone(), &lookup);
+        let res_ctx_with_generics = res_ctx.for_type_with_generics(td, &lookup);
 
         let instance = dotnet_vm_ops::vm_try!(res_ctx_with_generics.new_object(td));
 

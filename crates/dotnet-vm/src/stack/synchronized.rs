@@ -25,7 +25,7 @@ use dotnet_vm_ops::NULL_REF_MSG;
 impl<'a, 'gc> VesContext<'a, 'gc> {
     fn synchronized_runtime_type(&self) -> Result<RuntimeType, StepResult> {
         let frame = self.frame_stack.current_frame();
-        let parent = frame.state.info_handle.source.parent.clone();
+        let parent = frame.state.info_handle.source.parent;
         let arity = parent.definition().generic_parameters.len();
         let runtime_type = if arity == 0 {
             RuntimeType::Type(parent)

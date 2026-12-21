@@ -146,7 +146,7 @@ impl<'a, 'gc> ResolutionOps<'gc> for VesContext<'a, 'gc> {
     fn make_concrete(&self, t: &MethodType) -> Result<ConcreteType, TypeResolutionError> {
         let f = self.frame_stack.current_frame();
         self.resolver()
-            .make_concrete(f.source_resolution.clone(), &f.generic_inst, t)
+            .make_concrete(f.source_resolution, &f.generic_inst, t)
     }
 
     #[inline]
@@ -655,7 +655,7 @@ impl<'a, 'gc> dotnet_intrinsics_threading::ManagedThreadHost<'gc> for VesContext
                 .enumerate_type_definitions()
                 .find(|(_, ty)| ty.type_name() == "DotnetRs.ThreadStartRunner")
                 .expect("thread start runner type");
-            let ty = TypeDescription::new(support.clone(), index);
+            let ty = TypeDescription::new(support, index);
             let method_name = if metadata.parameterized {
                 "RunParameterized"
             } else {
@@ -792,7 +792,7 @@ impl<'a, 'gc> dotnet_intrinsics_threading::PoolHost<'gc> for VesContext<'a, 'gc>
                     .definition()
                     .enumerate_type_definitions()
                     .find(|(_, ty)| ty.type_name() == type_name)?;
-                let ty = TypeDescription::new(corlib.clone(), index);
+                let ty = TypeDescription::new(corlib, index);
                 let index = ty
                     .definition()
                     .methods
@@ -809,7 +809,7 @@ impl<'a, 'gc> dotnet_intrinsics_threading::PoolHost<'gc> for VesContext<'a, 'gc>
                 Some(MethodDescription::new(
                     ty,
                     GenericLookup::default(),
-                    corlib.clone(),
+                    corlib,
                     index,
                 ))
             };
@@ -1240,7 +1240,7 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
                     .0
                     .expect("finalization queue only ever holds non-null object references");
                 let obj_type = match &ptr.borrow().storage {
-                    HeapStorage::Obj(o) => o.description.clone(),
+                    HeapStorage::Obj(o) => o.description,
                     _ => unreachable!(),
                 };
                 let type_name = format!("{:?}", obj_type);
@@ -1253,7 +1253,7 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
             let finalizer_data: Option<(MethodDescription, GenericLookup)> = instance
                 .as_heap_storage(|storage| {
                     if let HeapStorage::Obj(o) = storage {
-                        let obj_type = o.description.clone();
+                        let obj_type = o.description;
                         let generics = o.generics.clone();
                         let object_type = self
                             .shared
@@ -1270,9 +1270,9 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
                                     return None;
                                 }
                                 let d = MethodDescription::new(
-                                    object_type.clone(),
+                                    object_type,
                                     GenericLookup::default(),
-                                    object_type.resolution.clone(),
+                                    object_type.resolution,
                                     MethodMemberIndex::Method(i),
                                 );
                                 d.signature().parameters.is_empty().then_some(d)

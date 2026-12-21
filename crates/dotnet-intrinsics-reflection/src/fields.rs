@@ -55,9 +55,9 @@ pub fn intrinsic_runtime_field_handle_from_int_ptr<'gc, T: ReflectionIntrinsicHo
         );
     };
     let field_object = crate::common::get_runtime_field_obj(ctx, field, lookup);
-    let handle = dotnet_vm_ops::vm_try!(ctx.new_object(handle_type.clone()));
+    let handle = dotnet_vm_ops::vm_try!(ctx.new_object(handle_type));
     ctx.loader()
-        .rfh_value_field(&handle.instance_storage, handle_type.clone())
+        .rfh_value_field(&handle.instance_storage, handle_type)
         .expect("validated RuntimeFieldHandle support slot")
         .write(field_object);
     let layout =
@@ -452,10 +452,7 @@ async fn static_field_access(mut fx: VmEffects) -> NativeResult {
         .vm()
         .await?
         .with(|region| region.reflection_static_target())??;
-    match fx
-        .ensure_initialized(field.parent.clone(), lookup.clone())
-        .await
-    {
+    match fx.ensure_initialized(field.parent, lookup.clone()).await {
         Ok(()) => {}
         Err(NativeFailure::Managed(inner)) => {
             let wrapper = fx
@@ -595,7 +592,7 @@ pub fn intrinsic_field_info_get_value<'gc, T: ReflectionIntrinsicHost<'gc>>(
         ));
         let field_bytes = dotnet_vm_ops::vm_try!(read_instance_field_bytes(
             target_obj,
-            field.parent.clone(),
+            field.parent,
             field_def.name.as_ref(),
         ));
         if matches!(
@@ -719,7 +716,7 @@ pub fn intrinsic_field_info_set_value<'gc, T: ReflectionIntrinsicHost<'gc>>(
     if writes_default_zero {
         dotnet_vm_ops::vm_try!(write_instance_field_value(
             target_obj,
-            field.parent.clone(),
+            field.parent,
             field_def.name.as_ref(),
             None,
         ));
@@ -744,7 +741,7 @@ pub fn intrinsic_field_info_set_value<'gc, T: ReflectionIntrinsicHost<'gc>>(
     let cts_value = dotnet_vm_ops::vm_try!(ctx.new_cts_value(&concrete_field_type, value));
     dotnet_vm_ops::vm_try!(write_instance_field_value(
         target_obj,
-        field.parent.clone(),
+        field.parent,
         field_def.name.as_ref(),
         Some(&cts_value),
     ));
@@ -773,18 +770,18 @@ pub fn box_pointer_with_type<'gc>(
     word: &[u8],
 ) -> Result<ObjectRef<'gc>, dotnet_types::error::VmError> {
     let pointer_td = ctx.loader().corlib_type("System.Reflection.Pointer")?;
-    let object = ctx.new_object(pointer_td.clone())?;
+    let object = ctx.new_object(pointer_td)?;
     let gc = ctx.gc_with_token(&ctx.no_active_borrows_token());
     let obj_ref = ctx.alloc_obj_ref(gc, object);
     obj_ref.as_object_mut(gc, |instance| {
         instance
             .instance_storage
-            .get_field_mut_local(pointer_td.clone(), "_ptr")
+            .get_field_mut_local(pointer_td, "_ptr")
             .copy_from_slice(word);
         type_obj.write(
             &mut instance
                 .instance_storage
-                .get_field_mut_local(pointer_td.clone(), "_ptrType"),
+                .get_field_mut_local(pointer_td, "_ptrType"),
         );
     });
     Ok(obj_ref)
@@ -802,7 +799,7 @@ fn unbox_reflection_pointer<'gc>(
         return Ok(value);
     }
     let description = obj.as_heap_storage(|storage| match storage {
-        HeapStorage::Obj(o) => Some(o.description.clone()),
+        HeapStorage::Obj(o) => Some(o.description),
         _ => None,
     });
     let Some(description) = description else {
@@ -953,7 +950,7 @@ pub fn intrinsic_field_info_get_field_handle<'gc, T: ReflectionIntrinsicHost<'gc
     let obj_ref = ctx.pop_obj();
 
     let rfh = dotnet_vm_ops::vm_try!(ctx.loader().corlib_wkt(WellKnown::RuntimeFieldHandle));
-    let instance = dotnet_vm_ops::vm_try!(ctx.new_object(rfh.clone()));
+    let instance = dotnet_vm_ops::vm_try!(ctx.new_object(rfh));
     ctx.loader()
         .rfh_value_field(&instance.instance_storage, rfh)
         .expect("validated RuntimeFieldHandle support slot")

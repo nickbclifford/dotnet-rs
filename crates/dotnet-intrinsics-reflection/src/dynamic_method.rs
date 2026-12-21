@@ -104,9 +104,7 @@ impl Builder<'_> {
             }
         };
         let scope = if let Some(encloser) = def.encloser {
-            ResolutionScope::Nested(
-                self.type_ref(&TypeDescription::new(td.resolution.clone(), encloser))?,
-            )
+            ResolutionScope::Nested(self.type_ref(&TypeDescription::new(td.resolution, encloser))?)
         } else {
             ResolutionScope::Assembly(asm_idx)
         };
@@ -115,13 +113,13 @@ impl Builder<'_> {
             def.name.to_string(),
             scope,
         ));
-        self.type_refs.insert(td.clone(), idx);
+        self.type_refs.insert(*td, idx);
         Ok(idx)
     }
 
     fn type_node(&mut self, td: &TypeDescription) -> R<MethodType> {
         let idx = self.type_ref(td)?;
-        let kind = if ConcreteType::from(td.clone()).is_value_type(self.loader) {
+        let kind = if ConcreteType::from(*td).is_value_type(self.loader) {
             ValueKind::ValueType
         } else {
             ValueKind::Class
@@ -160,7 +158,7 @@ impl Builder<'_> {
             } => {
                 let td = self
                     .loader
-                    .locate_type(owner.clone(), *ut)
+                    .locate_type(*owner, *ut)
                     .map_err(|e| e.to_string())?;
                 self.type_node(&td)?
             }
@@ -170,7 +168,7 @@ impl Builder<'_> {
             } => {
                 let td = self
                     .loader
-                    .locate_type(owner.clone(), *base)
+                    .locate_type(*owner, *base)
                     .map_err(|e| e.to_string())?;
                 let base = UserType::Reference(self.type_ref(&td)?);
                 let parameters = parameters
@@ -254,7 +252,7 @@ impl Builder<'_> {
             .iter()
             .map(|arg| self.translate_runtime(arg))
             .collect::<R<Vec<_>>>()?;
-        let value_kind = if ConcreteType::from(td.clone()).is_value_type(self.loader) {
+        let value_kind = if ConcreteType::from(*td).is_value_type(self.loader) {
             ValueKind::ValueType
         } else {
             ValueKind::Class
@@ -1460,7 +1458,7 @@ fn build<'gc, T: ReflectionIntrinsicHost<'gc>>(
 
     let res = loader.register_dynamic_assembly(b.res);
     Ok(MethodDescription::new(
-        TypeDescription::new(res.clone(), holder_idx),
+        TypeDescription::new(res, holder_idx),
         GenericLookup::default(),
         res,
         MethodMemberIndex::Method(0),

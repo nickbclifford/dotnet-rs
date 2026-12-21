@@ -38,7 +38,7 @@ pub fn read_span_reference<'gc, R: ManagedPtrResolver<'gc> + ?Sized>(
 /// Read the _length from a Span/ReadOnlySpan value type.
 pub fn read_span_length(span: &Object, slots: &impl SupportSlotOps) -> Result<i32, IntrinsicError> {
     Ok(slots
-        .span_or_readonly_span_length_field(&span.instance_storage, span.description.clone())
+        .span_or_readonly_span_length_field(&span.instance_storage, span.description)
         .ok_or(IntrinsicError::Static("Span must have _length field"))?
         .read())
 }

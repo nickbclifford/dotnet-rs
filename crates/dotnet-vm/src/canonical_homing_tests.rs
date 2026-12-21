@@ -190,7 +190,7 @@ fn canonical_homing_assembly_owner_and_race() {
     let main = Executor::new(state.clone());
     main.start_finalizer_thread();
     let owner = state.canonical.owner().expect("service owner");
-    let key = CanonicalKey::Assembly(resolution.clone());
+    let key = CanonicalKey::Assembly(resolution);
     let a = state.canonical.request(&key).expect("first request");
     let b = state.canonical.request(&key).expect("second request");
     wait_until("assembly requests", || a.ready() && b.ready());
@@ -219,7 +219,7 @@ fn canonical_homing_assembly_failure() {
     let main = Executor::new(state.clone());
     main.start_finalizer_thread();
     let resolution = dotnet_types::resolution::ResolutionS::NULL;
-    let key = CanonicalKey::Assembly(resolution.clone());
+    let key = CanonicalKey::Assembly(resolution);
     let first = state.canonical.request(&key).expect("request admitted");
     wait_until("failed assembly request", || first.ready());
     assert!(
@@ -370,22 +370,17 @@ fn run_token_homing(fail: bool, close: bool, array: bool) {
     system_runtime.assembly = Some(Assembly::new("System.Runtime"));
     loader.register_owned_assembly(system_runtime);
     let res = loader.register_owned_assembly(core);
-    let ty = TypeDescription::new(res.clone(), subject);
-    let race_type = RuntimeType::Type(TypeDescription::new(res.clone(), race));
+    let ty = TypeDescription::new(res, subject);
+    let race_type = RuntimeType::Type(TypeDescription::new(res, race));
     let run_method = MethodDescription::new(
-        TypeDescription::new(res.clone(), runner),
+        TypeDescription::new(res, runner),
         GenericLookup::default(),
-        res.clone(),
+        res,
         MethodMemberIndex::Method(0),
     );
     let lookup = GenericLookup::default();
-    let method = MethodDescription::new(
-        ty.clone(),
-        lookup.clone(),
-        res.clone(),
-        MethodMemberIndex::Method(0),
-    );
-    let field = FieldDescription::new(ty.clone(), res, 0);
+    let method = MethodDescription::new(ty, lookup.clone(), res, MethodMemberIndex::Method(0));
+    let field = FieldDescription::new(ty, res, 0);
     let runtime_type = RuntimeType::Type(ty);
     let state = Arc::new(SharedGlobalState::new(Arc::new(loader)));
     let _shutdown = ShutdownOnDrop(state.clone());
@@ -465,7 +460,7 @@ fn run_token_homing(fail: bool, close: bool, array: bool) {
     for key in [
         CanonicalKey::Type(runtime_type.clone()),
         CanonicalKey::Method(method.clone(), lookup.clone()),
-        CanonicalKey::Field(field.clone(), lookup.clone()),
+        CanonicalKey::Field(field, lookup.clone()),
     ] {
         let object = match &key {
             CanonicalKey::Type(ty) => *state
@@ -481,7 +476,7 @@ fn run_token_homing(fail: bool, close: bool, array: bool) {
             CanonicalKey::Field(field, lookup) => *state
                 .reflection_registry
                 .runtime_field_objects
-                .get(&(field.clone(), lookup.clone()))
+                .get(&(*field, lookup.clone()))
                 .expect("field instruction published"),
             _ => unreachable!(),
         };
@@ -602,7 +597,7 @@ fn canonical_homing_field_type_accessor_owner() {
     let EntryPoint::Method(entry) = res.entry_point.expect("entrypoint") else {
         panic!("method entrypoint expected")
     };
-    let ty = TypeDescription::new(res.clone(), entry.parent_type());
+    let ty = TypeDescription::new(res, entry.parent_type());
     let index = ty
         .definition()
         .methods
@@ -700,7 +695,7 @@ fn compile_threading_fixture(
     let EntryPoint::Method(entry) = resolution.entry_point.expect("fixture entrypoint") else {
         panic!("method entrypoint expected")
     };
-    let parent = dotnet_types::TypeDescription::new(resolution.clone(), entry.parent_type());
+    let parent = dotnet_types::TypeDescription::new(resolution, entry.parent_type());
     let index = parent
         .definition()
         .methods
@@ -927,7 +922,7 @@ fn canonical_homing_nested_failure() {
     system_runtime.assembly = Some(Assembly::new("System.Runtime"));
     loader.register_owned_assembly(system_runtime);
     let resolution = loader.register_owned_assembly(core);
-    let owner = TypeDescription::new(resolution.clone(), subject);
+    let owner = TypeDescription::new(resolution, subject);
     let accessor = MethodDescription::new(
         owner,
         GenericLookup::default(),
@@ -935,9 +930,9 @@ fn canonical_homing_nested_failure() {
         MethodMemberIndex::Method(0),
     );
     let entry = MethodDescription::new(
-        TypeDescription::new(accessor.resolution().clone(), runner),
+        TypeDescription::new(accessor.resolution(), runner),
         GenericLookup::default(),
-        accessor.resolution().clone(),
+        accessor.resolution(),
         MethodMemberIndex::Method(0),
     );
     let state = Arc::new(SharedGlobalState::new(Arc::new(loader)));

@@ -466,10 +466,10 @@ impl AssemblyLoader {
                     .get(a.name.as_ref())
                     .and_then(Clone::clone)
                     .or_else(|| external.get(name).and_then(Clone::clone))
-                    .unwrap_or(resolution.clone());
-                external.insert(a.name.to_string(), Some(winner.clone()));
+                    .unwrap_or(resolution);
+                external.insert(a.name.to_string(), Some(winner));
                 if a.name.as_ref() != name {
-                    external.insert(name.to_string(), Some(winner.clone()));
+                    external.insert(name.to_string(), Some(winner));
                 }
                 Ok(winner)
             }
@@ -600,7 +600,7 @@ impl AssemblyLoader {
             }
             index += 1;
         };
-        external.insert(alias.clone(), Some(resolution.clone()));
+        external.insert(alias.clone(), Some(*resolution));
         Some(alias)
     }
 
@@ -610,7 +610,7 @@ impl AssemblyLoader {
         // SAFETY: F9.MetadataArenaOutlivesDescriptors. `self.metadata` is owned by this loader,
         // which outlives every dereference of the handles it hands out.
         let res_s = unsafe { self.metadata.adopt_resolution(res) };
-        self.register_assembly(res_s.clone());
+        self.register_assembly(res_s);
         res_s
     }
 
@@ -622,7 +622,7 @@ impl AssemblyLoader {
         // dereference of the handles it hands out.
         let resolution = unsafe { arena.adopt_resolution(res) };
         self.dynamic_arenas.lock().push(arena);
-        self.register_assembly(resolution.clone());
+        self.register_assembly(resolution);
         resolution
     }
 

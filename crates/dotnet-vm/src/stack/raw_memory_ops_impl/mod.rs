@@ -1091,9 +1091,9 @@ mod safe_api_tests {
         );
         let resolution = loader.register_owned_assembly(res);
         let entry = dotnet_types::members::MethodDescription::new(
-            TypeDescription::new(resolution.clone(), ty),
+            TypeDescription::new(resolution, ty),
             Default::default(),
-            resolution.clone(),
+            resolution,
             MethodMemberIndex::Method(0),
         );
         let td = TypeDescription::new(resolution, ty);
@@ -1118,7 +1118,7 @@ mod safe_api_tests {
             });
             let make_object = || {
                 Object::new(
-                    td.clone(),
+                    td,
                     GenericLookup::default(),
                     FieldStorage::new(fields.clone(), vec![0; 8]),
                 )
@@ -1176,7 +1176,7 @@ mod safe_api_tests {
             ctx.shared
                 .statics
                 .init(
-                    metadata.type_desc.clone(),
+                    metadata.type_desc,
                     &ctx.with_generics(&generics),
                     crate::stack::ThreadOps::thread_id(&ctx),
                 )
@@ -1360,7 +1360,7 @@ mod safe_api_tests {
             // A serialized byref must keep the original thread's storage, even when
             // the executor resolving it is a different thread.
             let first = Arc::new(StaticMetadata {
-                type_desc: entry.parent.clone(),
+                type_desc: entry.parent,
                 generics: generics.clone(),
                 thread_id: Some(100),
             });
@@ -1380,7 +1380,7 @@ mod safe_api_tests {
             let pointer = dotnet_value::pointer::ManagedPtr::new_static_for_thread(
                 Some(address),
                 TypeDescription::NULL,
-                first.type_desc.clone(),
+                first.type_desc,
                 generics,
                 first.thread_id,
                 false,

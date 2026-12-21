@@ -589,7 +589,7 @@ impl Executor {
                         shared.clone(),
                     )?;
                     let mut ctx = c.ves_context(gc);
-                    match ctx.threading_current_thread(setter.parent.clone()) {
+                    match ctx.threading_current_thread(setter.parent) {
                         StepResult::Continue => (),
                         StepResult::Error(error) => return Err(error),
                         other => {

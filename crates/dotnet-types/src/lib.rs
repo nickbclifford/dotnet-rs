@@ -185,9 +185,9 @@ impl TypeDescription {
                     return None;
                 }
                 let desc = MethodDescription::new(
-                    self.clone(),
+                    *self,
                     GenericLookup::default(),
-                    self.resolution.clone(),
+                    self.resolution,
                     MethodMemberIndex::Method(idx),
                 );
                 let sig = desc.signature();

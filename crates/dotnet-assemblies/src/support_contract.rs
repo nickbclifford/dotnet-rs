@@ -118,7 +118,7 @@ impl SupportSlotRegistry {
     ) -> Option<&'layout FieldLayout> {
         let slot = self.slot(id)?;
         layout
-            .get_field(slot.clone(), id.descriptor().field_name)
+            .get_field(*slot, id.descriptor().field_name)
             .or_else(|| {
                 layout.fields.iter().find_map(|(key, field)| {
                     (key.name == id.descriptor().field_name

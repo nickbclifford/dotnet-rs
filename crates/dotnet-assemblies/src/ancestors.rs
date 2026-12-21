@@ -46,7 +46,7 @@ impl<'a> Iterator for AncestorsImpl<'a> {
                 } else {
                     Some(
                         self.assemblies
-                            .locate_type(child.resolution.clone(), *parent)
+                            .locate_type(child.resolution, *parent)
                             .expect("Failed to locate parent type in ancestors"),
                     )
                 }

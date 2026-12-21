@@ -212,7 +212,7 @@ mod tests {
         let res_s = loader.register_owned_assembly(res);
         let _typedef = &res_s.definition()[type_idx];
         let method_def = &res_s.definition()[method_idx];
-        let td = TypeDescription::new(res_s.clone(), type_idx);
+        let td = TypeDescription::new(res_s, type_idx);
         let method_index = td
             .definition()
             .methods
@@ -309,7 +309,7 @@ mod tests {
         let res_s = loader.register_owned_assembly(res);
         let _typedef = &res_s.definition()[type_idx];
         let method_def = &res_s.definition()[method_idx];
-        let td = TypeDescription::new(res_s.clone(), type_idx);
+        let td = TypeDescription::new(res_s, type_idx);
         let method_index = td
             .definition()
             .methods
@@ -390,7 +390,7 @@ mod tests {
         let res_s = loader.register_owned_assembly(res);
         let _typedef = &res_s.definition()[type_idx];
         let method_def = &res_s.definition()[method_idx];
-        let td = TypeDescription::new(res_s.clone(), type_idx);
+        let td = TypeDescription::new(res_s, type_idx);
         let method_index = td
             .definition()
             .methods
@@ -485,7 +485,7 @@ mod tests {
         let res_s = loader.register_owned_assembly(res);
         let _typedef = &res_s.definition()[type_idx];
         let method_def = &res_s.definition()[method_idx];
-        let td = TypeDescription::new(res_s.clone(), type_idx);
+        let td = TypeDescription::new(res_s, type_idx);
         let method_index = td
             .definition()
             .methods

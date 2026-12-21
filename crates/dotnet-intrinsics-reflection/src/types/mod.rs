@@ -94,13 +94,7 @@ impl NamedTypeLookup {
 
     fn resolve<'gc, T: ReflectionIntrinsicHost<'gc>>(&self, ctx: &T) -> Option<RuntimeType> {
         let name = self.name.as_deref()?;
-        crate::serialized_type::resolve_in(
-            ctx.loader().as_ref(),
-            self.owner.clone(),
-            name,
-            self.scope,
-        )
-        .ok()
+        crate::serialized_type::resolve_in(ctx.loader().as_ref(), self.owner, name, self.scope).ok()
     }
 }
 
@@ -418,8 +412,8 @@ pub fn runtime_type_handle_intrinsic_call<'gc, T: ReflectionIntrinsicHost<'gc>>(
 
             let rt = dotnet_vm_ops::vm_try!(crate::common::resolve_runtime_type(ctx, rt_obj));
             let td = match &rt {
-                RuntimeType::Type(td) => td.clone(),
-                RuntimeType::Generic(td, _) => td.clone(),
+                RuntimeType::Type(td) => *td,
+                RuntimeType::Generic(td, _) => *td,
                 _ => {
                     return ctx.throw_by_name_with_message(
                         "System.ArgumentException",
@@ -696,7 +690,7 @@ fn resolve_method_table_type<T: LoaderOps>(
             let Some(type_index) = resolution.definition().type_definition_index(idx) else {
                 continue;
             };
-            let td = TypeDescription::new(resolution.clone(), type_index);
+            let td = TypeDescription::new(resolution, type_index);
             let td_ptr = std::ptr::from_ref(td.definition()).addr();
             if td_ptr == method_table_ptr {
                 return Some(td);

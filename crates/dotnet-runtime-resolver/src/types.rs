@@ -57,7 +57,7 @@ where
             } = t.get()
             {
                 let (ut, _) = decompose_type_source::<ConcreteType>(source);
-                let td = self.loader.locate_type(res.clone(), ut)?;
+                let td = self.loader.locate_type(res, ut)?;
                 if self.is_value_type(td)? {
                     return Ok(ConcreteType::new(
                         res,
@@ -126,9 +126,9 @@ where
             return Ok(false);
         }
 
-        for (a, _) in self.loader.ancestors(td.clone()) {
+        for (a, _) in self.loader.ancestors(td) {
             if a == enum_type || a == value_type {
-                self.caches.set_value_type_cached(td.clone(), true);
+                self.caches.set_value_type_cached(td, true);
                 return Ok(true);
             }
         }
@@ -148,7 +148,7 @@ where
             .iter()
             .any(|attr| {
                 self.loader
-                    .locate_attribute(td.resolution.clone(), attr)
+                    .locate_attribute(td.resolution, attr)
                     .is_ok_and(|ctor| ctor.parent.type_name() == IS_BYREF_LIKE_ATTR)
             })
     }
@@ -172,23 +172,23 @@ where
                     return false;
                 }
                 let d = dotnet_types::members::MethodDescription::new(
-                    td.clone(),
+                    td,
                     GenericLookup::default(),
-                    td.resolution.clone(),
+                    td.resolution,
                     MethodMemberIndex::Method(i),
                 );
                 d.signature().parameters.is_empty()
             })
         };
 
-        if check_type(td.clone()) {
-            self.caches.set_has_finalizer_cached(td.clone(), true);
+        if check_type(td) {
+            self.caches.set_has_finalizer_cached(td, true);
             return Ok(true);
         }
 
-        for (ancestor, _) in self.loader.ancestors(td.clone()) {
+        for (ancestor, _) in self.loader.ancestors(td) {
             if check_type(ancestor) {
-                self.caches.set_has_finalizer_cached(td.clone(), true);
+                self.caches.set_has_finalizer_cached(td, true);
                 return Ok(true);
             }
         }
@@ -235,10 +235,10 @@ where
     ) -> Result<TypeDescription, TypeResolutionError> {
         use dotnet_value::object::HeapStorage::*;
         match &inner.storage {
-            Obj(o) => Ok(o.description.clone()),
+            Obj(o) => Ok(o.description),
             Vec(_) => self.loader.corlib_wkt(WellKnown::Array),
             Str(_) => self.loader.corlib_wkt(WellKnown::String),
-            Boxed(o) => Ok(o.description.clone()),
+            Boxed(o) => Ok(o.description),
         }
     }
 
@@ -263,7 +263,7 @@ where
             ValueType::Pointer(_) => asms.corlib_wkt(WellKnown::IntPtr),
             ValueType::Float32(_) => asms.corlib_wkt(WellKnown::Single),
             ValueType::Float64(_) => asms.corlib_wkt(WellKnown::Double),
-            ValueType::Struct(s) => Ok(s.description.clone()),
+            ValueType::Struct(s) => Ok(s.description),
         }
     }
 
@@ -282,7 +282,7 @@ where
             StackValue::ObjectRef(ObjectRef(Some(o))) => self.get_heap_description(*o),
             StackValue::ObjectRef(ObjectRef(None)) => self.loader.corlib_wkt(WellKnown::Object),
             StackValue::ManagedPtr(m) => Ok(m.inner_type()),
-            StackValue::ValueType(o) => Ok(o.description.clone()),
+            StackValue::ValueType(o) => Ok(o.description),
             StackValue::TypedRef(_) | StackValue::UninitializedTypedRef => {
                 self.loader.corlib_wkt(WellKnown::TypedReference)
             }

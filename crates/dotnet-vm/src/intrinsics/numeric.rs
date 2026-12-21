@@ -43,7 +43,7 @@ pub fn intrinsic_numeric_convert_to_integer_native<'gc, T: VesOps<'gc>>(
                 );
             };
             let conversion = MethodDescription::new(
-                method.parent.clone(),
+                method.parent,
                 GenericLookup::default(),
                 method.resolution(),
                 MethodMemberIndex::Method(index),

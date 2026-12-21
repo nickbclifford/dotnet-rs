@@ -186,7 +186,7 @@ pub fn intrinsic_memory_extensions_sequence_equal<'gc, T: SpanIntrinsicHost<'gc>
             }
         };
 
-        let a_mptr = ManagedPtr::from_info_full(a_ptr_info, element_desc.clone(), false);
+        let a_mptr = ManagedPtr::from_info_full(a_ptr_info, element_desc, false);
         let b_mptr = ManagedPtr::from_info_full(b_ptr_info, element_desc, false);
 
         let total_bytes = a_len as usize * element_size;
@@ -219,9 +219,9 @@ pub fn intrinsic_memory_extensions_sequence_equal<'gc, T: SpanIntrinsicHost<'gc>
         };
 
         let slow_path_method = MethodDescription::new(
-            memory_extensions_type.clone(),
+            memory_extensions_type,
             GenericLookup::default(),
-            memory_extensions_type.resolution.clone(),
+            memory_extensions_type.resolution,
             MethodMemberIndex::Method(method_idx),
         );
 
@@ -243,7 +243,7 @@ pub fn intrinsic_span_get_length<'gc, T: SpanIntrinsicHost<'gc>>(
             Err(e) => return StepResult::Error(e.into()),
         },
         StackValue::ManagedPtr(span_ptr) => {
-            let span_concrete: ConcreteType = method.parent.clone().into();
+            let span_concrete: ConcreteType = method.parent.into();
             let span_layout = dotnet_vm_ops::vm_try!(ctx.span_type_layout(span_concrete));
             let field_layout = match &*span_layout {
                 LayoutManager::Field(f) => f,
@@ -281,7 +281,7 @@ pub fn intrinsic_span_get_item<'gc, T: SpanIntrinsicHost<'gc>>(
 
     let element_type = dotnet_vm_ops::vm_try!(method.cloned_own_type_arg(generics, 0));
 
-    let span_concrete: ConcreteType = method.parent.clone().into();
+    let span_concrete: ConcreteType = method.parent.into();
     let span_layout = dotnet_vm_ops::vm_try!(ctx.span_type_layout(span_concrete));
     let element_layout = dotnet_vm_ops::vm_try!(ctx.span_type_layout(element_type.clone()));
     let element_size = element_layout.size().as_usize();
@@ -297,10 +297,7 @@ pub fn intrinsic_span_get_item<'gc, T: SpanIntrinsicHost<'gc>>(
                 Ok(v) => v,
                 Err(e) => return StepResult::Error(e.into()),
             };
-            (
-                ManagedPtr::from_info_full(info, element_desc.clone(), false),
-                len,
-            )
+            (ManagedPtr::from_info_full(info, element_desc, false), len)
         }
         StackValue::ManagedPtr(span_ptr) => {
             let field_layout = match &*span_layout {
@@ -332,7 +329,7 @@ pub fn intrinsic_span_get_item<'gc, T: SpanIntrinsicHost<'gc>>(
                 Err(e) => return StepResult::Error(e.into()),
             };
             (
-                ManagedPtr::from_info_full(raw_ref_ptr.into_info(), element_desc.clone(), false),
+                ManagedPtr::from_info_full(raw_ref_ptr.into_info(), element_desc, false),
                 len,
             )
         }

@@ -276,11 +276,11 @@ pub fn intrinsic_as_span<'gc, T: SpanIntrinsicHost<'gc>>(
         Some(offset),
     );
     ctx.loader()
-        .span_or_readonly_span_reference_field(&span.instance_storage, span.description.clone())
+        .span_or_readonly_span_reference_field(&span.instance_storage, span.description)
         .expect("validated Span<T>/ReadOnlySpan<T> support slot")
         .write(managed);
     ctx.loader()
-        .span_or_readonly_span_length_field(&span.instance_storage, span.description.clone())
+        .span_or_readonly_span_length_field(&span.instance_storage, span.description)
         .expect("validated Span<T>/ReadOnlySpan<T> support slot")
         .write(len as i32);
 
@@ -337,7 +337,7 @@ pub fn intrinsic_runtime_helpers_create_span<'gc, T: SpanIntrinsicHost<'gc>>(
 
         let span_type = dotnet_vm_ops::vm_try!(ctx.loader().corlib_wkt(WellKnown::ReadOnlySpan1));
         let span_instance = dotnet_vm_ops::vm_try!(
-            ctx.span_new_object_with_type_generics(span_type.clone(), vec![element_type.clone()])
+            ctx.span_new_object_with_type_generics(span_type, vec![element_type.clone()])
         );
 
         let element_desc =
@@ -352,17 +352,14 @@ pub fn intrinsic_runtime_helpers_create_span<'gc, T: SpanIntrinsicHost<'gc>>(
         ctx.loader()
             .readonly_span_reference_field(
                 &span_instance.instance_storage,
-                span_instance.description.clone(),
+                span_instance.description,
             )
             .expect("validated Span<T>/ReadOnlySpan<T> support slot")
             .write(managed);
 
         let element_count = (array_size / element_size.as_usize()) as i32;
         ctx.loader()
-            .readonly_span_length_field(
-                &span_instance.instance_storage,
-                span_instance.description.clone(),
-            )
+            .readonly_span_length_field(&span_instance.instance_storage, span_instance.description)
             .expect("validated Span<T>/ReadOnlySpan<T> support slot")
             .write(element_count);
 
@@ -475,10 +472,7 @@ pub fn intrinsic_runtime_helpers_initialize_array<'gc, T: SpanIntrinsicHost<'gc>
 
     let field_obj_ref = ctx
         .loader()
-        .rfh_value_field(
-            &field_handle.instance_storage,
-            field_handle.description.clone(),
-        )
+        .rfh_value_field(&field_handle.instance_storage, field_handle.description)
         .expect("validated RuntimeFieldHandle support slot")
         .read();
 
@@ -703,12 +697,12 @@ pub fn intrinsic_span_slice<'gc, T: SpanIntrinsicHost<'gc>>(
     let element_desc =
         dotnet_vm_ops::vm_try!(ctx.loader().find_concrete_type(element_type.clone()));
     let span_layout =
-        dotnet_vm_ops::vm_try!(ctx.span_type_layout(ConcreteType::from(method.parent.clone(),)));
+        dotnet_vm_ops::vm_try!(ctx.span_type_layout(ConcreteType::from(method.parent,)));
 
     let (reference, total_length) = match ctx.pop() {
         StackValue::ValueType(span) => {
             let reference = match read_span_reference(&span, ctx, ctx.loader().as_ref()) {
-                Ok(info) => ManagedPtr::from_info_full(info, element_desc.clone(), false),
+                Ok(info) => ManagedPtr::from_info_full(info, element_desc, false),
                 Err(err) => return StepResult::Error(err.into()),
             };
             let length = match read_span_length(&span, ctx.loader().as_ref()) {
@@ -725,7 +719,7 @@ pub fn intrinsic_span_slice<'gc, T: SpanIntrinsicHost<'gc>>(
             };
             let reference =
                 match read_span_reference_from_ptr(&span_ptr, fields, ctx.loader().as_ref(), ctx) {
-                    Ok(reference) => reference.with_inner_type(element_desc.clone()),
+                    Ok(reference) => reference.with_inner_type(element_desc),
                     Err(err) => return StepResult::Error(err.into()),
                 };
             let length =
@@ -764,14 +758,14 @@ pub fn intrinsic_span_slice<'gc, T: SpanIntrinsicHost<'gc>>(
     // SAFETY: F10.RawMemoryAccessValid — bounds checks above prove the byte adjustment stays within the source span.
     let reference = unsafe { reference.offset(byte_offset) };
     let span = dotnet_vm_ops::vm_try!(
-        ctx.span_new_object_with_type_generics(method.parent.clone(), vec![element_type.clone()],)
+        ctx.span_new_object_with_type_generics(method.parent, vec![element_type.clone()],)
     );
     ctx.loader()
-        .span_or_readonly_span_reference_field(&span.instance_storage, span.description.clone())
+        .span_or_readonly_span_reference_field(&span.instance_storage, span.description)
         .expect("validated Span<T>/ReadOnlySpan<T> support slot")
         .write(reference);
     ctx.loader()
-        .span_or_readonly_span_length_field(&span.instance_storage, span.description.clone())
+        .span_or_readonly_span_length_field(&span.instance_storage, span.description)
         .expect("validated Span<T>/ReadOnlySpan<T> support slot")
         .write(length);
 
@@ -787,7 +781,7 @@ fn span_reference_and_length<'gc, T: SpanIntrinsicHost<'gc>>(
     match span {
         StackValue::ValueType(span) => {
             let reference = read_span_reference(&span, ctx, ctx.loader().as_ref())
-                .map(|info| ManagedPtr::from_info_full(info, element_desc.clone(), false))
+                .map(|info| ManagedPtr::from_info_full(info, *element_desc, false))
                 .map_err(|err| StepResult::Error(err.into()))?;
             let length = read_span_length(&span, ctx.loader().as_ref())
                 .map_err(|err| StepResult::Error(err.into()))?;
@@ -804,7 +798,7 @@ fn span_reference_and_length<'gc, T: SpanIntrinsicHost<'gc>>(
             };
             let reference =
                 read_span_reference_from_ptr(&span_ptr, fields, ctx.loader().as_ref(), ctx)
-                    .map(|reference| reference.with_inner_type(element_desc.clone()))
+                    .map(|reference| reference.with_inner_type(*element_desc))
                     .map_err(|err| StepResult::Error(err.into()))?;
             let length = read_span_length_from_ptr(&span_ptr, fields, ctx.loader().as_ref(), ctx)
                 .map_err(|err| StepResult::Error(err.into()))?;
@@ -828,10 +822,9 @@ pub fn intrinsic_span_to_readonly_span<'gc, T: SpanIntrinsicHost<'gc>>(
     let element_desc =
         dotnet_vm_ops::vm_try!(ctx.loader().find_concrete_type(element_type.clone()));
     let (reference, length) = match source {
-        StackValue::ObjectRef(ObjectRef(None)) => (
-            ManagedPtr::new(None, element_desc.clone(), None, false, None),
-            0,
-        ),
+        StackValue::ObjectRef(ObjectRef(None)) => {
+            (ManagedPtr::new(None, element_desc, None, false, None), 0)
+        }
         StackValue::ObjectRef(ObjectRef(Some(handle))) => {
             let (ptr, length) = {
                 let object = handle.borrow();
@@ -852,7 +845,7 @@ pub fn intrinsic_span_to_readonly_span<'gc, T: SpanIntrinsicHost<'gc>>(
             (
                 ManagedPtr::new(
                     NonNull::new(ptr),
-                    element_desc.clone(),
+                    element_desc,
                     Some(ObjectRef(Some(handle))),
                     false,
                     None,
@@ -879,11 +872,11 @@ pub fn intrinsic_span_to_readonly_span<'gc, T: SpanIntrinsicHost<'gc>>(
         ctx.span_new_object_with_type_generics(return_span, vec![element_type.clone()],)
     );
     ctx.loader()
-        .span_or_readonly_span_reference_field(&span.instance_storage, span.description.clone())
+        .span_or_readonly_span_reference_field(&span.instance_storage, span.description)
         .expect("validated ReadOnlySpan<T> support slot")
         .write(reference);
     ctx.loader()
-        .span_or_readonly_span_length_field(&span.instance_storage, span.description.clone())
+        .span_or_readonly_span_length_field(&span.instance_storage, span.description)
         .expect("validated ReadOnlySpan<T> support slot")
         .write(length);
 

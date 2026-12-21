@@ -892,7 +892,7 @@ impl<'a, R: TypeResolver> TypeComparer<'a, R> {
                 .loader
                 .corlib_wkt(crate::wkt::WellKnown::SupportSZArrayHelper1)?;
             let helper = ConcreteType::new(
-                helper.resolution.clone(),
+                helper.resolution,
                 BaseType::Type {
                     source: TypeSource::Generic {
                         base: UserType::Definition(helper.index),
@@ -913,7 +913,7 @@ impl<'a, R: TypeResolver> TypeComparer<'a, R> {
             // Check direct interfaces.
             for (_, itf_source) in &td.definition().implements {
                 let itf = lookup.make_concrete(
-                    td.resolution.clone(),
+                    td.resolution,
                     member_to_method_type(itf_source),
                     self.loader,
                 )?;
@@ -928,7 +928,7 @@ impl<'a, R: TypeResolver> TypeComparer<'a, R> {
             // Check base class interfaces.
             if let Some(base_source) = &td.definition().extends {
                 let base = lookup.make_concrete(
-                    td.resolution.clone(),
+                    td.resolution,
                     member_to_method_type(base_source),
                     self.loader,
                 )?;
@@ -1433,9 +1433,8 @@ mod tests {
         let comparer = TypeComparer::new(&resolver);
         let res = ResolutionS::NULL;
 
-        let lookup_left = GenericLookup::new(vec![ConcreteType::new(res.clone(), BaseType::Int32)]);
-        let lookup_right =
-            GenericLookup::new(vec![ConcreteType::new(res.clone(), BaseType::Int64)]);
+        let lookup_left = GenericLookup::new(vec![ConcreteType::new(res, BaseType::Int32)]);
+        let lookup_right = GenericLookup::new(vec![ConcreteType::new(res, BaseType::Int64)]);
 
         assert!(comparer.types_equal(
             &res,
@@ -1454,7 +1453,7 @@ mod tests {
         let comparer = TypeComparer::new(&resolver);
         let res = ResolutionS::NULL;
 
-        let concrete = concrete_user_type(res.clone(), failing_definition);
+        let concrete = concrete_user_type(res, failing_definition);
         let lookup = GenericLookup::new(vec![concrete]);
         let target = method_user_type(failing_definition);
 
@@ -1478,7 +1477,7 @@ mod tests {
         let comparer = TypeComparer::new(&resolver);
         let res = ResolutionS::NULL;
 
-        let concrete = concrete_user_type(res.clone(), failing_definition);
+        let concrete = concrete_user_type(res, failing_definition);
         let target = method_user_type(failing_definition);
 
         assert_eq!(
@@ -1493,8 +1492,8 @@ mod tests {
         let comparer = TypeComparer::new(&resolver);
         let res = ResolutionS::NULL;
 
-        let c1 = concrete_user_type(res.clone(), crate::type_index_from_usize(1));
-        let c2 = concrete_user_type(res.clone(), crate::type_index_from_usize(2));
+        let c1 = concrete_user_type(res, crate::type_index_from_usize(1));
+        let c2 = concrete_user_type(res, crate::type_index_from_usize(2));
 
         assert_ne!(c1, c2);
         let missing = Err(TypeResolutionError::TypeNotFound("missing".into()));
@@ -1509,7 +1508,7 @@ mod tests {
         assert_eq!(one_sided_comparer.concrete_types_equal(&c2, &c1), missing);
 
         let valid_comparer = TypeComparer::new(&MockResolver);
-        let i32_type = ConcreteType::new(res.clone(), BaseType::Int32);
+        let i32_type = ConcreteType::new(res, BaseType::Int32);
         let i64_type = ConcreteType::new(res, BaseType::Int64);
         assert_eq!(
             valid_comparer.concrete_types_equal(&i32_type, &i32_type),
@@ -1615,7 +1614,7 @@ mod tests {
 
         // TypeIndex 1 = "MyClass" (the <Module> sentinel is at index 0).
         let type_index: TypeIndex = crate::type_index_from_usize(1usize);
-        let type_desc = TypeDescription::new(res_s.clone(), type_index);
+        let type_desc = TypeDescription::new(res_s, type_index);
 
         // Search signature: instance void() — matches the getter exactly.
         let search_sig: ManagedMethod<MethodType> = ManagedMethod {

@@ -77,16 +77,16 @@ fn concrete_from_type_description_and_lookup(
 ) -> ConcreteType {
     let arity = ty.definition().generic_parameters.len();
     if arity == 0 {
-        return ty.clone().into();
+        return (*ty).into();
     }
 
     let parameters: Vec<_> = lookup.type_generics.iter().take(arity).cloned().collect();
     if parameters.len() != arity {
-        return ty.clone().into();
+        return (*ty).into();
     }
 
     ConcreteType::new(
-        ty.resolution.clone(),
+        ty.resolution,
         BaseType::Type {
             source: TypeSource::Generic {
                 base: UserType::Definition(ty.index),
@@ -100,7 +100,7 @@ fn concrete_from_type_description_and_lookup(
 fn concrete_from_method_parent(method: &MethodDescription) -> ConcreteType {
     let arity = method.parent.definition().generic_parameters.len();
     if arity == 0 {
-        return method.parent.clone().into();
+        return method.parent.into();
     }
 
     let parameters: Vec<_> = method
@@ -111,11 +111,11 @@ fn concrete_from_method_parent(method: &MethodDescription) -> ConcreteType {
         .cloned()
         .collect();
     if parameters.len() != arity {
-        return method.parent.clone().into();
+        return method.parent.into();
     }
 
     ConcreteType::new(
-        method.parent.resolution.clone(),
+        method.parent.resolution,
         BaseType::Type {
             source: TypeSource::Generic {
                 base: UserType::Definition(method.parent.index),
@@ -194,7 +194,7 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
         });
         let pointer = ManagedPtr::new_frame_home(
             address,
-            instance.description.clone(),
+            instance.description,
             serial,
             ByteOffset::new(0),
             false,
@@ -251,8 +251,8 @@ impl<'a, 'gc> VmCallOps<'gc> for VesContext<'a, 'gc> {
     ) -> StepResult {
         let instance = dotnet_vm_ops::vm_try!(
             self.current_context()
-                .for_type_with_generics(method.parent.clone(), lookup)
-                .new_object(method.parent.clone())
+                .for_type_with_generics(method.parent, lookup)
+                .new_object(method.parent)
         );
         let args = self.pop_multiple(method.signature().parameters.len());
         let (home, pointer) = dotnet_vm_ops::vm_try!(self.allocate_constructor_home(instance));
@@ -293,7 +293,7 @@ impl<'a, 'gc> VmCallOps<'gc> for VesContext<'a, 'gc> {
         generic_inst: GenericLookup,
     ) -> Result<(), TypeResolutionError> {
         let gc = self.gc;
-        let desc = instance.description.clone();
+        let desc = instance.description;
 
         let is_value_type = desc.is_value_type(&self.current_context())?;
         let num_params = method.signature.parameters.len();
@@ -510,7 +510,7 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
         if consume_caller_arguments && method.signature.instance {
             let this_val = self.evaluation_stack.get_slot(argument_base);
             if let StackValue::ObjectRef(obj) = this_val {
-                let td = method.source.parent.clone();
+                let td = method.source.parent;
                 if td.is_value_type(&self.current_context())? {
                     let ptr = obj.as_heap_storage(|storage| match storage {
                         // SAFETY: F1.GcHandleRooted — The active object borrow keeps the matched instance storage
@@ -853,16 +853,13 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
         // the call-site generics exactly as `initialize_type_then` does; a method-generic call
         // would otherwise never observe its type as initialized.
         let key = crate::stack::native_effects::initializer_key(&method.parent, lookup);
-        let state = self
-            .shared
-            .statics
-            .get_init_state(method.parent.clone(), &key);
+        let state = self.shared.statics.get_init_state(method.parent, &key);
         if state == crate::statics::InitState::Initialized
             || state == crate::statics::InitState::Initializing(self.thread_id().as_u64())
         {
             Ok(None)
         } else {
-            Ok(Some(method.parent.clone()))
+            Ok(Some(method.parent))
         }
     }
 
@@ -897,7 +894,7 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
         matches!(
             self.shared
                 .statics
-                .get_init_state(method.parent.clone(), &key),
+                .get_init_state(method.parent, &key),
             crate::statics::InitState::Initializing(owner)
                 if owner == crate::stack::ops::ThreadOps::thread_id(self).as_u64()
         ) && !crate::intrinsics::metadata::may_intercept_cctor(method, self.loader())
@@ -1157,7 +1154,7 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
 
         let resolved = match self.resolver().resolve_virtual_method(
             method.clone(),
-            this_type.clone(),
+            this_type,
             &dispatch_lookup,
             &self.current_context(),
         ) {
@@ -1275,7 +1272,7 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
             }
             match self.resolver().resolve_virtual_method(
                 resolved.clone(),
-                this_type.clone(),
+                this_type,
                 &lookup,
                 &context,
             ) {
@@ -1285,7 +1282,7 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
                         let uncached = crate::resolver::with_uncached_vmt(|| {
                             self.resolver().resolve_virtual_method(
                                 resolved.clone(),
-                                this_type.clone(),
+                                this_type,
                                 &lookup,
                                 &context,
                             )

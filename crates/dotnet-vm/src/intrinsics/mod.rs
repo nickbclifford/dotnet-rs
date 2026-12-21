@@ -414,7 +414,7 @@ pub fn is_intrinsic_field(
         .and_then(|idx| res.field_attributes(idx).ok())
         .unwrap_or_default();
     for a in field_attrs {
-        if let Ok(ctor) = loader.locate_attribute(field.parent.resolution.clone(), &a)
+        if let Ok(ctor) = loader.locate_attribute(field.parent.resolution, &a)
             && ctor.parent.type_name() == INTRINSIC_ATTR
         {
             return true;
@@ -800,15 +800,15 @@ mod generic_slot_tests {
         let res = loader.register_owned_assembly(res);
         let make = |ty| {
             MethodDescription::new(
-                TypeDescription::new(res.clone(), ty),
+                TypeDescription::new(res, ty),
                 GenericLookup::default(),
-                res.clone(),
+                res,
                 MethodMemberIndex::Method(0),
             )
         };
         let full = make(full);
         let short = make(short);
-        let int = ConcreteType::new(res.clone(), BaseType::Int32);
+        let int = ConcreteType::new(res, BaseType::Int32);
         let long = ConcreteType::new(res, BaseType::Int64);
         let lookup = GenericLookup::new(vec![int.clone(), int, long]);
         let shared = Arc::new(SharedGlobalState::new(loader));

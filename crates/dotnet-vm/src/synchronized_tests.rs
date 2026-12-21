@@ -42,7 +42,7 @@ fn synchronized_executor(
     let method_index = resolution[type_index].methods.len();
     resolution.push_method(type_index, definition);
     let resolution = loader.register_owned_assembly(resolution);
-    let target = TypeDescription::new(resolution.clone(), type_index);
+    let target = TypeDescription::new(resolution, type_index);
     let method = MethodDescription::new(
         target,
         GenericLookup::default(),
@@ -329,7 +329,7 @@ fn synchronized_entry_failure_skips_body_handlers() {
     let method_index = resolution[type_index].methods.len();
     resolution.push_method(type_index, definition);
     let resolution = loader.register_owned_assembly(resolution);
-    let target = TypeDescription::new(resolution.clone(), type_index);
+    let target = TypeDescription::new(resolution, type_index);
     let method = MethodDescription::new(
         target,
         GenericLookup::default(),

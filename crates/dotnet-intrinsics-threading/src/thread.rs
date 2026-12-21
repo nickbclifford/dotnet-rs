@@ -37,7 +37,7 @@ pub fn intrinsic_thread_ctor_thread_start<'gc, T: ThreadingIntrinsicHost<'gc>>(
         }
         _ => false,
     });
-    ctx.threading_new_managed_thread(method.parent.clone(), thread_start, parameterized)
+    ctx.threading_new_managed_thread(method.parent, thread_start, parameterized)
 }
 
 /// System.Threading.Thread::Start()
@@ -268,7 +268,7 @@ pub fn intrinsic_thread_get_current_thread<'gc, T: ThreadingIntrinsicHost<'gc>>(
     method: MethodDescription,
     _generics: &GenericLookup,
 ) -> StepResult {
-    ctx.threading_current_thread(method.parent.clone())
+    ctx.threading_current_thread(method.parent)
 }
 
 /// System.Threading.Thread::GetCurrentProcessorNumber()

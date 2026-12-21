@@ -356,7 +356,7 @@ impl TestHarness {
             Some(EntryPoint::File(f)) => todo!("find entry point in file {}", resolution[f].name),
             None => panic!("expected input module to have an entry point, received one without"),
         };
-        let td = TypeDescription::new(resolution.clone(), entry_method.parent_type());
+        let td = TypeDescription::new(resolution, entry_method.parent_type());
         let method_index = td
             .definition()
             .methods
@@ -365,7 +365,7 @@ impl TestHarness {
             .unwrap();
 
         let method = MethodDescription::new(
-            td.clone(),
+            td,
             vm::GenericLookup::default(),
             resolution,
             MethodMemberIndex::Method(method_index),
@@ -506,7 +506,6 @@ impl TestHarness {
             let tx = tx.clone();
             let shared = Arc::clone(&shared);
             let release_gate = Arc::clone(&release_gate);
-            let resolution = resolution.clone();
             abort_flags.push(shared.abort_signal());
 
             let handle = thread::spawn(move || {

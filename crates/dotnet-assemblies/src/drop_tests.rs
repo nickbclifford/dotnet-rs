@@ -146,8 +146,7 @@ fn concrete_types_match_corelib_definitions_to_support_stubs() {
             .iter()
             .position(|ty| ty.type_name() == name)
             .unwrap();
-        let raw =
-            TypeDescription::new(corlib.clone(), corlib.type_definition_index(index).unwrap());
+        let raw = TypeDescription::new(corlib, corlib.type_definition_index(index).unwrap());
         let replacement = loader.corlib_type(name).unwrap();
         assert_ne!(raw, replacement);
         let raw = ConcreteType::from(raw);
@@ -170,14 +169,13 @@ fn test_corlib_wkt_resolution_failures_are_retryable() {
     assert!(loader.corlib_wkt(WellKnown::Object).is_err());
     assert!(loader.wkt_table[WellKnown::Object as usize].get().is_none());
 
-    let replacement = loader
+    let replacement = *loader
         .stubs
         .get(WellKnown::Delegate.name())
-        .expect("support library should provide the delegate stub")
-        .clone();
+        .expect("support library should provide the delegate stub");
     loader
         .stubs
-        .insert(WellKnown::Object.name().to_owned(), replacement.clone());
+        .insert(WellKnown::Object.name().to_owned(), replacement);
 
     assert_eq!(
         loader
@@ -194,19 +192,15 @@ fn test_exception_dispatch_state_prefers_slash_then_falls_back_to_plus() {
 
     let mut loader =
         AssemblyLoader::new_bare("test_root".to_string()).expect("failed to create loader");
-    let slash_type = loader
+    let slash_type = *loader
         .stubs
         .get(WellKnown::Delegate.name())
-        .expect("support library should provide the delegate stub")
-        .clone();
-    let plus_type = loader
+        .expect("support library should provide the delegate stub");
+    let plus_type = *loader
         .stubs
         .get(WellKnown::MulticastDelegate.name())
-        .expect("support library should provide the multicast-delegate stub")
-        .clone();
-    loader
-        .stubs
-        .insert(SLASH_NAME.to_owned(), slash_type.clone());
+        .expect("support library should provide the multicast-delegate stub");
+    loader.stubs.insert(SLASH_NAME.to_owned(), slash_type);
     loader.stubs.insert(
         WellKnown::ExceptionDispatchState.name().to_owned(),
         plus_type,
@@ -220,15 +214,14 @@ fn test_exception_dispatch_state_prefers_slash_then_falls_back_to_plus() {
 
     let mut fallback_loader =
         AssemblyLoader::new_bare("test_root".to_string()).expect("failed to create loader");
-    let plus_type = fallback_loader
+    let plus_type = *fallback_loader
         .stubs
         .get(WellKnown::MulticastDelegate.name())
-        .expect("support library should provide the multicast-delegate stub")
-        .clone();
+        .expect("support library should provide the multicast-delegate stub");
     fallback_loader.stubs.remove(SLASH_NAME);
     fallback_loader.stubs.insert(
         WellKnown::ExceptionDispatchState.name().to_owned(),
-        plus_type.clone(),
+        plus_type,
     );
     assert_eq!(
         fallback_loader
@@ -258,9 +251,9 @@ fn test_memory_extensions_slow_path_signature_uses_read_only_span() {
     use dotnet_types::members::MethodDescription;
     use dotnetdll::prelude::MethodMemberIndex;
     let slow_path_desc = MethodDescription::new(
-        td.clone(),
+        td,
         dotnet_types::generics::GenericLookup::default(),
-        td.resolution.clone(),
+        td.resolution,
         MethodMemberIndex::Method(slow_path_idx),
     );
     let sig = slow_path_desc.signature();
@@ -291,11 +284,10 @@ fn dropping_the_loader_releases_its_static_pointer_ids() {
     let loader =
         AssemblyLoader::new_bare("test_root".to_string()).expect("failed to create loader");
     let weak_arena = Arc::downgrade(&loader.metadata);
-    let declaring_type = loader
+    let declaring_type = *loader
         .stubs
         .get(WellKnown::Delegate.name())
-        .expect("support library should provide the delegate stub")
-        .clone();
+        .expect("support library should provide the delegate stub");
     let mut encoded = ManagedPtr::serialization_buffer();
     ManagedPtr::new_static(
         NonNull::new(std::ptr::without_provenance_mut(0x1000)),

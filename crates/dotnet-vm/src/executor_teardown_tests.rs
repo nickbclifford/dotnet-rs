@@ -318,7 +318,7 @@ fn worker_start_failure_retires_and_shutdown_reaps() {
         ),
     );
     let res = loader.register_owned_assembly(res);
-    let ty = TypeDescription::new(res.clone(), ty);
+    let ty = TypeDescription::new(res, ty);
     let index = ty
         .definition()
         .methods

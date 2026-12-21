@@ -56,7 +56,7 @@ pub fn intrinsic_runtime_assembly_get_name<'gc, T: ReflectionIntrinsicHost<'gc>>
 
     let assembly_name_type =
         dotnet_vm_ops::vm_try!(ctx.loader().corlib_wkt(WellKnown::ReflectionAssemblyName));
-    let assembly_name_instance = dotnet_vm_ops::vm_try!(ctx.new_object(assembly_name_type.clone()));
+    let assembly_name_instance = dotnet_vm_ops::vm_try!(ctx.new_object(assembly_name_type));
 
     let gc = ctx.gc_with_token(&ctx.no_active_borrows_token());
     let assembly_name_obj = ObjectRef::new(gc, HeapStorage::Obj(Box::new(assembly_name_instance)));
@@ -69,7 +69,7 @@ pub fn intrinsic_runtime_assembly_get_name<'gc, T: ReflectionIntrinsicHost<'gc>>
         // `AssemblyName._name` is private BCL layout, so it is looked up by name at run time.
         instance
             .instance_storage
-            .field::<ObjectRef<'gc>>(assembly_name_type.clone(), "_name")
+            .field::<ObjectRef<'gc>>(assembly_name_type, "_name")
             .expect("AssemblyName._name field must exist")
             .write(name_obj);
     });
@@ -111,7 +111,7 @@ pub fn intrinsic_assembly_get_custom_attributes<'gc, T: ReflectionIntrinsicHost<
                     crate::common::resolve_runtime_type(ctx, attribute_type_obj)
                 );
                 let attribute_filter = match &attribute_runtime_type {
-                    RuntimeType::Type(td) | RuntimeType::Generic(td, _) => Some(td.clone()),
+                    RuntimeType::Type(td) | RuntimeType::Generic(td, _) => Some(*td),
                     _ => None,
                 };
 
@@ -247,7 +247,7 @@ pub fn materialize_runtime_assembly<'gc, T: ReflectionIntrinsicHost<'gc>>(
     ctx: &mut T,
     resolution: ResolutionS,
 ) -> Result<ObjectRef<'gc>, VmError> {
-    if let Some(object) = ctx.reflection_cached_runtime_assembly(resolution.clone()) {
+    if let Some(object) = ctx.reflection_cached_runtime_assembly(resolution) {
         return Ok(object);
     }
     let runtime_assembly_type = ctx
@@ -279,7 +279,7 @@ fn resolve_attribute_declaring_type<'gc, T: ReflectionIntrinsicHost<'gc>>(
 ) -> Option<TypeDescription> {
     match attribute.constructor {
         UserMethod::Definition(method_index) => Some(TypeDescription::new(
-            owner.resolution.clone(),
+            owner.resolution,
             method_index.parent_type(),
         )),
         UserMethod::Reference(method_ref_index) => {
@@ -298,9 +298,7 @@ fn resolve_attribute_declaring_type<'gc, T: ReflectionIntrinsicHost<'gc>>(
                         return None;
                     };
 
-                    ctx.loader()
-                        .locate_type(owner.resolution.clone(), *user_type)
-                        .ok()
+                    ctx.loader().locate_type(owner.resolution, *user_type).ok()
                 }
                 _ => None,
             }
@@ -320,10 +318,7 @@ fn write_constructor_arg_to_field<'gc, T: ReflectionIntrinsicHost<'gc>>(
         (MemberType::Base(base), FixedArg::Boolean(value))
             if matches!(&**base, BaseType::Boolean) =>
         {
-            if let Some(field) = instance
-                .instance_storage
-                .field::<u8>(owner.clone(), field_name)
-            {
+            if let Some(field) = instance.instance_storage.field::<u8>(*owner, field_name) {
                 field.write(u8::from(*value));
                 true
             } else {
@@ -331,10 +326,7 @@ fn write_constructor_arg_to_field<'gc, T: ReflectionIntrinsicHost<'gc>>(
             }
         }
         (MemberType::Base(base), FixedArg::Char(value)) if matches!(&**base, BaseType::Char) => {
-            if let Some(field) = instance
-                .instance_storage
-                .field::<u16>(owner.clone(), field_name)
-            {
+            if let Some(field) = instance.instance_storage.field::<u16>(*owner, field_name) {
                 field.write(*value as u16);
                 true
             } else {
@@ -344,10 +336,7 @@ fn write_constructor_arg_to_field<'gc, T: ReflectionIntrinsicHost<'gc>>(
         (MemberType::Base(base), FixedArg::Float32(value))
             if matches!(&**base, BaseType::Float32) =>
         {
-            if let Some(field) = instance
-                .instance_storage
-                .field::<f32>(owner.clone(), field_name)
-            {
+            if let Some(field) = instance.instance_storage.field::<f32>(*owner, field_name) {
                 field.write(*value);
                 true
             } else {
@@ -357,10 +346,7 @@ fn write_constructor_arg_to_field<'gc, T: ReflectionIntrinsicHost<'gc>>(
         (MemberType::Base(base), FixedArg::Float64(value))
             if matches!(&**base, BaseType::Float64) =>
         {
-            if let Some(field) = instance
-                .instance_storage
-                .field::<f64>(owner.clone(), field_name)
-            {
+            if let Some(field) = instance.instance_storage.field::<f64>(*owner, field_name) {
                 field.write(*value);
                 true
             } else {
@@ -372,7 +358,7 @@ fn write_constructor_arg_to_field<'gc, T: ReflectionIntrinsicHost<'gc>>(
         {
             if let Some(field) = instance
                 .instance_storage
-                .field::<ObjectRef<'gc>>(owner.clone(), field_name)
+                .field::<ObjectRef<'gc>>(*owner, field_name)
             {
                 let value = match value {
                     Some(value) => {
@@ -393,10 +379,7 @@ fn write_constructor_arg_to_field<'gc, T: ReflectionIntrinsicHost<'gc>>(
         (MemberType::Base(base), FixedArg::Integral(IntegralParam::Int8(value)))
             if matches!(&**base, BaseType::Int8) =>
         {
-            if let Some(field) = instance
-                .instance_storage
-                .field::<i8>(owner.clone(), field_name)
-            {
+            if let Some(field) = instance.instance_storage.field::<i8>(*owner, field_name) {
                 field.write(*value);
                 true
             } else {
@@ -406,10 +389,7 @@ fn write_constructor_arg_to_field<'gc, T: ReflectionIntrinsicHost<'gc>>(
         (MemberType::Base(base), FixedArg::Integral(IntegralParam::UInt8(value)))
             if matches!(&**base, BaseType::UInt8) =>
         {
-            if let Some(field) = instance
-                .instance_storage
-                .field::<u8>(owner.clone(), field_name)
-            {
+            if let Some(field) = instance.instance_storage.field::<u8>(*owner, field_name) {
                 field.write(*value);
                 true
             } else {
@@ -419,10 +399,7 @@ fn write_constructor_arg_to_field<'gc, T: ReflectionIntrinsicHost<'gc>>(
         (MemberType::Base(base), FixedArg::Integral(IntegralParam::Int16(value)))
             if matches!(&**base, BaseType::Int16) =>
         {
-            if let Some(field) = instance
-                .instance_storage
-                .field::<i16>(owner.clone(), field_name)
-            {
+            if let Some(field) = instance.instance_storage.field::<i16>(*owner, field_name) {
                 field.write(*value);
                 true
             } else {
@@ -432,10 +409,7 @@ fn write_constructor_arg_to_field<'gc, T: ReflectionIntrinsicHost<'gc>>(
         (MemberType::Base(base), FixedArg::Integral(IntegralParam::UInt16(value)))
             if matches!(&**base, BaseType::UInt16) =>
         {
-            if let Some(field) = instance
-                .instance_storage
-                .field::<u16>(owner.clone(), field_name)
-            {
+            if let Some(field) = instance.instance_storage.field::<u16>(*owner, field_name) {
                 field.write(*value);
                 true
             } else {
@@ -445,10 +419,7 @@ fn write_constructor_arg_to_field<'gc, T: ReflectionIntrinsicHost<'gc>>(
         (MemberType::Base(base), FixedArg::Integral(IntegralParam::Int32(value)))
             if matches!(&**base, BaseType::Int32) =>
         {
-            if let Some(field) = instance
-                .instance_storage
-                .field::<i32>(owner.clone(), field_name)
-            {
+            if let Some(field) = instance.instance_storage.field::<i32>(*owner, field_name) {
                 field.write(*value);
                 true
             } else {
@@ -458,10 +429,7 @@ fn write_constructor_arg_to_field<'gc, T: ReflectionIntrinsicHost<'gc>>(
         (MemberType::Base(base), FixedArg::Integral(IntegralParam::UInt32(value)))
             if matches!(&**base, BaseType::UInt32) =>
         {
-            if let Some(field) = instance
-                .instance_storage
-                .field::<u32>(owner.clone(), field_name)
-            {
+            if let Some(field) = instance.instance_storage.field::<u32>(*owner, field_name) {
                 field.write(*value);
                 true
             } else {
@@ -471,10 +439,7 @@ fn write_constructor_arg_to_field<'gc, T: ReflectionIntrinsicHost<'gc>>(
         (MemberType::Base(base), FixedArg::Integral(IntegralParam::Int64(value)))
             if matches!(&**base, BaseType::Int64) =>
         {
-            if let Some(field) = instance
-                .instance_storage
-                .field::<i64>(owner.clone(), field_name)
-            {
+            if let Some(field) = instance.instance_storage.field::<i64>(*owner, field_name) {
                 field.write(*value);
                 true
             } else {
@@ -484,10 +449,7 @@ fn write_constructor_arg_to_field<'gc, T: ReflectionIntrinsicHost<'gc>>(
         (MemberType::Base(base), FixedArg::Integral(IntegralParam::UInt64(value)))
             if matches!(&**base, BaseType::UInt64) =>
         {
-            if let Some(field) = instance
-                .instance_storage
-                .field::<u64>(owner.clone(), field_name)
-            {
+            if let Some(field) = instance.instance_storage.field::<u64>(*owner, field_name) {
                 field.write(*value);
                 true
             } else {
@@ -518,7 +480,7 @@ fn materialize_custom_attribute<'gc, T: ReflectionIntrinsicHost<'gc>>(
 
     if let Some(filter_type) = attribute_filter {
         let is_match = attribute_type == *filter_type
-            || ctx.is_a(attribute_type.clone().into(), filter_type.clone().into())?;
+            || ctx.is_a(attribute_type.into(), (*filter_type).into())?;
         if !is_match {
             return Ok(None);
         }
@@ -529,7 +491,7 @@ fn materialize_custom_attribute<'gc, T: ReflectionIntrinsicHost<'gc>>(
         Err(_) => return Ok(None),
     };
 
-    let instance = ctx.new_object(attribute_type.clone())?;
+    let instance = ctx.new_object(attribute_type)?;
 
     let instance_fields = attribute_type
         .definition()
@@ -606,7 +568,7 @@ pub(crate) fn collect_method_custom_attributes<'gc, T: ReflectionIntrinsicHost<'
 ) -> Result<Vec<ObjectRef<'gc>>, VmError> {
     let mut attributes = Vec::new();
 
-    let owner_type = method.parent.clone();
+    let owner_type = method.parent;
     let method_attributes = method
         .resolution()
         .definition()
@@ -631,7 +593,7 @@ pub(crate) fn collect_return_parameter_custom_attributes<'gc, T: ReflectionIntri
     method: MethodDescription,
     attribute_filter: Option<TypeDescription>,
 ) -> Result<Vec<ObjectRef<'gc>>, VmError> {
-    let owner_type = method.parent.clone();
+    let owner_type = method.parent;
     let return_attributes = method
         .resolution()
         .return_parameter_attributes(method.method_index())
@@ -660,7 +622,7 @@ pub(crate) fn collect_field_custom_attributes<'gc, T: ReflectionIntrinsicHost<'g
     field: dotnet_types::members::FieldDescription,
     attribute_filter: Option<TypeDescription>,
 ) -> Result<Vec<ObjectRef<'gc>>, VmError> {
-    let owner_type = field.parent.clone();
+    let owner_type = field.parent;
     // `field()` dereferences directly into the type definition's field list;
     // for lazy assemblies the attributes may not be loaded yet so we fall back
     // to an empty list (same behaviour as collect_method_custom_attributes when
@@ -812,9 +774,9 @@ fn get_runtime_method_metadata<'gc, T: ReflectionIntrinsicHost<'gc>>(
     idx: usize,
 ) -> ObjectRef<'gc> {
     let desc = MethodDescription::new(
-        td.clone(),
+        *td,
         lookup.clone(),
-        td.resolution.clone(),
+        td.resolution,
         MethodMemberIndex::Method(idx),
     );
     crate::common::get_runtime_method_obj(ctx, desc, lookup.clone())
@@ -826,7 +788,7 @@ fn member_lookup_target<'gc, T: ReflectionIntrinsicHost<'gc>>(
 ) -> Option<(TypeDescription, GenericLookup)> {
     match runtime_type {
         RuntimeType::Type(td) | RuntimeType::Generic(td, _) => Some((
-            td.clone(),
+            *td,
             build_generic_lookup_from_runtime_type(ctx, runtime_type),
         )),
         _ => {
@@ -989,11 +951,8 @@ pub(crate) fn preflight_type_member_objects<'gc, T: ReflectionIntrinsicHost<'gc>
             {
                 continue;
             }
-            let description = dotnet_types::members::FieldDescription::new(
-                td.clone(),
-                td.resolution.clone(),
-                index,
-            );
+            let description =
+                dotnet_types::members::FieldDescription::new(td, td.resolution, index);
             keys.push(CanonicalKey::Field(description, lookup.clone()));
         }
     }
@@ -1069,9 +1028,9 @@ pub fn handle_get_method_impl<'gc, T: ReflectionIntrinsicHost<'gc>>(
 
             let is_public = m.accessibility == MemberAccessibility::Access(Accessibility::Public);
             let desc = MethodDescription::new(
-                td.clone(),
+                td,
                 lookup.clone(),
-                td.resolution.clone(),
+                td.resolution,
                 MethodMemberIndex::Method(idx),
             );
             let is_static = !desc.signature().instance;
@@ -1173,9 +1132,9 @@ pub fn handle_get_constructor_impl<'gc, T: ReflectionIntrinsicHost<'gc>>(
             }
             let is_public = m.accessibility == MemberAccessibility::Access(Accessibility::Public);
             let desc = MethodDescription::new(
-                td.clone(),
+                *td,
                 lookup.clone(),
-                td.resolution.clone(),
+                td.resolution,
                 MethodMemberIndex::Method(idx),
             );
             let is_static = !desc.signature().instance;
@@ -1198,9 +1157,9 @@ pub fn handle_get_constructor_impl<'gc, T: ReflectionIntrinsicHost<'gc>>(
                 None => TypeFit::Exact,
                 Some(wanted) => {
                     let candidate = MethodDescription::new(
-                        td.clone(),
+                        *td,
                         lookup.clone(),
-                        td.resolution.clone(),
+                        td.resolution,
                         MethodMemberIndex::Method(idx),
                     );
                     match constructor_type_fit(ctx, &candidate, &lookup, wanted) {
@@ -1218,15 +1177,15 @@ pub fn handle_get_constructor_impl<'gc, T: ReflectionIntrinsicHost<'gc>>(
                     }
                     Some((best, current)) if fit == best => {
                         let candidate = MethodDescription::new(
-                            td.clone(),
+                            *td,
                             lookup.clone(),
-                            td.resolution.clone(),
+                            td.resolution,
                             MethodMemberIndex::Method(idx),
                         );
                         let previous = MethodDescription::new(
-                            td.clone(),
+                            *td,
                             lookup.clone(),
-                            td.resolution.clone(),
+                            td.resolution,
                             MethodMemberIndex::Method(current),
                         );
                         let candidate_more_specific =
@@ -1266,9 +1225,9 @@ pub fn handle_get_constructor_impl<'gc, T: ReflectionIntrinsicHost<'gc>>(
             #[cfg(feature = "multithreading")]
             {
                 let desc = MethodDescription::new(
-                    td.clone(),
+                    *td,
                     lookup.clone(),
-                    td.resolution.clone(),
+                    td.resolution,
                     MethodMemberIndex::Method(idx),
                 );
                 if let Some(step) = ctx.reflection_push_canonical_on_miss(
@@ -1348,9 +1307,9 @@ fn declared_method_descriptions(
     let mut methods = (0..td.definition().methods.len())
         .map(|index| {
             MethodDescription::new(
-                td.clone(),
+                *td,
                 lookup.clone(),
-                td.resolution.clone(),
+                td.resolution,
                 MethodMemberIndex::Method(index),
             )
         })
@@ -1358,55 +1317,55 @@ fn declared_method_descriptions(
     for (property, definition) in td.definition().properties.iter().enumerate() {
         if definition.getter.is_some() {
             methods.push(MethodDescription::new(
-                td.clone(),
+                *td,
                 lookup.clone(),
-                td.resolution.clone(),
+                td.resolution,
                 MethodMemberIndex::PropertyGetter(property),
             ));
         }
         if definition.setter.is_some() {
             methods.push(MethodDescription::new(
-                td.clone(),
+                *td,
                 lookup.clone(),
-                td.resolution.clone(),
+                td.resolution,
                 MethodMemberIndex::PropertySetter(property),
             ));
         }
         for other in 0..definition.other.len() {
             methods.push(MethodDescription::new(
-                td.clone(),
+                *td,
                 lookup.clone(),
-                td.resolution.clone(),
+                td.resolution,
                 MethodMemberIndex::PropertyOther { property, other },
             ));
         }
     }
     for (event, definition) in td.definition().events.iter().enumerate() {
         methods.push(MethodDescription::new(
-            td.clone(),
+            *td,
             lookup.clone(),
-            td.resolution.clone(),
+            td.resolution,
             MethodMemberIndex::EventAdd(event),
         ));
         methods.push(MethodDescription::new(
-            td.clone(),
+            *td,
             lookup.clone(),
-            td.resolution.clone(),
+            td.resolution,
             MethodMemberIndex::EventRemove(event),
         ));
         if definition.raise_event.is_some() {
             methods.push(MethodDescription::new(
-                td.clone(),
+                *td,
                 lookup.clone(),
-                td.resolution.clone(),
+                td.resolution,
                 MethodMemberIndex::EventRaise(event),
             ));
         }
         for other in 0..definition.other.len() {
             methods.push(MethodDescription::new(
-                td.clone(),
+                *td,
                 lookup.clone(),
-                td.resolution.clone(),
+                td.resolution,
                 MethodMemberIndex::EventOther { event, other },
             ));
         }
@@ -1474,7 +1433,7 @@ fn nested_type_descriptions(
         .definition()
         .enumerate_type_definitions()
         .filter_map(|(index, _)| {
-            let nested = TypeDescription::new(td.resolution.clone(), index);
+            let nested = TypeDescription::new(td.resolution, index);
             let definition = nested.definition();
             (definition.encloser == Some(td.index)
                 && nested_type_matches_flags(&nested, flags)
@@ -1504,9 +1463,7 @@ fn event_matches_binding_flags(
         MethodMemberIndex::EventAdd(index),
         MethodMemberIndex::EventRemove(index),
     ]
-    .map(|member| {
-        MethodDescription::new(td.clone(), lookup.clone(), td.resolution.clone(), member)
-    });
+    .map(|member| MethodDescription::new(*td, lookup.clone(), td.resolution, member));
     let instance = signatures.iter().any(|method| method.signature().instance);
     let static_member = signatures.iter().any(|method| !method.signature().instance);
     ((public && flags & BINDING_FLAGS_PUBLIC != 0)
@@ -1595,9 +1552,9 @@ fn select_events<'gc, T: ReflectionIntrinsicHost<'gc>>(
                 continue;
             }
             let accessor = MethodDescription::new(
-                td.clone(),
+                td,
                 lookup.clone(),
-                td.resolution.clone(),
+                td.resolution,
                 MethodMemberIndex::EventAdd(index),
             );
             events.push((accessor, lookup.clone()));
@@ -1632,7 +1589,7 @@ fn create_runtime_event_obj<'gc, T: ReflectionIntrinsicHost<'gc>>(
     let td = &accessor.parent;
     let event = &td.definition().events[index];
     let method_obj = |ctx: &mut T, index| -> Result<ObjectRef<'gc>, VmError> {
-        let desc = MethodDescription::new(td.clone(), lookup.clone(), td.resolution.clone(), index);
+        let desc = MethodDescription::new(*td, lookup.clone(), td.resolution, index);
         #[cfg(feature = "multithreading")]
         if owner_materialization {
             return crate::common::materialize_runtime_method_obj(ctx, desc, lookup.clone())
@@ -1668,7 +1625,7 @@ fn create_runtime_event_obj<'gc, T: ReflectionIntrinsicHost<'gc>>(
     let gc = ctx.gc_with_token(&ctx.no_active_borrows_token());
     let others = ctx.alloc_vec_ref(gc, vector);
     let ty = ctx.loader().corlib_wkt(WellKnown::SupportEventInfo)?;
-    let instance = ctx.new_object(ty.clone())?;
+    let instance = ctx.new_object(ty)?;
     let gc = ctx.gc_with_token(&ctx.no_active_borrows_token());
     let obj = ObjectRef::new(gc, HeapStorage::Obj(Box::new(instance)));
     ctx.register_new_object(&obj);
@@ -1683,27 +1640,27 @@ fn create_runtime_event_obj<'gc, T: ReflectionIntrinsicHost<'gc>>(
     obj.as_object_mut(gc, |instance| {
         let storage = &instance.instance_storage;
         ctx.loader()
-            .event_info_name_field(storage, ty.clone())
+            .event_info_name_field(storage, ty)
             .expect("validated event name slot")
             .write(name);
         ctx.loader()
-            .event_info_add_field(storage, ty.clone())
+            .event_info_add_field(storage, ty)
             .expect("validated event add slot")
             .write(add);
         ctx.loader()
-            .event_info_remove_field(storage, ty.clone())
+            .event_info_remove_field(storage, ty)
             .expect("validated event remove slot")
             .write(remove);
         ctx.loader()
-            .event_info_raise_field(storage, ty.clone())
+            .event_info_raise_field(storage, ty)
             .expect("validated event raise slot")
             .write(raise);
         ctx.loader()
-            .event_info_other_field(storage, ty.clone())
+            .event_info_other_field(storage, ty)
             .expect("validated event other slot")
             .write(others);
         ctx.loader()
-            .event_info_attributes_field(storage, ty.clone())
+            .event_info_attributes_field(storage, ty)
             .expect("validated event attributes slot")
             .write(attributes);
     });
@@ -1782,11 +1739,8 @@ fn collect_type_member_infos<'gc, T: ReflectionIntrinsicHost<'gc>>(
                 if member_name_matches(name_filter, &field.name, ignore_case)
                     && member_matches_binding_flags(is_public, is_static, flags)
                 {
-                    let desc = dotnet_types::members::FieldDescription::new(
-                        td.clone(),
-                        td.resolution.clone(),
-                        index,
-                    );
+                    let desc =
+                        dotnet_types::members::FieldDescription::new(td, td.resolution, index);
                     member_objs.push(crate::common::get_runtime_field_obj(
                         ctx,
                         desc,
@@ -1956,11 +1910,7 @@ fn select_members<'gc, T: ReflectionIntrinsicHost<'gc>>(
                 && member_matches_binding_flags(is_public, field.static_member, level_flags)
             {
                 result.push(SelectedMember::Field(
-                    dotnet_types::members::FieldDescription::new(
-                        td.clone(),
-                        td.resolution.clone(),
-                        index,
-                    ),
+                    dotnet_types::members::FieldDescription::new(td, td.resolution, index),
                     lookup.clone(),
                 ));
             }
@@ -2196,11 +2146,7 @@ pub fn handle_get_fields<'gc, T: ReflectionIntrinsicHost<'gc>>(
             };
 
             if match_public && match_static {
-                let desc = dotnet_types::members::FieldDescription::new(
-                    td.clone(),
-                    td.resolution.clone(),
-                    index,
-                );
+                let desc = dotnet_types::members::FieldDescription::new(td, td.resolution, index);
                 fields_objs.push(crate::common::get_runtime_field_obj(
                     ctx,
                     desc,
@@ -2252,14 +2198,10 @@ pub fn handle_get_field<'gc, T: ReflectionIntrinsicHost<'gc>>(
             };
 
             if match_public && match_static {
-                let desc = dotnet_types::members::FieldDescription::new(
-                    td.clone(),
-                    td.resolution.clone(),
-                    index,
-                );
+                let desc = dotnet_types::members::FieldDescription::new(td, td.resolution, index);
                 #[cfg(feature = "multithreading")]
                 if let Some(step) = ctx.reflection_push_canonical_on_miss(
-                    dotnet_vm_ops::effects::CanonicalKey::Field(desc.clone(), lookup.clone()),
+                    dotnet_vm_ops::effects::CanonicalKey::Field(desc, lookup.clone()),
                     0,
                 ) {
                     return step;
@@ -2337,9 +2279,9 @@ fn property_accessor_descriptions(
             .enumerate()
             .find_map(|(i, m)| {
                 (m.name == accessor_name).then_some(MethodDescription::new(
-                    td.clone(),
+                    *td,
                     lookup.clone(),
-                    td.resolution.clone(),
+                    td.resolution,
                     MethodMemberIndex::Method(i),
                 ))
             })
@@ -2347,9 +2289,9 @@ fn property_accessor_descriptions(
 
     let getter = if property.getter.is_some() {
         Some(MethodDescription::new(
-            td.clone(),
+            *td,
             lookup.clone(),
-            td.resolution.clone(),
+            td.resolution,
             MethodMemberIndex::PropertyGetter(index),
         ))
     } else {
@@ -2358,9 +2300,9 @@ fn property_accessor_descriptions(
 
     let setter = if property.setter.is_some() {
         Some(MethodDescription::new(
-            td.clone(),
+            *td,
             lookup.clone(),
-            td.resolution.clone(),
+            td.resolution,
             MethodMemberIndex::PropertySetter(index),
         ))
     } else {
@@ -2406,17 +2348,17 @@ fn collect_property_candidates(
             name,
             getter: getter_index.map(|method_index| {
                 MethodDescription::new(
-                    td.clone(),
+                    *td,
                     lookup.clone(),
-                    td.resolution.clone(),
+                    td.resolution,
                     MethodMemberIndex::Method(method_index),
                 )
             }),
             setter: setter_index.map(|method_index| {
                 MethodDescription::new(
-                    td.clone(),
+                    *td,
                     lookup.clone(),
-                    td.resolution.clone(),
+                    td.resolution,
                     MethodMemberIndex::Method(method_index),
                 )
             }),
@@ -2573,7 +2515,7 @@ fn create_runtime_property_obj<'gc, T: ReflectionIntrinsicHost<'gc>>(
     let property_type_obj = type_object(ctx, property_type_runtime)?;
 
     let property_info_type = ctx.loader().corlib_wkt(WellKnown::SupportPropertyInfo)?;
-    let property_info_instance = ctx.new_object(property_info_type.clone())?;
+    let property_info_instance = ctx.new_object(property_info_type)?;
 
     let gc = ctx.gc_with_token(&ctx.no_active_borrows_token());
     let property_info_obj = ObjectRef::new(gc, HeapStorage::Obj(Box::new(property_info_instance)));
@@ -2588,29 +2530,23 @@ fn create_runtime_property_obj<'gc, T: ReflectionIntrinsicHost<'gc>>(
 
     property_info_obj.as_object_mut(gc, |instance| {
         ctx.loader()
-            .property_info_name_field(&instance.instance_storage, property_info_type.clone())
+            .property_info_name_field(&instance.instance_storage, property_info_type)
             .expect("validated DotnetRs.PropertyInfo name support slot")
             .write(name_obj);
         ctx.loader()
-            .property_info_getter_field(&instance.instance_storage, property_info_type.clone())
+            .property_info_getter_field(&instance.instance_storage, property_info_type)
             .expect("validated DotnetRs.PropertyInfo getter support slot")
             .write(getter_obj);
         ctx.loader()
-            .property_info_setter_field(&instance.instance_storage, property_info_type.clone())
+            .property_info_setter_field(&instance.instance_storage, property_info_type)
             .expect("validated DotnetRs.PropertyInfo setter support slot")
             .write(setter_obj);
         ctx.loader()
-            .property_info_declaring_type_field(
-                &instance.instance_storage,
-                property_info_type.clone(),
-            )
+            .property_info_declaring_type_field(&instance.instance_storage, property_info_type)
             .expect("validated DotnetRs.PropertyInfo declaring-type support slot")
             .write(declaring_type_obj);
         ctx.loader()
-            .property_info_property_type_field(
-                &instance.instance_storage,
-                property_info_type.clone(),
-            )
+            .property_info_property_type_field(&instance.instance_storage, property_info_type)
             .expect("validated DotnetRs.PropertyInfo property-type support slot")
             .write(property_type_obj);
     });
@@ -2633,9 +2569,9 @@ fn materialize_runtime_property_obj<'gc, T: ReflectionIntrinsicHost<'gc>>(
     if let Some(object) = ctx.reflection_cached_accessor_member_obj(&accessor, &lookup) {
         return Ok(object);
     }
-    let declaring_type = accessor.parent.clone();
+    let declaring_type = accessor.parent;
     let declaring_runtime_type = if lookup.type_generics.is_empty() {
-        crate::common::declaring_type_for_definition(ctx, declaring_type.clone())
+        crate::common::declaring_type_for_definition(ctx, declaring_type)
     } else {
         let arguments = lookup
             .type_generics
@@ -2650,7 +2586,7 @@ fn materialize_runtime_property_obj<'gc, T: ReflectionIntrinsicHost<'gc>>(
                     })
             })
             .collect::<Result<Vec<_>, VmError>>()?;
-        RuntimeType::Generic(declaring_type.clone(), arguments)
+        RuntimeType::Generic(declaring_type, arguments)
     };
     let Some(property) = collect_property_candidates(&declaring_type, &lookup)
         .into_iter()
@@ -2834,9 +2770,9 @@ pub fn handle_get_constructors<'gc, T: ReflectionIntrinsicHost<'gc>>(
             }
             let is_public = m.accessibility == MemberAccessibility::Access(Accessibility::Public);
             let desc = MethodDescription::new(
-                td.clone(),
+                *td,
                 lookup.clone(),
-                td.resolution.clone(),
+                td.resolution,
                 MethodMemberIndex::Method(idx),
             );
             let is_static = !desc.signature().instance;

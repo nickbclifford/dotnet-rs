@@ -175,7 +175,7 @@ impl ConcreteType {
     }
 
     pub fn resolution(&self) -> ResolutionS {
-        self.source.clone()
+        self.source
     }
 
     pub fn is_interface(&self, loader: &impl TypeResolver) -> bool {
@@ -211,9 +211,9 @@ impl ConcreteType {
                     && method.accessibility == MemberAccessibility::Access(Accessibility::Public)
                 {
                     let desc = crate::members::MethodDescription::new(
-                        td.clone(),
+                        td,
                         GenericLookup::default(),
-                        td.resolution.clone(),
+                        td.resolution,
                         dotnetdll::prelude::MethodMemberIndex::Method(idx),
                     );
                     if desc.signature().parameters.is_empty() {
@@ -556,17 +556,17 @@ impl GenericLookup {
         match t {
             MethodType::Base(b) => {
                 let mut err = None;
-                let concrete_base = b.map(|t| match self.make_concrete(res.clone(), t, _loader) {
+                let concrete_base = b.map(|t| match self.make_concrete(res, t, _loader) {
                     Ok(c) => c,
                     Err(e) => {
                         err = Some(e);
-                        ConcreteType::new(res.clone(), BaseType::Boolean)
+                        ConcreteType::new(res, BaseType::Boolean)
                     }
                 });
                 if let Some(e) = err {
                     Err(e)
                 } else {
-                    let concrete = ConcreteType::new(res.clone(), concrete_base);
+                    let concrete = ConcreteType::new(res, concrete_base);
 
                     #[cfg(feature = "generic-constraint-validation")]
                     {
@@ -591,7 +591,7 @@ impl GenericLookup {
                             // being validated on this thread, we have a constraint cycle.
                             // Short-circuit permissively to avoid infinite recursion on
                             // valid recursive BCL constraints.
-                            let key = (res.clone(), base);
+                            let key = (res, base);
                             let already_visiting =
                                 CONSTRAINT_VALIDATION_VISITING.with(|v| v.borrow().contains(&key));
                             if already_visiting {
@@ -599,7 +599,7 @@ impl GenericLookup {
                                 return Ok(concrete);
                             }
 
-                            let td = _loader.locate_type(res.clone(), base)?;
+                            let td = _loader.locate_type(res, base)?;
                             let lookup = GenericLookup::from_arcs(parameters.into(), Arc::new([]));
                             let generic_parameters = &td.definition().generic_parameters;
 
@@ -642,11 +642,10 @@ impl GenericLookup {
                             }
 
                             // Mark in-progress, validate, then always clear the mark.
-                            CONSTRAINT_VALIDATION_VISITING
-                                .with(|v| v.borrow_mut().insert(key.clone()));
+                            CONSTRAINT_VALIDATION_VISITING.with(|v| v.borrow_mut().insert(key));
                             CONSTRAINT_VALIDATION_DEPTH.with(|d| *d.borrow_mut() += 1);
                             let validate_result = lookup.validate_constraints(
-                                td.resolution.clone(),
+                                td.resolution,
                                 _loader,
                                 generic_parameters,
                                 false,
@@ -780,7 +779,7 @@ impl GenericLookup {
             // Type constraints
             for constraint in &param.type_constraints {
                 let constraint_type =
-                    self.make_concrete(res.clone(), constraint.constraint_type.clone(), loader)?;
+                    self.make_concrete(res, constraint.constraint_type.clone(), loader)?;
                 if !comparer.is_assignable_to(arg, &constraint_type)? {
                     return Err(TypeResolutionError::GenericConstraintViolation(
                         format!(
@@ -984,7 +983,7 @@ mod constraint_cycle_tests {
             } else {
                 self.fallback_type_index
             };
-            Ok(TypeDescription::new(ty.resolution().clone(), type_index))
+            Ok(TypeDescription::new(ty.resolution(), type_index))
         }
     }
 
@@ -1005,7 +1004,7 @@ mod constraint_cycle_tests {
             fallback_type_index: crate::type_index_from_usize(2),
         };
 
-        let arg = ConcreteType::new(res.clone(), BaseType::Boolean);
+        let arg = ConcreteType::new(res, BaseType::Boolean);
         let lookup = GenericLookup::new(vec![arg]);
 
         let param: Generic<'static, MemberType> = Generic::new("T");
@@ -1036,7 +1035,7 @@ mod constraint_cycle_tests {
             fallback_type_index: crate::type_index_from_usize(2),
         };
 
-        let arg = ConcreteType::new(res.clone(), BaseType::Boolean);
+        let arg = ConcreteType::new(res, BaseType::Boolean);
         let lookup = GenericLookup::new(vec![arg]);
         let params: Vec<Generic<'static, MemberType>> = vec![];
 
@@ -1064,7 +1063,7 @@ mod constraint_cycle_tests {
             fallback_type_index: crate::type_index_from_usize(2),
         };
 
-        let arg = ConcreteType::new(res.clone(), BaseType::Boolean);
+        let arg = ConcreteType::new(res, BaseType::Boolean);
         let lookup = GenericLookup::new(vec![arg]);
         let params: Vec<Generic<'static, MemberType>> = vec![Generic::new("T"), Generic::new("U")];
 
@@ -1101,7 +1100,7 @@ mod constraint_cycle_tests {
             fallback_type_index: crate::type_index_from_usize(2),
         };
 
-        let arg = ConcreteType::new(res.clone(), BaseType::Boolean);
+        let arg = ConcreteType::new(res, BaseType::Boolean);
         let lookup = GenericLookup::new(vec![arg]);
 
         // Constraint: T must implement T itself (TypeGeneric(0) — direct self-reference).
@@ -1147,7 +1146,7 @@ mod constraint_cycle_tests {
             fallback_type_index: crate::type_index_from_usize(2),
         };
 
-        let arg = ConcreteType::new(res.clone(), BaseType::Boolean);
+        let arg = ConcreteType::new(res, BaseType::Boolean);
         let lookup = GenericLookup::new(vec![arg]);
 
         // Outer param T with constraint ICyclicConstraint<T> — creates the cycle.
@@ -1176,7 +1175,7 @@ mod constraint_cycle_tests {
         };
 
         // bool is a value type; it should fail a reference-type constraint.
-        let arg = ConcreteType::new(res.clone(), BaseType::Boolean);
+        let arg = ConcreteType::new(res, BaseType::Boolean);
         let lookup = GenericLookup::new(vec![arg]);
 
         let mut param: Generic<'static, MemberType> = Generic::new("T");

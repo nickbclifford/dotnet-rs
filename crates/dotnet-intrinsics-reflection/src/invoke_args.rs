@@ -60,7 +60,7 @@ pub(crate) fn param_shape<'gc, T: ReflectionIntrinsicHost<'gc>>(
 ) -> Result<ParamShape, dotnet_types::error::TypeResolutionError> {
     let concrete = lookup.make_concrete(method.resolution(), ty.clone(), ctx.loader().as_ref())?;
     let td = ctx.loader().find_concrete_type(concrete.clone())?;
-    let value_type = ctx.reflection_is_value_type_with_lookup(td.clone(), lookup)?;
+    let value_type = ctx.reflection_is_value_type_with_lookup(td, lookup)?;
     Ok(ParamShape {
         concrete,
         td,
@@ -88,7 +88,7 @@ pub(crate) fn is_byref_like<'gc, T: ReflectionIntrinsicHost<'gc>>(
         .iter()
         .any(|attribute| {
             ctx.loader()
-                .locate_attribute(td.resolution.clone(), attribute)
+                .locate_attribute(td.resolution, attribute)
                 .is_ok_and(|ctor| ctor.parent.type_name() == IS_BYREF_LIKE_ATTRIBUTE)
         })
 }
@@ -139,10 +139,10 @@ fn heap_concrete<'gc, T: ReflectionIntrinsicHost<'gc>>(
                 .cloned()
                 .collect();
             Some(Some(if arity == 0 || args.len() != arity {
-                o.description.clone().into()
+                o.description.into()
             } else {
                 ConcreteType::new(
-                    o.description.resolution.clone(),
+                    o.description.resolution,
                     BaseType::Type {
                         source: TypeSource::Generic {
                             base: UserType::Definition(o.description.index),
@@ -171,10 +171,10 @@ fn declaring_concrete(method: &MethodDescription, lookup: &GenericLookup) -> Con
     let arity = parent.definition().generic_parameters.len();
     let args: Vec<_> = lookup.type_generics.iter().take(arity).cloned().collect();
     if arity == 0 || args.len() != arity {
-        return parent.clone().into();
+        return (*parent).into();
     }
     ConcreteType::new(
-        parent.resolution.clone(),
+        parent.resolution,
         BaseType::Type {
             source: TypeSource::Generic {
                 base: UserType::Definition(parent.index),
@@ -245,7 +245,7 @@ pub(crate) fn plan_argument<'gc, T: ReflectionIntrinsicHost<'gc>>(
         return Ok(ArgPlan::Default);
     }
     let Some(boxed) = arg.as_heap_storage(|storage| match storage {
-        HeapStorage::Boxed(o) => Some(o.description.clone()),
+        HeapStorage::Boxed(o) => Some(o.description),
         _ => None,
     }) else {
         return Ok(ArgPlan::Reject);
@@ -280,7 +280,7 @@ pub(crate) fn nullable_with_value<'gc, T: ReflectionIntrinsicHost<'gc>>(
 ) -> Result<StackValue<'gc>, StepResult> {
     let lookup = shape.concrete.make_lookup();
     let instance = ctx
-        .reflection_new_object_with_lookup(shape.td.clone(), &lookup)
+        .reflection_new_object_with_lookup(shape.td, &lookup)
         .map_err(|e| StepResult::Error(e.into()))?;
     let layout = instance.instance_storage.layout().clone();
     // `Nullable<T>`'s fields are private BCL layout, so they are found by name.
@@ -424,9 +424,9 @@ pub(crate) fn select_constructor<'gc, T: ReflectionIntrinsicHost<'gc>>(
             continue;
         }
         let candidate = MethodDescription::new(
-            td.clone(),
+            *td,
             lookup.clone(),
-            td.resolution.clone(),
+            td.resolution,
             MethodMemberIndex::Method(index),
         );
         let signature = candidate.signature();

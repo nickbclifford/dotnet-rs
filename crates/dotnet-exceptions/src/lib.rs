@@ -36,16 +36,13 @@ fn read_exception_string_field<'gc>(
     exception_type: &TypeDescription,
     field_name: &str,
 ) -> Option<String> {
-    if !obj
-        .instance_storage
-        .has_field(exception_type.clone(), field_name)
-    {
+    if !obj.instance_storage.has_field(*exception_type, field_name) {
         return None;
     }
 
     let field = obj
         .instance_storage
-        .field::<ObjectRef<'gc>>(exception_type.clone(), field_name)
+        .field::<ObjectRef<'gc>>(*exception_type, field_name)
         .expect("Exception string field must be an object reference");
     let field_ref = field.read();
     let field_inner = field_ref.0?;
@@ -66,10 +63,7 @@ fn write_exception_string_field<'gc>(
     field_name: &str,
     value: String,
 ) {
-    if !obj
-        .instance_storage
-        .has_field(exception_type.clone(), field_name)
-    {
+    if !obj.instance_storage.has_field(*exception_type, field_name) {
         return;
     }
 
@@ -79,7 +73,7 @@ fn write_exception_string_field<'gc>(
 
     let field = obj
         .instance_storage
-        .field::<ObjectRef<'gc>>(exception_type.clone(), field_name)
+        .field::<ObjectRef<'gc>>(*exception_type, field_name)
         .expect("Exception string field must be an object reference");
     field.write(str_obj);
 }

@@ -93,7 +93,7 @@ fn static_field_thread<'gc, T: VesOps<'gc>>(ctx: &T, field: &FieldDescription) -
         .iter()
         .any(|attribute| {
             ctx.loader()
-                .locate_attribute(field.parent.resolution.clone(), attribute)
+                .locate_attribute(field.parent.resolution, attribute)
                 .is_ok_and(|ctor| ctor.parent.type_name() == "System.ThreadStaticAttribute")
         })
         .then(|| ctx.thread_id().as_u64())
@@ -109,13 +109,11 @@ fn static_field_storage<'gc, T: VesOps<'gc>>(
 > {
     let thread = static_field_thread(ctx, field);
     let storage = match thread {
-        Some(id) => ctx.statics().get_for_thread(
-            field.parent.clone(),
-            generics,
-            id,
-            ctx.thread_id().as_u64(),
-        )?,
-        None => ctx.statics().get(field.parent.clone(), generics),
+        Some(id) => {
+            ctx.statics()
+                .get_for_thread(field.parent, generics, id, ctx.thread_id().as_u64())?
+        }
+        None => ctx.statics().get(field.parent, generics),
     };
     Ok((storage, thread))
 }
@@ -168,9 +166,9 @@ pub fn ldfld<'gc, T: VesOps<'gc>>(ctx: &mut T, param0: &FieldSource, volatile: b
 
     let res_ctx = ctx
         .current_context()
-        .for_type_with_generics(field.parent.clone(), &lookup);
+        .for_type_with_generics(field.parent, &lookup);
     let name = &field.field().name;
-    let t = dotnet_vm_ops::vm_try!(res_ctx.get_field_type(field.clone()));
+    let t = dotnet_vm_ops::vm_try!(res_ctx.get_field_type(field));
 
     let _ordering = if volatile {
         AtomicOrdering::SeqCst
@@ -205,11 +203,10 @@ pub fn ldfld<'gc, T: VesOps<'gc>>(ctx: &mut T, param0: &FieldSource, volatile: b
         }
     }
 
-    let layout =
-        dotnet_vm_ops::vm_try!(instance_field_layout_cached(field.parent.clone(), &res_ctx));
-    let field_layout = layout
-        .get_field(field.parent.clone(), name.as_ref())
-        .expect("field was resolved from field.parent by locate_field, so it exists in that type's layout");
+    let layout = dotnet_vm_ops::vm_try!(instance_field_layout_cached(field.parent, &res_ctx));
+    let field_layout = layout.get_field(field.parent, name.as_ref()).expect(
+        "field was resolved from field.parent by locate_field, so it exists in that type's layout",
+    );
 
     let offset = base_offset + field_layout.position;
     let target_type = dotnet_vm_ops::vm_try!(ctx.loader().find_concrete_type(t));
@@ -264,9 +261,9 @@ pub fn stfld<'gc, T: VesOps<'gc>>(ctx: &mut T, param0: &FieldSource, volatile: b
 
     let res_ctx = ctx
         .current_context()
-        .for_type_with_generics(field.parent.clone(), &lookup);
+        .for_type_with_generics(field.parent, &lookup);
     let name = &field.field().name;
-    let _t = dotnet_vm_ops::vm_try!(res_ctx.get_field_type(field.clone()));
+    let _t = dotnet_vm_ops::vm_try!(res_ctx.get_field_type(field));
 
     let _ordering = if volatile {
         AtomicOrdering::SeqCst
@@ -274,11 +271,10 @@ pub fn stfld<'gc, T: VesOps<'gc>>(ctx: &mut T, param0: &FieldSource, volatile: b
         AtomicOrdering::Release
     };
 
-    let layout =
-        dotnet_vm_ops::vm_try!(instance_field_layout_cached(field.parent.clone(), &res_ctx));
-    let field_layout = layout
-        .get_field(field.parent.clone(), name.as_ref())
-        .expect("field was resolved from field.parent by locate_field, so it exists in that type's layout");
+    let layout = dotnet_vm_ops::vm_try!(instance_field_layout_cached(field.parent, &res_ctx));
+    let field_layout = layout.get_field(field.parent, name.as_ref()).expect(
+        "field was resolved from field.parent by locate_field, so it exists in that type's layout",
+    );
 
     let offset = if field.parent.type_name() == "System.String" && name == "_firstChar" {
         base_offset
@@ -321,7 +317,7 @@ pub fn ldsfld<'gc, T: VesOps<'gc>>(
     let static_lookup = canonical_static_lookup(&field, &lookup);
 
     // Special fields check (intrinsic fields)
-    if ctx.is_intrinsic_field_cached(field.clone()) {
+    if ctx.is_intrinsic_field_cached(field) {
         let type_generics = ctx.current_context().generics.type_generics.clone();
         return ctx.execute_intrinsic_field(field, type_generics, false);
     }
@@ -467,7 +463,7 @@ pub(crate) fn static_field_leaf<'gc, T: VesOps<'gc>>(
         } => {
             let res_ctx = ctx
                 .current_context()
-                .for_type_with_generics(field.parent.clone(), &generics);
+                .for_type_with_generics(field.parent, &generics);
             let name = &field.field().name;
             let ordering = if volatile {
                 AtomicOrdering::SeqCst
@@ -478,12 +474,9 @@ pub(crate) fn static_field_leaf<'gc, T: VesOps<'gc>>(
             // Thread-safe path: use GlobalState.
             let (storage, _) = static_field_try!(static_field_storage(ctx, &field, &generics));
             let t = static_field_try!(res_ctx.make_concrete(&field.field().return_type));
-            if let Some(pointer) = load_static_object_ref_pointer(
-                &storage.storage,
-                field.parent.clone(),
-                name,
-                ordering,
-            ) {
+            if let Some(pointer) =
+                load_static_object_ref_pointer(&storage.storage, field.parent, name, ordering)
+            {
                 // SAFETY: F5.TracesEveryGcRef — the manager retains this static storage and
                 // traces this ObjectRef slot at STW, keeping its referent live for this mutation;
                 // the pointer atomic returns the original provenance-bearing storage pointer.
@@ -493,7 +486,7 @@ pub(crate) fn static_field_leaf<'gc, T: VesOps<'gc>>(
 
             let val_bytes = storage
                 .storage
-                .get_field_atomic(field.parent.clone(), name, ordering);
+                .get_field_atomic(field.parent, name, ordering);
 
             // Unmanaged pointer fields occupy one native word in storage and live on the
             // evaluation stack as a native int, exactly as `ldfld` reads them. Routing them
@@ -526,7 +519,7 @@ pub(crate) fn static_field_leaf<'gc, T: VesOps<'gc>>(
             let name = &field.field().name;
             let res_ctx = ctx
                 .current_context()
-                .for_type_with_generics(field.parent.clone(), &generics);
+                .for_type_with_generics(field.parent, &generics);
             let ordering = if volatile {
                 AtomicOrdering::SeqCst
             } else {
@@ -537,7 +530,7 @@ pub(crate) fn static_field_leaf<'gc, T: VesOps<'gc>>(
             let (storage, _) = static_field_try!(static_field_storage(ctx, &field, &generics));
             let layout = storage.layout();
             let field_layout = layout
-                .get_field(field.parent.clone(), name.as_ref())
+                .get_field(field.parent, name.as_ref())
                 .expect("field was resolved from field.parent by locate_field, so it exists in that type's layout");
             let mut val_bytes = vec![0u8; field_layout.layout.size().as_usize()];
             if !matches!(value, Ok(None)) {
@@ -563,7 +556,7 @@ pub(crate) fn static_field_leaf<'gc, T: VesOps<'gc>>(
                     if let CTSValue::Ref(reference) = &converted
                         && store_static_object_ref_pointer(
                             &storage.storage,
-                            field.parent.clone(),
+                            field.parent,
                             name,
                             reference.to_storage_ptr(),
                             ordering,
@@ -575,7 +568,7 @@ pub(crate) fn static_field_leaf<'gc, T: VesOps<'gc>>(
                 }
             } else if store_static_object_ref_pointer(
                 &storage.storage,
-                field.parent.clone(),
+                field.parent,
                 name,
                 ptr::null_mut(),
                 ordering,
@@ -591,7 +584,7 @@ pub(crate) fn static_field_leaf<'gc, T: VesOps<'gc>>(
         StaticFieldLeafInput::Address { field, generics } => {
             let res_ctx = ctx
                 .current_context()
-                .for_type_with_generics(field.parent.clone(), &generics);
+                .for_type_with_generics(field.parent, &generics);
             let name = &field.field().name;
 
             let (storage, thread_id) =
@@ -600,13 +593,13 @@ pub(crate) fn static_field_leaf<'gc, T: VesOps<'gc>>(
 
             let layout = storage.layout();
             let field_layout = layout
-                .get_field(field.parent.clone(), name.as_ref())
+                .get_field(field.parent, name.as_ref())
                 .expect("field was resolved from field.parent by locate_field, so it exists in that type's layout");
             // SAFETY: F10.RawMemoryAccessValid — `field_layout.position` was resolved from this static storage's own layout, so the
             // derived field address remains within its fixed backing allocation.
             let field_ptr = unsafe { base_ptr.add(field_layout.position.as_usize()) };
 
-            let t = static_field_try!(res_ctx.get_field_type(field.clone()));
+            let t = static_field_try!(res_ctx.get_field_type(field));
             let target_type = static_field_try!(ctx.loader().find_concrete_type(t));
 
             Ok(StaticFieldLeafResult::Address(StackValue::ManagedPtr(
@@ -713,7 +706,7 @@ pub fn ldflda<'gc, T: VesOps<'gc>>(ctx: &mut T, param0: &FieldSource) -> StepRes
 
                 if !ptr.is_null() {
                     let target_type =
-                        dotnet_vm_ops::vm_try!(ctx.current_context().get_field_desc(field.clone()));
+                        dotnet_vm_ops::vm_try!(ctx.current_context().get_field_desc(field));
                     let offset = if field.field().name == "Data" {
                         ByteOffset::new(0)
                     } else {
@@ -755,14 +748,13 @@ pub fn ldflda<'gc, T: VesOps<'gc>>(ctx: &mut T, param0: &FieldSource) -> StepRes
 
     let res_ctx = ctx
         .current_context()
-        .for_type_with_generics(field.parent.clone(), &lookup);
+        .for_type_with_generics(field.parent, &lookup);
     let name = &field.field().name;
 
-    let layout =
-        dotnet_vm_ops::vm_try!(instance_field_layout_cached(field.parent.clone(), &res_ctx));
-    let field_layout = layout
-        .get_field(field.parent.clone(), name.as_ref())
-        .expect("field was resolved from field.parent by locate_field, so it exists in that type's layout");
+    let layout = dotnet_vm_ops::vm_try!(instance_field_layout_cached(field.parent, &res_ctx));
+    let field_layout = layout.get_field(field.parent, name.as_ref()).expect(
+        "field was resolved from field.parent by locate_field, so it exists in that type's layout",
+    );
 
     let field_offset = if field.parent.type_name() == "System.String" && name == "_firstChar" {
         base_offset

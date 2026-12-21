@@ -122,7 +122,7 @@ impl MethodDescription {
     }
 
     pub fn resolution(&self) -> ResolutionS {
-        self.method_resolution.clone()
+        self.method_resolution
     }
 
     /// Maps a `(TypeIndex, MethodMemberIndex)` pair to the corresponding [`MethodIndex`].
@@ -279,7 +279,7 @@ impl FieldDescription {
     }
 
     pub fn resolution(&self) -> ResolutionS {
-        self.field_resolution.clone()
+        self.field_resolution
     }
 }
 
@@ -483,7 +483,7 @@ mod generic_slot_tests {
         resolution.push_method(index, method);
         let res = crate::resolution::leaked_test_resolution(resolution);
         MethodDescription::new(
-            TypeDescription::new(res.clone(), index),
+            TypeDescription::new(res, index),
             GenericLookup::default(),
             res,
             MethodMemberIndex::Method(0),

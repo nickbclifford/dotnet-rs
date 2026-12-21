@@ -964,7 +964,7 @@ fn execute_cil_program_with_loader_result(
     let _typedef = &res_s.definition()[type_idx];
     let method_def = &res_s.definition()[method_idx];
 
-    let td = TypeDescription::new(res_s.clone(), type_idx);
+    let td = TypeDescription::new(res_s, type_idx);
     let method_index = td
         .definition()
         .methods

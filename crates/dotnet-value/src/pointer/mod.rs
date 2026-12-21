@@ -493,7 +493,7 @@ impl<'gc> ManagedPtr<'gc> {
         &self.origin
     }
     pub fn inner_type(&self) -> TypeDescription {
-        self.inner_type.clone()
+        self.inner_type
     }
     pub fn is_pinned(&self) -> bool {
         self.flags & MANAGED_PTR_FLAG_PINNED != 0

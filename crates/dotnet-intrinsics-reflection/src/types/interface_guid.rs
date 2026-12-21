@@ -108,7 +108,7 @@ pub(super) fn append_members(
 
 fn visible(attributes: &[Attribute<'_>], td: &TypeDescription, loader: &AssemblyLoader) -> bool {
     for attr in attributes {
-        let Ok(ctor) = loader.locate_attribute(td.resolution.clone(), attr) else {
+        let Ok(ctor) = loader.locate_attribute(td.resolution, attr) else {
             continue;
         };
         if ctor.parent.type_name() == "System.Runtime.InteropServices.ComVisibleAttribute" {

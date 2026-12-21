@@ -280,7 +280,7 @@ fn canonical_concrete(ty: &ConcreteType, loader: Option<&AssemblyLoader>) -> Con
     let canon_user = |source: ResolutionS,
                       user: UserType|
      -> (ResolutionS, UserType, Option<BaseType<ConcreteType>>) {
-        match loader.and_then(|l| l.locate_type(source.clone(), user).ok()) {
+        match loader.and_then(|l| l.locate_type(source, user).ok()) {
             Some(td) => {
                 let primitive = primitive_base(&td);
                 (td.resolution, UserType::Definition(td.index), primitive)
@@ -671,13 +671,13 @@ impl StaticStorageManager {
         description: TypeDescription,
         context: &ResolutionContext,
     ) -> Result<Arc<FieldLayoutManager>, TypeResolutionError> {
-        let key = (description.clone(), context.generics.clone());
+        let key = (description, context.generics.clone());
 
         if let Some(cached) = context.caches().static_field_layout_cache.get(&key) {
             return Ok(cached);
         }
 
-        let result = Arc::new(static_fields(description.clone(), context)?);
+        let result = Arc::new(static_fields(description, context)?);
         context
             .caches()
             .static_field_layout_cache
@@ -719,11 +719,7 @@ impl StaticStorageManager {
         owner: u64,
         actor: u64,
     ) -> Result<Arc<StaticStorage>, MemoryAccessError> {
-        let key = (
-            description.clone(),
-            self.canonical_lookup(generics, None),
-            owner,
-        );
+        let key = (description, self.canonical_lookup(generics, None), owner);
         {
             let state = self.thread_statics.read();
             if state.exited.contains(&owner) {
@@ -768,10 +764,8 @@ impl StaticStorageManager {
         actor: u64,
     ) -> Result<Arc<StaticStorage>, MemoryAccessError> {
         match metadata.thread_id {
-            Some(id) => {
-                self.get_for_thread(metadata.type_desc.clone(), &metadata.generics, id, actor)
-            }
-            None => Ok(self.get(metadata.type_desc.clone(), &metadata.generics)),
+            Some(id) => self.get_for_thread(metadata.type_desc, &metadata.generics, id, actor),
+            None => Ok(self.get(metadata.type_desc, &metadata.generics)),
         }
     }
 
@@ -791,7 +785,7 @@ impl StaticStorageManager {
         description: TypeDescription,
         generics: &GenericLookup,
     ) -> Arc<StaticStorage> {
-        self.lookup_in_shard(description.clone(), generics)
+        self.lookup_in_shard(description, generics)
             .expect("Static storage should have been initialized via init()")
     }
 
@@ -801,14 +795,14 @@ impl StaticStorageManager {
         description: TypeDescription,
         generics: &GenericLookup,
     ) -> InitState {
-        self.lookup_in_shard(description.clone(), generics)
+        self.lookup_in_shard(description, generics)
             .map(|s| s.init_state())
             .unwrap_or(InitState::Uninitialized)
     }
 
     /// Mark a type as failed after its .cctor throws an exception.
     pub fn mark_failed(&self, description: TypeDescription, generics: &GenericLookup) {
-        if let Some(storage) = self.lookup_in_shard(description.clone(), generics) {
+        if let Some(storage) = self.lookup_in_shard(description, generics) {
             {
                 let _lock = storage.initialization.mutex.lock();
                 if let InitState::Initializing(owner) = storage.init_state() {
@@ -905,7 +899,7 @@ impl StaticStorageManager {
         thread_id: dotnet_utils::ArenaId,
     ) -> Result<StaticInitResult, TypeResolutionError> {
         let key = (
-            description.clone(),
+            description,
             self.canonical_lookup(context.generics, Some(context.loader())),
         );
         let shard_idx = self.get_shard_idx(&key);
@@ -924,7 +918,7 @@ impl StaticStorageManager {
             // Use the cached layout if available, or create and cache it.
             // DO NOT hold the shard lock while doing layout computation,
             // as it might be expensive or trigger recursive resolutions.
-            let layout = self.get_static_field_layout(description.clone(), context)?;
+            let layout = self.get_static_field_layout(description, context)?;
             let size = layout.size();
             let mut data = vec![0; size.as_usize()];
 
@@ -934,8 +928,7 @@ impl StaticStorageManager {
                 let Some(initial_data) = &field.initial_value else {
                     continue;
                 };
-                let Some(field_layout) = layout.get_field(description.clone(), field.name.as_ref())
-                else {
+                let Some(field_layout) = layout.get_field(description, field.name.as_ref()) else {
                     continue;
                 };
 
@@ -970,7 +963,7 @@ impl StaticStorageManager {
         }
 
         // Get the storage and check its state.
-        let storage = self.get(description.clone(), context.generics);
+        let storage = self.get(description, context.generics);
         let state = storage.init_state();
 
         if state == InitState::Initialized {

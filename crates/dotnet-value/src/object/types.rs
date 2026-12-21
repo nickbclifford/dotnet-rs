@@ -440,7 +440,7 @@ impl<'a, 'gc> Arbitrary<'a> for Object<'gc> {
 impl<'gc> Clone for Object<'gc> {
     fn clone(&self) -> Self {
         Self {
-            description: self.description.clone(),
+            description: self.description,
             generics: self.generics.clone(),
             instance_storage: self.instance_storage.clone(),
             has_finalizer: self.has_finalizer,

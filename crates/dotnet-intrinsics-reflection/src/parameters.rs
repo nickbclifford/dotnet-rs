@@ -105,15 +105,12 @@ pub(crate) fn resolve_runtime_parameter<'gc>(
     obj.try_as_object(|instance| {
         let method_index = ctx
             .loader()
-            .parameter_info_method_index_field(
-                &instance.instance_storage,
-                instance.description.clone(),
-            )
+            .parameter_info_method_index_field(&instance.instance_storage, instance.description)
             .expect("validated ParameterInfo method-index support slot")
             .read();
         let position = ctx
             .loader()
-            .parameter_info_position_field(&instance.instance_storage, instance.description.clone())
+            .parameter_info_position_field(&instance.instance_storage, instance.description)
             .expect("validated ParameterInfo position support slot")
             .read();
         let (m_desc, lookup) = ctx.reflection_runtime_method_by_index(method_index);

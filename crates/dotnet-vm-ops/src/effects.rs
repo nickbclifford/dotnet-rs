@@ -127,7 +127,7 @@ impl<'gc> PointerDescriptor<'gc> {
                     origin: origin.clone(),
                     offset: *offset,
                 },
-                inner_type.clone(),
+                *inner_type,
                 *pinned,
             )
             .observe_address()
@@ -143,7 +143,7 @@ impl<'gc> PointerDescriptor<'gc> {
                 origin: origin.clone(),
                 offset: *offset,
             },
-            inner_type.clone(),
+            *inner_type,
             *pinned,
         )
         .into())
@@ -1790,7 +1790,7 @@ impl VmEffects {
         loop {
             let probe = {
                 let mut vm = self.vm().await?;
-                vm.with(|region| region.probe_initializer(description.clone(), &generics))??
+                vm.with(|region| region.probe_initializer(description, &generics))??
             };
             match probe {
                 RootedInitProbe::Complete => return Ok(()),

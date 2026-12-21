@@ -163,7 +163,7 @@ impl VmtCacheAdapter for VmResolverCaches {
             return None;
         }
         self.caches.vmt_cache.record_key_clones(3);
-        let key = (base_method.clone(), this_type.clone(), generics.clone());
+        let key = (base_method.clone(), *this_type, generics.clone());
         let result = self
             .caches
             .vmt_cache
@@ -341,9 +341,9 @@ mod vmt_key_tests {
         let methods = (0..ty.definition().methods.len())
             .map(|i| {
                 MethodDescription::new(
-                    ty.clone(),
+                    ty,
                     GenericLookup::default(),
-                    ty.resolution.clone(),
+                    ty.resolution,
                     MethodMemberIndex::Method(i),
                 )
             })
@@ -360,12 +360,7 @@ mod vmt_key_tests {
         let base = object_methods[0].clone();
         let target = string_methods[0].clone();
         assert!(caches.get_vmt_cached(&base, &string, &generics).is_none());
-        caches.set_vmt_cached(
-            base.clone(),
-            string.clone(),
-            generics.clone(),
-            target.clone(),
-        );
+        caches.set_vmt_cached(base.clone(), string, generics.clone(), target.clone());
         for _ in 0..2 {
             assert_eq!(
                 caches.get_vmt_cached(&base, &string, &generics),
@@ -379,7 +374,7 @@ mod vmt_key_tests {
         );
         assert!(caches.get_vmt_cached(&base, &object, &generics).is_none());
         let mut type_generics = generics.clone();
-        type_generics.set_type_generics(vec![object.clone().into()].into());
+        type_generics.set_type_generics(vec![object.into()].into());
         assert!(
             caches
                 .get_vmt_cached(&base, &string, &type_generics)
@@ -400,12 +395,12 @@ mod vmt_key_tests {
         let (_, object_methods) = methods(&loader, "System.Object");
         let (string, string_methods) = methods(&loader, "System.String");
         let generics = GenericLookup::default();
-        let key = (object_methods[0].clone(), string.clone(), generics.clone());
+        let key = (object_methods[0].clone(), string, generics.clone());
         let mut epoch = dotnet_types::resolution::MetadataEpoch::new();
         epoch.changed();
         caches.set_vmt_cached(
             object_methods[0].clone(),
-            string.clone(),
+            string,
             generics,
             string_methods[0].clone(),
         );

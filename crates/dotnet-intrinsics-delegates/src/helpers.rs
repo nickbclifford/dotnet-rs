@@ -22,7 +22,7 @@ use dotnet_vm_ops::ops::{DelegateIntrinsicHost, LoaderOps, MemoryOps, Resolution
 /// open shapes can conservatively fail even though the type is unquestionably in the
 /// delegate hierarchy.
 pub fn is_delegate_type<T: LoaderOps>(ctx: &T, td: TypeDescription) -> bool {
-    is_type_or_ancestor_named(ctx, td.clone(), |canonical| {
+    is_type_or_ancestor_named(ctx, td, |canonical| {
         canonical == "System.Delegate" || canonical == "System.MulticastDelegate"
     })
 }
@@ -31,7 +31,7 @@ fn classify_delegate_dispatch<T: LoaderOps>(
     ctx: &T,
     method: &MethodDescription,
 ) -> DelegateDispatchKind {
-    if !is_delegate_type(ctx, method.parent.clone()) {
+    if !is_delegate_type(ctx, method.parent) {
         return DelegateDispatchKind::NotDelegate;
     }
 
@@ -148,7 +148,7 @@ impl<'a, 'gc, T: LoaderOps> DelegateView<'a, 'gc, T> {
         self.obj.as_object(|instance| {
             self.ctx
                 .loader()
-                .delegate_target_field(&instance.instance_storage, self.delegate_type.clone())
+                .delegate_target_field(&instance.instance_storage, self.delegate_type)
                 .expect("validated System.Delegate target support slot")
                 .read()
         })
@@ -158,7 +158,7 @@ impl<'a, 'gc, T: LoaderOps> DelegateView<'a, 'gc, T> {
         self.obj.as_object(|instance| {
             self.ctx
                 .loader()
-                .delegate_method_index_field(&instance.instance_storage, self.delegate_type.clone())
+                .delegate_method_index_field(&instance.instance_storage, self.delegate_type)
                 .expect("validated System.Delegate method-index support slot")
                 .read()
         })
@@ -166,7 +166,7 @@ impl<'a, 'gc, T: LoaderOps> DelegateView<'a, 'gc, T> {
 
     pub(super) fn multicast_targets(&self) -> Option<ObjectRef<'gc>> {
         self.obj.as_object(|instance| {
-            if !is_type_or_ancestor_named(self.ctx, instance.description.clone(), |canonical| {
+            if !is_type_or_ancestor_named(self.ctx, instance.description, |canonical| {
                 canonical == "System.MulticastDelegate"
             }) {
                 return None;
@@ -242,12 +242,12 @@ impl<'a, 'gc, T: LoaderOps + MemoryOps<'gc>> DelegateViewMut<'a, 'gc, T> {
         self.obj.as_object_mut(gc, |instance| {
             self.ctx
                 .loader()
-                .delegate_target_field(&instance.instance_storage, self.delegate_type.clone())
+                .delegate_target_field(&instance.instance_storage, self.delegate_type)
                 .expect("validated System.Delegate target support slot")
                 .write(target);
             self.ctx
                 .loader()
-                .delegate_method_index_field(&instance.instance_storage, self.delegate_type.clone())
+                .delegate_method_index_field(&instance.instance_storage, self.delegate_type)
                 .expect("validated System.Delegate method-index support slot")
                 .write(method_index);
         });

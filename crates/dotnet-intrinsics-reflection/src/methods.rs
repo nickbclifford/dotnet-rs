@@ -466,7 +466,7 @@ pub fn runtime_method_info_intrinsic_call<'gc, T: ReflectionIntrinsicHost<'gc>>(
                 .loader()
                 .corlib_wkt(WellKnown::RuntimeMethodHandle)
                 .expect("System.RuntimeMethodHandle must exist");
-            let instance = dotnet_vm_ops::vm_try!(ctx.new_object(rmh.clone()));
+            let instance = dotnet_vm_ops::vm_try!(ctx.new_object(rmh));
             ctx.loader()
                 .rmh_value_field(&instance.instance_storage, rmh)
                 .expect("validated RuntimeMethodHandle support slot")
@@ -521,15 +521,15 @@ pub fn runtime_method_info_intrinsic_call<'gc, T: ReflectionIntrinsicHost<'gc>>(
 
             let mut pi_objs = Vec::with_capacity(param_count);
             for i in 0..param_count {
-                let pi_obj = dotnet_vm_ops::vm_try!(ctx.new_object(pi_type.clone()));
+                let pi_obj = dotnet_vm_ops::vm_try!(ctx.new_object(pi_type));
                 let pi_ref = ObjectRef::new(gc, HeapStorage::Obj(Box::new(pi_obj)));
                 ctx.register_new_object(&pi_ref);
-                let pi_type_inner = pi_type.clone();
+                let pi_type_inner = pi_type;
                 pi_ref.as_object_mut(gc, |instance| {
                     ctx.loader()
                         .parameter_info_method_index_field(
                             &instance.instance_storage,
-                            pi_type_inner.clone(),
+                            pi_type_inner,
                         )
                         .expect("validated ParameterInfo method-index support slot")
                         .write(method_index);
@@ -751,7 +751,7 @@ fn is_type_or_ancestor_named<'gc, T: ReflectionIntrinsicHost<'gc>>(
     is_named(td)
         || ctx
             .loader()
-            .ancestors(td.clone())
+            .ancestors(*td)
             .any(|(ancestor, _)| is_named(&ancestor))
 }
 
@@ -767,7 +767,7 @@ fn create_method_info_delegate<'gc, T: ReflectionIntrinsicHost<'gc>>(
     let delegate_runtime_type =
         dotnet_vm_ops::vm_try!(crate::common::resolve_runtime_type(ctx, delegate_type_obj));
     let delegate_td = match &delegate_runtime_type {
-        RuntimeType::Type(td) | RuntimeType::Generic(td, _) => td.clone(),
+        RuntimeType::Type(td) | RuntimeType::Generic(td, _) => *td,
         _ => {
             return ctx.throw_by_name_with_message(
                 "System.ArgumentException",
@@ -787,7 +787,7 @@ fn create_method_info_delegate<'gc, T: ReflectionIntrinsicHost<'gc>>(
     let delegate_lookup =
         crate::types::build_generic_lookup_from_runtime_type(ctx, &delegate_runtime_type);
     let delegate_instance =
-        dotnet_vm_ops::vm_try!(ctx.new_object_with_lookup(delegate_td.clone(), &delegate_lookup));
+        dotnet_vm_ops::vm_try!(ctx.new_object_with_lookup(delegate_td, &delegate_lookup));
     let gc = ctx.gc_with_token(&ctx.no_active_borrows_token());
     let delegate_ref = ObjectRef::new(gc, HeapStorage::Obj(Box::new(delegate_instance)));
     ctx.register_new_object(&delegate_ref);
@@ -824,9 +824,8 @@ pub fn intrinsic_method_handle_get_function_pointer<'gc, T: ReflectionIntrinsicH
     let handle = match ctx.pop() {
         StackValue::ValueType(handle) => handle,
         StackValue::ManagedPtr(pointer) => {
-            let layout = dotnet_vm_ops::vm_try!(
-                ctx.reflection_type_layout(ConcreteType::from(handle_type.clone()))
-            );
+            let layout =
+                dotnet_vm_ops::vm_try!(ctx.reflection_type_layout(ConcreteType::from(handle_type)));
             // SAFETY: F2.DescriptorMatchesEcmaLayout; F10.RawMemoryAccessValid — the managed
             // pointer is the by-reference `this` argument for this exact RuntimeMethodHandle, and
             // the resolved support type supplies its full layout.
@@ -835,7 +834,7 @@ pub fn intrinsic_method_handle_get_function_pointer<'gc, T: ReflectionIntrinsicH
                     pointer.origin().clone(),
                     dotnet_vm_ops::vm_try!(pointer.byte_offset()),
                     &layout,
-                    Some(handle_type.clone()),
+                    Some(handle_type),
                 ))
             };
             match value {
@@ -928,7 +927,7 @@ fn resolve_base_method_definition<'gc, T: ReflectionIntrinsicHost<'gc>>(
     let mut signature_lookup = method.parent_generics.clone();
     signature_lookup.set_method_generics(trimmed_lookup.method_generics.clone());
 
-    let ancestors: Vec<_> = ctx.loader().ancestors(method.parent.clone()).collect();
+    let ancestors: Vec<_> = ctx.loader().ancestors(method.parent).collect();
     if ancestors.len() <= 1 {
         return Ok((method.clone(), trimmed_lookup));
     }
@@ -945,7 +944,7 @@ fn resolve_base_method_definition<'gc, T: ReflectionIntrinsicHost<'gc>>(
             .iter()
             .map(|t| {
                 current_lookup.make_concrete(
-                    current_type.resolution.clone(),
+                    current_type.resolution,
                     (*t).clone(),
                     ctx.loader().as_ref(),
                 )
@@ -958,7 +957,7 @@ fn resolve_base_method_definition<'gc, T: ReflectionIntrinsicHost<'gc>>(
         );
 
         if let Some(parent_method) = ctx.loader().find_method_in_type_internal(
-            parent_type.clone(),
+            *parent_type,
             &method.method().name,
             method.signature(),
             method.resolution(),
@@ -1111,9 +1110,9 @@ fn declaring_runtime_type<'gc, T: ReflectionIntrinsicHost<'gc>>(
     lookup: &GenericLookup,
 ) -> RuntimeType {
     let parent_runtime_type = || {
-        let concrete = ConcreteType::from(method.parent.clone());
+        let concrete = ConcreteType::from(method.parent);
         runtime_type_from_concrete(ctx.loader().as_ref(), &concrete)
-            .unwrap_or_else(|| RuntimeType::Type(method.parent.clone()))
+            .unwrap_or(RuntimeType::Type(method.parent))
     };
 
     let parent_arity = method.parent.definition().generic_parameters.len();
@@ -1137,7 +1136,7 @@ fn declaring_runtime_type<'gc, T: ReflectionIntrinsicHost<'gc>>(
         return parent_runtime_type();
     };
 
-    RuntimeType::Generic(method.parent.clone(), args)
+    RuntimeType::Generic(method.parent, args)
 }
 
 #[derive(Clone, Copy)]
@@ -1241,10 +1240,7 @@ fn unbox_param_to_stack_value<'gc, T: ReflectionIntrinsicHost<'gc>>(
                 ArgPlan::NullableSome => nullable_with_value(ctx, &shape, arg)?,
                 ArgPlan::Default => {
                     let instance = ctx
-                        .reflection_new_object_with_lookup(
-                            shape.td.clone(),
-                            &shape.concrete.make_lookup(),
-                        )
+                        .reflection_new_object_with_lookup(shape.td, &shape.concrete.make_lookup())
                         .map_err(|e| StepResult::Error(e.into()))?;
                     match instance
                         .instance_storage
@@ -1277,11 +1273,10 @@ fn unbox_param_to_stack_value<'gc, T: ReflectionIntrinsicHost<'gc>>(
             if is_value_type {
                 let (arg_obj, replacement_box) = {
                     let boxed_lookup = concrete_param_type.make_lookup();
-                    let boxed =
-                        match ctx.reflection_new_object_with_lookup(td.clone(), &boxed_lookup) {
-                            Ok(v) => v,
-                            Err(e) => return Err(StepResult::Error(e.into())),
-                        };
+                    let boxed = match ctx.reflection_new_object_with_lookup(td, &boxed_lookup) {
+                        Ok(v) => v,
+                        Err(e) => return Err(StepResult::Error(e.into())),
+                    };
                     let token = ctx.no_active_borrows_token();
                     let gc = ctx.gc_with_token(&token);
                     let obj = ObjectRef::new(gc, HeapStorage::Boxed(Box::new(boxed)));

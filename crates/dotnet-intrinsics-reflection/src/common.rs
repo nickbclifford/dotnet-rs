@@ -34,9 +34,9 @@ pub fn find_parameterless_ctor(
             }
 
             let description = MethodDescription::new(
-                td.clone(),
+                *td,
                 lookup.clone(),
-                td.resolution.clone(),
+                td.resolution,
                 MethodMemberIndex::Method(i),
             );
             let signature = description.signature();
@@ -120,7 +120,7 @@ pub(crate) fn read_reflection_index<'gc>(
     ctx: &impl ReflectionIntrinsicHost<'gc>,
     instance: &Object<'gc>,
 ) -> Result<usize, ExecutionError> {
-    reflection_index_field(ctx, instance, instance.description.clone())
+    reflection_index_field(ctx, instance, instance.description)
         .map(|field| field.read())
         .ok_or_else(|| {
             ExecutionError::InternalError(
@@ -156,7 +156,7 @@ fn alloc_reflection_obj<'gc>(
         .corlib_wkt(corlib_type)
         .unwrap_or_else(|_| panic!("{} not found", corlib_type.name()));
     let rt_obj = ctx
-        .new_object(rt.clone())
+        .new_object(rt)
         .expect("Failed to create reflection object");
     let obj_ref = ctx.alloc_obj_ref(gc, rt_obj);
 
@@ -178,7 +178,7 @@ pub fn declaring_type_for_definition<'gc>(
         .corlib_wkt(WellKnown::Object)
         .is_ok_and(|object| object.resolution == definition.resolution);
     if is_corelib && definition.definition().generic_parameters.is_empty() {
-        let concrete = dotnet_types::generics::ConcreteType::from(definition.clone());
+        let concrete = dotnet_types::generics::ConcreteType::from(definition);
         if let Some(target) =
             dotnet_types::runtime::runtime_type_from_concrete(ctx.loader().as_ref(), &concrete)
         {
@@ -214,8 +214,8 @@ fn try_alloc_reflection_obj<'gc>(
     // and ancestry using fallible resolution before the layout code traverses those types.
     loader.corlib_wkt(WellKnown::Object)?;
     let rt = loader.corlib_wkt(corlib_type)?;
-    validate_reflection_ancestry(loader, rt.clone())?;
-    let rt_obj = ctx.new_object(rt.clone())?;
+    validate_reflection_ancestry(loader, rt)?;
+    let rt_obj = ctx.new_object(rt)?;
     let obj_ref = ctx.alloc_obj_ref(gc, rt_obj);
     #[cfg(debug_assertions)]
     ctx.reflection_assert_canonical_owner(obj_ref);
@@ -240,7 +240,7 @@ fn validate_reflection_ancestry(
                 "cyclic reflection ancestry".into(),
             ));
         }
-        seen.push(ty.clone());
+        seen.push(ty);
         let Some(source) = &ty.definition().extends else {
             return Ok(());
         };
@@ -249,7 +249,7 @@ fn validate_reflection_ancestry(
         ty = match loader.canonical_type_name(&name) {
             "System.Delegate" => loader.corlib_wkt(WellKnown::Delegate)?,
             "System.MulticastDelegate" => loader.corlib_wkt(WellKnown::MulticastDelegate)?,
-            _ => loader.locate_type(ty.resolution.clone(), *parent)?,
+            _ => loader.locate_type(ty.resolution, *parent)?,
         };
     }
 }
@@ -378,10 +378,7 @@ pub fn make_runtime_type(
                     let n_params = td.definition().generic_parameters.len();
                     if n_params > 0 {
                         let params = (0..n_params as u16)
-                            .map(|index| RuntimeType::TypeParameter {
-                                owner: td.clone(),
-                                index,
-                            })
+                            .map(|index| RuntimeType::TypeParameter { owner: td, index })
                             .collect();
                         return Ok(RuntimeType::Generic(td, params));
                     }
@@ -524,7 +521,7 @@ pub fn get_runtime_field_obj<'gc>(
         return obj;
     }
 
-    let index = get_runtime_field_index(ctx, field.clone(), lookup.clone()) as usize;
+    let index = get_runtime_field_index(ctx, field, lookup.clone()) as usize;
     let obj_ref = alloc_reflection_obj(ctx, WellKnown::SupportFieldInfo, index);
 
     ctx.reflection_cache_runtime_field_obj(field, lookup, obj_ref)
@@ -567,7 +564,7 @@ pub fn materialize_runtime_field_obj<'gc>(
         return Ok(obj);
     }
 
-    let index = get_runtime_field_index(ctx, field.clone(), lookup.clone()) as usize;
+    let index = get_runtime_field_index(ctx, field, lookup.clone()) as usize;
     let obj_ref = try_alloc_reflection_obj(ctx, WellKnown::SupportFieldInfo, index)?;
 
     Ok(ctx.reflection_cache_runtime_field_obj(field, lookup, obj_ref))

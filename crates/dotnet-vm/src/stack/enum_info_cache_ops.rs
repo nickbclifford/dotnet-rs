@@ -14,7 +14,7 @@ impl<'a, 'gc> EnumInfoCacheOps<'gc> for VesContext<'a, 'gc> {
         self.local
             .enum_infos
             .borrow()
-            .get(&(enum_type.clone(), storage_type.clone()))
+            .get(&(*enum_type, storage_type.clone()))
             .map(|entry| (entry.info, entry.names_cached))
     }
 
@@ -39,7 +39,7 @@ impl<'a, 'gc> EnumInfoCacheOps<'gc> for VesContext<'a, 'gc> {
         self.local
             .enum_infos
             .borrow()
-            .get(&(enum_type.clone(), storage_type.clone()))
+            .get(&(*enum_type, storage_type.clone()))
             .and_then(|entry| entry.format_value(value))
     }
 }

@@ -57,7 +57,7 @@ pub(super) fn object_is_instance_of<'gc, T: ResolutionOps<'gc> + ReflectionOps<'
 pub(super) fn object_runtime_concrete_type(object: &Object<'_>) -> ConcreteType {
     let type_arity = object.description.definition().generic_parameters.len();
     if type_arity == 0 {
-        return object.description.clone().into();
+        return object.description.into();
     }
 
     let type_args: Vec<_> = object
@@ -69,11 +69,11 @@ pub(super) fn object_runtime_concrete_type(object: &Object<'_>) -> ConcreteType 
         .collect();
 
     if type_args.len() != type_arity {
-        return object.description.clone().into();
+        return object.description.into();
     }
 
     ConcreteType::new(
-        object.description.resolution.clone(),
+        object.description.resolution,
         BaseType::Type {
             source: TypeSource::Generic {
                 base: UserType::Definition(object.description.index),

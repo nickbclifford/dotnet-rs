@@ -33,9 +33,9 @@ fn dispatch_support_static<'gc, T: VmCallOps<'gc> + VmLoaderOps>(
         return missing(format!("support method {type_name}.{method_name}"));
     };
     let method = MethodDescription::new(
-        ty.clone(),
+        ty,
         GenericLookup::default(),
-        ty.resolution.clone(),
+        ty.resolution,
         MethodMemberIndex::Method(index),
     );
     ctx.redirect_method(method, GenericLookup::default())
@@ -101,7 +101,7 @@ pub fn object_array_delegate_create_emitted<'gc, T: VmCallOps<'gc> + VmLoaderOps
         .definition()
         .enumerate_type_definitions()
         .find(|(_, ty)| ty.type_name() == "System.Dynamic.Utils.DelegateHelpers")
-        .map(|(index, _)| TypeDescription::new(resolution.clone(), index));
+        .map(|(index, _)| TypeDescription::new(resolution, index));
     let Some(ty) = ty else {
         return missing("System.Dynamic.Utils.DelegateHelpers".into());
     };

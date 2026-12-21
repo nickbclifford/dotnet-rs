@@ -21,7 +21,7 @@ where
 {
     #[inline]
     fn is_delegate_type_in_hierarchy(&self, this_type: &TypeDescription) -> bool {
-        self.loader.ancestors(this_type.clone()).any(|(parent, _)| {
+        self.loader.ancestors(*this_type).any(|(parent, _)| {
             let raw_type_name = parent.type_name();
             let type_name = self.loader.canonical_type_name(&raw_type_name);
             type_name == "System.Delegate" || type_name == "System.MulticastDelegate"
@@ -47,9 +47,7 @@ where
             return cached;
         }
 
-        let result = self
-            .caches
-            .compute_is_intrinsic_field(field.clone(), self.loader());
+        let result = self.caches.compute_is_intrinsic_field(field, self.loader());
         self.caches.set_intrinsic_field_cached(field, result);
         result
     }
@@ -79,7 +77,7 @@ where
                 let params: Vec<_> = g
                     .parameters
                     .iter()
-                    .map(|t| self.make_concrete(ctx.resolution().clone(), ctx.generics(), t))
+                    .map(|t| self.make_concrete(*ctx.resolution(), ctx.generics(), t))
                     .collect::<Result<Vec<_>, _>>()?;
                 new_lookup.set_method_generics(params.into());
                 g.base
@@ -91,7 +89,7 @@ where
             && let MethodReferenceParent::Type(t) = &ctx.resolution()[r].parent
         {
             tracing::debug!("find_generic_method: parent_type={:?}", t);
-            let parent = self.make_concrete(ctx.resolution().clone(), ctx.generics(), t)?;
+            let parent = self.make_concrete(*ctx.resolution(), ctx.generics(), t)?;
             tracing::debug!("find_generic_method: parent_type concrete={:?}", parent);
             // Use make_lookup() which goes through the thread-local LRU cache.
             let parent_lookup = parent.make_lookup();
@@ -110,7 +108,7 @@ where
         }
 
         let method_desc =
-            self.locate_method(ctx.resolution().clone(), method, &new_lookup, parent_type)?;
+            self.locate_method(*ctx.resolution(), method, &new_lookup, parent_type)?;
 
         // A MethodDef token names its declaring type directly, so there is no parent type
         // reference to take type generics from. A callee on a non-generic type has none of its
@@ -182,23 +180,23 @@ where
 
         let method_for_lookup = self.method_for_lookup(method, generics, allow_variance);
 
-        let cache_key = (this_type.clone(), generics.clone());
+        let cache_key = (this_type, generics.clone());
         let overrides = if let Some(map) = self.caches.get_overrides_cached(&cache_key) {
             map
         } else {
             let mut map = std::collections::HashMap::new();
             for ovr in def.overrides.iter() {
                 let decl = self.loader.locate_method(
-                    this_type.resolution.clone(),
+                    this_type.resolution,
                     ovr.declaration,
                     generics,
                     None,
                 )?;
                 let impl_m = self.loader.locate_method(
-                    this_type.resolution.clone(),
+                    this_type.resolution,
                     ovr.implementation,
                     generics,
-                    Some(this_type.clone().into()),
+                    Some(this_type.into()),
                 )?;
                 map.insert(decl, impl_m);
             }
@@ -300,7 +298,7 @@ where
         for (_, interface_source) in &receiver_type.definition().implements {
             self.enqueue_interface_type(
                 interface_source,
-                receiver_type.resolution.clone(),
+                receiver_type.resolution,
                 receiver_lookup,
                 &mut seen,
                 &mut queue,
@@ -313,7 +311,7 @@ where
             interface_lookup.set_method_generics(dispatch_generics.method_generics.clone());
 
             if let Some(interface_method) = self.find_override_implementation(
-                interface_desc.clone(),
+                interface_desc,
                 base_method,
                 &interface_lookup,
                 true,
@@ -328,7 +326,7 @@ where
             for (_, inherited_source) in &interface_desc.definition().implements {
                 self.enqueue_interface_type(
                     inherited_source,
-                    interface_desc.resolution.clone(),
+                    interface_desc.resolution,
                     &interface_lookup,
                     &mut seen,
                     &mut queue,
@@ -391,7 +389,7 @@ where
             self.caches.record_vmt_key_clones(3);
             self.caches.set_vmt_cached(
                 base_method.clone(),
-                this_type.clone(),
+                this_type,
                 generics.clone(),
                 array_helper_method.clone(),
             );
@@ -411,7 +409,7 @@ where
             self.caches.record_vmt_key_clones(3);
             self.caches.set_vmt_cached(
                 base_method.clone(),
-                this_type.clone(),
+                this_type,
                 generics.clone(),
                 base_method.clone(),
             );
@@ -425,12 +423,12 @@ where
         // whole chain is incorrect for inherited generic bases (e.g.
         // GroupByIterator<TSource,TKey> : Iterator<IGrouping<TKey,TSource>>), and can
         // cause fields on the base to be read with the wrong runtime type.
-        let ancestors: Vec<_> = self.loader.ancestors(this_type.clone()).collect();
+        let ancestors: Vec<_> = self.loader.ancestors(this_type).collect();
         let mut ancestor_lookup = generics.clone();
 
         for (index, (parent, extends_generics)) in ancestors.iter().enumerate() {
             if let Some(this_method) = self.find_and_cache_method(
-                parent.clone(),
+                *parent,
                 base_method.clone(),
                 &ancestor_lookup,
                 is_interface,
@@ -438,7 +436,7 @@ where
                 self.caches.record_vmt_key_clones(3);
                 self.caches.set_vmt_cached(
                     base_method.clone(),
-                    this_type.clone(),
+                    this_type,
                     generics.clone(),
                     this_method.clone(),
                 );
@@ -447,7 +445,7 @@ where
 
             if is_interface
                 && let Some(interface_method) = self.find_interface_override_for_receiver(
-                    parent.clone(),
+                    *parent,
                     &ancestor_lookup,
                     &base_method,
                     generics,
@@ -456,7 +454,7 @@ where
                 self.caches.record_vmt_key_clones(3);
                 self.caches.set_vmt_cached(
                     base_method.clone(),
-                    this_type.clone(),
+                    this_type,
                     generics.clone(),
                     interface_method.clone(),
                 );
@@ -466,7 +464,7 @@ where
             if index + 1 < ancestors.len() {
                 let next_type_generics = extends_generics
                     .iter()
-                    .map(|t| self.make_concrete(parent.resolution.clone(), &ancestor_lookup, *t))
+                    .map(|t| self.make_concrete(parent.resolution, &ancestor_lookup, *t))
                     .collect::<Result<Vec<_>, _>>()?;
                 ancestor_lookup = GenericLookup::from_arcs(
                     next_type_generics.into(),
@@ -479,7 +477,7 @@ where
             self.caches.record_vmt_key_clones(3);
             self.caches.set_vmt_cached(
                 base_method.clone(),
-                this_type.clone(),
+                this_type,
                 generics.clone(),
                 base_method.clone(),
             );
@@ -558,15 +556,11 @@ where
         let method_for_lookup = self.method_for_lookup(&method, generics, allow_variance);
 
         if let Some(impl_m) =
-            self.find_override_implementation(this_type.clone(), &method, generics, allow_variance)?
+            self.find_override_implementation(this_type, &method, generics, allow_variance)?
         {
             self.caches.record_vmt_key_clones(3);
-            self.caches.set_vmt_cached(
-                method.clone(),
-                this_type.clone(),
-                generics.clone(),
-                impl_m.clone(),
-            );
+            self.caches
+                .set_vmt_cached(method.clone(), this_type, generics.clone(), impl_m.clone());
             return Ok(Some(impl_m));
         }
 
@@ -582,7 +576,7 @@ where
         // Exact signature matches are preferred for implicit interface implementation.
         // This preserves the expected precedence where exact public implementations beat DIM.
         if let Some(this_method) = self.loader.find_method_in_type_internal(
-            this_type.clone(),
+            this_type,
             &method.method().name,
             method.signature(),
             method.resolution(),
@@ -610,7 +604,7 @@ where
 
         if allow_variance
             && let Some(this_method) = self.loader.find_method_in_type_internal(
-                this_type.clone(),
+                this_type,
                 &method.method().name,
                 method.signature(),
                 method.resolution(),
@@ -695,7 +689,7 @@ where
         // metadata walk, this retains the established canonical facade/CoreLib identity bridge.
         // Variance is intentionally deferred until after the exact direct and DIM routes below.
         if let Some(method) = self.find_override_implementation(
-            constraint.clone(),
+            constraint,
             &key.base_method,
             &constraint_lookup,
             false,
@@ -706,7 +700,7 @@ where
         // This is the existing static constrained direct-implementation lookup. Do it before
         // widening any match so established constrained calls retain their exact route.
         if let Some(method) = self.loader.find_method_in_type_internal(
-            constraint.clone(),
+            constraint,
             &key.base_method.method().name,
             key.base_method.signature(),
             key.base_method.resolution(),
@@ -727,7 +721,7 @@ where
         // override and signature rules. This retains facade/CoreLib and variance support without
         // changing the exact/default routes above.
         if let Some(method) = self.find_override_implementation(
-            constraint.clone(),
+            constraint,
             &key.base_method,
             &constraint_lookup,
             true,

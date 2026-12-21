@@ -1102,7 +1102,7 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
     pub fn locate_type(&self, handle: UserType) -> TypeDescription {
         let f = self.current_frame();
         self.resolver()
-            .locate_type(f.source_resolution.clone(), handle)
+            .locate_type(f.source_resolution, handle)
             .expect("Type resolution failed")
     }
 

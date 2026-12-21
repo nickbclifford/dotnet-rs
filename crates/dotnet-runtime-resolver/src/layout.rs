@@ -55,10 +55,7 @@ impl LayoutFactory {
             .type_attributes(td.index)
             .unwrap_or_default()
         {
-            let Ok(ctor) = resolver
-                .loader
-                .locate_attribute(td.resolution.clone(), &attr)
-            else {
+            let Ok(ctor) = resolver.loader.locate_attribute(td.resolution, &attr) else {
                 continue;
             };
             if ctor.parent.type_name() != "System.Runtime.CompilerServices.InlineArrayAttribute" {
@@ -308,7 +305,7 @@ impl LayoutFactory {
         C: crate::ResolverCacheAdapter,
         L: crate::ResolverLayoutAdapter,
     {
-        let ancestors: Vec<_> = resolver.loader.ancestors(td.clone()).collect();
+        let ancestors: Vec<_> = resolver.loader.ancestors(td).collect();
 
         let base_layout = if include_base && ancestors.len() > 1 {
             let (base_td, _) = &ancestors[1];
@@ -319,14 +316,14 @@ impl LayoutFactory {
             let new_lookup = GenericLookup::new(
                 extends_generics
                     .iter()
-                    .map(|t| resolver.make_concrete(resolution.clone(), generics, *t))
+                    .map(|t| resolver.make_concrete(resolution, generics, *t))
                     .collect::<Result<Vec<_>, _>>()?,
             );
 
             Some(Self::collect_fields(
                 resolver,
-                base_td.clone(),
-                base_td.resolution.clone(),
+                *base_td,
+                base_td.resolution,
                 &new_lookup,
                 predicate,
                 include_base,
@@ -375,15 +372,15 @@ impl LayoutFactory {
                 _ if f.by_ref => Arc::new(Scalar::ManagedPtr.into()),
                 _ => {
                     let t = resolver.get_field_type(
-                        resolution.clone(),
+                        resolution,
                         generics,
-                        FieldDescription::new(td.clone(), td.resolution.clone(), i),
+                        FieldDescription::new(td, td.resolution, i),
                     )?;
-                    resolver.type_layout_cached_with_lookup(t, resolution.clone(), generics)?
+                    resolver.type_layout_cached_with_lookup(t, resolution, generics)?
                 }
             };
 
-            current_type_fields.push((td.clone(), f.name.as_ref(), f.offset, layout));
+            current_type_fields.push((td, f.name.as_ref(), f.offset, layout));
         }
 
         let mut result = Self::create_field_layout(
@@ -447,11 +444,11 @@ impl LayoutFactory {
         C: crate::ResolverCacheAdapter,
         L: crate::ResolverLayoutAdapter,
     {
-        let include_base = !resolver.is_value_type(td.clone())?;
+        let include_base = !resolver.is_value_type(td)?;
         Self::collect_fields(
             resolver,
-            td.clone(),
-            td.resolution.clone(),
+            td,
+            td.resolution,
             generics,
             &mut |f| !f.static_member,
             include_base,
@@ -469,8 +466,8 @@ impl LayoutFactory {
     {
         Self::collect_fields(
             resolver,
-            td.clone(),
-            td.resolution.clone(),
+            td,
+            td.resolution,
             generics,
             &mut |f| f.static_member,
             false,
@@ -520,7 +517,7 @@ where
         t: ConcreteType,
         ctx: &Ctx,
     ) -> Result<Arc<LayoutManager>, TypeResolutionError> {
-        self.type_layout_cached_with_lookup(t, ctx.resolution().clone(), ctx.generics())
+        self.type_layout_cached_with_lookup(t, *ctx.resolution(), ctx.generics())
     }
 
     pub fn type_layout_cached_with_lookup(
@@ -575,7 +572,7 @@ where
         td: TypeDescription,
         generics: &GenericLookup,
     ) -> Result<Arc<FieldLayoutManager>, TypeResolutionError> {
-        let key = (td.clone(), generics.clone());
+        let key = (td, generics.clone());
 
         if let Some(cached) = self.layout.get_instance_field_layout_cached(&key) {
             return Ok(cached);
@@ -609,12 +606,7 @@ where
         length: usize,
         ctx: &Ctx,
     ) -> Result<ArrayLayoutManager, TypeResolutionError> {
-        self.create_array_layout_with_lookup(
-            element,
-            length,
-            ctx.resolution().clone(),
-            ctx.generics(),
-        )
+        self.create_array_layout_with_lookup(element, length, *ctx.resolution(), ctx.generics())
     }
 
     pub fn create_array_layout_with_lookup(
@@ -654,10 +646,10 @@ where
             } => {
                 let mut type_generics = vec![];
                 let t = match source {
-                    TypeSource::User(u) => self.locate_type(resolution.clone(), *u)?,
+                    TypeSource::User(u) => self.locate_type(resolution, *u)?,
                     TypeSource::Generic { base, parameters } => {
                         type_generics = parameters.clone();
-                        self.locate_type(resolution.clone(), *base)?
+                        self.locate_type(resolution, *base)?
                     }
                 };
 
@@ -681,8 +673,8 @@ where
 
                 if let Some(inner) = t.is_enum() {
                     (*self.type_layout_cached_with_lookup(
-                        self.make_concrete(resolution.clone(), &new_lookup, inner)?,
-                        resolution.clone(),
+                        self.make_concrete(resolution, &new_lookup, inner)?,
+                        resolution,
                         &new_lookup,
                     )?)
                     .clone()

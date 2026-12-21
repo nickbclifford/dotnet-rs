@@ -33,7 +33,7 @@ fn owner_metadata<'gc, T: ReflectionIntrinsicHost<'gc>>(
             let target = common::resolve_runtime_type(ctx, receiver)?;
             let td = match target {
                 RuntimeType::TypeParameter { owner, index } => {
-                    let res = owner.resolution.clone();
+                    let res = owner.resolution;
                     let attrs = res
                         .type_generic_attributes(owner.index, usize::from(index))
                         .map_err(metadata_error)?;
@@ -69,7 +69,7 @@ fn owner_metadata<'gc, T: ReflectionIntrinsicHost<'gc>>(
                     .loader()
                     .find_concrete_type(primitive.to_concrete(ctx.loader().as_ref()))?,
             };
-            let res = td.resolution.clone();
+            let res = td.resolution;
             let attrs = res
                 .definition()
                 .type_attributes(td.index)
@@ -131,20 +131,20 @@ fn owner_metadata<'gc, T: ReflectionIntrinsicHost<'gc>>(
                 let storage = &instance.instance_storage;
                 if owner_name == "DotnetRs.EventInfo" {
                     ctx.loader()
-                        .event_info_add_field(storage, desc.clone())
+                        .event_info_add_field(storage, desc)
                         .expect("event add slot")
                         .read()
                 } else {
                     let getter = ctx
                         .loader()
-                        .property_info_getter_field(storage, desc.clone())
+                        .property_info_getter_field(storage, desc)
                         .expect("property getter slot")
                         .read();
                     if getter.0.is_some() {
                         getter
                     } else {
                         ctx.loader()
-                            .property_info_setter_field(storage, desc.clone())
+                            .property_info_setter_field(storage, desc)
                             .expect("property setter slot")
                             .read()
                     }
@@ -237,12 +237,12 @@ pub fn read_attribute_data<'gc, T: ReflectionIntrinsicHost<'gc>>(
             None => return StepResult::Error(metadata_error("module type unavailable")),
         };
         let owner_index = ctx.reflection_runtime_type_index_get_or_insert(RuntimeType::Type(
-            dotnet_types::TypeDescription::new(res.clone(), module_index),
+            dotnet_types::TypeDescription::new(res, module_index),
         ));
         for (attribute, bytes) in attrs.iter().zip(blobs) {
             let lookup = GenericLookup::default();
             let constructor = dotnet_vm_ops::vm_try!(ctx.loader().locate_method(
-                res.clone(),
+                res,
                 attribute.constructor,
                 &lookup,
                 None
@@ -254,23 +254,20 @@ pub fn read_attribute_data<'gc, T: ReflectionIntrinsicHost<'gc>>(
             vector.get_mut().copy_from_slice(&bytes);
             let gc = ctx.gc_with_token(&ctx.no_active_borrows_token());
             let blob = ctx.alloc_vec_ref(gc, vector);
-            let instance = dotnet_vm_ops::vm_try!(ctx.new_object(data_class.clone()));
+            let instance = dotnet_vm_ops::vm_try!(ctx.new_object(data_class));
             ctx.loader()
                 .custom_attribute_data_constructor_index_field(
                     &instance.instance_storage,
-                    data_class.clone(),
+                    data_class,
                 )
                 .expect("attribute constructor slot")
                 .write(index);
             ctx.loader()
-                .custom_attribute_data_blob_field(&instance.instance_storage, data_class.clone())
+                .custom_attribute_data_blob_field(&instance.instance_storage, data_class)
                 .expect("attribute blob slot")
                 .write(blob);
             ctx.loader()
-                .custom_attribute_data_owner_index_field(
-                    &instance.instance_storage,
-                    data_class.clone(),
-                )
+                .custom_attribute_data_owner_index_field(&instance.instance_storage, data_class)
                 .expect("attribute owner slot")
                 .write(owner_index);
             items.push(ctx.alloc_obj_ref(gc, instance));
@@ -292,7 +289,7 @@ pub fn attribute_constructor<'gc, T: ReflectionIntrinsicHost<'gc>>(
             ctx.loader()
                 .custom_attribute_data_constructor_index_field(
                     &instance.instance_storage,
-                    instance.description.clone(),
+                    instance.description,
                 )
                 .expect("attribute constructor slot")
                 .read()
@@ -329,7 +326,7 @@ fn attribute_named_type<'gc, T: ReflectionIntrinsicHost<'gc>>(
         ctx.loader()
             .custom_attribute_data_owner_index_field(
                 &instance.instance_storage,
-                instance.description.clone(),
+                instance.description,
             )
             .expect("attribute owner slot")
             .read()

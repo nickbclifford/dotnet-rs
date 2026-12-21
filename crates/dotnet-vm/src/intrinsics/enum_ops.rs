@@ -56,7 +56,7 @@ fn enum_unsigned_storage_type(enum_type: &TypeDescription) -> Option<ConcreteTyp
         BaseType::Int64 | BaseType::UInt64 => BaseType::UInt64,
         _ => return None,
     };
-    Some(ConcreteType::new(enum_type.resolution.clone(), storage))
+    Some(ConcreteType::new(enum_type.resolution, storage))
 }
 
 fn constant_bits(value: &Constant) -> Option<u128> {
@@ -293,7 +293,7 @@ fn create_names_array<'gc, T: MemoryOps<'gc> + RawMemoryOps<'gc> + TypedStackOps
     enum_type: &TypeDescription,
     names: &[String],
 ) -> Result<(ObjectRef<'gc>, Vec<ObjectRef<'gc>>), StepResult> {
-    let string_type = ConcreteType::new(enum_type.resolution.clone(), BaseType::String);
+    let string_type = ConcreteType::new(enum_type.resolution, BaseType::String);
     let vector = ctx
         .new_vector(string_type, names.len())
         .map_err(|error| StepResult::Error(error.into()))?;
@@ -372,18 +372,18 @@ where
         .map_err(|error| StepResult::Error(error.into()))?;
     let lookup = GenericLookup::new(vec![storage_type.clone()]);
     let info = ctx
-        .new_object_with_lookup(enum_info_type.clone(), &lookup)
+        .new_object_with_lookup(enum_info_type, &lookup)
         .map_err(|error| StepResult::Error(error.into()))?;
     info.instance_storage
-        .field::<u8>(enum_info_type.clone(), "HasFlagsAttribute")
+        .field::<u8>(enum_info_type, "HasFlagsAttribute")
         .expect("EnumInfo<TStorage>.HasFlagsAttribute exists in CoreLib")
         .write(u8::from(flags));
     info.instance_storage
-        .field::<u8>(enum_info_type.clone(), "ValuesAreSequentialFromZero")
+        .field::<u8>(enum_info_type, "ValuesAreSequentialFromZero")
         .expect("EnumInfo<TStorage>.ValuesAreSequentialFromZero exists in CoreLib")
         .write(u8::from(sequential_from_zero));
     info.instance_storage
-        .field::<ObjectRef<'gc>>(enum_info_type.clone(), "Values")
+        .field::<ObjectRef<'gc>>(enum_info_type, "Values")
         .expect("EnumInfo<TStorage>.Values is an array reference")
         .write(values_array);
     if let Some(names_array) = names_array {
@@ -551,7 +551,7 @@ pub(super) fn runtime_type_enum_info<'gc, T: VesOps<'gc>>(
             Ok(entry) => entry,
             Err(step) => return step,
         };
-        ctx.cache_enum_info(enum_type.clone(), storage.clone(), entry);
+        ctx.cache_enum_info(enum_type, storage.clone(), entry);
     }
     let (info, _) = ctx
         .cached_enum_info(&enum_type, &storage)
@@ -606,7 +606,7 @@ pub(super) fn enum_to_string<'gc, T: VesOps<'gc>>(
             Ok(entry) => entry,
             Err(step) => return step,
         };
-        ctx.cache_enum_info(enum_type.clone(), storage_type.clone(), entry);
+        ctx.cache_enum_info(enum_type, storage_type.clone(), entry);
     }
     match ctx.format_cached_enum_type(&enum_type, &storage_type, value_bits) {
         Some(CachedEnumFormat::Name(name)) => ctx.push_obj(name),
@@ -623,7 +623,7 @@ pub(super) fn enum_to_string<'gc, T: VesOps<'gc>>(
                 return StepResult::not_implemented("CoreLib Enum.ToString(string) is missing");
             };
             let decimal_format = MethodDescription::new(
-                method.parent.clone(),
+                method.parent,
                 GenericLookup::default(),
                 method.resolution(),
                 MethodMemberIndex::Method(index),

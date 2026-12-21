@@ -41,7 +41,7 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
                 }
             }
             ExceptionStringField::ParameterName => {
-                if obj.instance_storage.has_field(owner.clone(), "_paramName") {
+                if obj.instance_storage.has_field(owner, "_paramName") {
                     let slot = obj
                         .instance_storage
                         .field::<ObjectRef>(owner, "_paramName")
@@ -147,7 +147,7 @@ impl<'a, 'gc> ExceptionOps<'gc> for VesContext<'a, 'gc> {
             dotnet_vm_ops::vm_try!(self.shared.loader.corlib_wkt(WellKnown::Exception));
         self.initialize_exception_string(
             obj_ref,
-            base_exception_type.clone(),
+            base_exception_type,
             ExceptionStringField::Message,
             message,
         );

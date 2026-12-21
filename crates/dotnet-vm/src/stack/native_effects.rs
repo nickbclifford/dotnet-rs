@@ -560,11 +560,8 @@ impl NativeInitClaim for NativeInitializerClaim {
     }
 
     fn fail(&mut self, exception: ObjectRef<'_>) {
-        self.manager.mark_failed_with_exception(
-            self.description.clone(),
-            &self.generics,
-            exception,
-        );
+        self.manager
+            .mark_failed_with_exception(self.description, &self.generics, exception);
         dotnet_vm_data::stack::InitializerClaim::fail(&mut self.claim);
     }
 }
@@ -958,7 +955,7 @@ impl NativeFamilyOperation<AdapterFamily> for PrepareConstruction {
         let ctx = &mut *adapter.context;
         let instance = ctx
             .current_context()
-            .for_type_with_generics(self.object_type.clone(), &self.lookup)
+            .for_type_with_generics(self.object_type, &self.lookup)
             .new_object(self.object_type)?;
         let (receiver, result) = if self.is_value {
             let (home, receiver) = ctx.allocate_constructor_home(instance)?;
@@ -1088,7 +1085,7 @@ impl OperationEffects {
             None
         };
         self.0
-            .ensure_initialized(action.field.parent.clone(), action.generics.clone())
+            .ensure_initialized(action.field.parent, action.generics.clone())
             .await?;
         self.access(ExecuteStaticField { action, operand }).await?
     }
@@ -1111,9 +1108,9 @@ fn event_method(
                 return None;
             }
             let description = MethodDescription::new(
-                ty.clone(),
+                ty,
                 GenericLookup::default(),
-                ty.resolution.clone(),
+                ty.resolution,
                 MethodMemberIndex::Method(index),
             );
             (description.signature().parameters.len() == parameters).then_some(description)
@@ -1135,9 +1132,9 @@ fn event_method(
                         .filter(|method| method.name == method_name)
                         .map(|_| MethodMemberIndex::PropertySetter(index));
                     let description = MethodDescription::new(
-                        ty.clone(),
+                        ty,
                         GenericLookup::default(),
-                        ty.resolution.clone(),
+                        ty.resolution,
                         getter.or(setter)?,
                     );
                     (description.signature().parameters.len() == parameters).then_some(description)
@@ -1365,7 +1362,7 @@ impl<'gc> NativeBackend<'gc> for Adapter<'_, '_, 'gc> {
         let target = self
             .context
             .loader()
-            .rth_value_field(&handle.instance_storage, handle.description.clone())
+            .rth_value_field(&handle.instance_storage, handle.description)
             .expect("validated RuntimeTypeHandle support slot")
             .read();
         let ty = dotnet_intrinsics_reflection::common::resolve_runtime_type(self.context, target)?;
@@ -1413,7 +1410,7 @@ impl<'gc> NativeBackend<'gc> for Adapter<'_, '_, 'gc> {
         let manager = self.context.shared.statics.clone();
         let thread_id = self.context.thread_id();
         let result = manager.init(
-            description.clone(),
+            description,
             &self.context.with_generics(&generics),
             thread_id,
         )?;
@@ -1884,7 +1881,7 @@ impl<'gc> NativeBackend<'gc> for Adapter<'_, '_, 'gc> {
         let receiver = if string_constructor {
             None
         } else if is_constructor && receiver.is_none() {
-            let instance = dotnet_intrinsics_reflection::ResolutionContextHost::reflection_new_object_with_lookup(self.context, method.parent.clone(), &generics)?;
+            let instance = dotnet_intrinsics_reflection::ResolutionContextHost::reflection_new_object_with_lookup(self.context, method.parent, &generics)?;
             let is_value_type = method
                 .parent
                 .is_value_type(&self.context.current_context())?;
@@ -1907,7 +1904,7 @@ impl<'gc> NativeBackend<'gc> for Adapter<'_, '_, 'gc> {
                 });
                 Some(StackValue::managed_ptr_with_owner(
                     data,
-                    method.parent.clone(),
+                    method.parent,
                     Some(owner),
                     false,
                     None,
@@ -2119,7 +2116,7 @@ impl<'gc> NativeBackend<'gc> for Adapter<'_, '_, 'gc> {
                         .byte_offset()
                         .map_err(dotnet_types::error::VmError::from)?,
                     &layout,
-                    Some(description.clone()),
+                    Some(description),
                 )
             }
             .map_err(|error| {
@@ -2156,9 +2153,8 @@ impl<'gc> NativeBackend<'gc> for Adapter<'_, '_, 'gc> {
                 .ok_or(dotnet_types::error::TypeResolutionError::InvalidHandle)
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let concrete =
-            dotnet_types::runtime::RuntimeType::Generic(method.parent.clone(), runtime_args)
-                .to_concrete(self.context.loader().as_ref());
+        let concrete = dotnet_types::runtime::RuntimeType::Generic(method.parent, runtime_args)
+            .to_concrete(self.context.loader().as_ref());
         let StackValue::ObjectRef(owner @ ObjectRef(Some(_))) = value else {
             return Err(dotnet_types::error::ExecutionError::InternalError(
                 "invalid constructed value".into(),
@@ -2389,17 +2385,14 @@ impl<'gc> VesContext<'_, 'gc> {
         lookup: GenericLookup,
     ) -> StepResult {
         let key = initializer_key(&object_type, &lookup);
-        let state = self
-            .shared
-            .statics
-            .get_init_state(object_type.clone(), &key);
+        let state = self.shared.statics.get_init_state(object_type, &key);
         let ready = state == crate::statics::InitState::Initialized
             || state == crate::statics::InitState::Initializing(self.thread_id().as_u64());
         let is_value = dotnet_vm_ops::vm_try!(object_type.is_value_type(&self.current_context()));
         if ready {
             let instance = dotnet_vm_ops::vm_try!(
                 self.current_context()
-                    .for_type_with_generics(object_type.clone(), &lookup)
+                    .for_type_with_generics(object_type, &lookup)
                     .new_object(object_type)
             );
             let info = dotnet_vm_ops::vm_try!(self.shared.caches.get_method_info(
@@ -2427,7 +2420,7 @@ impl<'gc> VesContext<'_, 'gc> {
                 body: Box::new(move |mut fx| {
                     Box::pin(async move {
                         let operands = fx.access(RootConstructionOperands).await??;
-                        fx.0.ensure_initialized(object_type.clone(), key).await?;
+                        fx.0.ensure_initialized(object_type, key).await?;
                         let (call, result) = fx
                             .access(PrepareConstruction {
                                 operands,
@@ -2457,7 +2450,7 @@ impl<'gc> VesContext<'_, 'gc> {
         let state = self
             .shared
             .statics
-            .get_init_state(action.field.parent.clone(), &action.generics);
+            .get_init_state(action.field.parent, &action.generics);
         // The acquire read observes published bytes; only the initializing owner may
         // access incomplete storage without going through the wait/cycle protocol.
         if state == crate::statics::InitState::Initialized
@@ -2501,10 +2494,7 @@ impl<'gc> VesContext<'_, 'gc> {
         // Static storage is keyed per type instantiation: trim call-site generics to the
         // declaring type's arity so keys stay stable.
         let generics = initializer_key(&description, generics).into_owned();
-        let state = self
-            .shared
-            .statics
-            .get_init_state(description.clone(), &generics);
+        let state = self.shared.statics.get_init_state(description, &generics);
         if state == crate::statics::InitState::Initialized
             || state == crate::statics::InitState::Initializing(self.thread_id().as_u64())
         {
@@ -3056,10 +3046,7 @@ impl<'gc> VesContext<'_, 'gc> {
                     &signature.return_type.1,
                     Some(ParameterType::Value(MethodType::Base(base))) if matches!(base.as_ref(), BaseType::String)
                 )
-                && !dotnet_intrinsics_delegates::helpers::is_delegate_type(
-                    self,
-                    method.parent.clone(),
-                )
+                && !dotnet_intrinsics_delegates::helpers::is_delegate_type(self, method.parent)
             {
                 NativeOutput::String
             } else {

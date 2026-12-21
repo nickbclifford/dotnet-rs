@@ -86,7 +86,7 @@ pub(crate) fn build_frame_homes(
     let block = LayoutFactory::create_field_layout(
         fields
             .iter()
-            .map(|(name, layout)| (method.parent.clone(), name.as_str(), None, layout.clone())),
+            .map(|(name, layout)| (method.parent, name.as_str(), None, layout.clone())),
         Layout::Automatic,
         0,
         1,
@@ -141,7 +141,7 @@ fn variable_home(
                 generics.set_method_generics(ctx.generics.method_generics.clone());
                 let field_layout = ctx
                     .resolver()
-                    .instance_field_layout_cached_with_lookup(description.clone(), &generics)?;
+                    .instance_field_layout_cached_with_lookup(description, &generics)?;
                 (
                     Arc::new(LayoutManager::Field((*field_layout).clone())),
                     Some(HomeValueType {

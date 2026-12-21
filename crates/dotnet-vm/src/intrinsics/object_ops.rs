@@ -88,7 +88,7 @@ pub(super) fn object_to_string<
 }
 
 pub(super) fn read_enum_bits(obj: &Object<'_>) -> Option<(TypeDescription, u128)> {
-    let enum_type = obj.description.clone();
+    let enum_type = obj.description;
     let underlying = enum_type.is_enum()?;
     let method_type: MethodType = underlying.clone().into();
     let MethodType::Base(base) = method_type else {
@@ -98,51 +98,51 @@ pub(super) fn read_enum_bits(obj: &Object<'_>) -> Option<(TypeDescription, u128)
     let bits = match &*base {
         BaseType::Int8 => u128::from(
             obj.instance_storage
-                .field::<i8>(enum_type.clone(), "value__")?
+                .field::<i8>(enum_type, "value__")?
                 .read() as u8,
         ),
         BaseType::UInt8 => u128::from(
             obj.instance_storage
-                .field::<u8>(enum_type.clone(), "value__")?
+                .field::<u8>(enum_type, "value__")?
                 .read(),
         ),
         BaseType::Int16 => u128::from(
             obj.instance_storage
-                .field::<i16>(enum_type.clone(), "value__")?
+                .field::<i16>(enum_type, "value__")?
                 .read() as u16,
         ),
         BaseType::UInt16 => u128::from(
             obj.instance_storage
-                .field::<u16>(enum_type.clone(), "value__")?
+                .field::<u16>(enum_type, "value__")?
                 .read(),
         ),
         BaseType::Int32 => u128::from(
             obj.instance_storage
-                .field::<i32>(enum_type.clone(), "value__")?
+                .field::<i32>(enum_type, "value__")?
                 .read() as u32,
         ),
         BaseType::UInt32 => u128::from(
             obj.instance_storage
-                .field::<u32>(enum_type.clone(), "value__")?
+                .field::<u32>(enum_type, "value__")?
                 .read(),
         ),
         BaseType::Int64 => u128::from(
             obj.instance_storage
-                .field::<i64>(enum_type.clone(), "value__")?
+                .field::<i64>(enum_type, "value__")?
                 .read() as u64,
         ),
         BaseType::UInt64 => u128::from(
             obj.instance_storage
-                .field::<u64>(enum_type.clone(), "value__")?
+                .field::<u64>(enum_type, "value__")?
                 .read(),
         ),
         BaseType::IntPtr => obj
             .instance_storage
-            .field::<isize>(enum_type.clone(), "value__")?
+            .field::<isize>(enum_type, "value__")?
             .read() as usize as u128,
         BaseType::UIntPtr => obj
             .instance_storage
-            .field::<usize>(enum_type.clone(), "value__")?
+            .field::<usize>(enum_type, "value__")?
             .read() as u128,
         _ => return None,
     };
@@ -258,7 +258,7 @@ fn runtime_type_from_desc(td: TypeDescription) -> RuntimeType {
 fn runtime_type_from_object(loader: &AssemblyLoader, object: &Object<'_>) -> RuntimeType {
     let type_arity = object.description.definition().generic_parameters.len();
     if type_arity == 0 {
-        return runtime_type_from_desc(object.description.clone());
+        return runtime_type_from_desc(object.description);
     }
 
     let type_args: Vec<_> = object
@@ -270,11 +270,11 @@ fn runtime_type_from_object(loader: &AssemblyLoader, object: &Object<'_>) -> Run
         .collect();
 
     if type_args.len() != type_arity {
-        return RuntimeType::Type(object.description.clone());
+        return RuntimeType::Type(object.description);
     }
 
     let concrete = ConcreteType::new(
-        object.description.resolution.clone(),
+        object.description.resolution,
         BaseType::Type {
             source: TypeSource::Generic {
                 base: UserType::Definition(object.description.index),
@@ -284,8 +284,7 @@ fn runtime_type_from_object(loader: &AssemblyLoader, object: &Object<'_>) -> Run
         },
     );
 
-    runtime_type_from_concrete(loader, &concrete)
-        .unwrap_or_else(|| RuntimeType::Type(object.description.clone()))
+    runtime_type_from_concrete(loader, &concrete).unwrap_or(RuntimeType::Type(object.description))
 }
 
 pub(crate) fn runtime_type_from_heap(
@@ -334,7 +333,7 @@ pub(super) fn object_get_type<
                     .map(|owner| runtime_type_from_heap(ctx.loader().as_ref(), owner))
                     .unwrap_or_else(|| runtime_type_from_desc(pointer.inner_type())),
             ),
-            StackValue::ValueType(value) => Some(runtime_type_from_desc(value.description.clone())),
+            StackValue::ValueType(value) => Some(runtime_type_from_desc(value.description)),
             _ => None,
         };
         if let Some(target) = candidate
@@ -367,7 +366,7 @@ pub(super) fn object_get_type<
                 runtime_type_from_desc(this_ptr.inner_type())
             }
         }
-        StackValue::ValueType(value) => runtime_type_from_desc(value.description.clone()),
+        StackValue::ValueType(value) => runtime_type_from_desc(value.description),
         other => {
             return StepResult::Error(
                 ExecutionError::TypeMismatch {

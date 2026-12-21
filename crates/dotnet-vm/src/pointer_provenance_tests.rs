@@ -306,7 +306,7 @@ fn run_il(
     );
     let res_s = loader.register_owned_assembly(res);
     let method_def = &res_s.definition()[method_idx];
-    let td = TypeDescription::new(res_s.clone(), type_idx);
+    let td = TypeDescription::new(res_s, type_idx);
     let method_index = td
         .definition()
         .methods
@@ -642,7 +642,7 @@ fn build_program(
     );
     let res_s = loader.register_owned_assembly(res);
     let method_def = &res_s.definition()[method_idx];
-    let td = TypeDescription::new(res_s.clone(), type_idx);
+    let td = TypeDescription::new(res_s, type_idx);
     let method_index = td
         .definition()
         .methods
@@ -2233,7 +2233,7 @@ fn p24_unsafe_byte_offset_direction_and_deref() {
     let method_idx = method_res.push_method(method_type_idx, test_method);
     let method_res = loader.register_owned_assembly(method_res);
     let method_def = &method_res.definition()[method_idx];
-    let method_type = TypeDescription::new(method_res.clone(), method_type_idx);
+    let method_type = TypeDescription::new(method_res, method_type_idx);
     let method_member_index = method_type
         .definition()
         .methods
@@ -2403,7 +2403,7 @@ fn byte_memmove_ignores_leaked_method_generics() {
     );
     let method_res = loader.register_owned_assembly(method_res);
     let method_def = &method_res.definition()[method_idx];
-    let method_type = TypeDescription::new(method_res.clone(), method_type_idx);
+    let method_type = TypeDescription::new(method_res, method_type_idx);
     let member_index = method_type
         .definition()
         .methods
@@ -3016,7 +3016,7 @@ fn p31_localloc_blocks_released_on_return_and_pooling() {
 
     let res_s = loader.register_owned_assembly(res);
     let method_def = &res_s.definition()[caller_idx];
-    let td = TypeDescription::new(res_s.clone(), type_idx);
+    let td = TypeDescription::new(res_s, type_idx);
     let method_index = td
         .definition()
         .methods
@@ -3188,7 +3188,7 @@ fn p32_localloc_blocks_released_on_tail_call_replacement() {
 
     let res_s = loader.register_owned_assembly(res);
     let method_def = &res_s.definition()[caller_idx];
-    let td = TypeDescription::new(res_s.clone(), type_idx);
+    let td = TypeDescription::new(res_s, type_idx);
     let method_index = td
         .definition()
         .methods
@@ -3453,7 +3453,7 @@ fn frame_blocks_exception_lifecycle(filter_result: Option<i32>) {
 
     let res_s = loader.register_owned_assembly(res);
     let method_def = &res_s.definition()[caller_idx];
-    let td = TypeDescription::new(res_s.clone(), type_idx);
+    let td = TypeDescription::new(res_s, type_idx);
     let method_index = td
         .definition()
         .methods
@@ -3725,7 +3725,7 @@ fn p34_localloc_blocks_released_on_executor_teardown() {
 
     let res_s = loader.register_owned_assembly(res);
     let method_def = &res_s.definition()[caller_idx];
-    let td = TypeDescription::new(res_s.clone(), type_idx);
+    let td = TypeDescription::new(res_s, type_idx);
     let method_index = td
         .definition()
         .methods

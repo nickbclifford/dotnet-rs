@@ -40,9 +40,9 @@ mod tests {
             .filter(|(_, method)| method.name == member_name)
             .map(|(index, _)| {
                 MethodDescription::new(
-                    ty.clone(),
+                    ty,
                     GenericLookup::default(),
-                    ty.resolution.clone(),
+                    ty.resolution,
                     MethodMemberIndex::Method(index),
                 )
             })

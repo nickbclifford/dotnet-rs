@@ -107,17 +107,15 @@ pub fn new_object<'gc, T: VesOps<'gc>>(ctx: &mut T, ctor: &UserMethod) -> StepRe
     if method.method().name == "CtorArraySentinel"
         && let UserMethod::Reference(r) = *ctor
     {
-        let resolution = ctx.current_frame().source_resolution.clone();
+        let resolution = ctx.current_frame().source_resolution;
         let method_ref = &resolution[r];
 
         if let MethodReferenceParent::Type(t) = &method_ref.parent {
             let concrete = {
                 let res_ctx = ctx.current_context();
-                res_ctx.generics.make_concrete(
-                    resolution.clone(),
-                    t.clone(),
-                    res_ctx.loader().as_ref(),
-                )
+                res_ctx
+                    .generics
+                    .make_concrete(resolution, t.clone(), res_ctx.loader().as_ref())
             };
 
             let concrete = dotnet_vm_ops::vm_try!(concrete);
@@ -168,8 +166,8 @@ pub fn new_object<'gc, T: VesOps<'gc>>(ctx: &mut T, ctor: &UserMethod) -> StepRe
         }
     }
 
-    let parent = method.parent.clone();
-    let object_type = parent.clone();
+    let parent = method.parent;
+    let object_type = parent;
     if let (None, Some(ts)) = (method.body(), &parent.definition().extends) {
         let (ut, _) = decompose_type_source::<MemberType>(ts);
         let type_name = ut.type_name(parent.resolution.definition());
@@ -194,9 +192,9 @@ pub fn new_object<'gc, T: VesOps<'gc>>(ctx: &mut T, ctor: &UserMethod) -> StepRe
                 .position(|m| m.name == ".ctor")
                 .expect("System.Delegate/System.MulticastDelegate always declare a .ctor");
             method = MethodDescription::new(
-                base.clone(),
+                base,
                 crate::GenericLookup::default(),
-                base.resolution.clone(),
+                base.resolution,
                 MethodMemberIndex::Method(idx),
             );
         }
@@ -224,8 +222,7 @@ pub fn new_object<'gc, T: VesOps<'gc>>(ctx: &mut T, ctor: &UserMethod) -> StepRe
         StepResult::Continue
     } else {
         if ctx.is_intrinsic_cached(method.clone()) {
-            let is_value_type =
-                dotnet_vm_ops::vm_try!(ctx.resolver().is_value_type(method.parent.clone()));
+            let is_value_type = dotnet_vm_ops::vm_try!(ctx.resolver().is_value_type(method.parent));
             if is_value_type && method_name == ".ctor" && parent_name != "System.String" {
                 return ctx.construct_intrinsic_value(method, &lookup);
             }

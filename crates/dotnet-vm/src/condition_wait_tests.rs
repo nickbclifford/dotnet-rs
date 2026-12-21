@@ -33,7 +33,7 @@ fn condition_wait_method(executor: &Executor, object: bool) -> MethodDescription
         Method::new(Accessibility::Public, signature, "Wait", None),
     );
     let res = executor.shared.loader.register_owned_assembly(res);
-    let ty = TypeDescription::new(res.clone(), ty_index);
+    let ty = TypeDescription::new(res, ty_index);
     let method = ty
         .definition()
         .methods
@@ -228,7 +228,7 @@ fn finalizer_generation_completion_wakes_parked_waiter() {
                 let object = ObjectRef::new(
                     gc,
                     HeapStorage::Obj(Box::new(dotnet_value::object::Object::new(
-                        method.parent.clone(),
+                        method.parent,
                         GenericLookup::default(),
                         dotnet_value::storage::FieldStorage::new(Arc::new(layout), vec![]),
                     ))),
@@ -343,7 +343,7 @@ fn finalizer_wait_executor(test_self_wait: bool, cctor: bool) {
         ),
     );
     let res = executor.shared.loader.register_owned_assembly(res);
-    let initializer_type = TypeDescription::new(res.clone(), initializer_type);
+    let initializer_type = TypeDescription::new(res, initializer_type);
     let index = initializer_type
         .definition()
         .methods
@@ -353,7 +353,7 @@ fn finalizer_wait_executor(test_self_wait: bool, cctor: bool) {
     let initializer = MethodDescription::new(
         initializer_type,
         GenericLookup::default(),
-        res.clone(),
+        res,
         MethodMemberIndex::Method(index),
     );
     let initializer_info = executor
@@ -1319,7 +1319,7 @@ fn monitor_byref_method(executor: &Executor) -> MethodDescription {
         Method::new(Accessibility::Public, signature, "Enter", None),
     );
     let res = executor.shared.loader.register_owned_assembly(res);
-    let ty = TypeDescription::new(res.clone(), ty_index);
+    let ty = TypeDescription::new(res, ty_index);
     let method = ty
         .definition()
         .methods
@@ -1540,7 +1540,7 @@ fn timed_monitor_method(executor: &Executor) -> MethodDescription {
         Method::new(Accessibility::Public, signature, "TryEnter", None),
     );
     let res = executor.shared.loader.register_owned_assembly(res);
-    let ty = TypeDescription::new(res.clone(), ty_index);
+    let ty = TypeDescription::new(res, ty_index);
     let index = ty
         .definition()
         .methods
@@ -1601,7 +1601,7 @@ fn static_descriptor_survives_collection_and_resolves_raw_access() {
                 ctx.shared
                     .statics
                     .init(
-                        method.parent.clone(),
+                        method.parent,
                         &ctx.with_generics(&generics),
                         crate::stack::ThreadOps::thread_id(&ctx),
                     )
@@ -1609,7 +1609,7 @@ fn static_descriptor_survives_collection_and_resolves_raw_access() {
                 let pointer = ManagedPtr::new_static(
                     None,
                     TypeDescription::NULL,
-                    method.parent.clone(),
+                    method.parent,
                     generics,
                     false,
                     ByteOffset::ZERO,
@@ -1642,7 +1642,7 @@ fn static_descriptor_survives_collection_and_resolves_raw_access() {
                 let pointer = ManagedPtr::new_static(
                     None,
                     TypeDescription::NULL,
-                    method.parent.clone(),
+                    method.parent,
                     Default::default(),
                     false,
                     ByteOffset::ZERO,
@@ -1679,10 +1679,10 @@ fn monitor_static_byref_inline_and_out_of_bounds() {
             let gc = unsafe { test_gc_handle(gc, engine) };
             let mut ctx = engine.ves_context(gc);
             let generics = GenericLookup::default();
-            ctx.shared.statics.init(method.parent.clone(), &ctx.with_generics(&generics), crate::stack::ThreadOps::thread_id(&ctx)).unwrap();
-            let length = ctx.shared.statics.get(method.parent.clone(), &generics).storage.with_data(|data| data.len());
+            ctx.shared.statics.init(method.parent, &ctx.with_generics(&generics), crate::stack::ThreadOps::thread_id(&ctx)).unwrap();
+            let length = ctx.shared.statics.get(method.parent, &generics).storage.with_data(|data| data.len());
             let offset = if out_of_bounds { length } else { 0 };
-            let pointer = ManagedPtr::new_static(None, TypeDescription::NULL, method.parent.clone(), generics, false, ByteOffset::new(offset));
+            let pointer = ManagedPtr::new_static(None, TypeDescription::NULL, method.parent, generics, false, ByteOffset::new(offset));
             let object = ObjectRef::new(gc, HeapStorage::Str(CLRString::from("monitor")));
             let block = ctx.monitor_get_or_create_sync_block_for_object(object, gc);
             ctx.push(StackValue::ObjectRef(object));
@@ -1697,7 +1697,7 @@ fn monitor_static_byref_inline_and_out_of_bounds() {
                 assert!(!block.exit(thread));
             } else {
                 assert_eq!(result, StepResult::Jump(1));
-                assert_eq!(ctx.shared.statics.get(method.parent.clone(), &Default::default()).storage.with_data(|data| data[0]), 1);
+                assert_eq!(ctx.shared.statics.get(method.parent, &Default::default()).storage.with_data(|data| data[0]), 1);
                 assert!(block.exit(thread));
             }
             assert!(ctx.call_state.native.is_empty());
@@ -1722,10 +1722,10 @@ fn monitor_static_operand_is_addressless_during_initial_gc_stop() {
         let gc = unsafe { test_gc_handle(gc, engine) };
         let mut ctx = engine.ves_context(gc);
         let generics = GenericLookup::default();
-        ctx.shared.statics.init(method.parent.clone(), &ctx.with_generics(&generics), crate::stack::ThreadOps::thread_id(&ctx)).unwrap();
-        let storage = ctx.shared.statics.get(method.parent.clone(), &generics);
+        ctx.shared.statics.init(method.parent, &ctx.with_generics(&generics), crate::stack::ThreadOps::thread_id(&ctx)).unwrap();
+        let storage = ctx.shared.statics.get(method.parent, &generics);
         let address = storage.storage.with_data(|data| std::ptr::NonNull::new(data.as_ptr().cast_mut()).unwrap());
-        let pointer = ManagedPtr::new_static(Some(address), TypeDescription::NULL, method.parent.clone(), generics, false, ByteOffset::ZERO);
+        let pointer = ManagedPtr::new_static(Some(address), TypeDescription::NULL, method.parent, generics, false, ByteOffset::ZERO);
         assert!(pointer.observe_address().is_some());
         let object = ObjectRef::new(gc, HeapStorage::Str(CLRString::from("monitor")));
         let block = ctx.monitor_get_or_create_sync_block_for_object(object, gc);
@@ -1748,7 +1748,7 @@ fn monitor_static_operand_is_addressless_during_initial_gc_stop() {
     assert_eq!(
         shared
             .statics
-            .get(method.parent.clone(), &Default::default())
+            .get(method.parent, &Default::default())
             .storage
             .with_data(|data| data[0]),
         1
@@ -1781,8 +1781,8 @@ fn monitor_static_timed_wait_survives_collection_and_writes_result() {
             let gc = unsafe { test_gc_handle(gc, engine) };
             let mut ctx = engine.ves_context(gc);
             let generics = GenericLookup::default();
-            ctx.shared.statics.init(method.parent.clone(), &ctx.with_generics(&generics), crate::stack::ThreadOps::thread_id(&ctx)).unwrap();
-            let pointer = ManagedPtr::new_static(None, TypeDescription::NULL, method.parent.clone(), generics, false, ByteOffset::ZERO);
+            ctx.shared.statics.init(method.parent, &ctx.with_generics(&generics), crate::stack::ThreadOps::thread_id(&ctx)).unwrap();
+            let pointer = ManagedPtr::new_static(None, TypeDescription::NULL, method.parent, generics, false, ByteOffset::ZERO);
             let object = ObjectRef::new(gc, HeapStorage::Str(CLRString::from("monitor")));
             let block = ctx.monitor_get_or_create_sync_block_for_object(object, gc);
             assert!(block.try_enter(owner));
@@ -1829,7 +1829,7 @@ fn monitor_static_timed_wait_survives_collection_and_writes_result() {
         let value = executor
             .shared
             .statics
-            .get(method.parent.clone(), &Default::default())
+            .get(method.parent, &Default::default())
             .storage
             .with_data(|data| data[0]);
         assert_eq!(value, u8::from(!expire));
@@ -1985,7 +1985,7 @@ fn monitor_timed_byref_alias_writes_once_for_timeout_and_acquisition() {
                 gc_desc: Default::default(), has_ref_fields: false,
             };
             let flag = ObjectRef::new(gc, HeapStorage::Obj(Box::new(Object::new(
-                method.parent.clone(), Default::default(), FieldStorage::new(Arc::new(layout), vec![0]),
+                method.parent, Default::default(), FieldStorage::new(Arc::new(layout), vec![0]),
             ))));
             let address = flag.as_heap_storage(|storage| match storage {
                 HeapStorage::Obj(obj) => obj.instance_storage.with_data(|data| std::ptr::NonNull::new(data.as_ptr().cast_mut())),
@@ -2150,7 +2150,7 @@ fn monitor_heap_byref_survives_collection_and_writes_owner() {
                 let flag = ObjectRef::new(
                     gc,
                     HeapStorage::Obj(Box::new(Object::new(
-                        method.parent.clone(),
+                        method.parent,
                         Default::default(),
                         FieldStorage::new(Arc::new(layout), vec![0]),
                     ))),
@@ -2308,7 +2308,7 @@ fn monitor_heap_byref_survives_stop_before_dispatch() {
                 let flag = ObjectRef::new(
                     gc,
                     HeapStorage::Obj(Box::new(Object::new(
-                        method.parent.clone(),
+                        method.parent,
                         Default::default(),
                         FieldStorage::new(Arc::new(layout), vec![0]),
                     ))),
@@ -3668,7 +3668,7 @@ fn validation_method(
         Method::new(Accessibility::Public, signature, "Validate", None),
     );
     let res = executor.shared.loader.register_owned_assembly(res);
-    let ty = TypeDescription::new(res.clone(), ty);
+    let ty = TypeDescription::new(res, ty);
     let index = ty
         .definition()
         .methods
@@ -3907,7 +3907,7 @@ fn sleep_invalid_timeout_throws_without_waiting() {
         Method::new(Accessibility::Public, signature, "Sleep", None),
     );
     let res = executor.shared.loader.register_owned_assembly(res);
-    let ty = TypeDescription::new(res.clone(), ty);
+    let ty = TypeDescription::new(res, ty);
     let index = ty
         .definition()
         .methods
@@ -4128,9 +4128,9 @@ fn unmanaged_monitor_uses_common_dispatch() {
     );
     let res = executor.shared.loader.register_owned_assembly(res);
     let method = MethodDescription::new(
-        TypeDescription::new(res.clone(), ty_index),
+        TypeDescription::new(res, ty_index),
         GenericLookup::default(),
-        res.clone(),
+        res,
         MethodMemberIndex::Method(0),
     );
     let mut flag = Box::new(0u8);
@@ -4199,7 +4199,7 @@ fn pool_worker_parks_participates_in_gc_reuses_executor_and_shuts_down() {
     );
     let dispatch_idx = res.push_method(type_idx, Method::new(Accessibility::Public, parameterless_i32_signature(), "Dispatch", Some(make_test_method!(max_stack: 1, instructions: vec![Instruction::LoadConstantInt32(1), Instruction::Return]))));
     let res = executor.shared.loader.register_owned_assembly(res);
-    let ty = TypeDescription::new(res.clone(), type_idx);
+    let ty = TypeDescription::new(res, type_idx);
     let describe = |index| {
         let i = ty
             .definition()
@@ -4208,9 +4208,9 @@ fn pool_worker_parks_participates_in_gc_reuses_executor_and_shuts_down() {
             .position(|m| std::ptr::eq(m, &res.definition()[index]))
             .unwrap();
         MethodDescription::new(
-            ty.clone(),
+            ty,
             GenericLookup::default(),
-            res.clone(),
+            res,
             MethodMemberIndex::Method(i),
         )
     };
@@ -4919,7 +4919,7 @@ fn join_timeout_survives_collection() {
     );
     let res = executor.shared.loader.register_owned_assembly(res);
     let method = MethodDescription::new(
-        TypeDescription::new(res.clone(), owner),
+        TypeDescription::new(res, owner),
         GenericLookup::default(),
         res,
         MethodMemberIndex::Method(0),
@@ -4984,11 +4984,11 @@ fn static_storage_identity_ignores_generic_argument_resolution() {
     let mut handle_res = Resolution::new(Module::new("HandleSide.dll"));
     handle_res.assembly = Some(Assembly::new("HandleSide"));
     let corlib = executor.shared.loader.register_owned_assembly(handle_res);
-    let other = method.parent.resolution.clone();
+    let other = method.parent.resolution;
     assert_ne!(corlib, other);
-    let int_in = |res: &ResolutionS| ConcreteType::new(res.clone(), BaseType::Int32);
+    let int_in = |res: &ResolutionS| ConcreteType::new(*res, BaseType::Int32);
     let vector_in =
-        |res: &ResolutionS| ConcreteType::new(res.clone(), BaseType::Vector(vec![], int_in(res)));
+        |res: &ResolutionS| ConcreteType::new(*res, BaseType::Vector(vec![], int_in(res)));
     executor
         .with_arena(|arena| {
             arena.mutate_root(|gc, engine| {
@@ -5008,50 +5008,46 @@ fn static_storage_identity_ignores_generic_argument_resolution() {
                     let statics = ctx.shared.statics.clone();
                     statics
                         .init(
-                            method.parent.clone(),
+                            method.parent,
                             &ctx.with_generics(&via_handle),
                             crate::stack::ThreadOps::thread_id(&ctx),
                         )
                         .unwrap();
                     // The second spelling reaches the same entry, both before and after `init`.
-                    let first = statics.get(method.parent.clone(), &via_handle);
-                    let second = statics.get(method.parent.clone(), &via_field);
+                    let first = statics.get(method.parent, &via_handle);
+                    let second = statics.get(method.parent, &via_field);
                     assert!(Arc::ptr_eq(&first, &second));
                     statics
                         .init(
-                            method.parent.clone(),
+                            method.parent,
                             &ctx.with_generics(&via_field),
                             crate::stack::ThreadOps::thread_id(&ctx),
                         )
                         .unwrap();
-                    assert!(Arc::ptr_eq(
-                        &first,
-                        &statics.get(method.parent.clone(), &via_field)
-                    ));
+                    assert!(Arc::ptr_eq(&first, &statics.get(method.parent, &via_field)));
                     // Thread-static storage canonicalizes identically.
                     let t1 = statics
-                        .get_for_thread(method.parent.clone(), &via_handle, 7, 7)
+                        .get_for_thread(method.parent, &via_handle, 7, 7)
                         .unwrap();
                     let t2 = statics
-                        .get_for_thread(method.parent.clone(), &via_field, 7, 7)
+                        .get_for_thread(method.parent, &via_field, 7, 7)
                         .unwrap();
                     assert!(Arc::ptr_eq(&t1, &t2));
                 }
                 // Different arguments still get different storage.
                 let ints = GenericLookup::new(vec![int_in(&other)]);
-                let longs =
-                    GenericLookup::new(vec![ConcreteType::new(other.clone(), BaseType::Int64)]);
+                let longs = GenericLookup::new(vec![ConcreteType::new(other, BaseType::Int64)]);
                 let statics = ctx.shared.statics.clone();
                 statics
                     .init(
-                        method.parent.clone(),
+                        method.parent,
                         &ctx.with_generics(&longs),
                         crate::stack::ThreadOps::thread_id(&ctx),
                     )
                     .unwrap();
                 assert!(!Arc::ptr_eq(
-                    &statics.get(method.parent.clone(), &ints),
-                    &statics.get(method.parent.clone(), &longs)
+                    &statics.get(method.parent, &ints),
+                    &statics.get(method.parent, &longs)
                 ));
             })
         })
@@ -5102,13 +5098,13 @@ fn thread_static_owner_controls_creation() {
                 let statics = &ctx.shared.statics;
                 statics
                     .init(
-                        method.parent.clone(),
+                        method.parent,
                         &ctx.with_generics(&lookup),
                         crate::stack::ThreadOps::thread_id(&ctx),
                     )
                     .unwrap();
                 let metadata = StaticMetadata {
-                    type_desc: method.parent.clone(),
+                    type_desc: method.parent,
                     generics: lookup,
                     thread_id: Some(71),
                 };
@@ -5168,7 +5164,7 @@ fn thread_static_close_races_owner_creation_without_resurrection() {
                 let ctx = engine.ves_context(gc);
                 statics
                     .init(
-                        method.parent.clone(),
+                        method.parent,
                         &ctx.with_generics(&GenericLookup::default()),
                         crate::stack::ThreadOps::thread_id(&ctx),
                     )
@@ -5180,7 +5176,7 @@ fn thread_static_close_races_owner_creation_without_resurrection() {
         let barrier = Arc::new(Barrier::new(2));
         let other_barrier = barrier.clone();
         let other_statics = statics.clone();
-        let ty = method.parent.clone();
+        let ty = method.parent;
         let creator = std::thread::spawn(move || {
             other_barrier.wait();
             other_statics
@@ -5192,22 +5188,12 @@ fn thread_static_close_races_owner_creation_without_resurrection() {
         let _created = creator.join().unwrap();
         assert!(
             statics
-                .get_for_thread(
-                    method.parent.clone(),
-                    &GenericLookup::default(),
-                    owner,
-                    owner
-                )
+                .get_for_thread(method.parent, &GenericLookup::default(), owner, owner)
                 .is_err()
         );
         assert!(
             statics
-                .get_for_thread(
-                    method.parent.clone(),
-                    &GenericLookup::default(),
-                    owner,
-                    owner + 1
-                )
+                .get_for_thread(method.parent, &GenericLookup::default(), owner, owner + 1)
                 .is_err()
         );
     }

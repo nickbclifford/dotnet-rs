@@ -122,7 +122,7 @@ pub fn vector_matches_generic_array_interfaces(
     ] {
         let interface_td = loader.corlib_wkt(interface)?;
         let interface_ct = ConcreteType::new(
-            interface_td.resolution.clone(),
+            interface_td.resolution,
             BaseType::Type {
                 source: TypeSource::Generic {
                     base: UserType::Definition(interface_td.index),

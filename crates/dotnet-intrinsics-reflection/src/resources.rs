@@ -25,9 +25,9 @@ fn find_unmanaged_memory_stream_ctor(
         .filter(|(_, method)| method.name == ".ctor")
         .map(|(idx, _)| {
             MethodDescription::new(
-                memory_stream_type.clone(),
+                *memory_stream_type,
                 lookup.clone(),
-                memory_stream_type.resolution.clone(),
+                memory_stream_type.resolution,
                 MethodMemberIndex::Method(idx),
             )
         })
@@ -88,7 +88,7 @@ pub fn intrinsic_runtime_assembly_get_manifest_resource_stream<
 
     let stream_type =
         dotnet_vm_ops::vm_try!(ctx.loader().corlib_type("System.IO.UnmanagedMemoryStream"));
-    let instance = dotnet_vm_ops::vm_try!(ctx.new_object(stream_type.clone()));
+    let instance = dotnet_vm_ops::vm_try!(ctx.new_object(stream_type));
 
     let lookup = GenericLookup::default();
     let Some(constructor) = find_unmanaged_memory_stream_ctor(&stream_type) else {

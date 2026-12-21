@@ -89,7 +89,7 @@ pub(crate) fn complete_type_token<'gc>(
 ) -> Result<StackValue<'gc>, dotnet_types::error::VmError> {
     let res_ctx = ctx.current_context();
     let rth = ctx.loader().corlib_wkt(WellKnown::RuntimeTypeHandle)?;
-    let instance = res_ctx.new_object(rth.clone())?;
+    let instance = res_ctx.new_object(rth)?;
     ctx.loader()
         .rth_value_field(&instance.instance_storage, rth)
         .expect("validated RuntimeTypeHandle support slot")
@@ -124,7 +124,7 @@ pub(crate) fn complete_method_token<'gc>(
 ) -> Result<StackValue<'gc>, dotnet_types::error::VmError> {
     let res_ctx = ctx.current_context();
     let rmh = ctx.loader().corlib_wkt(WellKnown::RuntimeMethodHandle)?;
-    let instance = res_ctx.new_object(rmh.clone())?;
+    let instance = res_ctx.new_object(rmh)?;
     ctx.loader()
         .rmh_value_field(&instance.instance_storage, rmh)
         .expect("validated RuntimeMethodHandle support slot")
@@ -156,7 +156,7 @@ pub(crate) fn complete_field_token<'gc>(
 ) -> Result<StackValue<'gc>, dotnet_types::error::VmError> {
     let res_ctx = ctx.current_context();
     let rfh = ctx.loader().corlib_wkt(WellKnown::RuntimeFieldHandle)?;
-    let instance = res_ctx.new_object(rfh.clone())?;
+    let instance = res_ctx.new_object(rfh)?;
     ctx.loader()
         .rfh_value_field(&instance.instance_storage, rfh)
         .expect("validated RuntimeFieldHandle support slot")

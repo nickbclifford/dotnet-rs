@@ -120,7 +120,7 @@ fn method(executor: &Executor, case: ReturnCase) -> MethodDescription {
     res.push_method(owner, Method::new(Accessibility::Public, sig, name, None));
     let res = executor.shared.loader.register_owned_assembly(res);
     MethodDescription::new(
-        TypeDescription::new(res.clone(), owner),
+        TypeDescription::new(res, owner),
         GenericLookup::default(),
         res,
         MethodMemberIndex::Method(0),

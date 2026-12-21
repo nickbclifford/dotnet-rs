@@ -38,7 +38,7 @@ where
         td: TypeDescription,
         ctx: &Ctx,
     ) -> Result<Object<'gc>, TypeResolutionError> {
-        self.new_object_with_lookup(td, ctx.resolution().clone(), ctx.generics())
+        self.new_object_with_lookup(td, *ctx.resolution(), ctx.generics())
     }
 
     pub fn box_value<'gc, Ctx: ResolverExecutionContext>(
@@ -121,7 +121,7 @@ where
                 let td = self.loader.find_concrete_type(t.clone())?;
                 let boxed_lookup = t.make_lookup();
                 let obj_instance =
-                    self.new_object_with_lookup(td, ctx.resolution().clone(), &boxed_lookup)?;
+                    self.new_object_with_lookup(td, *ctx.resolution(), &boxed_lookup)?;
                 let dest_len = obj_instance.instance_storage.with_data(|data| data.len());
                 match v {
                     ValueType::Struct(source) => {
@@ -164,7 +164,7 @@ where
         td: TypeDescription,
         ctx: &Ctx,
     ) -> Result<FieldStorage, TypeResolutionError> {
-        self.new_instance_fields_with_lookup(td, ctx.resolution().clone(), ctx.generics())
+        self.new_instance_fields_with_lookup(td, *ctx.resolution(), ctx.generics())
     }
 
     pub fn new_static_fields<Ctx: ResolverExecutionContext>(
@@ -172,7 +172,7 @@ where
         td: TypeDescription,
         ctx: &Ctx,
     ) -> Result<FieldStorage, TypeResolutionError> {
-        self.new_static_fields_with_lookup(td, ctx.resolution().clone(), ctx.generics())
+        self.new_static_fields_with_lookup(td, *ctx.resolution(), ctx.generics())
     }
 
     pub fn new_value_type<'gc, Ctx: ResolverExecutionContext>(
@@ -218,9 +218,9 @@ where
         resolution: ResolutionS,
         generics: &GenericLookup,
     ) -> Result<Object<'gc>, TypeResolutionError> {
-        let has_finalizer = self.has_finalizer(td.clone())?;
+        let has_finalizer = self.has_finalizer(td)?;
         Ok(Object::new_with_finalizer_flag(
-            td.clone(),
+            td,
             generics.clone(),
             self.new_instance_fields_with_lookup(td, resolution, generics)?,
             has_finalizer,
@@ -366,9 +366,9 @@ where
             } => {
                 let (ut, type_generics) = decompose_type_source(source);
                 let new_lookup = GenericLookup::new(type_generics);
-                let td = self.locate_type(resolution.clone(), ut)?;
+                let td = self.locate_type(resolution, ut)?;
 
-                if !self.is_value_type(td.clone())? {
+                if !self.is_value_type(td)? {
                     return Ok(CTSValue::Ref(if let StackValue::ObjectRef(r) = data {
                         r
                     } else {
@@ -379,11 +379,11 @@ where
                 }
 
                 if let Some(e) = td.is_enum() {
-                    let enum_type = self.make_concrete(resolution.clone(), &new_lookup, e)?;
+                    let enum_type = self.make_concrete(resolution, &new_lookup, e)?;
                     return self.new_cts_value_with_lookup(
                         &enum_type,
                         data,
-                        resolution.clone(),
+                        resolution,
                         &new_lookup,
                     );
                 }
@@ -396,7 +396,7 @@ where
 
                 if let StackValue::ValueType(mut o) = data {
                     let expected_layout =
-                        self.instance_field_layout_cached_with_lookup(td.clone(), &new_lookup)?;
+                        self.instance_field_layout_cached_with_lookup(td, &new_lookup)?;
 
                     let needs_canonicalization = o.description != td
                         || o.generics != new_lookup
@@ -412,14 +412,13 @@ where
                             vec![0; expected_layout.size().as_usize()],
                         );
                         copy_overlapping_field_storage(&o.instance_storage, &replacement);
-                        o.description = td.clone();
+                        o.description = td;
                         o.generics = new_lookup.clone();
                         o.instance_storage = replacement;
                     }
                     Ok(CTSValue::Value(Struct(o)))
                 } else {
-                    let mut instance =
-                        self.new_object_with_lookup(td.clone(), resolution.clone(), &new_lookup)?;
+                    let mut instance = self.new_object_with_lookup(td, resolution, &new_lookup)?;
                     if let StackValue::ObjectRef(o) = data
                         && let Some(handle) = o.0
                     {
@@ -578,9 +577,9 @@ where
             } => {
                 let (ut, type_generics) = decompose_type_source(source);
                 let new_lookup = GenericLookup::new(type_generics);
-                let td = self.locate_type(resolution.clone(), ut)?;
+                let td = self.locate_type(resolution, ut)?;
 
-                if !self.is_value_type(td.clone())? {
+                if !self.is_value_type(td)? {
                     // SAFETY: F2.DescriptorMatchesEcmaLayout; F1.GcHandleRooted — Non-value
                     // `Type` instances select runtime object references serialized as `ObjectRef`
                     // bytes in managed storage and decoded under `gc`'s arena brand.
@@ -588,12 +587,12 @@ where
                 }
 
                 if let Some(e) = td.is_enum() {
-                    let enum_type = self.make_concrete(resolution.clone(), &new_lookup, e)?;
+                    let enum_type = self.make_concrete(resolution, &new_lookup, e)?;
                     return self.read_cts_value_with_lookup(
                         &enum_type,
                         data,
                         gc,
-                        resolution.clone(),
+                        resolution,
                         &new_lookup,
                     );
                 }
@@ -604,8 +603,7 @@ where
                     ));
                 }
 
-                let instance =
-                    self.new_object_with_lookup(td.clone(), resolution.clone(), &new_lookup)?;
+                let instance = self.new_object_with_lookup(td, resolution, &new_lookup)?;
                 let layout = instance.instance_storage.layout().clone();
 
                 instance.instance_storage.with_data_mut(|storage| {
@@ -623,19 +621,15 @@ where
                                     .position(|f| f.name == key.name)
                                     .expect("field not found during read_cts_value patching");
 
-                                let field_desc =
-                                    FieldDescription::new(td.clone(), td.resolution.clone(), index);
-                                let field_type = self.get_field_type(
-                                    resolution.clone(),
-                                    &new_lookup,
-                                    field_desc,
-                                )?;
+                                let field_desc = FieldDescription::new(td, td.resolution, index);
+                                let field_type =
+                                    self.get_field_type(resolution, &new_lookup, field_desc)?;
 
                                 let val = self.read_cts_value_with_lookup(
                                     &field_type,
                                     field_data,
                                     gc,
-                                    resolution.clone(),
+                                    resolution,
                                     &new_lookup,
                                 )?;
                                 val.write(&mut storage[pos..pos + size]);

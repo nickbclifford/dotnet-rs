@@ -508,9 +508,9 @@ mod tests {
             .position(|m| m.name == "GenerateSeed")
             .unwrap();
         let method = MethodDescription::new(
-            ty.clone(),
+            ty,
             GenericLookup::default(),
-            ty.resolution.clone(),
+            ty.resolution,
             MethodMemberIndex::Method(index),
         );
         let registry = IntrinsicRegistry::initialize();
@@ -534,9 +534,9 @@ mod tests {
             let method = (0..ty.definition().methods.len())
                 .map(|index| {
                     MethodDescription::new(
-                        ty.clone(),
+                        ty,
                         GenericLookup::default(),
-                        ty.resolution.clone(),
+                        ty.resolution,
                         MethodMemberIndex::Method(index),
                     )
                 })
@@ -576,9 +576,9 @@ mod tests {
                 let method = (0..ty.definition().methods.len())
                     .map(|index| {
                         MethodDescription::new(
-                            ty.clone(),
+                            ty,
                             GenericLookup::default(),
-                            ty.resolution.clone(),
+                            ty.resolution,
                             MethodMemberIndex::Method(index),
                         )
                     })
@@ -607,9 +607,9 @@ mod tests {
         let methods: Vec<_> = (0..ty.definition().methods.len())
             .map(|index| {
                 MethodDescription::new(
-                    ty.clone(),
+                    ty,
                     GenericLookup::default(),
-                    ty.resolution.clone(),
+                    ty.resolution,
                     MethodMemberIndex::Method(index),
                 )
             })
@@ -635,9 +635,9 @@ mod tests {
         let constructor = (0..exception_type.definition().methods.len())
             .map(|index| {
                 MethodDescription::new(
-                    exception_type.clone(),
+                    exception_type,
                     GenericLookup::default(),
-                    exception_type.resolution.clone(),
+                    exception_type.resolution,
                     MethodMemberIndex::Method(index),
                 )
             })
@@ -688,9 +688,9 @@ mod tests {
         let assignable = (0..type_type.definition().methods.len())
             .map(|index| {
                 MethodDescription::new(
-                    type_type.clone(),
+                    type_type,
                     GenericLookup::default(),
-                    type_type.resolution.clone(),
+                    type_type.resolution,
                     MethodMemberIndex::Method(index),
                 )
             })
@@ -720,9 +720,9 @@ mod tests {
                     .into_iter()
                     .map(|index| {
                         MethodDescription::new(
-                            parent.clone(),
+                            *parent,
                             GenericLookup::default(),
-                            parent.resolution.clone(),
+                            parent.resolution,
                             index,
                         )
                     })
@@ -762,9 +762,9 @@ mod tests {
             let ty = loader.corlib_type(type_name).unwrap();
             for index in 0..ty.definition().methods.len() {
                 let method = MethodDescription::new(
-                    ty.clone(),
+                    ty,
                     GenericLookup::default(),
-                    ty.resolution.clone(),
+                    ty.resolution,
                     MethodMemberIndex::Method(index),
                 );
                 if !method.method().internal_call && method.body().is_some() {
@@ -872,7 +872,7 @@ mod tests {
                 .is_ok_and(|attrs| {
                     attrs.iter().any(|attr| {
                         loader
-                            .locate_attribute(parent.resolution.clone(), attr)
+                            .locate_attribute(parent.resolution, attr)
                             .is_ok_and(|ctor| {
                                 ctor.parent.type_name()
                                     == "System.Runtime.CompilerServices.ExtensionAttribute"
@@ -926,15 +926,15 @@ mod tests {
                 if !effectively_public(corelib, type_index) {
                     continue;
                 }
-                let parent = TypeDescription::new(corelib.clone(), type_index);
+                let parent = TypeDescription::new(*corelib, type_index);
                 if is_extension_group(&parent, loader) {
                     continue;
                 }
                 for method_index in declared_method_indices(&parent) {
                     let method = MethodDescription::new(
-                        parent.clone(),
+                        parent,
                         GenericLookup::default(),
-                        corelib.clone(),
+                        *corelib,
                         method_index,
                     );
                     if method.method().accessibility
@@ -1256,8 +1256,7 @@ mod tests {
                                 for (type_index, _) in
                                     resolution.definition().enumerate_type_definitions()
                                 {
-                                    let parent =
-                                        TypeDescription::new(resolution.clone(), type_index);
+                                    let parent = TypeDescription::new(*resolution, type_index);
                                     if normalized_type_name(&metadata.loader, &parent.type_name())
                                         != target_name
                                     {
@@ -1265,9 +1264,9 @@ mod tests {
                                     }
                                     for member_index in declared_method_indices(&parent) {
                                         let method = MethodDescription::new(
-                                            parent.clone(),
+                                            parent,
                                             GenericLookup::default(),
-                                            resolution.clone(),
+                                            *resolution,
                                             member_index,
                                         );
                                         let mut key_buffer = [0u8; 512];
@@ -1301,19 +1300,15 @@ mod tests {
                                 for (type_index, _) in
                                     resolution.definition().enumerate_type_definitions()
                                 {
-                                    let parent =
-                                        TypeDescription::new(resolution.clone(), type_index);
+                                    let parent = TypeDescription::new(*resolution, type_index);
                                     if normalized_type_name(&metadata.loader, &parent.type_name())
                                         != target_name
                                     {
                                         continue;
                                     }
                                     for index in 0..parent.definition().fields.len() {
-                                        let field = FieldDescription::new(
-                                            parent.clone(),
-                                            resolution.clone(),
-                                            index,
-                                        );
+                                        let field =
+                                            FieldDescription::new(parent, *resolution, index);
                                         let mut key_buffer = [0u8; 512];
                                         let Some(actual_key) = registry.field_key_for_test(
                                             &field,
@@ -1450,14 +1445,10 @@ mod tests {
         let mut missing = Vec::new();
 
         for (type_index, _) in support.definition().enumerate_type_definitions() {
-            let parent = TypeDescription::new(support.clone(), type_index);
+            let parent = TypeDescription::new(support, type_index);
             for method_index in declared_method_indices(&parent) {
-                let method = MethodDescription::new(
-                    parent.clone(),
-                    GenericLookup::default(),
-                    support.clone(),
-                    method_index,
-                );
+                let method =
+                    MethodDescription::new(parent, GenericLookup::default(), support, method_index);
                 if !method.method().internal_call {
                     continue;
                 }

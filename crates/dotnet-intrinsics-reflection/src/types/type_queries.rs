@@ -31,12 +31,7 @@ pub(super) fn resolve_base_runtime_type(
 ) -> Option<RuntimeType> {
     let base_source = curr_td.definition().extends.as_ref()?;
     let method_type = member_to_method_type(base_source);
-    runtime_type_from_method_type(
-        loader,
-        curr_td.resolution.clone(),
-        &method_type,
-        curr_lookup,
-    )
+    runtime_type_from_method_type(loader, curr_td.resolution, &method_type, curr_lookup)
 }
 
 fn enqueue_runtime_type<T: LoaderOps>(
@@ -46,7 +41,7 @@ fn enqueue_runtime_type<T: LoaderOps>(
 ) {
     if let RuntimeType::Type(td) | RuntimeType::Generic(td, _) = runtime_type {
         let lookup = build_generic_lookup_from_runtime_type(ctx, runtime_type);
-        queue.push_back((td.clone(), lookup));
+        queue.push_back((*td, lookup));
     }
 }
 
@@ -103,14 +98,14 @@ where
 
     let mut queue = VecDeque::new();
     let lookup = build_generic_lookup_from_runtime_type(ctx, &target_type);
-    queue.push_back((td.clone(), lookup));
+    queue.push_back((*td, lookup));
 
     while let Some((curr_td, curr_lookup)) = queue.pop_front() {
         for (_, interface_source) in &curr_td.definition().implements {
             let method_type = member_to_method_type(interface_source);
             let Some(resolved_interface) = runtime_type_from_method_type(
                 ctx.loader().as_ref(),
-                curr_td.resolution.clone(),
+                curr_td.resolution,
                 &method_type,
                 &curr_lookup,
             ) else {
@@ -192,10 +187,9 @@ pub(crate) fn preflight_runtime_type_query<'gc, T: ReflectionIntrinsicHost<'gc>>
         }
         "GetBaseType" | "get_BaseType" => {
             let (td, lookup) = match &target {
-                RuntimeType::Type(td) | RuntimeType::Generic(td, _) => (
-                    td.clone(),
-                    build_generic_lookup_from_runtime_type(ctx, &target),
-                ),
+                RuntimeType::Type(td) | RuntimeType::Generic(td, _) => {
+                    (*td, build_generic_lookup_from_runtime_type(ctx, &target))
+                }
                 _ => {
                     let concrete = target.to_concrete(ctx.loader().as_ref());
                     let td = ctx.loader().find_concrete_type(concrete.clone()).ok()?;
@@ -206,7 +200,7 @@ pub(crate) fn preflight_runtime_type_query<'gc, T: ReflectionIntrinsicHost<'gc>>
                 let method_type = member_to_method_type(base);
                 if let Some(base_type) = runtime_type_from_method_type(
                     ctx.loader().as_ref(),
-                    td.resolution.clone(),
+                    td.resolution,
                     &method_type,
                     &lookup,
                 ) {
@@ -217,10 +211,7 @@ pub(crate) fn preflight_runtime_type_query<'gc, T: ReflectionIntrinsicHost<'gc>>
         "GetGenericTypeDefinition" | "get_GenericTypeDefinition" => {
             if let RuntimeType::Generic(td, _) = target {
                 let params = (0..td.definition().generic_parameters.len() as u16)
-                    .map(|index| RuntimeType::TypeParameter {
-                        owner: td.clone(),
-                        index,
-                    })
+                    .map(|index| RuntimeType::TypeParameter { owner: td, index })
                     .collect();
                 outputs.push(RuntimeType::Generic(td, params));
             }
@@ -277,7 +268,7 @@ pub(crate) fn preflight_runtime_type_query<'gc, T: ReflectionIntrinsicHost<'gc>>
             let method_type: MethodType = member.into();
             if let Some(underlying) = runtime_type_from_method_type(
                 ctx.loader().as_ref(),
-                td.resolution.clone(),
+                td.resolution,
                 &method_type,
                 &ctx.reflection_empty_generics(),
             ) {
@@ -365,9 +356,9 @@ pub fn intrinsic_json_converter_get_type<'gc, T: ReflectionIntrinsicHost<'gc>>(
                     })
             } else if let StackValue::ObjectRef(receiver) = ctx.peek_stack_at(0) {
                 let this_td = receiver
-                    .try_as_object(|instance| instance.description.clone())
+                    .try_as_object(|instance| instance.description)
                     .ok()?;
-                let this_rt = RuntimeType::Type(this_td.clone());
+                let this_rt = RuntimeType::Type(this_td);
                 let this_lookup = build_generic_lookup_from_runtime_type(ctx, &this_rt);
                 let immediate = this_td
                     .definition()
@@ -384,7 +375,7 @@ pub fn intrinsic_json_converter_get_type<'gc, T: ReflectionIntrinsicHost<'gc>>(
                         {
                             runtime_type_from_method_type(
                                 ctx.loader().as_ref(),
-                                this_td.resolution.clone(),
+                                this_td.resolution,
                                 first_parameter,
                                 &this_lookup,
                             )
@@ -408,7 +399,7 @@ pub fn intrinsic_json_converter_get_type<'gc, T: ReflectionIntrinsicHost<'gc>>(
                         let method_type = member_to_method_type(base_source);
                         let Some(next_rt) = runtime_type_from_method_type(
                             ctx.loader().as_ref(),
-                            td.resolution.clone(),
+                            td.resolution,
                             &method_type,
                             &lookup,
                         ) else {
@@ -445,9 +436,8 @@ pub fn intrinsic_json_converter_get_type<'gc, T: ReflectionIntrinsicHost<'gc>>(
     }
 
     // Fast path: for converter implementations, the immediate generic base carries T.
-    let this_td =
-        dotnet_vm_ops::vm_try!(this_obj.try_as_object(|instance| instance.description.clone()));
-    let this_rt = RuntimeType::Type(this_td.clone());
+    let this_td = dotnet_vm_ops::vm_try!(this_obj.try_as_object(|instance| instance.description));
+    let this_rt = RuntimeType::Type(this_td);
     let this_lookup = build_generic_lookup_from_runtime_type(ctx, &this_rt);
     if let Some(base_source) = &this_td.definition().extends {
         let base_method_type = member_to_method_type(base_source);
@@ -460,7 +450,7 @@ pub fn intrinsic_json_converter_get_type<'gc, T: ReflectionIntrinsicHost<'gc>>(
         {
             let runtime_type = runtime_type_from_method_type(
                 ctx.loader().as_ref(),
-                this_td.resolution.clone(),
+                this_td.resolution,
                 first_param,
                 &this_lookup,
             );
@@ -476,7 +466,7 @@ pub fn intrinsic_json_converter_get_type<'gc, T: ReflectionIntrinsicHost<'gc>>(
     let mut current_rt = this_rt;
     while let RuntimeType::Type(td) | RuntimeType::Generic(td, _) = &current_rt {
         let (current_td, current_lookup) = (
-            td.clone(),
+            *td,
             build_generic_lookup_from_runtime_type(ctx, &current_rt),
         );
 
@@ -497,7 +487,7 @@ pub fn intrinsic_json_converter_get_type<'gc, T: ReflectionIntrinsicHost<'gc>>(
         let method_type = member_to_method_type(base_source);
         let Some(next_rt) = runtime_type_from_method_type(
             ctx.loader().as_ref(),
-            current_td.resolution.clone(),
+            current_td.resolution,
             &method_type,
             &current_lookup,
         ) else {
@@ -551,7 +541,7 @@ fn resolve_enum_td<'gc, T: ReflectionIntrinsicHost<'gc>>(
     target: &RuntimeType,
 ) -> Result<(TypeDescription, MemberType), StepResult> {
     let td = match target {
-        RuntimeType::Type(td) | RuntimeType::Generic(td, _) => td.clone(),
+        RuntimeType::Type(td) | RuntimeType::Generic(td, _) => *td,
         _ => {
             return Err(ctx.throw_by_name_with_message(
                 "System.ArgumentException",
@@ -584,12 +574,9 @@ pub fn intrinsic_type_get_enum_underlying_type<'gc, T: ReflectionIntrinsicHost<'
     // empty generic lookup is sufficient to resolve it.
     let method_type: MethodType = member.into();
     let lookup = ctx.reflection_empty_generics();
-    let Some(underlying_rt) = runtime_type_from_method_type(
-        ctx.loader().as_ref(),
-        td.resolution.clone(),
-        &method_type,
-        &lookup,
-    ) else {
+    let Some(underlying_rt) =
+        runtime_type_from_method_type(ctx.loader().as_ref(), td.resolution, &method_type, &lookup)
+    else {
         return ctx.throw_by_name_with_message(
             "System.ArgumentException",
             "Type provided must be an Enum.",
@@ -660,7 +647,7 @@ pub fn intrinsic_type_get_type_handle<'gc, T: ReflectionIntrinsicHost<'gc>>(
     let type_object = crate::common::get_runtime_type(ctx, target);
 
     let rth = dotnet_vm_ops::vm_try!(ctx.loader().corlib_wkt(WellKnown::RuntimeTypeHandle));
-    let instance = dotnet_vm_ops::vm_try!(ctx.new_object(rth.clone()));
+    let instance = dotnet_vm_ops::vm_try!(ctx.new_object(rth));
     ctx.loader()
         .rth_value_field(&instance.instance_storage, rth)
         .expect("validated RuntimeTypeHandle support slot")
@@ -706,9 +693,9 @@ pub fn intrinsic_runtime_type_handle_from_int_ptr<'gc, T: ReflectionIntrinsicHos
         crate::common::get_runtime_type(ctx, target)
     };
 
-    let handle = dotnet_vm_ops::vm_try!(ctx.new_object(handle_type.clone()));
+    let handle = dotnet_vm_ops::vm_try!(ctx.new_object(handle_type));
     ctx.loader()
-        .rth_value_field(&handle.instance_storage, handle_type.clone())
+        .rth_value_field(&handle.instance_storage, handle_type)
         .expect("validated RuntimeTypeHandle support slot")
         .write(type_object);
     let layout =
@@ -771,10 +758,7 @@ pub fn handle_get_guid<'gc, T: ReflectionIntrinsicHost<'gc>>(
         .unwrap_or_default();
     let mut guid = None;
     for attribute in &attributes {
-        let Ok(ctor) = ctx
-            .loader()
-            .locate_attribute(td.resolution.clone(), attribute)
-        else {
+        let Ok(ctor) = ctx.loader().locate_attribute(td.resolution, attribute) else {
             continue;
         };
         if ctor.parent.type_name() != "System.Runtime.InteropServices.GuidAttribute" {
@@ -848,7 +832,7 @@ fn generated_type_guid(
     td: &TypeDescription,
     loader: &dotnet_assemblies::AssemblyLoader,
 ) -> Option<[u8; 16]> {
-    let name = RuntimeType::Type(td.clone()).full_name(loader)?;
+    let name = RuntimeType::Type(*td).full_name(loader)?;
     let mut stringized = name
         .encode_utf16()
         .flat_map(u16::to_le_bytes)
@@ -1327,7 +1311,7 @@ pub fn handle_get_base_type<'gc, T: ReflectionIntrinsicHost<'gc>>(
 
     let (td, lookup) = match &target_type {
         RuntimeType::Type(td) | RuntimeType::Generic(td, _) => (
-            td.clone(),
+            *td,
             build_generic_lookup_from_runtime_type(ctx, &target_type),
         ),
         _ => {
@@ -1347,7 +1331,7 @@ pub fn handle_get_base_type<'gc, T: ReflectionIntrinsicHost<'gc>>(
         let method_type = member_to_method_type(base);
         let Some(base_rt) = runtime_type_from_method_type(
             ctx.loader().as_ref(),
-            td.resolution.clone(),
+            td.resolution,
             &method_type,
             &lookup,
         ) else {
@@ -1433,10 +1417,7 @@ pub fn handle_get_generic_type_definition<'gc, T: ReflectionIntrinsicHost<'gc>>(
         RuntimeType::Generic(td, _) => {
             let n_params = td.definition().generic_parameters.len();
             let params = (0..n_params as u16)
-                .map(|index| RuntimeType::TypeParameter {
-                    owner: td.clone(),
-                    index,
-                })
+                .map(|index| RuntimeType::TypeParameter { owner: td, index })
                 .collect();
             let def_rt = RuntimeType::Generic(td, params);
             let rt_obj = crate::common::get_runtime_type(ctx, def_rt);
@@ -1513,7 +1494,7 @@ pub fn handle_get_type_handle<'gc, T: ReflectionIntrinsicHost<'gc>>(
 ) -> StepResult {
     let obj = ctx.pop_obj();
     let rth = dotnet_vm_ops::vm_try!(ctx.loader().corlib_wkt(WellKnown::RuntimeTypeHandle));
-    let instance = dotnet_vm_ops::vm_try!(ctx.new_object(rth.clone()));
+    let instance = dotnet_vm_ops::vm_try!(ctx.new_object(rth));
     ctx.loader()
         .rth_value_field(&instance.instance_storage, rth)
         .expect("validated RuntimeTypeHandle support slot")

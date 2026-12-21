@@ -339,7 +339,7 @@ impl StoredType {
     fn of(storage: &HeapStorage<'_>) -> Self {
         match storage {
             HeapStorage::Obj(object) | HeapStorage::Boxed(object) => Self::Object {
-                description: object.description.clone(),
+                description: object.description,
                 type_generics: object.generics.type_generics.clone(),
             },
             HeapStorage::Str(_) => Self::String,

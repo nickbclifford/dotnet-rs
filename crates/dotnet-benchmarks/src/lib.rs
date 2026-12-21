@@ -545,7 +545,7 @@ impl BenchHarness {
             None => panic!("expected benchmark fixture to contain an entry point"),
         };
 
-        let td = TypeDescription::new(resolution.clone(), entry_method.parent_type());
+        let td = TypeDescription::new(resolution, entry_method.parent_type());
         let method_index = td
             .definition()
             .methods
@@ -674,7 +674,7 @@ fn cold_run_observed(
         None => panic!("expected benchmark fixture to contain an entry point"),
     };
 
-    let td = TypeDescription::new(resolution.clone(), entry_method.parent_type());
+    let td = TypeDescription::new(resolution, entry_method.parent_type());
     let method_index = td
         .definition()
         .methods

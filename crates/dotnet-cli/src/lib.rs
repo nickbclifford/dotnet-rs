@@ -191,7 +191,7 @@ pub fn run_cli() -> ExitCode {
     let shared = Arc::new(state::SharedGlobalState::new(loader));
     let mut executor = vm::Executor::new(shared.clone());
 
-    let td = TypeDescription::new(resolution.clone(), entry_method.parent_type());
+    let td = TypeDescription::new(resolution, entry_method.parent_type());
     let Some(method_index) = td
         .definition()
         .methods

@@ -372,10 +372,10 @@ fn every_generated_id_and_typed_accessor_resolves_its_prescribed_owner() {
     // The generated bounded helpers retain their concrete return types while accepting either
     // precisely enumerated span descriptor.
     let span = loader.corlib_wkt(WellKnown::Span1).unwrap();
-    let reference_storage = storage_for_slot(span.clone(), RuntimeSlotId::SpanReference);
+    let reference_storage = storage_for_slot(span, RuntimeSlotId::SpanReference);
     let _: Option<FieldRef<'_, ManagedPtr<'_>>> =
-        loader.span_or_readonly_span_reference_field(&reference_storage, span.clone());
-    let length_storage = storage_for_slot(span.clone(), RuntimeSlotId::SpanLength);
+        loader.span_or_readonly_span_reference_field(&reference_storage, span);
+    let length_storage = storage_for_slot(span, RuntimeSlotId::SpanLength);
     let _: Option<FieldRef<'_, i32>> =
         loader.span_or_readonly_span_length_field(&length_storage, span);
 }
@@ -387,7 +387,7 @@ fn runtime_type_handle_object_ref_and_usize_views_round_trip() {
     let desc = loader
         .corlib_wkt(id.descriptor().declaring_well_known)
         .expect("RuntimeTypeHandle support owner must resolve");
-    let storage = storage_for_slot(desc.clone(), id);
+    let storage = storage_for_slot(desc, id);
 
     // This mirrors the actual handle layout: its nint metadata representation is stored as an
     // ObjectRef and is therefore included in the GC descriptor before the usize view is used.
@@ -410,12 +410,12 @@ fn runtime_type_handle_object_ref_and_usize_views_round_trip() {
             )),
         )));
         loader
-            .rth_value_field(&storage, desc.clone())
+            .rth_value_field(&storage, desc)
             .expect("ObjectRef handle view")
             .write(object);
         assert_ne!(
             loader
-                .rth_value_usize_field(&storage, desc.clone())
+                .rth_value_usize_field(&storage, desc)
                 .expect("width-checked usize handle view")
                 .read(),
             0
@@ -439,7 +439,7 @@ fn separate_span_layout_accessors_preserve_their_offsets() {
         fields: HashMap::from_iter([
             (
                 FieldKey {
-                    owner: span.clone(),
+                    owner: span,
                     name: "_reference".into(),
                 },
                 FieldLayout {
@@ -459,7 +459,7 @@ fn separate_span_layout_accessors_preserve_their_offsets() {
             ),
             (
                 FieldKey {
-                    owner: readonly_span.clone(),
+                    owner: readonly_span,
                     name: "_reference".into(),
                 },
                 FieldLayout {

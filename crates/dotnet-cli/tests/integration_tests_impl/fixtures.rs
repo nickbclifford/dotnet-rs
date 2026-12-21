@@ -660,7 +660,7 @@ fn finalizer_thread_observes_abort() {
     let result = harness.run_with_shared_observed(resolution, shared, |shared, program, _| {
         let storage = shared
             .statics
-            .get(program.clone(), &dotnet_vm::GenericLookup::default());
+            .get(program, &dotnet_vm::GenericLookup::default());
         let bytes = storage.storage.get_field_atomic(
             program,
             "Started",
@@ -698,7 +698,7 @@ fn harness_timeout_aborts_and_reaps_finalizer_thread() {
             |shared, program, result| {
                 let storage = shared
                     .statics
-                    .get(program.clone(), &dotnet_vm::GenericLookup::default());
+                    .get(program, &dotnet_vm::GenericLookup::default());
                 let started = storage.storage.get_field_atomic(
                     program,
                     "Started",
@@ -732,7 +732,7 @@ fn shutdown_interrupts_active_finalizer() {
     let EntryPoint::Method(entry) = resolution.entry_point.unwrap() else {
         panic!("expected method entry point");
     };
-    let program = TypeDescription::new(resolution.clone(), entry.parent_type());
+    let program = TypeDescription::new(resolution, entry.parent_type());
     let index = program
         .definition()
         .methods
@@ -740,7 +740,7 @@ fn shutdown_interrupts_active_finalizer() {
         .position(|m| std::ptr::eq(m, &resolution.definition()[entry]))
         .unwrap();
     let method = MethodDescription::new(
-        program.clone(),
+        program,
         dotnet_vm::GenericLookup::default(),
         resolution,
         MethodMemberIndex::Method(index),
@@ -751,7 +751,7 @@ fn shutdown_interrupts_active_finalizer() {
     let result = executor.run();
     let storage = shared
         .statics
-        .get(program.clone(), &dotnet_vm::GenericLookup::default());
+        .get(program, &dotnet_vm::GenericLookup::default());
     let started =
         storage
             .storage
@@ -791,7 +791,7 @@ fn finalizer_thread_keeps_entry_arena_until_completion() {
     let result = harness.run_with_shared_observed(resolution, shared, |shared, program, _| {
         let storage = shared
             .statics
-            .get(program.clone(), &dotnet_vm::GenericLookup::default());
+            .get(program, &dotnet_vm::GenericLookup::default());
         let bytes = storage.storage.get_field_atomic(
             program,
             "Done",

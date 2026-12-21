@@ -105,7 +105,7 @@ impl AssemblyLoader {
         for (index, t) in resolution.definition().type_definitions.iter().enumerate() {
             if t.encloser.is_some() {
                 let type_index = resolution.definition().type_definition_index(index)?;
-                let td = TypeDescription::new(resolution.clone(), type_index);
+                let td = TypeDescription::new(*resolution, type_index);
                 if td.type_name().replace('/', "+") == normalized_target {
                     return Some(index);
                 }
@@ -121,7 +121,7 @@ impl AssemblyLoader {
         full_name: &str,
     ) -> Result<TypeDescription, TypeResolutionError> {
         if let Some(t) = self.stubs.get(full_name) {
-            return Ok(t.clone());
+            return Ok(*t);
         }
 
         let res = self
@@ -161,12 +161,11 @@ impl AssemblyLoader {
     /// Resolves a core-library type whose metadata name is supplied at runtime.
     pub fn corlib_type(&self, name: &str) -> Result<TypeDescription, TypeResolutionError> {
         if let Some(t) = self.dynamic_corlib_cache.get(name) {
-            return Ok(t.clone());
+            return Ok(*t);
         }
 
         let result = self.corlib_type_internal(name)?;
-        self.dynamic_corlib_cache
-            .insert(name.to_string(), result.clone());
+        self.dynamic_corlib_cache.insert(name.to_string(), result);
         Ok(result)
     }
 
@@ -174,13 +173,13 @@ impl AssemblyLoader {
     pub fn corlib_wkt(&self, wkt: WellKnown) -> Result<TypeDescription, TypeResolutionError> {
         let cell = &self.wkt_table[wkt as usize];
         if let Some(resolved) = cell.get() {
-            return Ok(resolved.clone());
+            return Ok(*resolved);
         }
 
         // `OnceLock::get_or_try_init` is unstable on stable Rust. Resolve before
         // setting the cell so failures remain uncached and can be retried.
         let resolved = self.corlib_type_internal_for_wkt(wkt)?;
-        match cell.set(resolved.clone()) {
+        match cell.set(resolved) {
             Ok(()) => Ok(resolved),
             Err(_) => Ok(cell.get().cloned().unwrap_or(resolved)),
         }
@@ -200,7 +199,7 @@ impl AssemblyLoader {
 
     fn corlib_type_internal(&self, name: &str) -> Result<TypeDescription, TypeResolutionError> {
         if let Some(t) = self.stubs.get(name) {
-            return Ok(t.clone());
+            return Ok(*t);
         }
 
         let mut tried_mscorlib = false;
@@ -277,10 +276,10 @@ impl AssemblyLoader {
         // A facade can forward the enclosing type while the nested definition lives in the
         // destination assembly. Resolve the enclosing type first, then look up its nested name.
         if let Some((enclosing, nested)) = full_name.split_once('+') {
-            let parent = self.try_find_in_assembly(resolution.clone(), enclosing)?;
+            let parent = self.try_find_in_assembly(resolution, enclosing)?;
             if parent.resolution != resolution {
                 return self.try_find_in_assembly(
-                    parent.resolution.clone(),
+                    parent.resolution,
                     &format!("{}+{}", parent.type_name().replace('/', "+"), nested),
                 );
             }
@@ -294,10 +293,10 @@ impl AssemblyLoader {
         resolution: ResolutionS,
         handle: UserType,
     ) -> Result<TypeDescription, TypeResolutionError> {
-        let key = (resolution.clone(), handle);
+        let key = (resolution, handle);
         if let Some(cached) = self.type_cache.get(&key) {
             self.type_cache_hits.fetch_add(1, Ordering::Relaxed);
-            return Ok(cached.clone());
+            return Ok(*cached);
         }
 
         self.type_cache_misses.fetch_add(1, Ordering::Relaxed);
@@ -333,7 +332,7 @@ impl AssemblyLoader {
                 dotnet_profiler::text(|| result.type_name())
             });
         }
-        self.type_cache.insert(key, result.clone());
+        self.type_cache.insert(key, result);
         Ok(result)
     }
 
@@ -369,8 +368,8 @@ impl AssemblyLoader {
                 .into(),
             )),
             Nested(o) => {
-                let td = self.locate_type_ref(resolution.clone(), *o)?;
-                let res = td.resolution.clone();
+                let td = self.locate_type_ref(resolution, *o)?;
+                let res = td.resolution;
                 let owner = td.definition();
 
                 for t in &res.definition().type_definitions {
@@ -603,7 +602,7 @@ impl AssemblyLoader {
             pre_resolved_parent
         );
         let key = (
-            resolution.clone(),
+            resolution,
             handle,
             generic_inst.clone(),
             pre_resolved_parent.clone(),
@@ -616,7 +615,7 @@ impl AssemblyLoader {
         self.method_cache_misses.fetch_add(1, Ordering::Relaxed);
         let result = match handle {
             UserMethod::Definition(d) => {
-                let parent_type = self.locate_type(resolution.clone(), d.parent_type().into())?;
+                let parent_type = self.locate_type(resolution, d.parent_type().into())?;
                 let method = &resolution[d];
 
                 // `MethodIndex::member` is pub(crate) in dotnetdll with no public accessor.
@@ -635,9 +634,9 @@ impl AssemblyLoader {
                 let parent_type_name = parent_type.type_name();
                 let canonical_parent = self.canonical_type_name(&parent_type_name);
                 let method_sig = MethodDescription::new(
-                    parent_type.clone(),
+                    parent_type,
                     GenericLookup::default(),
-                    resolution.clone(),
+                    resolution,
                     member_index,
                 )
                 .signature();
@@ -649,10 +648,10 @@ impl AssemblyLoader {
                 if (should_redirect_array_copy || should_redirect_runtime_type)
                     && let Some(stub_type) = self.stubs.get(canonical_parent)
                     && let Some(stub_method) = self.find_method_in_type_with_substitution(
-                        stub_type.clone(),
+                        *stub_type,
                         &method.name,
                         method_sig,
-                        resolution.clone(),
+                        resolution,
                         generic_inst,
                         false,
                     )?
@@ -686,7 +685,7 @@ impl AssemblyLoader {
                 Ok(MethodDescription::new(
                     parent_type,
                     parent_lookup,
-                    resolution.clone(),
+                    resolution,
                     member_index,
                 ))
             }
@@ -699,7 +698,7 @@ impl AssemblyLoader {
                         let concrete = if let Some(p) = pre_resolved_parent {
                             p
                         } else {
-                            generic_inst.make_concrete(resolution.clone(), t.clone(), self)?
+                            generic_inst.make_concrete(resolution, t.clone(), self)?
                         };
 
                         if method_ref.name == ".ctor"
@@ -710,9 +709,9 @@ impl AssemblyLoader {
                             {
                                 if method.name == "CtorArraySentinel" {
                                     return Ok(MethodDescription::new(
-                                        array_type.clone(),
+                                        array_type,
                                         GenericLookup::default(),
-                                        array_type.resolution.clone(),
+                                        array_type.resolution,
                                         MethodMemberIndex::Method(idx),
                                     ));
                                 }
@@ -739,10 +738,10 @@ impl AssemblyLoader {
                                     )
                                 })?;
                         match self.find_method_in_type_with_substitution(
-                            parent_type.clone(),
+                            parent_type,
                             &method_ref.name,
                             ref_sig,
-                            resolution.clone(),
+                            resolution,
                             &lookup_for_substitution,
                             false,
                         )? {
@@ -757,7 +756,7 @@ impl AssemblyLoader {
                                         &parent_type,
                                         method_ref,
                                         r,
-                                        resolution.clone(),
+                                        resolution,
                                         &lookup_for_substitution,
                                     )?
                                 {
@@ -830,7 +829,7 @@ impl AssemblyLoader {
     ) -> Result<(FieldDescription, GenericLookup), TypeResolutionError> {
         match field {
             FieldSource::Definition(d) => {
-                let parent = self.locate_type(resolution.clone(), d.parent_type().into())?;
+                let parent = self.locate_type(resolution, d.parent_type().into())?;
                 let field = &resolution.definition()[d];
                 let index = parent
                     .definition()
@@ -867,11 +866,7 @@ impl AssemblyLoader {
                                 };
 
                                 return Ok((
-                                    FieldDescription::new(
-                                        parent_type.clone(),
-                                        parent_type.resolution.clone(),
-                                        i,
-                                    ),
+                                    FieldDescription::new(parent_type, parent_type.resolution, i),
                                     GenericLookup::new(type_generics),
                                 ));
                             }

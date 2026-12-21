@@ -384,7 +384,7 @@ fn dispatch_constrained_virtual<'gc, T: VesOps<'gc>>(
         // Value type: check for direct override first
         if let Some(overriding_method) =
             dotnet_vm_ops::vm_try!(ctx.loader().find_method_in_type_internal(
-                constraint_type.clone(),
+                constraint_type,
                 &base_method.method().name,
                 base_method.signature(),
                 base_method.resolution(),
@@ -417,7 +417,7 @@ fn dispatch_constrained_virtual<'gc, T: VesOps<'gc>>(
                     m.origin().clone(),
                     dotnet_vm_ops::vm_try!(m.byte_offset()),
                     &layout,
-                    Some(constraint_type.clone()),
+                    Some(constraint_type),
                 )
             } {
                 Ok(v) => v,
@@ -596,13 +596,13 @@ mod constrained_lookup_tests {
             );
         }
         let res = loader.register_owned_assembly(res);
-        let implementation = TypeDescription::new(res.clone(), implementation);
-        let interface = TypeDescription::new(res.clone(), interface);
+        let implementation = TypeDescription::new(res, implementation);
+        let interface = TypeDescription::new(res, interface);
         let int = ConcreteType::new(ResolutionS::NULL, BaseType::Int32);
         let long = ConcreteType::new(ResolutionS::NULL, BaseType::Int64);
         let string = ConcreteType::new(ResolutionS::NULL, BaseType::String);
         let concrete = ConcreteType::new(
-            res.clone(),
+            res,
             BaseType::Type {
                 source: TypeSource::Generic {
                     base: UserType::Definition(implementation.index),
@@ -616,9 +616,9 @@ mod constrained_lookup_tests {
             vec![string.clone(), long.clone()].into(),
         );
         let target = MethodDescription::new(
-            implementation.clone(),
+            implementation,
             leaked.clone(),
-            res.clone(),
+            res,
             MethodMemberIndex::Method(0),
         );
         let actual =

@@ -108,10 +108,10 @@ impl<P: ResolverProvider> ValueResolution for P {
 
 impl TypeResolutionExt for TypeDescription {
     fn is_value_type<P: ResolverProvider>(&self, ctx: &P) -> Result<bool, TypeResolutionError> {
-        ctx.resolver_service().is_value_type(self.clone())
+        ctx.resolver_service().is_value_type(*self)
     }
 
     fn has_finalizer<P: ResolverProvider>(&self, ctx: &P) -> Result<bool, TypeResolutionError> {
-        ctx.resolver_service().has_finalizer(self.clone())
+        ctx.resolver_service().has_finalizer(*self)
     }
 }

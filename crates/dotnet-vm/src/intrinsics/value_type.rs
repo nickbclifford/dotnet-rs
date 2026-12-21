@@ -84,9 +84,9 @@ fn redirect_to_support<'gc, T: VmCallOps<'gc> + VmLoaderOps>(
         ));
     };
     let method = MethodDescription::new(
-        ty.clone(),
+        ty,
         GenericLookup::default(),
-        ty.resolution.clone(),
+        ty.resolution,
         MethodMemberIndex::Method(index),
     );
     ctx.redirect_method(method, GenericLookup::default())

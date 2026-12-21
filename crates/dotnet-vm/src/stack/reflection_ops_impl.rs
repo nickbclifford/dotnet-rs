@@ -128,7 +128,7 @@ impl<'a> dotnet_intrinsics_reflection::RuntimeTypeContext for ResolutionContext<
     }
 
     fn reflection_type_owner(&self) -> Option<TypeDescription> {
-        self.type_owner.clone()
+        self.type_owner
     }
 
     fn reflection_method_owner(&self) -> Option<MethodDescription> {
@@ -353,9 +353,7 @@ impl<'a, 'gc> dotnet_intrinsics_reflection::ReflectionRegistryHost<'gc> for VesC
                 &self.shared().reflection_registry.runtime_assembly_objects,
                 &resolution,
             )?;
-            self.reflection()
-                .asms_write()
-                .insert(resolution.clone(), object);
+            self.reflection().asms_write().insert(resolution, object);
             self.reflection()
                 .asm_resolutions_write()
                 .insert(object, resolution);
@@ -373,7 +371,7 @@ impl<'a, 'gc> dotnet_intrinsics_reflection::ReflectionRegistryHost<'gc> for VesC
         #[cfg(feature = "multithreading")]
         let object = {
             let registry = &self.shared().reflection_registry;
-            let ptr = match registry.runtime_assembly_objects.entry(resolution.clone()) {
+            let ptr = match registry.runtime_assembly_objects.entry(resolution) {
                 Entry::Occupied(entry) => *entry.get(),
                 Entry::Vacant(entry) => {
                     let ptr = object.as_ptr().expect("assembly object is non-null");
@@ -385,16 +383,14 @@ impl<'a, 'gc> dotnet_intrinsics_reflection::ReflectionRegistryHost<'gc> for VesC
                     // Publish the reverse mapping before making the object visible.
                     registry
                         .runtime_assembly_resolutions
-                        .insert(ptr, resolution.clone());
+                        .insert(ptr, resolution);
                     entry.insert(ptr);
                     ptr
                 }
             };
             shared_reflection_object(ptr)
         };
-        self.reflection()
-            .asms_write()
-            .insert(resolution.clone(), object);
+        self.reflection().asms_write().insert(resolution, object);
         self.reflection()
             .asm_resolutions_write()
             .insert(object, resolution);
@@ -416,15 +412,14 @@ impl<'a, 'gc> dotnet_intrinsics_reflection::ReflectionRegistryHost<'gc> for VesC
         #[cfg(feature = "multithreading")]
         {
             let ptr = object.as_ptr()?;
-            let resolution = self
+            let resolution = *self
                 .shared()
                 .reflection_registry
                 .runtime_assembly_resolutions
-                .get(&ptr)?
-                .clone();
+                .get(&ptr)?;
             self.reflection()
                 .asm_resolutions_write()
-                .insert(object, resolution.clone());
+                .insert(object, resolution);
             Some(resolution)
         }
         #[cfg(not(feature = "multithreading"))]
@@ -610,7 +605,7 @@ impl<'a, 'gc> dotnet_intrinsics_reflection::ReflectionRegistryHost<'gc> for VesC
         {
             let shared = self.shared();
             let registry = &shared.reflection_registry;
-            let key = (field.clone(), lookup.clone());
+            let key = (field, lookup.clone());
             let value = (field, lookup);
             shared_reflection_index_get_or_insert(
                 &registry.runtime_fields,
@@ -719,7 +714,7 @@ impl<'a, 'gc> dotnet_intrinsics_reflection::ReflectionRegistryHost<'gc> for VesC
         field: &FieldDescription,
         lookup: &GenericLookup,
     ) -> Option<ObjectRef<'gc>> {
-        let key = (field.clone(), lookup.clone());
+        let key = (*field, lookup.clone());
         if let Some(object) = self.reflection().field_objs_read().get(&key).copied() {
             return Some(object);
         }
@@ -907,12 +902,11 @@ impl<'a, 'gc> VmReflectionOps<'gc> for VesContext<'a, 'gc> {
         // Resolve generic type/method parameters through the current lookup first.
         // Without this, `typeof(T)` inside a generic method returns an unresolved
         // TypeParameter that `to_concrete` maps to Object, breaking IsValueType etc.
-        if let Ok(concrete) = ctx.generics.make_concrete(
-            ctx.resolution.clone(),
-            source.clone(),
-            self.loader().as_ref(),
-        ) && let Some(rt) =
-            dotnet_types::runtime::runtime_type_from_concrete(self.loader().as_ref(), &concrete)
+        if let Ok(concrete) =
+            ctx.generics
+                .make_concrete(ctx.resolution, source.clone(), self.loader().as_ref())
+            && let Some(rt) =
+                dotnet_types::runtime::runtime_type_from_concrete(self.loader().as_ref(), &concrete)
         {
             return rt;
         }
@@ -970,7 +964,7 @@ impl<'gc> dotnet_intrinsics_reflection::ReflectionStaticFieldHost<'gc> for VesCo
         field: &FieldDescription,
         lookup: &GenericLookup,
     ) -> bool {
-        self.statics().get_init_state(field.parent.clone(), lookup)
+        self.statics().get_init_state(field.parent, lookup)
             == crate::statics::InitState::Initialized
     }
 
@@ -985,7 +979,7 @@ impl<'gc> dotnet_intrinsics_reflection::ReflectionStaticFieldHost<'gc> for VesCo
         match static_field_leaf(
             self,
             StaticFieldLeafInput::Load {
-                field: field.clone(),
+                field: *field,
                 generics: lookup.clone(),
                 volatile: false,
             },
@@ -1012,7 +1006,7 @@ impl<'gc> dotnet_intrinsics_reflection::ReflectionStaticFieldHost<'gc> for VesCo
         match static_field_leaf(
             self,
             StaticFieldLeafInput::Store {
-                field: field.clone(),
+                field: *field,
                 generics: lookup.clone(),
                 volatile: false,
                 value: Ok(value),
@@ -1062,7 +1056,7 @@ impl VesContext<'_, '_> {
                 .contains_key(&((*method).clone(), (*lookup).clone())),
             ReflectionObjectKey::Field(field, lookup) => registry
                 .runtime_field_objects
-                .contains_key(&((*field).clone(), (*lookup).clone())),
+                .contains_key(&(*(*field), (*lookup).clone())),
             ReflectionObjectKey::AccessorMember(accessor, lookup) => registry
                 .runtime_accessor_member_objects
                 .contains_key(&((*accessor).clone(), (*lookup).clone())),
@@ -1076,7 +1070,7 @@ impl VesContext<'_, '_> {
                 CanonicalKey::Method(method.clone(), lookup.clone())
             }
             ReflectionObjectKey::Field(field, lookup) => {
-                CanonicalKey::Field(field.clone(), lookup.clone())
+                CanonicalKey::Field(*field, lookup.clone())
             }
             ReflectionObjectKey::AccessorMember(accessor, lookup) => {
                 CanonicalKey::AccessorMember(accessor.clone(), lookup.clone())

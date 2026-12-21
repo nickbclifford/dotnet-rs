@@ -131,7 +131,7 @@ fn resolve_inner(
     }
     let target = assembly.as_ref().unwrap_or(owner);
     let td = loader
-        .try_find_in_assembly(target.clone(), &unescaped)
+        .try_find_in_assembly(*target, &unescaped)
         .or_else(|| {
             if assembly.is_none() && scope == Scope::OwnerThenCoreLib {
                 loader.corlib_type(&unescaped).ok()
@@ -140,8 +140,8 @@ fn resolve_inner(
             }
         })
         .ok_or_else(|| format!("type {name} not found"))?;
-    let mut ty = runtime_type_from_concrete(loader, &ConcreteType::from(td.clone()))
-        .unwrap_or(RuntimeType::Type(td.clone()));
+    let mut ty = runtime_type_from_concrete(loader, &ConcreteType::from(td))
+        .unwrap_or(RuntimeType::Type(td));
     let mut pos = end;
     if spec.as_bytes().get(pos) == Some(&b'[') {
         let close = matching_bracket(spec, pos)?;

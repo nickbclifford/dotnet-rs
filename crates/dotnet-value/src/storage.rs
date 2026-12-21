@@ -643,7 +643,7 @@ mod alignment_tests {
             fields: [
                 (
                     FieldKey {
-                        owner: owner.clone(),
+                        owner,
                         name: "prefix".to_string(),
                     },
                     FieldLayout {
@@ -653,7 +653,7 @@ mod alignment_tests {
                 ),
                 (
                     FieldKey {
-                        owner: owner.clone(),
+                        owner,
                         name: "word".to_string(),
                     },
                     FieldLayout {
@@ -679,7 +679,7 @@ mod alignment_tests {
         assert_eq!(
             storage
                 .layout()
-                .get_field(owner.clone(), "prefix")
+                .get_field(owner, "prefix")
                 .unwrap()
                 .position
                 .as_usize(),
@@ -688,7 +688,7 @@ mod alignment_tests {
         assert_eq!(
             storage
                 .layout()
-                .get_field(owner.clone(), "word")
+                .get_field(owner, "word")
                 .unwrap()
                 .position
                 .as_usize(),

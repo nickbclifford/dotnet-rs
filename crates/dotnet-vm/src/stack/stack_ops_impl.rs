@@ -132,7 +132,7 @@ impl<'gc> VesContext<'_, 'gc> {
                     .shared
                     .reflection_registry
                     .runtime_field_objects
-                    .contains_key(&(field.clone(), lookup.clone())),
+                    .contains_key(&(*field, lookup.clone())),
                 CanonicalKey::AccessorMember(accessor, lookup) => self
                     .shared
                     .reflection_registry
@@ -195,7 +195,7 @@ impl<'gc> VesContext<'_, 'gc> {
             }
             #[cfg(feature = "multithreading")]
             CanonicalKey::Field(field, lookup) => {
-                common::materialize_runtime_field_obj(self, field.clone(), lookup.clone())?
+                common::materialize_runtime_field_obj(self, *field, lookup.clone())?
             }
             #[cfg(feature = "multithreading")]
             CanonicalKey::AccessorMember(accessor, lookup) => {
@@ -206,7 +206,7 @@ impl<'gc> VesContext<'_, 'gc> {
                 )?
             }
             CanonicalKey::Assembly(resolution) => {
-                types::materialize_runtime_assembly(self, resolution.clone())?
+                types::materialize_runtime_assembly(self, *resolution)?
             }
         })
     }
@@ -400,10 +400,10 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
         pinned: bool,
     ) -> Result<StackValue<'gc>, crate::error::TypeResolutionError> {
         let live_type = if let Some(description) = &slot.home.scalar_type {
-            description.clone()
+            *description
         } else {
             match &slot.home.value_type {
-                Some(value_type) => value_type.description.clone(),
+                Some(value_type) => value_type.description,
                 None => {
                     ResolutionOps::stack_value_type(self, &self.load_home(slot.address, slot.home))?
                 }
@@ -430,7 +430,7 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
             // the current frame's live block, which `data` does not overlap.
             unsafe { std::ptr::copy_nonoverlapping(address.as_ptr(), data.as_mut_ptr(), size) };
             return StackValue::ValueType(ObjectInstance::new(
-                value_type.description.clone(),
+                value_type.description,
                 value_type.generics.clone(),
                 FieldStorage::new(value_type.fields.clone(), data),
             ));
@@ -628,7 +628,7 @@ mod scalar_home_audit_tests {
         let expected_index = res.push_type_definition(TypeDefinition::new(None, "Scalar"));
         let wrong_index = res.push_type_definition(TypeDefinition::new(None, "OtherScalar"));
         let res = loader.register_owned_assembly(res);
-        let expected = TypeDescription::new(res.clone(), expected_index);
+        let expected = TypeDescription::new(res, expected_index);
         let wrong = TypeDescription::new(res, wrong_index);
         let shared = Arc::new(SharedGlobalState::new(loader));
         let mut arena = new_test_arena(&shared);
@@ -639,10 +639,10 @@ mod scalar_home_audit_tests {
             let home = VariableHome {
                 offset: 0,
                 layout: Arc::new(LayoutManager::Scalar(Scalar::Int32)),
-                scalar_type: Some(expected.clone()),
+                scalar_type: Some(expected),
                 value_type: None,
             };
-            for (description, wrong_size) in [(wrong, false), (expected.clone(), true)] {
+            for (description, wrong_size) in [(wrong, false), (expected, true)] {
                 let size = if wrong_size { 8 } else { 4 };
                 let layout = Arc::new(FieldLayoutManager {
                     fields: Default::default(),
@@ -689,7 +689,7 @@ mod scalar_home_audit_tests {
             let home = VariableHome {
                 offset: 0,
                 layout: Arc::new(LayoutManager::Scalar(Scalar::Int32)),
-                scalar_type: Some(description.clone()),
+                scalar_type: Some(description),
                 value_type: None,
             };
             for length in [0, 1, 2, 3, 5, 8] {
@@ -701,7 +701,7 @@ mod scalar_home_audit_tests {
                     has_ref_fields: false,
                 });
                 let value = ObjectInstance::new(
-                    description.clone(),
+                    description,
                     Default::default(),
                     FieldStorage::new(layout, vec![0; length]),
                 );

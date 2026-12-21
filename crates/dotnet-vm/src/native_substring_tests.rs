@@ -95,7 +95,7 @@ fn executor() -> Executor {
         ),
     );
     let res = loader.register_owned_assembly(res);
-    let ty = TypeDescription::new(res.clone(), type_idx);
+    let ty = TypeDescription::new(res, type_idx);
     let index = ty
         .definition()
         .methods
@@ -371,9 +371,9 @@ fn queue_test_redirect(executor: &mut Executor) -> StepResult {
                 ];
                 let source = root.state.info_handle.source.clone();
                 let method = MethodDescription::new(
-                    source.parent.clone(),
+                    source.parent,
                     GenericLookup::default(),
-                    source.resolution().clone(),
+                    source.resolution(),
                     MethodMemberIndex::Method(1),
                 );
                 let string =
@@ -1039,7 +1039,7 @@ fn substring_method(executor: &Executor, explicit_length: bool) -> MethodDescrip
         Method::new(Accessibility::Public, signature, "Substring", None),
     );
     let res = executor.shared.loader.register_owned_assembly(res);
-    let ty = TypeDescription::new(res.clone(), ty_index);
+    let ty = TypeDescription::new(res, ty_index);
     let index = ty
         .definition()
         .methods
@@ -1641,8 +1641,7 @@ fn foreign_byref_owner_survives_collection_and_child_call(cross_origin: bool) {
                     .state
                     .info_handle
                     .source
-                    .parent
-                    .clone();
+                    .parent;
                 let index = parent
                     .definition()
                     .methods
@@ -1650,9 +1649,9 @@ fn foreign_byref_owner_survives_collection_and_child_call(cross_origin: bool) {
                     .position(|method| method.name == "ReadByRef")
                     .unwrap();
                 let target = MethodDescription::new(
-                    parent.clone(),
+                    parent,
                     GenericLookup::default(),
-                    parent.resolution.clone(),
+                    parent.resolution,
                     MethodMemberIndex::Method(index),
                 );
                 CALL_TARGET.with(|slot| *slot.borrow_mut() = Some(target));
@@ -1872,7 +1871,7 @@ fn ordinary_managed_invocations_do_not_allocate_native_state() {
     );
 
     let resolution = executor.shared.loader.register_owned_assembly(resolution);
-    let ty = TypeDescription::new(resolution.clone(), type_index);
+    let ty = TypeDescription::new(resolution, type_index);
     let native_index = ty
         .definition()
         .methods
@@ -1887,9 +1886,9 @@ fn ordinary_managed_invocations_do_not_allocate_native_state() {
         .unwrap();
     let method = |index| {
         MethodDescription::new(
-            ty.clone(),
+            ty,
             GenericLookup::default(),
-            resolution.clone(),
+            resolution,
             MethodMemberIndex::Method(index),
         )
     };
@@ -2142,7 +2141,7 @@ fn malformed_managed_return(
         ),
     );
     let resolution = executor.shared.loader.register_owned_assembly(resolution);
-    let owner = TypeDescription::new(resolution.clone(), owner);
+    let owner = TypeDescription::new(resolution, owner);
     let method_index = owner
         .definition()
         .methods
@@ -3118,13 +3117,7 @@ fn native_typed_reference_local_survives_collection_between_calls() {
                 // SAFETY: F1.GcHandleRooted — the engine is the live arena root.
                 let gc = unsafe { test_gc_handle(gc, engine) };
                 let frames = &mut engine.stack.execution.frame_stack;
-                let parent = frames
-                    .current_frame()
-                    .state
-                    .info_handle
-                    .source
-                    .parent
-                    .clone();
+                let parent = frames.current_frame().state.info_handle.source.parent;
                 let index = parent
                     .definition()
                     .methods
@@ -3133,9 +3126,9 @@ fn native_typed_reference_local_survives_collection_between_calls() {
                     .unwrap();
                 CALL_TARGET.with(|slot| {
                     *slot.borrow_mut() = Some(MethodDescription::new(
-                        parent.clone(),
+                        parent,
                         GenericLookup::default(),
-                        parent.resolution.clone(),
+                        parent.resolution,
                         MethodMemberIndex::Method(index),
                     ))
                 });
@@ -3148,7 +3141,7 @@ fn native_typed_reference_local_survives_collection_between_calls() {
                 let layout = FieldLayoutManager {
                     fields: [(
                         FieldKey {
-                            owner: parent.clone(),
+                            owner: parent,
                             name: "local".into(),
                         },
                         field,
@@ -3548,9 +3541,9 @@ fn native_operation_destination_is_segment_bound_and_single_use() {
                     .position(|candidate| candidate.name == "Echo")
                     .unwrap();
                 let target = MethodDescription::new(
-                    source_method.parent.clone(),
+                    source_method.parent,
                     GenericLookup::default(),
-                    source_method.method_resolution.clone(),
+                    source_method.method_resolution,
                     MethodMemberIndex::Method(index),
                 );
                 CALL_TARGET.with(|slot| *slot.borrow_mut() = Some(target));
@@ -3648,9 +3641,9 @@ fn native_activation_nested_return_is_copied() {
                     .position(|m| m.name == "Echo")
                     .unwrap();
                 let target = MethodDescription::new(
-                    source_method.parent.clone(),
+                    source_method.parent,
                     GenericLookup::default(),
-                    source_method.method_resolution.clone(),
+                    source_method.method_resolution,
                     MethodMemberIndex::Method(index),
                 );
                 CALL_TARGET.with(|slot| *slot.borrow_mut() = Some(target));
@@ -4020,11 +4013,11 @@ fn bounded_driver_handles_managed_depth_past_legacy_limit_and_gc_safepoint() {
         ]
     ));
     let resolution = executor.shared.loader.register_owned_assembly(resolution);
-    let ty = TypeDescription::new(resolution.clone(), type_index);
+    let ty = TypeDescription::new(resolution, type_index);
     let recursive = MethodDescription::new(
         ty,
         GenericLookup::default(),
-        resolution.clone(),
+        resolution,
         MethodMemberIndex::Method(0),
     );
     executor
@@ -4269,9 +4262,9 @@ fn retained_sync_invocation_returns_value_after_initializer_gc() {
         ),
     );
     let core = executor.shared.loader.register_owned_assembly(core);
-    let math = TypeDescription::new(core.clone(), math);
+    let math = TypeDescription::new(core, math);
     let caller = MethodDescription::new(
-        TypeDescription::new(core.clone(), caller),
+        TypeDescription::new(core, caller),
         GenericLookup::default(),
         core,
         MethodMemberIndex::Method(0),
@@ -4457,7 +4450,7 @@ fn queued_redirect_keeps_changed_operand_rooted_through_initializer() {
         ),
     );
     let res = loader.register_owned_assembly(res);
-    let subject = TypeDescription::new(res.clone(), ty);
+    let subject = TypeDescription::new(res, ty);
     let index = subject
         .definition()
         .methods
@@ -4465,9 +4458,9 @@ fn queued_redirect_keeps_changed_operand_rooted_through_initializer() {
         .position(|method| method.name == "Target")
         .unwrap();
     let target = MethodDescription::new(
-        subject.clone(),
+        subject,
         GenericLookup::default(),
-        res.clone(),
+        res,
         MethodMemberIndex::Method(index),
     );
     let nested_index = subject
@@ -4477,7 +4470,7 @@ fn queued_redirect_keeps_changed_operand_rooted_through_initializer() {
         .position(|method| method.name == "Nested")
         .unwrap();
     let nested = MethodDescription::new(
-        subject.clone(),
+        subject,
         GenericLookup::default(),
         res,
         MethodMemberIndex::Method(nested_index),
@@ -4658,11 +4651,11 @@ fn queued_redirect_keeps_changed_operand_rooted_through_initializer() {
     let storage = executor
         .shared
         .statics
-        .get(subject.clone(), &GenericLookup::default());
+        .get(subject, &GenericLookup::default());
     assert_eq!(
         storage
             .storage
-            .field::<i32>(subject.clone(), "Calls")
+            .field::<i32>(subject, "Calls")
             .expect("target invocation counter field")
             .read(),
         1,
@@ -4672,7 +4665,7 @@ fn queued_redirect_keeps_changed_operand_rooted_through_initializer() {
         executor
             .shared
             .statics
-            .get_init_state(subject.clone(), &GenericLookup::default()),
+            .get_init_state(subject, &GenericLookup::default()),
         crate::statics::InitState::Initialized,
         "the queued redirect target initializes before dispatch"
     );
@@ -4709,9 +4702,9 @@ fn start_queued_real_sync_redirect(prime_arguments: bool) -> Executor {
         .position(|method| method.name == "RedirectCaller")
         .unwrap();
     let caller = MethodDescription::new(
-        method.parent.clone(),
+        method.parent,
         GenericLookup::default(),
-        method.method_resolution.clone(),
+        method.method_resolution,
         MethodMemberIndex::Method(caller_index),
     );
     let info = executor
@@ -4964,8 +4957,8 @@ fn committed_redirect_initializer_resumes_without_replay() {
         ),
     );
     let res = loader.register_owned_assembly(res);
-    let ty = TypeDescription::new(res.clone(), ty);
-    let subject = ty.clone();
+    let ty = TypeDescription::new(res, ty);
+    let subject = ty;
     let index = ty
         .definition()
         .methods
@@ -5178,7 +5171,7 @@ fn committed_redirect_initializer_resumes_without_replay() {
     let storage = executor
         .shared
         .statics
-        .get(subject.clone(), &GenericLookup::default());
+        .get(subject, &GenericLookup::default());
     assert_eq!(
         storage
             .storage
@@ -5356,7 +5349,7 @@ fn committed_type_get_generic_arguments_fixture(
     mscorlib.assembly = Some(Assembly::new("mscorlib"));
     loader.register_owned_assembly(mscorlib);
     let core = loader.register_owned_assembly(core);
-    let type_description = TypeDescription::new(core.clone(), runtime_type_index);
+    let type_description = TypeDescription::new(core, runtime_type_index);
     let method_index = type_description
         .definition()
         .methods
@@ -5378,7 +5371,7 @@ fn committed_type_get_generic_arguments_fixture(
     let argument_index =
         generic_assembly.push_type_definition(TypeDefinition::new(None, "CommittedArgument"));
     let generic_assembly = loader.register_owned_assembly(generic_assembly);
-    let owner = TypeDescription::new(generic_assembly.clone(), generic_owner_index);
+    let owner = TypeDescription::new(generic_assembly, generic_owner_index);
     let argument = TypeDescription::new(generic_assembly, argument_index);
     (
         method,
@@ -5443,9 +5436,9 @@ fn direct_sync_invocation_resumes_selected_backend() {
         .position(|method| method.name == "DirectCaller")
         .unwrap();
     let caller = MethodDescription::new(
-        target.parent.clone(),
+        target.parent,
         GenericLookup::default(),
-        target.method_resolution.clone(),
+        target.method_resolution,
         MethodMemberIndex::Method(caller_index),
     );
     let info = executor
@@ -5534,9 +5527,9 @@ fn direct_make_generic_type_resumes_across_gc() {
         .position(|method| method.name == "DirectMakeGenericCaller")
         .unwrap();
     let caller = MethodDescription::new(
-        method.parent.clone(),
+        method.parent,
         GenericLookup::default(),
-        method.method_resolution.clone(),
+        method.method_resolution,
         MethodMemberIndex::Method(caller_index),
     );
     let info = executor
@@ -5556,14 +5549,14 @@ fn direct_make_generic_type_resumes_across_gc() {
                 // Prime the canonical result so MT reaches the actual synchronous handler rather
                 // than parking on the canonical-object preflight.
                 ctx.get_runtime_type(constructed.clone());
-                let receiver = ctx.get_runtime_type(RuntimeType::Type(owner.clone()));
+                let receiver = ctx.get_runtime_type(RuntimeType::Type(owner));
                 let arg_objects: Vec<_> = args
                     .iter()
                     .cloned()
                     .map(|arg| ctx.get_runtime_type(arg))
                     .collect();
                 let mut vector = ctx
-                    .new_vector(method.parent.clone().into(), arg_objects.len())
+                    .new_vector(method.parent.into(), arg_objects.len())
                     .unwrap();
                 vector.write_object_ref_elements_mut(&arg_objects);
                 let parameters = ObjectRef::new(gc, HeapStorage::Vec(Box::new(vector)));
@@ -6240,7 +6233,7 @@ fn native_initializer_claim_executes_and_publishes_success() {
                         .stack
                         .shared
                         .statics
-                        .get_init_state(subject.clone(), &GenericLookup::default()),
+                        .get_init_state(subject, &GenericLookup::default()),
                     crate::statics::InitState::Initializing(_)
                 ));
             })
@@ -6587,9 +6580,9 @@ fn native_activation_foreign_child_return_survives_collection() {
                     .position(|m| m.name == "Echo")
                     .unwrap();
                 let target = MethodDescription::new(
-                    source_method.parent.clone(),
+                    source_method.parent,
                     GenericLookup::default(),
-                    source_method.method_resolution.clone(),
+                    source_method.method_resolution,
                     MethodMemberIndex::Method(index),
                 );
                 CALL_TARGET.with(|slot| *slot.borrow_mut() = Some(target));
@@ -7281,7 +7274,7 @@ fn static_store_operand_collection(complete: bool) {
     cctor.runtime_special_name = true;
     assembly.push_method(index, cctor);
     let assembly = executor.shared.loader.register_owned_assembly(assembly);
-    let subject = TypeDescription::new(assembly.clone(), index);
+    let subject = TypeDescription::new(assembly, index);
     let field = FieldDescription::new(subject, assembly, 1);
     let result = executor
         .with_arena(|arena| {
@@ -7298,7 +7291,7 @@ fn static_store_operand_collection(complete: bool) {
                 let mut ctx = engine.ves_context(gc);
                 ctx.push(StackValue::ObjectRef(object));
                 ctx.start_static_field(StaticFieldAction {
-                    field: field.clone(),
+                    field,
                     generics: GenericLookup::default(),
                     kind: StaticFieldKind::Store { volatile: false },
                 })
@@ -7347,9 +7340,9 @@ fn static_store_operand_collection(complete: bool) {
                     .stack
                     .shared
                     .statics
-                    .get(field.parent.clone(), &GenericLookup::default());
+                    .get(field.parent, &GenericLookup::default());
                 let layout = storage.layout();
-                let value_layout = layout.get_field(field.parent.clone(), "Value").unwrap();
+                let value_layout = layout.get_field(field.parent, "Value").unwrap();
                 let (base, _) = storage.storage.observe_data_block();
                 assert_eq!(value_layout.position.as_usize(), 8);
                 assert_eq!(base.addr() % 8, 0);
@@ -7377,10 +7370,10 @@ fn static_store_operand_collection(complete: bool) {
                 arena.mutate(|_, engine| {
                     let statics = &engine.stack.shared.statics;
                     assert_eq!(
-                        statics.get_init_state(field.parent.clone(), &GenericLookup::default()),
+                        statics.get_init_state(field.parent, &GenericLookup::default()),
                         crate::statics::InitState::Failed
                     );
-                    let storage = statics.get(field.parent.clone(), &GenericLookup::default());
+                    let storage = statics.get(field.parent, &GenericLookup::default());
                     assert!(
                         storage
                             .storage
@@ -7449,7 +7442,7 @@ fn static_store_operand_collection(complete: bool) {
                 let mut ctx = engine.ves_context(gc);
                 assert_eq!(
                     ctx.start_static_field(StaticFieldAction {
-                        field: field.clone(),
+                        field,
                         generics: GenericLookup::default(),
                         kind: StaticFieldKind::Load { volatile: false },
                     }),
@@ -7491,7 +7484,7 @@ fn static_store_operand_collection(complete: bool) {
                 );
                 assert_eq!(
                     ctx.start_static_field(StaticFieldAction {
-                        field: field.clone(),
+                        field,
                         generics: GenericLookup::default(),
                         kind: StaticFieldKind::Load { volatile: false },
                     }),
@@ -7597,9 +7590,9 @@ fn cold_static_field_operation(
         ),
     );
     let assembly = executor.shared.loader.register_owned_assembly(assembly);
-    let source = TypeDescription::new(assembly.clone(), source_index);
-    let subject = TypeDescription::new(assembly.clone(), index);
-    let field = FieldDescription::new(subject.clone(), assembly, 0);
+    let source = TypeDescription::new(assembly, source_index);
+    let subject = TypeDescription::new(assembly, index);
+    let field = FieldDescription::new(subject, assembly, 0);
     let mut expected_pointer = 0usize;
     let result = executor
         .with_arena(|arena| {
@@ -7615,20 +7608,18 @@ fn cold_static_field_operation(
                             let generics = GenericLookup::default();
                             let resolution = ctx
                                 .current_context()
-                                .for_type_with_generics(source.clone(), &generics);
+                                .for_type_with_generics(source, &generics);
                             let statics = &ctx.shared.statics;
                             assert!(matches!(
-                                statics.init(source.clone(), &resolution, ctx.thread_id()),
+                                statics.init(source, &resolution, ctx.thread_id()),
                                 Ok(crate::statics::StaticInitResult::Initialized)
                             ));
-                            let (base, _) = statics
-                                .get(source.clone(), &generics)
-                                .storage
-                                .observe_data_block();
+                            let (base, _) =
+                                statics.get(source, &generics).storage.observe_data_block();
                             let pointer = ManagedPtr::new_static(
                                 std::ptr::NonNull::new(base.cast_mut()),
                                 TypeDescription::NULL,
-                                source.clone(),
+                                source,
                                 generics,
                                 false,
                                 crate::ByteOffset::new(0),
@@ -7642,7 +7633,7 @@ fn cold_static_field_operation(
                     });
                 }
                 ctx.start_static_field(StaticFieldAction {
-                    field: field.clone(),
+                    field,
                     generics: GenericLookup::default(),
                     kind: kind.clone(),
                 })
@@ -7690,17 +7681,17 @@ fn cold_static_field_operation(
             } else {
                 assert_eq!(ctx.frame_stack.current_frame().state.ip, usize::from(failure.is_none()));
             }
-            assert_eq!(ctx.shared.statics.get_init_state(subject.clone(), &GenericLookup::default()), crate::statics::InitState::Initialized);
+            assert_eq!(ctx.shared.statics.get_init_state(subject, &GenericLookup::default()), crate::statics::InitState::Initialized);
             match kind {
                 StaticFieldKind::Load { .. } => assert!(matches!(ctx.pop(), StackValue::Int32(0))),
                 StaticFieldKind::Store { .. } => {
-                    let storage = ctx.shared.statics.get(subject.clone(), &GenericLookup::default());
+                    let storage = ctx.shared.statics.get(subject, &GenericLookup::default());
                     let expected = if pointer_field {
                         expected_pointer.to_ne_bytes().to_vec()
                     } else {
                         vec![if failure.is_some() { 0 } else { 42 }]
                     };
-                    assert_eq!(storage.storage.get_field_atomic(subject.clone(), "Value", std::sync::atomic::Ordering::Acquire), expected);
+                    assert_eq!(storage.storage.get_field_atomic(subject, "Value", std::sync::atomic::Ordering::Acquire), expected);
                 }
                 StaticFieldKind::Address => {
                     let StackValue::ManagedPtr(pointer) = ctx.pop() else {
@@ -7711,8 +7702,8 @@ fn cold_static_field_operation(
                     // SAFETY: F10.RawMemoryAccessValid; F6.ThreadStaticRoot — the byref
                     // designates the live, initialized byte field in this arena.
                     unsafe { ctx.write_bytes(pointer.origin().clone(), offset, &[42]) }.unwrap();
-                    let storage = ctx.shared.statics.get(subject.clone(), &GenericLookup::default());
-                    assert_eq!(storage.storage.get_field_atomic(subject.clone(), "Value", std::sync::atomic::Ordering::Acquire), vec![42]);
+                    let storage = ctx.shared.statics.get(subject, &GenericLookup::default());
+                    assert_eq!(storage.storage.get_field_atomic(subject, "Value", std::sync::atomic::Ordering::Acquire), vec![42]);
                 }
             }
             assert!(ctx.evaluation_stack.stack.is_empty());
@@ -7731,11 +7722,11 @@ fn native_initializer_failure_is_published_with_original_inner() {
         executor
             .shared
             .statics
-            .get_init_state(subject.clone(), &GenericLookup::default()),
+            .get_init_state(subject, &GenericLookup::default()),
         crate::statics::InitState::Initializing(_)
     ));
     assert_eq!(
-        boundary_throw_inner(&mut executor, exception_type.clone(), vec![], vec![], true),
+        boundary_throw_inner(&mut executor, exception_type, vec![], vec![], true),
         StepResult::Yield
     );
     executor.perform_full_gc().unwrap();
@@ -7751,7 +7742,7 @@ fn native_initializer_failure_is_published_with_original_inner() {
                     .stack
                     .shared
                     .statics
-                    .failed_exception(subject.clone(), &GenericLookup::default(), gc)
+                    .failed_exception(subject, &GenericLookup::default(), gc)
                     .expect("cached failure");
                 let inner = cached.as_object(|object| {
                     object
@@ -7899,8 +7890,8 @@ fn finalizer_cannot_reenter_parked_initializer_fast_paths() {
         cctor.runtime_special_name = true;
         assembly.push_method(index, cctor);
         let assembly = executor.shared.loader.register_owned_assembly(assembly);
-        let subject = TypeDescription::new(assembly.clone(), index);
-        let field = FieldDescription::new(subject.clone(), assembly, 0);
+        let subject = TypeDescription::new(assembly, index);
+        let field = FieldDescription::new(subject, assembly, 0);
         let claim = executor
             .with_arena(|arena| {
                 arena.mutate_root(|gc, engine| {
@@ -7911,7 +7902,7 @@ fn finalizer_cannot_reenter_parked_initializer_fast_paths() {
                         .shared
                         .statics
                         .init(
-                            subject.clone(),
+                            subject,
                             &ctx.with_generics(&GenericLookup::default()),
                             crate::stack::ThreadOps::thread_id(&ctx),
                         )
@@ -7941,7 +7932,7 @@ fn finalizer_cannot_reenter_parked_initializer_fast_paths() {
                         ctx.shared
                             .statics
                             .init(
-                                subject.clone(),
+                                subject,
                                 &ctx.with_generics(&GenericLookup::default()),
                                 crate::stack::ThreadOps::thread_id(&ctx)
                             )
@@ -8069,7 +8060,7 @@ fn initializer_child_cleanup_precedes_outer_filter(native_parent: bool) {
                         .stack
                         .shared
                         .statics
-                        .get_init_state(subject.clone(), &GenericLookup::default()),
+                        .get_init_state(subject, &GenericLookup::default()),
                     crate::statics::InitState::Initializing(_)
                 ));
             })
@@ -8173,8 +8164,8 @@ fn native_call_enters_target_after_initializer_cycle_break() {
     let second = initializer_test_subject(&executor, "CycleOwner");
     let owner = ArenaId::new(9999);
     let thread = executor.thread_id;
-    let claim_first = claim_initializer_for(&mut executor, first.clone(), owner);
-    let claim_second = claim_initializer_for(&mut executor, second.clone(), thread);
+    let claim_first = claim_initializer_for(&mut executor, first, owner);
+    let claim_second = claim_initializer_for(&mut executor, second, thread);
     assert!(matches!(
         claim_first,
         crate::statics::StaticInitResult::Execute(..)
@@ -8183,7 +8174,7 @@ fn native_call_enters_target_after_initializer_cycle_break() {
         claim_second,
         crate::statics::StaticInitResult::Execute(..)
     ));
-    let reverse = claim_initializer_for(&mut executor, second.clone(), owner);
+    let reverse = claim_initializer_for(&mut executor, second, owner);
     assert!(matches!(
         reverse,
         crate::statics::StaticInitResult::Waiting(_)
@@ -8242,7 +8233,7 @@ fn native_call_enters_target_after_initializer_cycle_break() {
         executor
             .shared
             .statics
-            .get_init_state(first.clone(), &GenericLookup::default()),
+            .get_init_state(first, &GenericLookup::default()),
         crate::statics::InitState::Initializing(_)
     ));
     drop(reverse);
@@ -8265,8 +8256,8 @@ fn queued_call_enters_target_after_initializer_cycle_break() {
     let second = initializer_test_subject(&executor, "QueuedCycleOwner");
     let owner = ArenaId::new(9999);
     let thread = executor.thread_id;
-    let claim_first = claim_initializer_for(&mut executor, first.clone(), owner);
-    let claim_second = claim_initializer_for(&mut executor, second.clone(), thread);
+    let claim_first = claim_initializer_for(&mut executor, first, owner);
+    let claim_second = claim_initializer_for(&mut executor, second, thread);
     assert!(matches!(
         claim_first,
         crate::statics::StaticInitResult::Execute(..)
@@ -8275,7 +8266,7 @@ fn queued_call_enters_target_after_initializer_cycle_break() {
         claim_second,
         crate::statics::StaticInitResult::Execute(..)
     ));
-    let reverse = claim_initializer_for(&mut executor, second.clone(), owner);
+    let reverse = claim_initializer_for(&mut executor, second, owner);
     assert!(matches!(
         reverse,
         crate::statics::StaticInitResult::Waiting(_)
@@ -8329,7 +8320,7 @@ fn queued_call_enters_target_after_initializer_cycle_break() {
         executor
             .shared
             .statics
-            .get_init_state(first.clone(), &GenericLookup::default()),
+            .get_init_state(first, &GenericLookup::default()),
         crate::statics::InitState::Initializing(_)
     ));
     drop(reverse);
@@ -8353,19 +8344,19 @@ fn native_initializer_wait_rechecks_cycle_after_real_collection() {
     CALL_TARGET.with(|slot| *slot.borrow_mut() = first.static_initializer());
     let owner = ArenaId::new(9999);
     let thread = executor.thread_id;
-    let claim_1 = claim_initializer_for(&mut executor, first.clone(), owner);
+    let claim_1 = claim_initializer_for(&mut executor, first, owner);
     assert!(matches!(
         claim_1,
         crate::statics::StaticInitResult::Execute(..)
     ));
-    let claim_2 = claim_initializer_for(&mut executor, second.clone(), thread);
+    let claim_2 = claim_initializer_for(&mut executor, second, thread);
     assert!(matches!(
         claim_2,
         crate::statics::StaticInitResult::Execute(..)
     ));
     assert_eq!(start_initializer_test(&mut executor), StepResult::Yield);
     executor.perform_full_gc().unwrap();
-    let reverse = claim_initializer_for(&mut executor, second.clone(), owner);
+    let reverse = claim_initializer_for(&mut executor, second, owner);
     assert!(
         matches!(reverse, crate::statics::StaticInitResult::Waiting(_)),
         "{reverse:?}"
@@ -8375,7 +8366,7 @@ fn native_initializer_wait_rechecks_cycle_after_real_collection() {
         executor
             .shared
             .statics
-            .get_init_state(first.clone(), &GenericLookup::default()),
+            .get_init_state(first, &GenericLookup::default()),
         crate::statics::InitState::Initializing(_)
     ));
     drop(reverse);
@@ -8396,7 +8387,7 @@ fn native_initializer_wait_replies_before_collection_when_owner_is_busy() {
     let (mut executor, _) = boundary_executor_with_initializer(false, true);
     let subject = initializer_test_subject(&executor, "CollectionWaitSubject");
     let owner = ArenaId::new(9999);
-    let claim = claim_initializer_for(&mut executor, subject.clone(), owner);
+    let claim = claim_initializer_for(&mut executor, subject, owner);
     assert!(matches!(
         claim,
         crate::statics::StaticInitResult::Execute(..)
@@ -8429,7 +8420,7 @@ fn native_initializer_wait_observes_published_success() {
     let (mut executor, _) = boundary_executor_with_initializer(false, true);
     let subject = initializer_test_subject(&executor, "WaitSubject");
     let owner = ArenaId::new(9999);
-    let claim_3 = claim_initializer_for(&mut executor, subject.clone(), owner);
+    let claim_3 = claim_initializer_for(&mut executor, subject, owner);
     assert!(matches!(
         claim_3,
         crate::statics::StaticInitResult::Execute(..)
@@ -8456,24 +8447,24 @@ fn native_initializer_wait_abort_removes_graph_edge() {
     CALL_TARGET.with(|slot| *slot.borrow_mut() = first.static_initializer());
     let owner = ArenaId::new(9999);
     let thread = executor.thread_id;
-    let claim_4 = claim_initializer_for(&mut executor, first.clone(), owner);
+    let claim_4 = claim_initializer_for(&mut executor, first, owner);
     assert!(matches!(
         claim_4,
         crate::statics::StaticInitResult::Execute(..)
     ));
-    let claim_5 = claim_initializer_for(&mut executor, second.clone(), thread);
+    let claim_5 = claim_initializer_for(&mut executor, second, thread);
     assert!(matches!(
         claim_5,
         crate::statics::StaticInitResult::Execute(..)
     ));
     assert_eq!(start_initializer_test(&mut executor), StepResult::Yield);
     assert!(matches!(
-        claim_initializer_for(&mut executor, second.clone(), owner),
+        claim_initializer_for(&mut executor, second, owner),
         crate::statics::StaticInitResult::Recursive
     ));
     executor.shared.abort_signal().request_abort();
     assert!(matches!(executor.run(), ExecutorResult::Error(_)));
-    let reverse = claim_initializer_for(&mut executor, second.clone(), owner);
+    let reverse = claim_initializer_for(&mut executor, second, owner);
     assert!(
         matches!(reverse, crate::statics::StaticInitResult::Waiting(_)),
         "{reverse:?}"
@@ -8504,7 +8495,7 @@ fn native_initializer_executor_wait_wakes_after_registration() {
     let (mut executor, _) = boundary_executor_with_initializer(false, true);
     let subject = initializer_test_subject(&executor, "WakeSubject");
     let owner = ArenaId::new(9999);
-    let claim_6 = claim_initializer_for(&mut executor, subject.clone(), owner);
+    let claim_6 = claim_initializer_for(&mut executor, subject, owner);
     assert!(matches!(
         claim_6,
         crate::statics::StaticInitResult::Execute(..)
@@ -8589,8 +8580,8 @@ fn native_initializer_failure_survives_owner_retirement_and_collection() {
         })
         .unwrap();
     let owner_state = shared.clone();
-    let owner_subject = subject.clone();
-    let owner_exception = exception_type.clone();
+    let owner_subject = subject;
+    let owner_exception = exception_type;
     let (send, receive) = mpsc::channel();
     let (ready, started) = mpsc::channel();
     let (release, wait_for_release) = mpsc::channel();
@@ -8684,7 +8675,7 @@ fn native_initializer_failure_survives_owner_retirement_and_collection() {
                     .stack
                     .shared
                     .statics
-                    .failed_exception(subject.clone(), &GenericLookup::default(), gc)
+                    .failed_exception(subject, &GenericLookup::default(), gc)
                     .unwrap();
                 let inner = cached.as_object(|object| {
                     object
@@ -8763,11 +8754,7 @@ fn capturing_success_body(
 fn native_capture_child_handler_returns_normally() {
     let (mut executor, ty) = boundary_executor(false);
     boundary_start_with(&mut executor, capturing_success_body);
-    let child = vec![boundary_section(
-        HandlerKind::Catch(ty.clone().into()),
-        0..1,
-        1..2,
-    )];
+    let child = vec![boundary_section(HandlerKind::Catch(ty.into()), 0..1, 1..2)];
     assert_eq!(
         boundary_throw(&mut executor, ty, child, vec![]),
         StepResult::Exception
@@ -8824,11 +8811,7 @@ fn native_capture_child_catch_preserves_interrupted_handler() {
         })
         .unwrap();
     boundary_start_with(&mut executor, capturing_success_body);
-    let child = vec![boundary_section(
-        HandlerKind::Catch(ty.clone().into()),
-        0..1,
-        1..2,
-    )];
+    let child = vec![boundary_section(HandlerKind::Catch(ty.into()), 0..1, 1..2)];
     assert_eq!(
         boundary_throw(
             &mut executor,
@@ -9071,7 +9054,7 @@ fn native_capture_inside_filter_restores_outer_exception() {
         1..2,
     )];
     assert_eq!(
-        boundary_throw(&mut executor, ty.clone(), vec![], parent),
+        boundary_throw(&mut executor, ty, vec![], parent),
         StepResult::Exception
     );
     let method = substring_method(&executor, true);
@@ -9189,11 +9172,7 @@ fn native_boundary_outer_handler_runs_after_child_cleanup() {
         boundary_section(HandlerKind::Finally, 0..1, 1..2),
         boundary_section(HandlerKind::Fault, 0..2, 2..3),
     ];
-    let parent = vec![boundary_section(
-        HandlerKind::Catch(ty.clone().into()),
-        0..1,
-        1..2,
-    )];
+    let parent = vec![boundary_section(HandlerKind::Catch(ty.into()), 0..1, 1..2)];
     assert_eq!(
         boundary_throw(&mut executor, ty, child, parent),
         StepResult::Exception
@@ -9234,11 +9213,7 @@ fn native_boundary_outer_handler_runs_after_child_cleanup() {
 fn native_boundary_inner_handler_keeps_parent_alive() {
     let (mut executor, ty) = boundary_executor(true);
     boundary_start(&mut executor);
-    let child = vec![boundary_section(
-        HandlerKind::Catch(ty.clone().into()),
-        0..1,
-        1..2,
-    )];
+    let child = vec![boundary_section(HandlerKind::Catch(ty.into()), 0..1, 1..2)];
     assert_eq!(
         boundary_throw(&mut executor, ty, child, vec![]),
         StepResult::Exception
@@ -9362,12 +9337,12 @@ fn native_boundary_survives_exception_in_outer_filter() {
             },
             Handler {
                 instructions: 1..2,
-                kind: HandlerKind::Catch(ty.clone().into()),
+                kind: HandlerKind::Catch(ty.into()),
             },
         ],
     }];
     assert_eq!(
-        boundary_throw(&mut executor, ty.clone(), vec![], parent),
+        boundary_throw(&mut executor, ty, vec![], parent),
         StepResult::Exception
     );
     let result = executor
@@ -9407,11 +9382,7 @@ fn native_boundary_cleanup_survives_collection() {
     let (mut executor, ty) = boundary_executor(false);
     boundary_start(&mut executor);
     let child = vec![boundary_section(HandlerKind::Finally, 0..1, 1..2)];
-    let parent = vec![boundary_section(
-        HandlerKind::Catch(ty.clone().into()),
-        0..1,
-        1..2,
-    )];
+    let parent = vec![boundary_section(HandlerKind::Catch(ty.into()), 0..1, 1..2)];
     assert_eq!(
         boundary_throw(&mut executor, ty, child, parent),
         StepResult::Exception
@@ -9631,7 +9602,7 @@ fn native_replacement_target(executor: &Executor, tail: bool) -> MethodDescripti
         ),
     );
     let res = executor.shared.loader.register_owned_assembly(res);
-    let desc = TypeDescription::new(res.clone(), ty);
+    let desc = TypeDescription::new(res, ty);
     let index = desc
         .definition()
         .methods
@@ -10040,7 +10011,7 @@ fn finalizer_exception_cannot_reach_interrupted_handler() {
     boundary_start(&mut executor);
     let child = vec![boundary_section(HandlerKind::Finally, 0..1, 1..2)];
     assert_eq!(
-        boundary_throw(&mut executor, ty.clone(), child, vec![]),
+        boundary_throw(&mut executor, ty, child, vec![]),
         StepResult::Exception
     );
     enqueue_test_finalizer(&mut executor);
@@ -10328,7 +10299,7 @@ fn native_activations_follow_nested_filter_segments() {
         1..2,
     )];
     assert_eq!(
-        boundary_throw(&mut executor, ty.clone(), vec![], outer),
+        boundary_throw(&mut executor, ty, vec![], outer),
         StepResult::Exception
     );
     let method = substring_method(&executor, true);
@@ -10543,7 +10514,7 @@ fn finalizer_exception_cannot_enter_interrupted_filter() {
         1..2,
     )];
     assert_eq!(
-        boundary_throw(&mut executor, ty.clone(), vec![], parent),
+        boundary_throw(&mut executor, ty, vec![], parent),
         StepResult::Exception
     );
     enqueue_test_finalizer(&mut executor);
@@ -11282,7 +11253,7 @@ fn trigger_initializer_host_error_releases_waiter() {
                             // SAFETY: F1.GcHandleRooted — the engine is rooted throughout this mutation.
                             let gc = unsafe { test_gc_handle(gc, engine) };
                             let result = engine.ves_context(gc).initialize_type_then(
-                                subject.clone(),
+                                subject,
                                 &GenericLookup::default(),
                                 None,
                             );
@@ -11398,8 +11369,8 @@ fn static_fields_complete_without_activation(recursive: bool) {
     cctor.runtime_special_name = true;
     assembly.push_method(index, cctor);
     let assembly = executor.shared.loader.register_owned_assembly(assembly);
-    let subject = TypeDescription::new(assembly.clone(), index);
-    let field = FieldDescription::new(subject.clone(), assembly, 0);
+    let subject = TypeDescription::new(assembly, index);
+    let field = FieldDescription::new(subject, assembly, 0);
     executor
         .with_arena(|arena| {
             arena.mutate_root(|gc, engine| {
@@ -11411,7 +11382,7 @@ fn static_fields_complete_without_activation(recursive: bool) {
                     .shared
                     .statics
                     .init(
-                        subject.clone(),
+                        subject,
                         &ctx.with_generics(&generics),
                         crate::stack::ThreadOps::thread_id(&ctx),
                     )
@@ -11433,7 +11404,7 @@ fn static_fields_complete_without_activation(recursive: bool) {
                     ] {
                         assert_eq!(
                             ctx.start_static_field(StaticFieldAction {
-                                field: field.clone(),
+                                field,
                                 generics: generics.clone(),
                                 kind: kind.clone(),
                             }),
@@ -11996,7 +11967,7 @@ public sealed class RedirectImplementation : RedirectBase {
     let EntryPoint::Method(entry) = resolution.entry_point.expect("entrypoint") else {
         panic!("method entrypoint expected")
     };
-    let owner = TypeDescription::new(resolution.clone(), entry.parent_type());
+    let owner = TypeDescription::new(resolution, entry.parent_type());
     let index = owner
         .definition()
         .methods
@@ -12006,7 +11977,7 @@ public sealed class RedirectImplementation : RedirectBase {
     let entry = MethodDescription::new(
         owner,
         GenericLookup::default(),
-        resolution.clone(),
+        resolution,
         MethodMemberIndex::Method(index),
     );
     #[allow(
@@ -12082,8 +12053,8 @@ public sealed class RedirectImplementation : RedirectBase {
             .map(|(index, _)| index)
             .unwrap_or_else(|| panic!("missing test type {name}"))
     };
-    let base = TypeDescription::new(resolution.clone(), find_type("RedirectBase"));
-    let concrete = TypeDescription::new(resolution.clone(), find_type("RedirectImplementation"));
+    let base = TypeDescription::new(resolution, find_type("RedirectBase"));
+    let concrete = TypeDescription::new(resolution, find_type("RedirectImplementation"));
     let abstract_method_index = base
         .definition()
         .methods
@@ -12099,14 +12070,14 @@ public sealed class RedirectImplementation : RedirectBase {
     let abstract_method = MethodDescription::new(
         base,
         GenericLookup::default(),
-        resolution.clone(),
+        resolution,
         MethodMemberIndex::Method(abstract_method_index),
     );
     assert!(abstract_method.method().abstract_member);
     let concrete_method = MethodDescription::new(
-        concrete.clone(),
+        concrete,
         GenericLookup::default(),
-        resolution.clone(),
+        resolution,
         MethodMemberIndex::Method(concrete_method_index),
     );
     let mut info = shared
@@ -12258,7 +12229,7 @@ public static class Program {
     let EntryPoint::Method(entry) = res.entry_point.expect("entrypoint") else {
         panic!("method entrypoint expected")
     };
-    let ty = TypeDescription::new(res.clone(), entry.parent_type());
+    let ty = TypeDescription::new(res, entry.parent_type());
     let idx = ty
         .definition()
         .methods
@@ -12438,7 +12409,7 @@ fn test_constructor_method(executor: &Executor) -> MethodDescription {
     );
     let res = executor.shared.loader.register_owned_assembly(res);
     MethodDescription::new(
-        TypeDescription::new(res.clone(), owner),
+        TypeDescription::new(res, owner),
         GenericLookup::default(),
         res,
         MethodMemberIndex::Method(0),
@@ -12641,7 +12612,7 @@ fn stack_slot_value_type_writes_charge_once() {
                     ctx.evaluation_stack.push(StackValue::Int32(0));
                 }
                 let value = StackValue::ValueType(Object::new(
-                    description.clone(),
+                    description,
                     Default::default(),
                     FieldStorage::new(layout.clone(), vec![7; 16]),
                 ));
@@ -12682,7 +12653,7 @@ fn stack_slot_value_type_writes_charge_once() {
                     layout: home_layout.clone(),
                     scalar_type: None,
                     value_type: Some(HomeValueType {
-                        description: description.clone(),
+                        description,
                         generics: Default::default(),
                         fields: layout.clone(),
                     }),
@@ -12691,7 +12662,7 @@ fn stack_slot_value_type_writes_charge_once() {
                 for (name, offset) in [("argument", 0usize), ("local", 16)] {
                     fields.insert(
                         FieldKey {
-                            owner: description.clone(),
+                            owner: description,
                             name: name.into(),
                         },
                         FieldLayout {
@@ -12922,11 +12893,11 @@ fn operation_thread_static_byref_rejects_retired_owner_and_lease() {
     cctor.runtime_special_name = true;
     assembly.push_method(subject_index, cctor);
     let assembly = shared.loader.register_owned_assembly(assembly);
-    let subject = TypeDescription::new(assembly.clone(), subject_index);
-    let field = FieldDescription::new(subject.clone(), assembly, 0);
-    let worker_field = field.clone();
+    let subject = TypeDescription::new(assembly, subject_index);
+    let field = FieldDescription::new(subject, assembly, 0);
+    let worker_field = field;
     let worker_state = shared.clone();
-    let worker_subject = subject.clone();
+    let worker_subject = subject;
     let (send, receive) = mpsc::channel();
     let (release, wait_for_release) = mpsc::channel();
     let completion = shared.workers.spawn_owner(move |running| {
@@ -13107,7 +13078,7 @@ fn thread_static_gc_on_worker_exit() {
             })
         })
         .unwrap();
-    let worker_subject = subject.clone();
+    let worker_subject = subject;
     let worker_shared = shared.clone();
     let (ready_tx, ready_rx) = mpsc::channel();
     let (release_tx, release_rx) = mpsc::channel();
@@ -13125,7 +13096,7 @@ fn thread_static_gc_on_worker_exit() {
                             ctx.shared
                                 .statics
                                 .init(
-                                    worker_subject.clone(),
+                                    worker_subject,
                                     &ctx.with_generics(&generics),
                                     ctx.thread_id(),
                                 )
@@ -13133,7 +13104,7 @@ fn thread_static_gc_on_worker_exit() {
                             let storage = ctx
                                 .shared
                                 .statics
-                                .get_for_thread(worker_subject.clone(), &generics, id, id)
+                                .get_for_thread(worker_subject, &generics, id, id)
                                 .unwrap();
                             let ty = ctx.shared.loader.corlib_type("System.Object").unwrap();
                             let layout = Arc::new(FieldLayoutManager {
@@ -13157,7 +13128,7 @@ fn thread_static_gc_on_worker_exit() {
                             let mut bytes = vec![0; std::mem::size_of::<usize>()];
                             object.write(&mut bytes);
                             let metadata = dotnet_value::pointer::StaticMetadata {
-                                type_desc: worker_subject.clone(),
+                                type_desc: worker_subject,
                                 generics: GenericLookup::default(),
                                 thread_id: Some(id),
                             };
@@ -13269,7 +13240,7 @@ fn thread_static_cleanup_on_worker_error_and_unwind() {
         .unwrap();
     for panic in [false, true] {
         let state = shared.clone();
-        let ty = subject.clone();
+        let ty = subject;
         let method = method.clone();
         let (send, receive) = mpsc::channel();
         let completion = shared.workers.spawn_owner(move |running| {
@@ -13285,7 +13256,7 @@ fn thread_static_cleanup_on_worker_error_and_unwind() {
                                 let lookup = GenericLookup::default();
                                 ctx.shared
                                     .statics
-                                    .init(ty.clone(), &ctx.with_generics(&lookup), ctx.thread_id())
+                                    .init(ty, &ctx.with_generics(&lookup), ctx.thread_id())
                                     .unwrap();
                                 ctx.shared
                                     .statics
@@ -13312,7 +13283,7 @@ fn thread_static_cleanup_on_worker_error_and_unwind() {
         }
         assert!(completion.is_finished());
         let metadata = dotnet_value::pointer::StaticMetadata {
-            type_desc: subject.clone(),
+            type_desc: subject,
             generics: GenericLookup::default(),
             thread_id: Some(id),
         };
@@ -13428,7 +13399,7 @@ fn managed_newobj_case(is_value: bool, outcome: &str) {
         );
         let assembly = executor.shared.loader.register_owned_assembly(assembly);
         let caller = MethodDescription::new(
-            TypeDescription::new(assembly.clone(), caller),
+            TypeDescription::new(assembly, caller),
             GenericLookup::default(),
             assembly,
             MethodMemberIndex::Method(0),
@@ -13598,9 +13569,9 @@ fn string_newobj_selects_sync_or_retained_result() {
     let core = executor.shared.loader.register_owned_assembly(core);
     for (index, count) in [3, large].into_iter().enumerate() {
         let caller = MethodDescription::new(
-            TypeDescription::new(core.clone(), owner),
+            TypeDescription::new(core, owner),
             GenericLookup::default(),
-            core.clone(),
+            core,
             MethodMemberIndex::Method(index),
         );
         let caller = executor

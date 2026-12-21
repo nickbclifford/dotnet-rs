@@ -122,9 +122,9 @@ pub fn activator_target<'gc, T: ReflectionIntrinsicHost<'gc>>(
         return Err(ctx.throw_by_name_with_message("System.ArgumentException", &message));
     }
     let (td, lookup) = match &runtime {
-        RuntimeType::Type(td) => (td.clone(), GenericLookup::default()),
+        RuntimeType::Type(td) => (*td, GenericLookup::default()),
         RuntimeType::Generic(td, args) => (
-            td.clone(),
+            *td,
             GenericLookup::new(
                 args.iter()
                     .map(|arg| arg.to_concrete(ctx.loader().as_ref()))
@@ -191,7 +191,7 @@ pub fn activator_target<'gc, T: ReflectionIntrinsicHost<'gc>>(
         return Ok(ActivatorTarget::Constructor(method, lookup));
     }
     let value_type = ctx
-        .reflection_is_value_type_with_lookup(td.clone(), &lookup)
+        .reflection_is_value_type_with_lookup(td, &lookup)
         .map_err(|error| StepResult::Error(error.into()))?;
     if args.is_empty() && value_type {
         let instance = ctx
@@ -310,7 +310,7 @@ pub fn handle_make_generic_type<'gc, T: ReflectionIntrinsicHost<'gc>>(
                 .collect();
             let lookup = GenericLookup::new(new_generics_concrete);
             if let Err(error) = lookup.validate_constraints(
-                td.resolution.clone(),
+                td.resolution,
                 loader.as_ref(),
                 &td.definition().generic_parameters,
                 false,
