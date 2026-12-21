@@ -967,12 +967,9 @@ pub(crate) fn load_resolution_core(
     #[cfg(feature = "metadata-validation")]
     crate::validation::validate_metadata(&res)?;
 
-    let res_ptr = Box::into_raw(Box::new(res));
-    arena.set_metadata_source(res_ptr, byte_slice, options);
-    // SAFETY: F10.RawAllocationOwnership. We manually track this leaked box to reclaim it later.
-    unsafe {
-        arena.add_resolution(res_ptr);
-    }
-
-    Ok(ResolutionS::new(res_ptr, arena.clone()))
+    // SAFETY: F9.MetadataArenaOutlivesDescriptors. `arena` is the loader's own arena (callers pass
+    // `AssemblyLoader::metadata`), and the loader outlives every dereference of its handles.
+    let resolution = unsafe { arena.adopt_resolution(res) };
+    arena.set_metadata_source(resolution.as_raw(), byte_slice, options);
+    Ok(resolution)
 }

@@ -194,21 +194,12 @@ impl AssemblyLoader {
                 .clone();
             support_res_raw[index].signature = signature;
         }
-        let support_res_box = Box::new(support_res_raw);
-        let support_res_ptr = Box::into_raw(support_res_box);
+        // SAFETY: F9.MetadataArenaOutlivesDescriptors. `self.metadata` is owned by this loader,
+        // which outlives every dereference of the handles it hands out.
+        let res_s = unsafe { self.metadata.adopt_resolution(support_res_raw) };
         self.metadata
-            .set_metadata_source(support_res_ptr, byte_slice, support_options);
-        // SAFETY: F9.MetadataArenaOutlivesDescriptors; F10.RawAllocationOwnership. `support_res_ptr` came from `Box::into_raw` immediately above. MetadataArena
-        // tracks and eventually reclaims it, and its owning Arc outlives every ResolutionS that
-        // receives this `'static` reference.
-        let support_res: &'static mut Resolution<'static> = unsafe { &mut *support_res_ptr };
-        // SAFETY: F10.RawAllocationOwnership. `support_res_ptr` is the live allocation just produced by `Box::into_raw`, and
-        // MetadataArena records responsibility for reclaiming it without accessing it now.
-        unsafe {
-            self.metadata.add_resolution(support_res_ptr);
-        }
-
-        let res_s = ResolutionS::new(support_res, self.metadata.clone());
+            .set_metadata_source(res_s.as_raw(), byte_slice, support_options);
+        let support_res = res_s.definition();
         {
             let mut external = self.external.write();
             external.insert(SUPPORT_ASSEMBLY.to_string(), Some(res_s.clone()));

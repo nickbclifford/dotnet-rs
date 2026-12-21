@@ -39,7 +39,7 @@ and instantiated per site. A01 turned this skeleton into the named
 | F6 | `gc-arena` brand discipline | This `'gc`-branded value cannot escape its arena | Invariant lifetimes, private constructors, `for<'a>` confinement | Almost nothing — this family is the clearest win for lifetime branding. One deliberate violation: cross-arena tracing mints `Gc::from_ptr` with the *wrong* arena's brand (`HeapManager::trace`), justified by F1 plus non-escape |
 | F7 | Immutable-field publication | `owner_id` is written once at construction, so this lock-free read is race-free | Immutability | The happens-before edge publishing the initializing write |
 | F8 | Lock order & safepoint discipline | Locks are acquired in DAG order; no safepoint poll or allocation while holding a heap borrow | `define_lock_order_dag!` with negative compile-time assertions | The four `GcScopeGuard` conventions — a rely-guarantee protocol |
-| F9 | Leaked-`Box` metadata lifetime | `MetadataArena` solely owns these leaked allocations and outlives every descriptor into them | Conventional ownership reasoning | Little; low risk, low novelty |
+| F9 | Leaked-`Box` metadata lifetime | `MetadataArena` solely owns these leaked allocations and outlives every dereference of a descriptor into them | Owner-lifetime rule, checked by liveness slots in validation and Miri builds | Little; low risk, low novelty |
 
 What an ML-family type system without dependent types cannot say, and which
 therefore lands in the residue above: value-dependent facts (`offset + size <=

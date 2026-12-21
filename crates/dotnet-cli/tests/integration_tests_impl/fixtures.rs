@@ -174,7 +174,10 @@ fn lazy_method_body_retains_original_il_and_signature_token() {
             assert_ne!(token, 0);
             assert_eq!(original.clauses.len(), 2);
         }
-        let no_source = ResolutionS::new(resolution.as_raw(), Arc::new(MetadataArena::new()));
+        let empty_arena = Arc::new(MetadataArena::new());
+        // SAFETY: F9.MetadataArenaOutlivesDescriptors. `empty_arena` and the loader that owns
+        // `resolution` both outlive this use of the handle.
+        let no_source = unsafe { ResolutionS::new(resolution.as_raw(), &empty_arena) };
         assert!(no_source.raw_method_body(ty, member).is_none());
     }
     let (interface, definition) = metadata

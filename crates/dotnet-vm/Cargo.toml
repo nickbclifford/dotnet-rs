@@ -68,6 +68,7 @@ simd = [
     "dotnet-intrinsics-string/simd",
 ]
 memory-validation = [
+    "dotnet-types/handle-validation",
     "dotnet-runtime-memory/memory-validation",
     "dotnet-utils/memory-validation",
     "dotnet-value/memory-validation",

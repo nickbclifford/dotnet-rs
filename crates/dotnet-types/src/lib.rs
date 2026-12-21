@@ -102,7 +102,7 @@ pub trait TypeResolver {
 /// scope's type-definition table. [`TypeDescription::NULL`] is the sentinel for
 /// unresolved or intentionally absent type handles.
 #[repr(C)]
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TypeDescription {
     /// Assembly or module scope that owns the resolved type definition.
     pub resolution: ResolutionS,

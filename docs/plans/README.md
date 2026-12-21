@@ -89,7 +89,7 @@ Evidence and IDs (p01…, R01…) are defined in the
   lookup errors. Audit those query contracts and carry genuine metadata failures to the typed
   VM-error boundary without confusing an ordinary negative query result with failed resolution.
 - **Eviction of unreachable `DynamicMethod`s:** compiled dynamic methods and their metadata
-  arenas are never reclaimed. Safe eviction needs GC-visible owners for delegates, `ParameterInfo`
+  arenas are reclaimed only when their `AssemblyLoader` drops. Safe eviction needs GC-visible owners for delegates, `ParameterInfo`
   and `ldftn` function pointers (today a bare method index), cross-arena marking for the shared
   reflection table, pruning of loader registries and descriptor caches, and a fix for
   `ResolutionS::definition`'s `'static` metadata references. See
@@ -231,13 +231,12 @@ Evidence and IDs (p01…, R01…) are defined in the
 - **Per-call allocations the CLR caches:** `MethodBase.GetParameters` builds new `ParameterInfo`
   objects (12.3% of `ef_inmemory` benchmark bytes), mostly in EF's static constructors
   ([plan 36](36-vm-profiler.md#slice-3-results-2026-12-14)).
-- **Reference-counted metadata handles:** `ResolutionS` holds an `Arc<MetadataArena>`, so every
-  `TypeDescription`, `GenericLookup` and `MethodDescription` clone and drop is atomic reference
-  counting: 45% of `json` and `linq_pipeline` CPU, 35% of `ef_inmemory`, 32% of `generics`,
-  confirmed for `json` by `perf`. 28a ranked it first and 28b reverted its candidate for a
-  layout-sensitive MT `string` slowdown (see String layout above). Cutting clones on hot paths is
-  incremental; `Copy` handles need the metadata arena's lifetime guaranteed another way, which is
-  a soundness design ([plan 36 closeout lead 1](evidence/36-closeout-review.md#1-reference-counted-metadata-handles)).
+- **Reference-counted generic lookups:** `ResolutionS`, `TypeDescription` and
+  `FieldDescription` are `Copy` non-owning handles (the loader owns the metadata arenas; see
+  [Architecture](../ARCHITECTURE.md#descriptor-ownership-model)), but `ConcreteType` and
+  `GenericLookup` still hold `Arc`s, so `MethodDescription` and generic-instantiation clones and
+  drops remain atomic reference counting. Interning them is the remaining part of
+  [plan 36 closeout lead 1](evidence/36-closeout-review.md#1-reference-counted-metadata-handles).
 - **Per-execution token resolution and intrinsic classification:** `call`, `callvirt` and the
   field instructions resolve their token on every execution (`find_generic_method` 5.8% mean
   inclusive, up to 18%; `locate_field` 3.1%, up to 19%), and `dispatch_resolved_method`

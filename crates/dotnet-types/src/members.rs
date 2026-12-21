@@ -26,6 +26,12 @@ impl MethodDescription {
         method_resolution: ResolutionS,
         method_member_index: MethodMemberIndex,
     ) -> Self {
+        // The separate field is kept, but every known construction passes the parent's own
+        // resolution; a mismatch would mean a method is read against the wrong assembly.
+        debug_assert_eq!(
+            method_resolution, parent.resolution,
+            "MethodDescription::new: method resolution differs from its parent's"
+        );
         Self {
             parent,
             parent_generics,
@@ -245,7 +251,7 @@ impl Debug for MethodDescription {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 pub struct FieldDescription {
     pub parent: TypeDescription,
     pub field_resolution: ResolutionS,
@@ -255,7 +261,12 @@ pub struct FieldDescription {
 static_collect!(FieldDescription);
 
 impl FieldDescription {
-    pub const fn new(parent: TypeDescription, field_resolution: ResolutionS, index: usize) -> Self {
+    pub fn new(parent: TypeDescription, field_resolution: ResolutionS, index: usize) -> Self {
+        // See the matching assertion in `MethodDescription::new`.
+        debug_assert_eq!(
+            field_resolution, parent.resolution,
+            "FieldDescription::new: field resolution differs from its parent's"
+        );
         Self {
             parent,
             field_resolution,
@@ -443,13 +454,12 @@ impl Hash for FieldDescription {
 #[cfg(test)]
 mod generic_slot_tests {
     use super::*;
-    use crate::{error::TypeResolutionError, generics::ConcreteType, resolution::MetadataArena};
+    use crate::{error::TypeResolutionError, generics::ConcreteType};
     use dotnetdll::prelude::{
         Accessibility, BaseType, CallingConvention, MethodSignature, Module, ReturnType,
         TypeDefinition,
     };
     use dotnetdll::resolved::generic::Generic;
-    use std::sync::Arc;
 
     fn method(type_arity: usize, method_arity: usize) -> MethodDescription {
         let mut resolution = Resolution::new(Module::new("slots.dll"));
@@ -471,11 +481,7 @@ mod generic_slot_tests {
             method.generic_parameters.push(Generic::new("M"));
         }
         resolution.push_method(index, method);
-        let ptr = Box::into_raw(Box::new(resolution));
-        let arena = Arc::new(MetadataArena::new());
-        // SAFETY: F10.RawAllocationOwnership — ptr was created by Box::into_raw and the arena owns it.
-        unsafe { arena.add_resolution(ptr) };
-        let res = ResolutionS::new(ptr, arena);
+        let res = crate::resolution::leaked_test_resolution(resolution);
         MethodDescription::new(
             TypeDescription::new(res.clone(), index),
             GenericLookup::default(),

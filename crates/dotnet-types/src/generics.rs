@@ -1,4 +1,8 @@
-use crate::{TypeDescription, TypeResolver, error::TypeResolutionError, resolution::ResolutionS};
+use crate::{
+    TypeDescription, TypeResolver,
+    error::TypeResolutionError,
+    resolution::{MetadataEpoch, ResolutionS},
+};
 use dotnetdll::prelude::{
     Accessibility, BaseType, Kind, MemberAccessibility, MethodType, Resolution, ResolvedDebug,
     TypeSource, UserType,
@@ -23,11 +27,19 @@ use arbitrary::Arbitrary;
 // Cap per-thread cache at 512 entries — enough to cover commonly recurring closed generics.
 const MAKE_LOOKUP_CACHE_CAPACITY: usize = 512;
 
+/// `ConcreteType::make_lookup` results, with the epoch they were cached in.
+type MakeLookupCache = (MetadataEpoch, LruCache<ConcreteType, Arc<[ConcreteType]>>);
+
 thread_local! {
-    static MAKE_LOOKUP_CACHE: RefCell<LruCache<ConcreteType, Arc<[ConcreteType]>>> =
-        RefCell::new(LruCache::new(
-            NonZeroUsize::new(MAKE_LOOKUP_CACHE_CAPACITY)
-                .expect("MAKE_LOOKUP_CACHE_CAPACITY is a nonzero constant"),
+    /// Emptied whenever a metadata arena is dropped: the keys hold handles that do not own their
+    /// arena, and this thread-local outlives any one loader.
+    static MAKE_LOOKUP_CACHE: RefCell<MakeLookupCache> =
+        RefCell::new((
+            MetadataEpoch::new(),
+            LruCache::new(
+                NonZeroUsize::new(MAKE_LOOKUP_CACHE_CAPACITY)
+                    .expect("MAKE_LOOKUP_CACHE_CAPACITY is a nonzero constant"),
+            ),
         ));
 }
 
@@ -220,7 +232,10 @@ impl ConcreteType {
         } = self.get()
         {
             let type_generics = MAKE_LOOKUP_CACHE.with(|cache| {
-                let mut cache = cache.borrow_mut();
+                let (epoch, cache) = &mut *cache.borrow_mut();
+                if epoch.changed() {
+                    cache.clear();
+                }
                 if let Some(cached) = cache.get(self) {
                     return cached.clone();
                 }
@@ -807,28 +822,41 @@ const CONSTRAINT_VALIDATION_DEPTH_LIMIT: usize = 64;
 #[cfg(feature = "generic-constraint-validation")]
 const CONSTRAINT_VALIDATION_CACHE_LIMIT: usize = 8192;
 
+/// Constraint-validation verdicts, with the epoch they were cached in.
+#[cfg(feature = "generic-constraint-validation")]
+type ConstraintValidationCache = (
+    MetadataEpoch,
+    std::collections::HashMap<ConcreteType, Result<(), TypeResolutionError>>,
+);
+
 #[cfg(feature = "generic-constraint-validation")]
 thread_local! {
     static CONSTRAINT_VALIDATION_VISITING: RefCell<HashSet<(ResolutionS, UserType)>> =
         RefCell::new(HashSet::new());
     static CONSTRAINT_VALIDATION_DEPTH: RefCell<usize> = const { RefCell::new(0) };
-    static CONSTRAINT_VALIDATION_CACHE:
-        RefCell<std::collections::HashMap<ConcreteType, Result<(), TypeResolutionError>>> =
-            RefCell::new(std::collections::HashMap::new());
+    /// Emptied whenever a metadata arena is dropped; see `MAKE_LOOKUP_CACHE`.
+    static CONSTRAINT_VALIDATION_CACHE: RefCell<ConstraintValidationCache> =
+        RefCell::new((MetadataEpoch::new(), std::collections::HashMap::new()));
 }
 
 #[cfg(feature = "generic-constraint-validation")]
 fn cached_constraint_validation_result(
     key: &ConcreteType,
 ) -> Option<Result<(), TypeResolutionError>> {
-    CONSTRAINT_VALIDATION_CACHE.with(|cache| cache.borrow().get(key).cloned())
+    CONSTRAINT_VALIDATION_CACHE.with(|cache| {
+        let (epoch, cache) = &mut *cache.borrow_mut();
+        if epoch.changed() {
+            cache.clear();
+        }
+        cache.get(key).cloned()
+    })
 }
 
 #[cfg(feature = "generic-constraint-validation")]
 fn cache_constraint_validation_result(key: ConcreteType, result: Result<(), TypeResolutionError>) {
     CONSTRAINT_VALIDATION_CACHE.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        if cache.len() >= CONSTRAINT_VALIDATION_CACHE_LIMIT {
+        let (epoch, cache) = &mut *cache.borrow_mut();
+        if epoch.changed() || cache.len() >= CONSTRAINT_VALIDATION_CACHE_LIMIT {
             cache.clear();
         }
         cache.insert(key, result);
@@ -846,7 +874,6 @@ fn cache_constraint_validation_result(key: ConcreteType, result: Result<(), Type
 mod constraint_cycle_tests {
     use super::*;
     use crate::error::TypeResolutionError;
-    use crate::resolution::MetadataArena;
     use crate::resolution::ResolutionS;
     use dotnetdll::prelude::{
         BaseType, MemberType, Module, Resolution, TypeDefinition, TypeIndex, TypeSource, UserType,
@@ -864,12 +891,10 @@ mod constraint_cycle_tests {
         // Primitive source arguments need a concrete, unconstrained class descriptor
         // when assignability walks their inheritance chain.
         resolution.push_type_definition(TypeDefinition::new(None, "ResolvedArgument"));
-        let ptr = Box::into_raw(Box::new(resolution)) as *const Resolution<'static>;
-        let arena = Arc::new(MetadataArena::new());
-        // SAFETY: F10.RawAllocationOwnership. `ptr` was just created with `Box::into_raw`; `arena` owns it and
-        // converts it back exactly once in `MetadataArena::drop`.
-        unsafe { arena.add_resolution(ptr) };
-        (ResolutionS::new(ptr, arena), type_index)
+        (
+            crate::resolution::leaked_test_resolution(resolution),
+            type_index,
+        )
     }
 
     /// Builds a `TypeDefinition<'static>` representing `ICyclicConstraint<T>` where
@@ -1315,7 +1340,6 @@ mod concrete_type_identity_tests {
         module: &'static str,
         type_names: &[&'static str],
     ) -> (ResolutionS, TypeIndex) {
-        use crate::resolution::MetadataArena;
         use dotnetdll::prelude::{Module, TypeDefinition};
 
         let mut resolution = Resolution::new(Module::new(module));
@@ -1323,12 +1347,8 @@ mod concrete_type_identity_tests {
         for name in type_names {
             last = Some(resolution.push_type_definition(TypeDefinition::new(None, *name)));
         }
-        let ptr = Box::into_raw(Box::new(resolution));
-        let arena = Arc::new(MetadataArena::new());
-        // SAFETY: F10.RawAllocationOwnership — ptr was created by Box::into_raw and the arena owns it.
-        unsafe { arena.add_resolution(ptr) };
         (
-            ResolutionS::new(ptr, arena),
+            crate::resolution::leaked_test_resolution(resolution),
             last.expect("type_names is not empty"),
         )
     }

@@ -29,25 +29,32 @@ Core-library availability changes during a loader's lifetime. During `AssemblyLo
 
 ### Descriptor Representation (`dotnet-types/src/`)
 
-Descriptors are owner-tied and index-based:
+Descriptors are index-based and do not own their metadata:
 
-- `ResolutionS` stores `(Arc<MetadataArena>, NonNull<Resolution<'static>>)` as a single handle.
+- `ResolutionS` is a `Copy` handle of two raw pointers, the arena and the `Resolution<'static>`. Equality and hashing use the resolution pointer only.
 - `TypeDescription` stores a `TypeIndex` into the owning resolution.
 - `MethodDescription` stores a `MethodMemberIndex` (supports ordinary methods plus property/event accessors) rather than raw pointer identity.
 - `FieldDescription` stores a field index into the owning type.
 - `ConcreteType` stores its resolution source, specialized base type, and an eagerly memoized `u64` hash. Its `Hash` implementation uses that cached value, so hashing a complete type does not revisit its type tree. Its identity compares the source and base type but excludes `BaseType::Type::value_kind`, which is a cached class/value-type annotation rather than type identity.
 - `GenericLookup` stores type and method generic arguments plus an eagerly memoized `u64` hash, so generic-instantiation keys hash without revisiting their argument slices.
 
-This keeps metadata lifetime explicit while preserving stable, hashable descriptor keys for caches.
+The `AssemblyLoader` owns the arenas and must outlive every dereference of a descriptor into them
+(`F9.MetadataArenaOutlivesDescriptors`); the [Architecture descriptor ownership
+model](ARCHITECTURE.md#descriptor-ownership-model) describes how checked builds enforce that.
+Handles are built only through the `unsafe` `MetadataArena::adopt_resolution` and
+`ResolutionS::new`, whose callers take on that rule.
 
 A `DynamicMethod` gets its own one-method assembly owned by a fresh `MetadataArena`
-(`dotnet-intrinsics-reflection/src/dynamic_method.rs`), so its descriptors follow the same rules.
-Those assemblies are not evicted yet (see the plans README, "Not yet planned").
+(`dotnet-intrinsics-reflection/src/dynamic_method.rs`), which the loader keeps in
+`dynamic_arenas` until it drops. Those assemblies are not evicted (see the plans README, "Not yet
+planned").
 
-Every metadata-backed `ConcreteType` retains a non-null `ResolutionS`, whose `Arc<MetadataArena>`
-pins the metadata that the descriptor can dereference. A future compact or interned identifier
-therefore cannot replace that ownership with a bare ID unless an equally long-lived owner retains
-the corresponding arena. Descriptors are not interned.
+Because handles do not own metadata, caches that outlive a loader must not keep its descriptors.
+The per-VM caches drop with the VM. The per-thread caches (the resolver front caches,
+`STORE_CHECK_MEMO`, `MAKE_LOOKUP_CACHE` and the generic-constraint validation cache) hold a
+`MetadataEpoch` and empty themselves on their next access after any arena drops; the dropping
+thread cannot clear other threads' thread-locals. The process-wide static-pointer registry is
+pruned by `release_static_ids` when the loader drops. Descriptors are not interned.
 
 `ConcreteType`, `GenericLookup`, `ResolutionS`, `MethodDescription`, and `FieldDescription` use
 `static_collect!`: they may own ordinary Rust values such as `Arc` and the memoized `u64`, but must

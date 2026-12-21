@@ -1609,14 +1609,9 @@ mod tests {
         let mut resolution = Resolution::new(Module::new("test.dll"));
         resolution.type_definitions.push(type_def);
 
-        // Ownership of this `Box::into_raw` pointer passes to `arena` below; `MetadataArena::drop`
-        // calls `Box::from_raw` on it exactly once.
-        let ptr = Box::into_raw(Box::new(resolution)) as *const Resolution<'static>;
         let arena = Arc::new(MetadataArena::new());
-        // SAFETY: F10.RawAllocationOwnership. `ptr` was just created with `Box::into_raw`; `arena` owns it and
-        // converts it back exactly once in `MetadataArena::drop`.
-        unsafe { arena.add_resolution(ptr) };
-        let res_s = ResolutionS::new(ptr, arena);
+        // SAFETY: F9.MetadataArenaOutlivesDescriptors. `arena` lives to the end of the test.
+        let res_s = unsafe { arena.adopt_resolution(resolution) };
 
         // TypeIndex 1 = "MyClass" (the <Module> sentinel is at index 0).
         let type_index: TypeIndex = crate::type_index_from_usize(1usize);
@@ -1650,12 +1645,10 @@ mod tests {
             let type_index =
                 resolution.push_type_definition(TypeDefinition::new(Some("System".into()), name));
 
-            let ptr = Box::into_raw(Box::new(resolution)) as *const Resolution<'static>;
-            let arena = Arc::new(MetadataArena::new());
-            // SAFETY: F10.RawAllocationOwnership. `ptr` was just created with `Box::into_raw`; `arena` owns it and
-            // converts it back exactly once in `MetadataArena::drop`.
-            unsafe { arena.add_resolution(ptr) };
-            (ResolutionS::new(ptr, arena), type_index)
+            (
+                crate::resolution::leaked_test_resolution(resolution),
+                type_index,
+            )
         }
 
         let (res_left, type_left) = build_resolution_with_type("ReadOnlySpan`1");

@@ -17,6 +17,9 @@ static_assertions = "1"
 [features]
 fuzzing = ["dep:arbitrary"]
 generic-constraint-validation = []
+# Checks every metadata-handle dereference against its arena's liveness flag
+# (F9.MetadataArenaOutlivesDescriptors). Miri builds check regardless of this feature.
+handle-validation = []
 
 [lints]
 workspace = true

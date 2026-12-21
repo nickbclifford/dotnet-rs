@@ -259,14 +259,24 @@ remain runtime entry points rather than storage slots.
 
 ### Descriptor Ownership Model
 
-Metadata descriptors are index-based and owner-tied:
+Metadata descriptors are index-based and do not own their metadata:
 
-- `ResolutionS` carries both a raw metadata pointer and an `Arc<MetadataArena>` owner.
-- `TypeDescription` stores `(ResolutionS, TypeIndex)`.
-- `MethodDescription` stores `(parent, parent_generics, method_resolution, MethodMemberIndex)` so accessors/events are represented without raw pointer identity tricks.
-- `FieldDescription` stores `(parent, field_resolution, index)`.
+- `ResolutionS` is a `Copy` pair of raw pointers, to the `Resolution` and to the `MetadataArena` that owns it. It takes no reference count.
+- `TypeDescription` stores `(ResolutionS, TypeIndex)` and is `Copy`.
+- `MethodDescription` stores `(parent, parent_generics, method_resolution, MethodMemberIndex)` so accessors/events are represented without raw pointer identity tricks. It is not `Copy` because `GenericLookup` holds an `Arc`.
+- `FieldDescription` stores `(parent, field_resolution, index)` and is `Copy`.
 
-This model avoids publishing naked `'static` metadata references while preserving fast descriptor hashing and cache keys.
+`method_resolution` and `field_resolution` always equal `parent.resolution`; the constructors
+`debug_assert!` it.
+
+The `AssemblyLoader` owns every arena (its own and one per registered `DynamicMethod`) and must
+outlive every dereference of a descriptor (`F9.MetadataArenaOutlivesDescriptors`); using a
+descriptor after its loader is dropped is unsupported. Builds with the `memory-validation` or
+`metadata-validation` feature (through `dotnet-types/handle-validation`) and Miri builds check the
+rule: each arena has a leaked liveness slot that its drop clears and every dereference asserts.
+Release builds without those features do no per-dereference work. Thread-local descriptor caches
+outlive any one loader, so they compare a `MetadataEpoch` (a process-wide count of dropped arenas)
+on each access and empty themselves when it has moved.
 
 ## Trait Architecture
 

@@ -109,11 +109,11 @@ pub fn reset_static_registry() {
 
 /// Forgets the serialized-pointer ids of statics declared in `arena`'s assemblies.
 ///
-/// A serialized static pointer stores an id into this process-wide registry, and each entry's
-/// `TypeDescription` keeps its whole metadata arena alive. The assembly loader that owns `arena`
-/// calls this when it drops. Every VM holds its loader, so no VM that could still decode one of
-/// these ids remains; keeping the entries would only pin that loader's metadata until the process
-/// exits. A stale id fails to decode as `InvalidStaticId`.
+/// A serialized static pointer stores an id into this process-wide registry, and each entry
+/// holds a `TypeDescription` into `arena`. The assembly loader that owns `arena` calls this when
+/// it drops, before the arena is freed. Every VM holds its loader, so no VM that could still
+/// decode one of these ids remains; keeping the entries would leave descriptors whose metadata is
+/// gone (F9.MetadataArenaOutlivesDescriptors). A stale id fails to decode as `InvalidStaticId`.
 pub fn release_static_ids(arena: &Arc<MetadataArena>) {
     let declared_in_arena =
         |metadata: &StaticMetadata| metadata.type_desc.resolution.is_owned_by(arena);

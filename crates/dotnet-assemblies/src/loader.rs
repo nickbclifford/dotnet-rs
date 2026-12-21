@@ -16,7 +16,7 @@ use dotnet_types::{
     members::MethodDescription,
     resolution::{MetadataArena, ResolutionS},
 };
-use dotnet_utils::sync::{AtomicU64, RwLock};
+use dotnet_utils::sync::{AtomicU64, Mutex, RwLock};
 use dotnetdll::prelude::*;
 use gc_arena::static_collect;
 use hashbrown::DefaultHashBuilder;
@@ -125,7 +125,13 @@ pub struct AssemblyLoader {
     pub type_cache_misses: AtomicU64,
     pub method_cache_hits: AtomicU64,
     pub method_cache_misses: AtomicU64,
+    /// Owns the metadata of every assembly this loader parses or registers. Descriptors do not
+    /// keep it alive: dropping the loader frees it, and descriptors must not be used after that
+    /// (`F9.MetadataArenaOutlivesDescriptors`).
     pub(crate) metadata: Arc<MetadataArena>,
+    /// The one-assembly arenas of DynamicMethods registered with
+    /// [`Self::register_dynamic_assembly`]. They live as long as the loader; nothing evicts them.
+    pub(crate) dynamic_arenas: Mutex<Vec<Arc<MetadataArena>>>,
     pub(crate) redirects: DashMap<String, Vec<BindingRedirect>>,
     pub(crate) strict_versioning: bool,
     /// `ReadOptions` applied to every assembly parsed via `load_resolution_from_file`.
@@ -271,6 +277,7 @@ impl AssemblyLoader {
             method_cache_hits: AtomicU64::new(0),
             method_cache_misses: AtomicU64::new(0),
             metadata: Arc::new(MetadataArena::new()),
+            dynamic_arenas: Mutex::new(Vec::new()),
             redirects: DashMap::new(),
             strict_versioning: std::env::var("DOTNET_STRICT_VERSIONING").is_ok(),
             read_options,
@@ -600,19 +607,9 @@ impl AssemblyLoader {
     /// Takes ownership of a manually constructed `Resolution` and registers it.
     /// The memory will be reclaimed when this `AssemblyLoader` is dropped.
     pub fn register_owned_assembly(&self, res: Resolution<'static>) -> ResolutionS {
-        let res_box = Box::new(res);
-        let res_ptr = Box::into_raw(res_box);
-        let res_s = ResolutionS::new(res_ptr, self.metadata.clone());
-
-        // SAFETY: F9.MetadataArenaOutlivesDescriptors; F10.RawAllocationOwnership. `res_ptr` was obtained from `Box::into_raw(Box::new(res))` two
-        // lines above.  Ownership is transferred to `self.metadata`; the `MetadataArena`
-        // will call `Box::from_raw` on it in its `Drop` impl.  `res_s` holds an
-        // `Arc<MetadataArena>` ensuring the arena (and thus `res_ptr`) remains live
-        // for as long as any `ResolutionS` derived from it exists.
-        unsafe {
-            self.metadata.add_resolution(res_ptr);
-        }
-
+        // SAFETY: F9.MetadataArenaOutlivesDescriptors. `self.metadata` is owned by this loader,
+        // which outlives every dereference of the handles it hands out.
+        let res_s = unsafe { self.metadata.adopt_resolution(res) };
         self.register_assembly(res_s.clone());
         res_s
     }
@@ -620,11 +617,11 @@ impl AssemblyLoader {
     /// Registers a synthetic dynamic-method assembly in its own metadata arena.
     pub fn register_dynamic_assembly(&self, res: Resolution<'static>) -> ResolutionS {
         let arena = Arc::new(MetadataArena::dynamic_method());
-        let res_ptr = Box::into_raw(Box::new(res));
-        // SAFETY: F9.MetadataArenaOutlivesDescriptors; F10.RawAllocationOwnership. The
-        // allocation belongs to this arena and every descriptor carries its owning Arc.
-        unsafe { arena.add_resolution(res_ptr) };
-        let resolution = ResolutionS::new(res_ptr, arena);
+        // SAFETY: F9.MetadataArenaOutlivesDescriptors. The arena is pushed onto
+        // `dynamic_arenas` below and so lives as long as this loader, which outlives every
+        // dereference of the handles it hands out.
+        let resolution = unsafe { arena.adopt_resolution(res) };
+        self.dynamic_arenas.lock().push(arena);
         self.register_assembly(resolution.clone());
         resolution
     }
@@ -638,7 +635,11 @@ impl Drop for AssemblyLoader {
     fn drop(&mut self) {
         // Every assembly this loader parses lives in `metadata`; the synthetic DynamicMethod
         // assemblies in their own arenas declare no fields, so they have no static-pointer ids.
+        // Releasing the ids drops the registry's descriptors before the arenas they point into.
         dotnet_value::pointer::release_static_ids(&self.metadata);
+        // The arenas drop with the fields after this body returns. Each drop advances
+        // `MetadataEpoch`, which empties every thread's descriptor caches on that thread's next
+        // access; this thread cannot reach other threads' thread-locals.
     }
 }
 

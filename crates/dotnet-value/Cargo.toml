@@ -19,7 +19,7 @@ arbitrary = { version = "1.3", features = ["derive"], optional = true }
 [features]
 default = ["multithreading"]
 multithreading = ["dotnet-utils/multithreading"]
-memory-validation = ["dotnet-utils/memory-validation"]
+memory-validation = ["dotnet-types/handle-validation", "dotnet-utils/memory-validation"]
 fuzzing = ["dep:arbitrary", "dotnet-types/fuzzing", "dotnet-utils/fuzzing"]
 # Enables benchmark-only allocation-pressure counters.
 bench-instrumentation = ["dep:dotnet-metrics", "dotnet-metrics/bench-instrumentation"]

@@ -300,8 +300,9 @@ fn store_is_compatible<'gc, T: ResolutionOps<'gc> + ReflectionOps<'gc> + LoaderO
         return Ok(true);
     };
     // Probe with the object header borrowed, so a hit clones nothing.
-    let cached = value
-        .as_heap_storage(|stored| STORE_CHECK_MEMO.with_borrow(|memo| memo.get(&element, stored)));
+    let cached = value.as_heap_storage(|stored| {
+        STORE_CHECK_MEMO.with_borrow_mut(|memo| memo.get(&element, stored))
+    });
     if let Some(compatible) = cached {
         return Ok(compatible);
     }
@@ -373,8 +374,12 @@ impl StoredType {
 /// Direct-mapped memo of store-check verdicts, keyed by the array's element type and the stored
 /// object's runtime type. A loop storing into an array repeats one such pair, and answering it
 /// here skips the type normalisation the shared hierarchy cache needs before it can be probed.
+///
+/// The memo is a thread-local that outlives any one VM, and its entries hold metadata handles
+/// that do not own their arena; `epoch` empties it once any arena has been dropped.
 struct StoreCheckMemo {
     slots: [Option<StoreCheckEntry>; Self::SLOTS],
+    epoch: dotnet_types::resolution::MetadataEpoch,
 }
 
 struct StoreCheckEntry {
@@ -405,11 +410,19 @@ impl StoreCheckMemo {
         hasher.finish() as usize % Self::SLOTS
     }
 
+    /// Empties every slot if a metadata arena has been dropped since the last access.
+    fn discard_stale(&mut self) {
+        if self.epoch.changed() {
+            self.slots = [const { None }; Self::SLOTS];
+        }
+    }
+
     fn get(
-        &self,
+        &mut self,
         element: &dotnet_types::generics::ConcreteType,
         stored: &HeapStorage<'_>,
     ) -> Option<bool> {
+        self.discard_stale();
         self.slots[Self::slot(element, stored)]
             .as_ref()
             .filter(|entry| entry.element == *element && entry.stored.describes(stored))
@@ -417,13 +430,19 @@ impl StoreCheckMemo {
     }
 
     fn insert(&mut self, slot: usize, entry: StoreCheckEntry) {
+        self.discard_stale();
         self.slots[slot] = Some(entry);
     }
 }
 
 thread_local! {
     static STORE_CHECK_MEMO: std::cell::RefCell<StoreCheckMemo> =
-        const { std::cell::RefCell::new(StoreCheckMemo { slots: [const { None }; StoreCheckMemo::SLOTS] }) };
+        const {
+            std::cell::RefCell::new(StoreCheckMemo {
+                slots: [const { None }; StoreCheckMemo::SLOTS],
+                epoch: dotnet_types::resolution::MetadataEpoch::new(),
+            })
+        };
 }
 
 /// Slot selector for [`StoreCheckMemo`]: a multiply-rotate mix, since the inputs are already

@@ -1,5 +1,6 @@
 use dashmap::DashMap;
 use dotnet_metrics::{CacheEvent, CacheKind, CacheSize, RuntimeMetrics};
+use dotnet_types::resolution::MetadataEpoch;
 use dotnet_utils::sync::RwLock;
 use lru::LruCache;
 use std::{
@@ -402,9 +403,14 @@ where
 }
 
 /// A small per-thread LRU cache that can be resized or disabled at runtime.
+///
+/// Front caches are thread-locals shared by every VM the thread runs, and their keys and values
+/// hold metadata handles that do not own their arena. `epoch` empties the cache once any arena
+/// has been dropped, so a later loader's arena reusing an address cannot match a stale key.
 pub(crate) struct FrontCache<K, V> {
     entries: Option<LruCache<K, V>>,
     capacity: usize,
+    epoch: MetadataEpoch,
 }
 
 impl<K, V> Default for FrontCache<K, V>
@@ -415,6 +421,7 @@ where
         Self {
             entries: Some(Self::new_entries(DEFAULT_CAPACITY)),
             capacity: DEFAULT_CAPACITY,
+            epoch: MetadataEpoch::new(),
         }
     }
 }
@@ -430,16 +437,29 @@ where
         )
     }
 
+    /// Drops every entry if a metadata arena has been dropped since the last access. Must run
+    /// before any key is hashed or compared.
+    #[inline]
+    fn discard_stale(&mut self) {
+        if self.epoch.changed()
+            && let Some(entries) = self.entries.as_mut()
+        {
+            entries.clear();
+        }
+    }
+
     /// Gets a cached value and promotes its entry to most-recently-used.
     pub(crate) fn get(&mut self, key: &K) -> Option<V>
     where
         V: Clone,
     {
+        self.discard_stale();
         self.entries.as_mut()?.get(key).cloned()
     }
 
     /// Inserts a value after applying the active capacity policy.
     pub(crate) fn insert(&mut self, key: K, value: V, capacity: usize) {
+        self.discard_stale();
         if !self.ensure_capacity(capacity) {
             return;
         }

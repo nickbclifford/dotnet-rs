@@ -395,37 +395,34 @@ mod vmt_key_tests {
     }
 
     #[test]
-    fn vmt_result_keeps_metadata_alive_after_cache_and_loader_drop() {
-        let (returned, arena, expected_name) = {
-            let (loader, caches) = fixture();
-            let (object, object_methods) = methods(&loader, "System.Object");
-            let (string, string_methods) = methods(&loader, "System.String");
-            let generics = GenericLookup::default();
-            let target = string_methods[0].clone();
-            let expected_name = target.method().name.to_string();
-            let arena = target.method_resolution.downgrade_arena().unwrap();
-            caches.set_vmt_cached(
-                object_methods[0].clone(),
-                string.clone(),
-                generics.clone(),
-                target,
+    fn dropping_the_loader_empties_this_threads_vmt_front_cache() {
+        let (loader, caches) = fixture();
+        let (_, object_methods) = methods(&loader, "System.Object");
+        let (string, string_methods) = methods(&loader, "System.String");
+        let generics = GenericLookup::default();
+        let key = (object_methods[0].clone(), string.clone(), generics.clone());
+        let mut epoch = dotnet_types::resolution::MetadataEpoch::new();
+        epoch.changed();
+        caches.set_vmt_cached(
+            object_methods[0].clone(),
+            string.clone(),
+            generics,
+            string_methods[0].clone(),
+        );
+        let cached = VMT_FRONT_CACHE.with(|front| front.borrow_mut().get(&key).is_some());
+        // Another test thread dropping an arena in between also empties the cache, so the
+        // entry is only required to be there when no arena was dropped meanwhile.
+        if !epoch.changed() {
+            assert!(
+                cached,
+                "the front cache should hold the entry before the loader drops"
             );
-            let returned = caches
-                .get_vmt_cached(&object_methods[0], &string, &generics)
-                .unwrap();
-            VMT_FRONT_CACHE.with(|front| *front.borrow_mut() = Default::default());
-            drop((
-                loader,
-                caches,
-                object,
-                object_methods,
-                string,
-                string_methods,
-                generics,
-            ));
-            (returned, arena, expected_name)
-        };
-        assert!(arena.upgrade().is_some());
-        assert_eq!(returned.method().name, expected_name);
+        }
+
+        drop((caches, object_methods, string_methods, string));
+        drop(loader);
+        // `key` now points into freed metadata. Hashing and comparing it reads only addresses
+        // and indices; the front cache must discard its entries before it does either.
+        assert!(VMT_FRONT_CACHE.with(|front| front.borrow_mut().get(&key).is_none()));
     }
 }

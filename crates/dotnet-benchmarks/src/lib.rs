@@ -627,7 +627,7 @@ impl Drop for BenchmarkExecutor {
     reason = "cold-start benchmarks execute on one thread while retaining the runtime Arc ownership model"
 )]
 pub fn cold_run(assemblies_path: &str, dll_path: &Path, options: ReadOptions) -> u8 {
-    cold_run_observed(assemblies_path, dll_path, options, |_, _, _| {})
+    cold_run_observed(assemblies_path, dll_path, options, |_, _| {})
 }
 
 #[allow(
@@ -638,11 +638,7 @@ fn cold_run_observed(
     assemblies_path: &str,
     dll_path: &Path,
     options: ReadOptions,
-    observe: impl FnOnce(
-        &Arc<dotnet_assemblies::AssemblyLoader>,
-        &Arc<state::SharedGlobalState>,
-        &dotnet_types::resolution::ResolutionS,
-    ),
+    observe: impl FnOnce(&Arc<dotnet_assemblies::AssemblyLoader>, &Arc<state::SharedGlobalState>),
 ) -> u8 {
     let profiling = dotnet_profiler::register_thread();
     let setup = dotnet_profiler::phase(dotnet_profiler::HostPhase::Setup);
@@ -658,7 +654,7 @@ fn cold_run_observed(
         .expect("failed to load benchmark fixture assembly");
 
     let shared = Arc::new(state::SharedGlobalState::new(Arc::clone(&loader)));
-    observe(&loader, &shared, &resolution);
+    observe(&loader, &shared);
     let mut run = BenchmarkExecutor {
         executor: Some(vm::Executor::new(Arc::clone(&shared))),
         shared,
@@ -831,7 +827,7 @@ mod tests {
     }
 
     #[test]
-    fn fresh_runs_release_runtime_and_preserve_descriptors() {
+    fn fresh_runs_release_runtime_and_loader() {
         let harness = BenchHarness::new();
         let dll = harness.ensure_fixture_dll(LOAD_DOMINATED_BENCHMARK);
         let assemblies = assemblies_path();
@@ -841,30 +837,19 @@ mod tests {
                 &assemblies,
                 &dll,
                 dotnet_assemblies::default_read_options(),
-                |loader, shared, resolution| {
-                    witness = Some((
-                        Arc::downgrade(loader),
-                        Arc::downgrade(shared),
-                        resolution.downgrade_arena().unwrap(),
-                        resolution.clone(),
-                    ));
+                |loader, shared| {
+                    witness = Some((Arc::downgrade(loader), Arc::downgrade(shared)));
                 },
             );
             assert_eq!(exit, LOAD_DOMINATED_BENCHMARK.expected_exit_code);
-            let (loader, shared, arena, descriptor) = witness.unwrap();
+            let (loader, shared) = witness.unwrap();
             assert!(
                 shared.upgrade().is_none(),
                 "run must release its shared state"
             );
+            // The loader is the only owner of its metadata arena, so releasing it frees the
+            // run's metadata; descriptors do not keep it alive.
             assert!(loader.upgrade().is_none(), "run must release its loader");
-            assert!(
-                arena.upgrade().is_some(),
-                "retained descriptor must own metadata"
-            );
-            assert!(descriptor.definition().assembly.is_some());
-            drop(descriptor);
-            // Other owners can keep the arena live: in particular static managed-pointer
-            // metadata is process-global. The benchmark bounds those owners by process exit.
         }
     }
 

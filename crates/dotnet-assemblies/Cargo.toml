@@ -18,7 +18,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 
 [features]
-metadata-validation = []
+metadata-validation = ["dotnet-types/handle-validation"]
 
 [build-dependencies]
 dotnet-build-tools = { workspace = true }
