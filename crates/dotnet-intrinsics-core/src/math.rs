@@ -1,41 +1,15 @@
 use dotnet_macros::{dotnet_intrinsic, dotnet_intrinsic_field};
 use dotnet_types::{
-    WellKnown,
     error::{ExecutionError, VmError},
     generics::{ConcreteType, GenericLookup},
     members::{FieldDescription, MethodDescription},
 };
 use dotnet_utils::ByteOffset;
-use dotnet_value::{
-    StackValue,
-    object::{HeapStorage, ObjectRef},
-    pointer::PointerOrigin,
-};
+use dotnet_value::{StackValue, object::ObjectRef, pointer::PointerOrigin};
 use dotnet_vm_data::StepResult;
-use dotnet_vm_ops::ops::{
-    ExceptionOps, LoaderOps, MemoryOps, RawMemoryOps, TypeLayoutOps, TypedStackOps,
-};
+use dotnet_vm_ops::ops::{ExceptionOps, RawMemoryOps, TypeLayoutOps, TypedStackOps};
 use dotnetdll::prelude::BaseType;
 use std::sync::Arc;
-
-fn instantiate_comparer<'gc, T: LoaderOps + MemoryOps<'gc> + TypedStackOps<'gc>>(
-    ctx: &mut T,
-    target_type: ConcreteType,
-    comparer_type: WellKnown,
-) -> Result<ObjectRef<'gc>, VmError> {
-    let comparer_td = ctx.loader().corlib_wkt(comparer_type)?;
-    let comparer_lookup = GenericLookup::new(vec![target_type]);
-
-    // Keep the comparer as a generic type-definition + lookup pair.
-    // Rebuilding it via MethodType erases each ConcreteType's source resolution,
-    // which can make generic-constraint validation index the wrong resolution.
-    Ok(ObjectRef::new(
-        ctx.gc_with_token(&ctx.no_active_borrows_token()),
-        HeapStorage::Obj(Box::new(
-            ctx.new_object_with_lookup(comparer_td, &comparer_lookup)?,
-        )),
-    ))
-}
 
 #[dotnet_intrinsic("static bool System.Runtime.Intrinsics.Vector512::get_IsHardwareAccelerated()")]
 #[dotnet_intrinsic("static bool System.Numerics.Vector::get_IsHardwareAccelerated()")]
@@ -45,49 +19,6 @@ pub fn intrinsic_vector_is_hardware_accelerated<'gc, T: TypedStackOps<'gc>>(
     _generics: &GenericLookup,
 ) -> StepResult {
     ctx.push_i32(0);
-    StepResult::Continue
-}
-
-#[dotnet_intrinsic(
-    "static System.Collections.Generic.EqualityComparer<T> System.Collections.Generic.EqualityComparer<T>::get_Default()"
-)]
-pub fn intrinsic_equality_comparer_get_default<
-    'gc,
-    T: LoaderOps + MemoryOps<'gc> + TypedStackOps<'gc>,
->(
-    ctx: &mut T,
-    method: MethodDescription,
-    generics: &GenericLookup,
-) -> StepResult {
-    let target_type = dotnet_vm_ops::vm_try!(method.cloned_own_type_arg(generics, 0));
-    let target_definition =
-        dotnet_vm_ops::vm_try!(ctx.loader().find_concrete_type(target_type.clone()));
-    // Enum.Equals(object) depends on a CLR method table pointer; compare the enum storage directly.
-    let comparer_type = if target_definition.is_enum().is_some() {
-        WellKnown::SupportComparersEnumEqualityComparer1
-    } else {
-        WellKnown::SupportComparersEqualityComparer1
-    };
-    let instance = dotnet_vm_ops::vm_try!(instantiate_comparer(ctx, target_type, comparer_type));
-    ctx.push_obj(instance);
-    StepResult::Continue
-}
-
-#[dotnet_intrinsic(
-    "static System.Collections.Generic.Comparer<T> System.Collections.Generic.Comparer<T>::get_Default()"
-)]
-pub fn intrinsic_comparer_get_default<'gc, T: LoaderOps + MemoryOps<'gc> + TypedStackOps<'gc>>(
-    ctx: &mut T,
-    method: MethodDescription,
-    generics: &GenericLookup,
-) -> StepResult {
-    let target_type = dotnet_vm_ops::vm_try!(method.cloned_own_type_arg(generics, 0));
-    let instance = dotnet_vm_ops::vm_try!(instantiate_comparer(
-        ctx,
-        target_type,
-        WellKnown::SupportComparersOrderingComparer1,
-    ));
-    ctx.push_obj(instance);
     StepResult::Continue
 }
 

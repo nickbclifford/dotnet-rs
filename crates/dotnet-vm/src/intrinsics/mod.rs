@@ -148,6 +148,7 @@ include!(concat!(env!("OUT_DIR"), "/intrinsics_dispatch.rs"));
 include!(concat!(env!("OUT_DIR"), "/intrinsics_phf.rs"));
 
 pub mod text_ops;
+pub mod value_type;
 
 pub(crate) use metadata::classify_intrinsic_with_signature;
 pub use metadata::{IntrinsicKind, IntrinsicMetadata, classify_intrinsic};
@@ -565,7 +566,7 @@ mod async_registry_tests {
     #[test]
     fn blocking_intrinsics_have_no_sync_fallback() {
         let blocking_methods = [
-            ("System.GC", "Collect"),
+            ("System.GC", "_Collect"),
             ("System.Threading.Thread", "Join"),
             ("System.Threading.LowLevelLock", "Acquire"),
             ("System.Threading.Monitor", "Enter"),
@@ -618,14 +619,12 @@ mod async_registry_tests {
         // Retain the overloads the VM services through async native effects. These are declared
         // as managed signatures, so their identity does not depend on generated handler hashes.
         for (type_name, member_name, is_static, result, parameters) in [
-            ("System.GC", "Collect", true, "Void", &[][..]),
-            ("System.GC", "Collect", true, "Void", &["Int32"][..]),
             (
                 "System.GC",
-                "Collect",
+                "_Collect",
                 true,
                 "Void",
-                &["Int32", "System.GCCollectionMode"][..],
+                &["Int32", "Int32", "Boolean"][..],
             ),
             ("System.Threading.Thread", "Join", false, "Void", &[][..]),
             (

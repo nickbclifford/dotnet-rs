@@ -312,6 +312,54 @@ diff_test!(
     "tests/fixtures/threading/volatile_barrier_publication_mt_42.cs"
 );
 
+diff_test!(
+    default_comparers_matches_dotnet,
+    "tests/fixtures/generics/default_comparers_42.cs"
+);
+diff_test!(
+    value_type_equality_matches_dotnet,
+    "tests/fixtures/structs/value_type_equality_42.cs"
+);
+diff_test!(
+    covariant_store_check_matches_dotnet,
+    "tests/fixtures/arrays/covariant_store_check_42.cs"
+);
+diff_test!(
+    array_get_value_boxes_matches_dotnet,
+    "tests/fixtures/arrays/get_value_boxes_42.cs"
+);
+diff_test!(
+    get_type_by_name_matches_dotnet,
+    "tests/fixtures/reflection/get_type_by_name_42.cs"
+);
+diff_test!(
+    array_copy_conversions_matches_dotnet,
+    "tests/fixtures/arrays/copy_conversions_42.cs"
+);
+diff_test!(
+    array_type_members_matches_dotnet,
+    "tests/fixtures/reflection/array_type_members_42.cs"
+);
+diff_test!(
+    closure_capture_field_handle_matches_dotnet,
+    "tests/fixtures/expressions/closure_capture_field_handle_42.cs"
+);
+diff_test!(
+    json_deserialize_array_matches_dotnet,
+    "tests/fixtures/reflection/json_deserialize_array_42.cs"
+);
+diff_test!(
+    enum_base_array_store_matches_dotnet,
+    "tests/fixtures/arrays/enum_base_array_store_42.cs"
+);
+diff_test!(
+    alternate_lookup_matches_dotnet,
+    "tests/fixtures/generics/alternate_lookup_42.cs"
+);
+diff_test!(
+    gc_collect_negative_generation_matches_dotnet,
+    "tests/fixtures/exceptions/gc_collect_negative_count_smoke_42.cs"
+);
 diff_test!(flags_format_42, "tests/fixtures/enums/flags_format_42.cs");
 #[cfg(feature = "multithreading")]
 diff_test!(

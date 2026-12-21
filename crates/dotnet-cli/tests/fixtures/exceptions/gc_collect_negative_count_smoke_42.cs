@@ -1,13 +1,18 @@
 using System;
 
-// Exit-only smoke for this known CLR/VM divergence. It does not assert stack-trace behavior.
+// GC.Collect validates its arguments in CoreLib before reaching the runtime.
 public class Program {
     public static int Main() {
         try {
             GC.Collect(-1);
+            Console.WriteLine("no throw");
         } catch (ArgumentOutOfRangeException) {
-            // The CLR rejects the count; this smoke only requires the guest to keep running.
+            Console.WriteLine("threw");
         }
+        Console.WriteLine(GC.MaxGeneration);
+        GC.Collect();
+        GC.Collect(0);
+        GC.Collect(2, GCCollectionMode.Forced);
         return 42;
     }
 }

@@ -147,22 +147,23 @@ pub fn intrinsic_gc_reregister_for_finalize<'gc, T: TypedStackOps<'gc> + MemoryO
     StepResult::Continue
 }
 
-/// System.GC::Collect()
-#[dotnet_intrinsic("static void System.GC::Collect()")]
-pub async fn gc_collect_0(mut fx: VmEffects) -> NativeResult {
-    fx.collect(0).await
+/// `GC._Collect(int generation, int mode, bool lowMemoryPressure)`, the runtime call under every
+/// public `GC.Collect` overload. CoreLib validates the generation and mode before it gets here.
+/// The collector has no generations, so every request is a full collection.
+#[dotnet_intrinsic("static void System.GC::_Collect(int, int, bool)")]
+pub async fn gc_collect(mut fx: VmEffects) -> NativeResult {
+    fx.collect(3).await
 }
 
-/// System.GC::Collect(int)
-#[dotnet_intrinsic("static void System.GC::Collect(int)")]
-pub async fn gc_collect_1(mut fx: VmEffects) -> NativeResult {
-    fx.collect(1).await
-}
-
-/// System.GC::Collect(int, GCCollectionMode)
-#[dotnet_intrinsic("static void System.GC::Collect(int, System.GCCollectionMode)")]
-pub async fn gc_collect_2(mut fx: VmEffects) -> NativeResult {
-    fx.collect(2).await
+/// `GC.GetMaxGeneration()`: the CLR's value, which `GC.Collect` compares generations against.
+#[dotnet_intrinsic("static int System.GC::GetMaxGeneration()")]
+pub fn gc_get_max_generation<'gc, T: TypedStackOps<'gc>>(
+    ctx: &mut T,
+    _method: MethodDescription,
+    _generics: &GenericLookup,
+) -> StepResult {
+    ctx.push_i32(2);
+    StepResult::Continue
 }
 
 #[dotnet_intrinsic("static void System.GC::WaitForPendingFinalizers()")]

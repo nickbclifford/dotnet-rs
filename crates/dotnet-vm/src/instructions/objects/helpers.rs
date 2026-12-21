@@ -18,6 +18,16 @@ pub(super) fn check_object_assignability<
     let target_ct = ctx
         .make_concrete(param0)
         .map_err(|e| StepResult::Error(e.into()))?;
+    object_is_instance_of(ctx, target_obj, target_ct)
+}
+
+/// Whether the non-null `target_obj` is an instance of `target_ct`, as `castclass` and `isinst`
+/// decide it.
+pub(super) fn object_is_instance_of<'gc, T: ResolutionOps<'gc> + ReflectionOps<'gc> + LoaderOps>(
+    ctx: &mut T,
+    target_obj: ObjectRef<'gc>,
+    target_ct: ConcreteType,
+) -> Result<bool, StepResult> {
     let array_type_match = target_obj
         .try_as_heap_storage(|storage| match storage {
             HeapStorage::Vec(v) => {

@@ -884,6 +884,28 @@ impl<'a, R: TypeResolver> TypeComparer<'a, R> {
         queue.push_back(source.clone());
         seen.insert(source.clone());
 
+        // A vector `T[]` implements the generic collection interfaces over `T` (ECMA-335
+        // I.8.9.1). `System.Array`'s metadata cannot name them, so they are read from the helper
+        // type that also supplies their method bodies.
+        if let BaseType::Vector(_, element) = source.get() {
+            let helper = self
+                .loader
+                .corlib_wkt(crate::wkt::WellKnown::SupportSZArrayHelper1)?;
+            let helper = ConcreteType::new(
+                helper.resolution.clone(),
+                BaseType::Type {
+                    source: TypeSource::Generic {
+                        base: UserType::Definition(helper.index),
+                        parameters: vec![element.clone()],
+                    },
+                    value_kind: None,
+                },
+            );
+            if seen.insert(helper.clone()) {
+                queue.push_back(helper);
+            }
+        }
+
         while let Some(curr) = queue.pop_front() {
             let td = self.loader.find_concrete_type(curr.clone())?;
             let lookup = curr.make_lookup();

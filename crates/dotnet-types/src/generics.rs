@@ -135,7 +135,13 @@ impl ConcreteType {
                 while seen.insert(Arc::as_ptr(&curr.base)) {
                     let td = loader.find_concrete_type(curr.clone())?;
                     let def = td.definition();
-                    if def.name == "ValueType" && def.namespace.as_deref() == Some("System") {
+                    let is_system = def.namespace.as_deref() == Some("System");
+                    // ECMA-335 I.8.9.10: `System.ValueType` and `System.Enum` are themselves
+                    // classes. Only the types deriving from them are value types.
+                    if seen.len() == 1 && is_system && matches!(&*def.name, "ValueType" | "Enum") {
+                        return Ok(false);
+                    }
+                    if is_system && def.name == "ValueType" {
                         return Ok(true);
                     }
                     if let Some(base_source) = &def.extends {

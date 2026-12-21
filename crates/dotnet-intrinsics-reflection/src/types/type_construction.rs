@@ -401,3 +401,75 @@ pub fn handle_make_array_type<'gc, T: ReflectionIntrinsicHost<'gc>>(
     ctx.push_obj(rt_obj);
     StepResult::Continue
 }
+
+/// `RuntimeTypeHandle.CreateInstanceForAnotherGenericParameter(RuntimeType, RuntimeType)`:
+/// instantiates the generic definition of `type` over `genericParameter`. CoreLib's
+/// `ComparerHelpers` is the only caller; the comparer classes it names have empty constructors, so
+/// the object is allocated without running one.
+#[dotnet_intrinsic(
+    "static object System.RuntimeTypeHandle::CreateInstanceForAnotherGenericParameter(System.RuntimeType, System.RuntimeType)"
+)]
+pub fn intrinsic_create_instance_for_another_generic_parameter<
+    'gc,
+    T: ReflectionIntrinsicHost<'gc>,
+>(
+    ctx: &mut T,
+    _method: MethodDescription,
+    _generics: &GenericLookup,
+) -> StepResult {
+    let parameter = ctx.pop_obj();
+    let template = ctx.pop_obj();
+    let parameter = dotnet_vm_ops::vm_try!(crate::common::resolve_runtime_type(ctx, parameter));
+    let template = dotnet_vm_ops::vm_try!(crate::common::resolve_runtime_type(ctx, template));
+    let (RuntimeType::Type(definition) | RuntimeType::Generic(definition, _)) = template else {
+        return ctx.throw_by_name_with_message(
+            "System.ArgumentException",
+            "The template type must be a generic class.",
+        );
+    };
+    let lookup = GenericLookup::new(vec![parameter.to_concrete(ctx.loader().as_ref())]);
+    let instance = dotnet_vm_ops::vm_try!(ctx.new_object_with_lookup(definition, &lookup));
+    let instance = ObjectRef::new(
+        ctx.gc_with_token(&ctx.no_active_borrows_token()),
+        HeapStorage::Obj(Box::new(instance)),
+    );
+    ctx.push_obj(instance);
+    StepResult::Continue
+}
+
+/// `MakeArrayType(1)` is the general one-dimensional array `T[*]`, not the vector `T[]`.
+pub fn handle_make_array_type_with_rank<'gc, T: ReflectionIntrinsicHost<'gc>>(
+    ctx: &mut T,
+    _generics: &GenericLookup,
+) -> StepResult {
+    let StackValue::Int32(rank) = ctx.peek_stack_at(0) else {
+        return ctx.throw_by_name_with_message(
+            "System.InvalidCastException",
+            "MakeArrayType requires an Int32 rank.",
+        );
+    };
+    let StackValue::ObjectRef(target) = ctx.peek_stack_at(1) else {
+        return ctx
+            .throw_by_name_with_message("System.NullReferenceException", crate::NULL_REF_MSG);
+    };
+    if !(1..=32).contains(&rank) {
+        return ctx.throw_by_name_with_message(
+            "System.IndexOutOfRangeException",
+            "Index was outside the bounds of the array.",
+        );
+    }
+    let element = dotnet_vm_ops::vm_try!(crate::common::resolve_runtime_type(ctx, target));
+    let array = RuntimeType::Array(Box::new(element), rank as u32);
+    #[cfg(feature = "multithreading")]
+    if let Some(step) = ctx.reflection_push_canonical_on_miss(
+        dotnet_vm_ops::effects::CanonicalKey::Type(array.clone()),
+        2,
+    ) {
+        return step;
+    }
+    ctx.pop();
+    ctx.pop();
+    let result = crate::common::get_runtime_type(ctx, array);
+    ctx.push_obj(result);
+    StepResult::Continue
+}

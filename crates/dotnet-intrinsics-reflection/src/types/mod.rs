@@ -1,3 +1,4 @@
+use crate::serialized_type::Scope;
 use crate::{NULL_REF_MSG, ReflectionIntrinsicHost};
 use dotnet_macros::dotnet_intrinsic;
 use dotnet_types::{
@@ -5,6 +6,7 @@ use dotnet_types::{
     error::{ExecutionError, VmError},
     generics::{ConcreteType, GenericLookup},
     members::MethodDescription,
+    resolution::ResolutionS,
     runtime::RuntimeType,
 };
 use dotnet_value::{
@@ -26,54 +28,134 @@ pub use type_construction::*;
 pub use type_members::*;
 pub use type_queries::*;
 
+/// The lookup one `GetType` overload performs, read from the operand stack without popping.
+struct NamedTypeLookup {
+    name: Option<String>,
+    owner: ResolutionS,
+    scope: Scope,
+    throw_on_error: bool,
+    operands: usize,
+}
+
+impl NamedTypeLookup {
+    fn peek<'gc, T: ReflectionIntrinsicHost<'gc>>(
+        ctx: &mut T,
+        method: &MethodDescription,
+    ) -> Result<Self, StepResult> {
+        let parameters = method.signature().parameters.len();
+        let flag = |ctx: &T, offset: usize| matches!(ctx.peek_stack_at(offset), StackValue::Int32(v) if v != 0);
+        // Operands from the top: [ignoreCase], [throwOnError], name, [this].
+        let throw_on_error = match parameters {
+            3 => flag(ctx, 1),
+            2 => flag(ctx, 0),
+            _ => false,
+        };
+        if parameters == 3 && flag(ctx, 0) {
+            return Err(ctx.throw_by_name_with_message(
+                "System.NotSupportedException",
+                "Case-insensitive type lookup is not supported.",
+            ));
+        }
+        let name = match ctx.peek_stack_at(parameters - 1) {
+            StackValue::ObjectRef(name) if name.0.is_some() => {
+                Some(string_from_heap_obj(name).map_err(StepResult::Error)?)
+            }
+            _ => None,
+        };
+        let (owner, scope, operands) = if method.signature().instance {
+            let StackValue::ObjectRef(assembly) = ctx.peek_stack_at(parameters) else {
+                return Err(ctx.throw_by_name_with_message(
+                    "System.InvalidCastException",
+                    "Assembly.GetType requires an assembly receiver.",
+                ));
+            };
+            let Some(owner) = ctx.reflection_runtime_assembly_resolution(assembly) else {
+                return Err(ctx.throw_by_name_with_message(
+                    "System.InvalidOperationException",
+                    "RuntimeAssembly resolution is unavailable.",
+                ));
+            };
+            (owner, Scope::OwnerOnly, parameters + 1)
+        } else {
+            (
+                ctx.reflection_calling_assembly(),
+                Scope::OwnerThenCoreLib,
+                parameters,
+            )
+        };
+        Ok(Self {
+            name,
+            owner,
+            scope,
+            throw_on_error,
+            operands,
+        })
+    }
+
+    fn resolve<'gc, T: ReflectionIntrinsicHost<'gc>>(&self, ctx: &T) -> Option<RuntimeType> {
+        let name = self.name.as_deref()?;
+        crate::serialized_type::resolve_in(
+            ctx.loader().as_ref(),
+            self.owner.clone(),
+            name,
+            self.scope,
+        )
+        .ok()
+    }
+}
+
+/// Resolves type names natively, above the `AssemblyNative_GetTypeCore` and
+/// `GetExecutingAssembly` QCalls that CoreLib's `TypeNameResolver` would reach.
 #[dotnet_intrinsic("static System.Type System.Type::GetType(string)")]
+#[dotnet_intrinsic("static System.Type System.Type::GetType(string, bool)")]
+#[dotnet_intrinsic("static System.Type System.Type::GetType(string, bool, bool)")]
+#[dotnet_intrinsic("System.Type System.Reflection.RuntimeAssembly::GetType(string, bool, bool)")]
 pub fn intrinsic_type_get_type<'gc, T: ReflectionIntrinsicHost<'gc>>(
     ctx: &mut T,
-    _method: MethodDescription,
+    method: MethodDescription,
     _generics: &GenericLookup,
 ) -> StepResult {
+    let lookup = match NamedTypeLookup::peek(ctx, &method) {
+        Ok(lookup) => lookup,
+        Err(step) => return step,
+    };
+    let resolved = lookup.resolve(ctx);
+
     #[cfg(feature = "multithreading")]
-    if let StackValue::ObjectRef(name_obj) = ctx.peek_stack_at(0)
-        && name_obj.0.is_some()
-        && let Ok(name) = string_from_heap_obj(name_obj)
-        && let Ok(ty) = ctx.loader().corlib_type(&name)
+    if let Some(ty) = &resolved
         && let Some(step) = ctx.reflection_push_canonical_on_miss(
-            dotnet_vm_ops::effects::CanonicalKey::Type(RuntimeType::Type(ty)),
-            1,
+            dotnet_vm_ops::effects::CanonicalKey::Type(ty.clone()),
+            lookup.operands,
         )
     {
         return step;
     }
-    let name_obj = ctx.pop_obj();
-    if name_obj.0.is_none() {
-        ctx.push(StackValue::null());
-        return StepResult::Continue;
-    }
 
-    let ObjectRef(Some(name_handle)) = name_obj else {
-        ctx.push(StackValue::null());
-        return StepResult::Continue;
-    };
-    let name = {
-        let name_storage = name_handle.borrow();
-        let HeapStorage::Str(s) = &name_storage.storage else {
-            return ctx.throw_by_name_with_message(
-                "System.InvalidCastException",
-                "Type.GetType requires a string argument.",
-            );
-        };
-        s.as_string()
-    };
-
-    match ctx.loader().corlib_type(&name) {
-        Ok(td) => {
-            let rt_obj = crate::common::get_runtime_type(ctx, RuntimeType::Type(td));
+    match (resolved, &lookup.name) {
+        (Some(ty), _) => {
+            for _ in 0..lookup.operands {
+                ctx.pop();
+            }
+            let rt_obj = crate::common::get_runtime_type(ctx, ty);
             ctx.push_obj(rt_obj);
+            StepResult::Continue
         }
-        Err(_) => ctx.push(StackValue::null()),
+        (None, None) => ctx.throw_by_name_with_message(
+            "System.ArgumentNullException",
+            "Value cannot be null. (Parameter 'typeName')",
+        ),
+        (None, Some(name)) if lookup.throw_on_error => ctx.throw_by_name_with_message(
+            "System.TypeLoadException",
+            &format!("Could not load type '{name}'."),
+        ),
+        (None, Some(_)) => {
+            for _ in 0..lookup.operands {
+                ctx.pop();
+            }
+            ctx.push(StackValue::null());
+            StepResult::Continue
+        }
     }
-
-    StepResult::Continue
 }
 
 #[dotnet_intrinsic("System.Type System.RuntimeType::GetNullableUnderlyingType()")]
@@ -91,6 +173,9 @@ pub fn intrinsic_type_get_type<'gc, T: ReflectionIntrinsicHost<'gc>>(
 #[dotnet_intrinsic("System.Type System.RuntimeType::MakeGenericType(System.Type[])")]
 #[dotnet_intrinsic("System.Type System.RuntimeType::MakeByRefType()")]
 #[dotnet_intrinsic("System.Type System.RuntimeType::MakeArrayType()")]
+#[dotnet_intrinsic("System.Type System.RuntimeType::MakeArrayType(int)")]
+#[dotnet_intrinsic("int System.RuntimeType::GetArrayRank()")]
+#[dotnet_intrinsic("bool System.RuntimeType::get_IsSZArray()")]
 #[dotnet_intrinsic(
     "System.Reflection.MethodInfo[] System.RuntimeType::GetMethods(System.Reflection.BindingFlags)"
 )]
@@ -214,6 +299,9 @@ pub fn runtime_type_intrinsic_call<'gc, T: ReflectionIntrinsicHost<'gc>>(
         ("MakeGenericType", 1) => handle_make_generic_type(ctx, generics),
         ("MakeByRefType", 0) => handle_make_by_ref_type(ctx, generics),
         ("MakeArrayType", 0) => handle_make_array_type(ctx, generics),
+        ("MakeArrayType", 1) => handle_make_array_type_with_rank(ctx, generics),
+        ("GetArrayRank", 0) => handle_get_array_rank(ctx, generics),
+        ("get_IsSZArray", 0) => handle_is_sz_array(ctx, generics),
         ("GetFields", 1) => handle_get_fields(ctx, generics),
         ("GetField", 2) => handle_get_field(ctx, generics),
         ("GetProperties", 1) => handle_get_properties(ctx, generics),

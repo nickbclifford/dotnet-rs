@@ -252,6 +252,21 @@ public class Array : ICloneable, IList, IStructuralComparable, IStructuralEquata
         ArgumentOutOfRangeException.ThrowIfGreaterThan(sourceIndex + length, sourceArray.Length);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(destinationIndex + length, destinationArray.Length);
 
+        if (ArrayOps.TryBlit(sourceArray, sourceIndex, destinationArray, destinationIndex, length))
+        {
+            return;
+        }
+
+        // An overlapping copy within one array must not read elements it has already written.
+        if (ReferenceEquals(sourceArray, destinationArray) && sourceIndex < destinationIndex)
+        {
+            for (int i = length - 1; i >= 0; i--)
+            {
+                destinationArray.SetValue(sourceArray.GetValue(sourceIndex + i), destinationIndex + i);
+            }
+            return;
+        }
+
         for (int i = 0; i < length; i++)
         {
             destinationArray.SetValue(sourceArray.GetValue(sourceIndex + i), destinationIndex + i);

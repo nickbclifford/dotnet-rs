@@ -29,6 +29,10 @@ public struct RuntimeTypeHandle : IEquatable<RuntimeTypeHandle>, ISerializable
     public static bool operator !=(RuntimeTypeHandle left, object right) => !(left == right);
     
     public static RuntimeTypeHandle FromIntPtr(IntPtr value) => new (value);
+
+    // CoreLib's ComparerHelpers builds the default comparers through this seam.
+    [MethodImpl(MethodImplOptions.InternalCall)]
+    internal static extern object CreateInstanceForAnotherGenericParameter(RuntimeType type, RuntimeType genericParameter);
     
     public override int GetHashCode() => _value.GetHashCode();
     

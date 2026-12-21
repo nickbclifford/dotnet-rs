@@ -282,6 +282,10 @@ impl<'a, 'gc> dotnet_intrinsics_reflection::ResolutionContextHost<'gc> for VesCo
         self.shared().empty_generics.clone()
     }
 
+    fn reflection_calling_assembly(&self) -> ResolutionS {
+        self.current_context().resolution
+    }
+
     fn reflection_constructor_frame(
         &mut self,
         instance: Object<'gc>,

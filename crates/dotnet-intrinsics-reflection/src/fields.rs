@@ -911,6 +911,39 @@ fn write_instance_field_value<'gc>(
     })?
 }
 
+#[dotnet_intrinsic(
+    "static System.Reflection.FieldInfo System.Reflection.FieldInfo::GetFieldFromHandle(System.RuntimeFieldHandle)"
+)]
+#[dotnet_intrinsic(
+    "static System.Reflection.FieldInfo System.Reflection.FieldInfo::GetFieldFromHandle(System.RuntimeFieldHandle, System.RuntimeTypeHandle)"
+)]
+pub fn intrinsic_field_info_get_field_from_handle<'gc, T: ReflectionIntrinsicHost<'gc>>(
+    ctx: &mut T,
+    method: MethodDescription,
+    _generics: &GenericLookup,
+) -> StepResult {
+    // The handle already holds the field object, which carries its own generic instantiation,
+    // so the declaring-type overload has nothing left to resolve.
+    if method.signature().parameters.len() == 2 {
+        let _declaring_type = ctx.pop_value_type();
+    }
+    let handle = ctx.pop_value_type();
+
+    let handle_type =
+        dotnet_vm_ops::vm_try!(ctx.loader().corlib_wkt(WellKnown::RuntimeFieldHandle));
+    let field_obj = ctx
+        .loader()
+        .rfh_value_field(&handle.instance_storage, handle_type)
+        .expect("validated RuntimeFieldHandle support slot")
+        .read();
+    if field_obj.0.is_none() {
+        return ctx.throw_by_name_with_message("System.ArgumentException", "Invalid handle.");
+    }
+
+    ctx.push_obj(field_obj);
+    StepResult::Continue
+}
+
 #[dotnet_intrinsic("System.RuntimeFieldHandle DotnetRs.FieldInfo::GetFieldHandle()")]
 pub fn intrinsic_field_info_get_field_handle<'gc, T: ReflectionIntrinsicHost<'gc>>(
     ctx: &mut T,

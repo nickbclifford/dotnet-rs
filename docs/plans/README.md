@@ -79,11 +79,6 @@ Evidence and IDs (p01…, R01…) are defined in the
 - **Warm-resource instrumentation:** the primed-VM runner emits no allocation/cache snapshot;
   missing counters are not zero. Design metrics with reused-VM scope rather than assuming ordinary
   runner semantics. [Issue](../TRACING_FINDINGS.md#warm-resource-instrumentation-gap).
-- **Negative GC generation validation** ([CLI-11](27-audit/cleanup-cli.md)):
-  `gc_collect_negative_count_smoke_42` exercises `GC.Collect(-1)` without claiming CLR parity.
-  Reproduce the negative-generation behavior against CLR and decide/fix validation separately
-  from this smoke fixture's contract. (The CLR-side behavior is unconfirmed; the VM ignores the
-  argument in `gc_collect_1`.)
 - **Metadata failures hidden by boolean classification and reflection probes**
   ([27b library scope](27-audit/cleanup-libraries.md), [reflection scope](27-audit/cleanup-cli.md)):
   concrete comparison and assignability propagate resolution errors, while existing bool
@@ -103,20 +98,6 @@ Evidence and IDs (p01…, R01…) are defined in the
   CLR does; other platforms untested), and `owner`/`skipVisibility` are not enforced because the
   VM enforces no general member visibility. See
   [plan 25](25-dynamicmethod-implementation.md#limits-and-out-of-scope).
-- **Gaps behind the System.Text.Json fixture** (none involve Emit;
-  [plan 24](24-reflection-emit-investigation.md) slice 3):
-  - `JsonSerializer.Deserialize<double[]>` throws `NotSupportedException: Derived classes must
-    provide an implementation` while STJ creates the array's type info: a `Type` member the
-    `DotnetRs.RuntimeType` stub doesn't override (unconfirmed).
-  - `new Dictionary<string, T>()` (no comparer) throws from `GetAlternateLookup<ReadOnlySpan<char>>`
-    ("The collection's comparer does not support the requested operation"); with
-    `StringComparer.Ordinal`/`OrdinalIgnoreCase` it works. (Unconfirmed; may be fixed by the
-    NUL-terminated string hashing change in 65139bc1.)
-  - An Expression tree built from C# that captures a local or sets a field in an object
-    initializer stops in `FieldInfo.GetFieldFromHandle` (unconfirmed).
-  - `Type.GetType(string)` resolves only CoreLib names (`intrinsic_type_get_type`; other names
-    return null), and `Assembly.GetType(string)` still reaches the `QCall` DLL error
-    (unconfirmed).
 - **SQLite connection-string keywords:** `new SqliteConnection("Data Source=:memory:")` throws
   `ArgumentException: Connection string keyword 'data source' is not supported` on the VM
   (`SqliteConnectionStringBuilder.GetIndex`); `dotnet` accepts it. This is the first wall for an EF Core
@@ -132,15 +113,24 @@ Evidence and IDs (p01…, R01…) are defined in the
   `RuntimeType`'s native box cache. The non-generic `Enum.Parse`/`TryParse`/`ToObject` overloads
   avoid it through the `Enum.InternalBoxEnum` intercept. `Type` enum-reflection overrides are
   covered by [plan 39](39-reflection-object-model.md).
-- **Array value boxing:** `Array.GetValue` on a primitive array returns an unboxed stack value,
-  so using the result as an object (for example `((Array)new int[] { 42 }).GetValue(0).GetType()`)
-  fails instead of returning `System.Int32`. This also affects consumers of enum underlying-value
-  arrays; the limitation predates the enum-reflection overrides.
-- **Array store checks:** `stelem` never throws `ArrayTypeMismatchException` for an incompatible
-  reference element ([plan 18](18-managed-api-clr-gaps.md)).
-- **Activator params overload:** `Activator.CreateInstance(Type, object[])` does not expand a
-  `params` constructor in its native constructor selector. The `BindingFlags.CreateInstance`
-  overload does expand it through the managed binder.
+- **Array gaps left by the December correctness batch:**
+  - `Array.GetValue(int, int)` and the other multi-index overloads are not implemented.
+  - `ldelema` does not perform the covariance check of ECMA-335 III.4.9 (`stelem` does).
+  - `Array.Copy(string[], int[])` throws `InvalidCastException`; the CLR throws
+    `ArrayTypeMismatchException`.
+  - `typeof(T[]).GetConstructors()` returns no constructors (the CLR reports one per rank
+    overload), and `typeof(Array)` prints as `DotnetRs.Array`.
+- **Case-insensitive `Type.GetType`:** `Type.GetType(name, throwOnError, ignoreCase: true)` and
+  `Assembly.GetType` with `ignoreCase` throw `NotSupportedException`.
+- **`ExceptionDispatchInfo.Throw` loses the captured stack trace:** the rethrown exception's
+  `StackTrace` starts at the rethrow site.
+- **Dead support comparers:** `EqualityComparer<T>.Default` and `Comparer<T>.Default` now run
+  CoreLib's `ComparerHelpers`, so `DotnetRs.Comparers`, its `EnumEqualityComparer<T>.Equals`
+  intrinsic and the three `WellKnown::SupportComparers*` handles are unreferenced. Removing the
+  handles renumbers the support-slot ABI that `wkt.rs` pins.
+- **Cast cost:** a cached `castclass`/`isinst` still normalises both types and probes two caches
+  (about 5,000 instructions in a release build). `stelem` avoids it with a per-thread memo in
+  `instructions/objects/arrays.rs`; the casts themselves have no such front.
 - **Userland breadth is untracked:** the only real-application rungs are the Newtonsoft
   roundtrip (`crates/dotnet-cli/tests/host_projects/newtonsoft_roundtrip`) and the EF Core
   InMemory smoke test
@@ -225,16 +215,13 @@ Evidence and IDs (p01…, R01…) are defined in the
 - **Canonical-request parks in reflection:** one `ef_inmemory` run parks 8,463 times (about 3 µs
   each) for canonical requests under reflection operations in EF static constructors, each a full
   scheduler park and wake ([plan 36](36-vm-profiler.md#slice-2-results-2026-12-14)).
-- **Boxing value types for null tests and in the support comparers:** generic `x == null`
-  compiles to `box` plus a branch, which the JIT folds and the interpreter allocates, and
-  `DotnetRs.Comparers` (`GenericEqualityComparer<T>`, `FallbackComparer<T>`) boxes value types
-  through `(object?)` casts and `is` tests. Together they are about 90% of `linq_pipeline`'s
-  allocated bytes and about 8% of `ef_inmemory`'s
-  ([plan 36's slice 3 results](36-vm-profiler.md#slice-3-results-2026-12-14)).
-- **Per-call allocations the CLR caches:** `EqualityComparer<T>.Default` and `Comparer<T>.Default`
-  build a new comparer on every call (7.3% of `ef_inmemory` benchmark bytes), and
-  `MethodBase.GetParameters` builds new `ParameterInfo` objects (12.3%), mostly in EF's static
-  constructors ([plan 36](36-vm-profiler.md#slice-3-results-2026-12-14)).
+- **Boxing value types for null tests:** generic `x == null` compiles to `box` plus a branch,
+  which the JIT folds and the interpreter allocates
+  ([plan 36's slice 3 results](36-vm-profiler.md#slice-3-results-2026-12-14); the shares measured
+  there include the support comparers, which no longer run).
+- **Per-call allocations the CLR caches:** `MethodBase.GetParameters` builds new `ParameterInfo`
+  objects (12.3% of `ef_inmemory` benchmark bytes), mostly in EF's static constructors
+  ([plan 36](36-vm-profiler.md#slice-3-results-2026-12-14)).
 - **Reference-counted metadata handles:** `ResolutionS` holds an `Arc<MetadataArena>`, so every
   `TypeDescription`, `GenericLookup` and `MethodDescription` clone and drop is atomic reference
   counting: 45% of `json` and `linq_pipeline` CPU, 35% of `ef_inmemory`, 32% of `generics`,

@@ -319,6 +319,15 @@ pub fn intrinsic_array_get_value<'gc, T: EvalStackOps<'gc> + ExceptionOps<'gc> +
     let end = (elem_size * (index + 1)).as_usize();
     let val =
         dotnet_vm_ops::vm_try!(ctx.read_cts_value(&v.element, &v.get()[start..end])).into_stack();
+    // The result is typed `object`: a value-type element is returned boxed.
+    let val = match val {
+        StackValue::ObjectRef(_) => val,
+        value => {
+            let element = v.element.clone();
+            drop(heap);
+            StackValue::ObjectRef(dotnet_vm_ops::vm_try!(ctx.box_value(&element, value)))
+        }
+    };
 
     ctx.push(val);
     StepResult::Continue
@@ -442,5 +451,66 @@ pub fn intrinsic_array_set_value<
         bytes.fill(0);
     }
 
+    StepResult::Continue
+}
+
+/// The element representation when it is a primitive that can be copied bytewise.
+fn blittable_element(vector: &Vector<'_>) -> Option<Scalar> {
+    match vector.layout.element_layout.as_ref() {
+        LayoutManager::Scalar(Scalar::ObjectRef | Scalar::ManagedPtr) => None,
+        LayoutManager::Scalar(scalar) => Some(scalar.clone()),
+        _ => None,
+    }
+}
+
+/// Support `Array.Copy` checks the arguments and ranges before calling this.
+#[dotnet_intrinsic("static bool DotnetRs.ArrayOps::TryBlit(object, int, object, int, int)")]
+pub fn intrinsic_array_try_blit<'gc, T: TypedStackOps<'gc> + MemoryOps<'gc>>(
+    ctx: &mut T,
+    _method: MethodDescription,
+    _generics: &GenericLookup,
+) -> StepResult {
+    let length = ctx.pop_i32() as usize;
+    let destination_index = ctx.pop_i32() as usize;
+    let destination = ctx.pop_obj();
+    let source_index = ctx.pop_i32() as usize;
+    let source = ctx.pop_obj();
+    let (Some(source), Some(destination)) = (source.0, destination.0) else {
+        ctx.push_i32(0);
+        return StepResult::Continue;
+    };
+
+    // The source is copied out before the destination is locked, so two copies with reversed
+    // arguments cannot acquire the locks in opposite order, and one array may be both.
+    let copied = {
+        let heap = source.borrow();
+        let HeapStorage::Vec(v) = &heap.storage else {
+            ctx.push_i32(0);
+            return StepResult::Continue;
+        };
+        blittable_element(v).map(|scalar| {
+            let size = v.layout.element_layout.size().as_usize();
+            let start = source_index * size;
+            (scalar, size, v.get()[start..start + length * size].to_vec())
+        })
+    };
+
+    let blitted = copied.is_some_and(|(scalar, size, bytes)| {
+        let mut heap = dotnet_value::ThreadSafeLock::borrow_mut(
+            destination,
+            &ctx.gc_with_token(&ctx.no_active_borrows_token()),
+        );
+        let HeapStorage::Vec(v) = &mut heap.storage else {
+            return false;
+        };
+        if blittable_element(v) != Some(scalar) {
+            return false;
+        }
+        let start = destination_index * size;
+        v.get_mut()[start..start + bytes.len()].copy_from_slice(&bytes);
+        true
+    });
+
+    ctx.push_i32(i32::from(blitted));
     StepResult::Continue
 }

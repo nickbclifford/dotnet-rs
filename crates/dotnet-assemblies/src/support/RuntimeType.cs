@@ -20,6 +20,14 @@ internal class RuntimeType : TypeInfo
     [MethodImpl(MethodImplOptions.InternalCall)]
     public override extern Type MakeArrayType();
 
+    [MethodImpl(MethodImplOptions.InternalCall)]
+    public override extern Type MakeArrayType(int rank);
+
+    [MethodImpl(MethodImplOptions.InternalCall)]
+    public override extern int GetArrayRank();
+
+    public override extern bool IsSZArray { [MethodImpl(MethodImplOptions.InternalCall)] get; }
+
     public override bool IsAssignableFrom(Type? c)
     {
         // https://learn.microsoft.com/en-us/dotnet/api/system.type.isassignablefrom?view=net-9.0#returns

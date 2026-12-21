@@ -57,18 +57,38 @@ fn matching_bracket(input: &str, start: usize) -> Result<usize, String> {
     Err("unmatched bracket".into())
 }
 
+/// Where a name without an assembly qualifier is looked up.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Scope {
+    /// The owner assembly, then CoreLib: `Type.GetType` and serialized attribute arguments.
+    OwnerThenCoreLib,
+    /// The owner assembly alone: `Assembly.GetType`. Generic arguments still fall back to
+    /// CoreLib, as they do in stock .NET.
+    OwnerOnly,
+}
+
 pub(crate) fn resolve(
     loader: &AssemblyLoader,
     owner: ResolutionS,
     name: &str,
 ) -> Result<RuntimeType, String> {
-    resolve_inner(loader, &owner, name, 0)
+    resolve_inner(loader, &owner, name, Scope::OwnerThenCoreLib, 0)
+}
+
+pub(crate) fn resolve_in(
+    loader: &AssemblyLoader,
+    owner: ResolutionS,
+    name: &str,
+    scope: Scope,
+) -> Result<RuntimeType, String> {
+    resolve_inner(loader, &owner, name, scope, 0)
 }
 
 fn resolve_inner(
     loader: &AssemblyLoader,
     owner: &ResolutionS,
     name: &str,
+    scope: Scope,
     depth: usize,
 ) -> Result<RuntimeType, String> {
     if depth > 64 {
@@ -113,7 +133,7 @@ fn resolve_inner(
     let td = loader
         .try_find_in_assembly(target.clone(), &unescaped)
         .or_else(|| {
-            if assembly.is_none() {
+            if assembly.is_none() && scope == Scope::OwnerThenCoreLib {
                 loader.corlib_type(&unescaped).ok()
             } else {
                 None
@@ -135,7 +155,13 @@ fn resolve_inner(
                 } else {
                     arg
                 };
-                resolved.push(resolve_inner(loader, owner, arg, depth + 1)?);
+                resolved.push(resolve_inner(
+                    loader,
+                    owner,
+                    arg,
+                    Scope::OwnerThenCoreLib,
+                    depth + 1,
+                )?);
             }
             if resolved.len() != td.definition().generic_parameters.len() {
                 return Err(format!("invalid generic arity in {name}"));

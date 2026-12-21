@@ -104,6 +104,9 @@ pub trait ResolutionContextHost<'gc>: TypeLayoutOps {
 
     fn reflection_empty_generics(&self) -> GenericLookup;
 
+    /// The assembly of the managed method that called the running intrinsic.
+    fn reflection_calling_assembly(&self) -> ResolutionS;
+
     fn reflection_constructor_frame(
         &mut self,
         instance: Object<'gc>,

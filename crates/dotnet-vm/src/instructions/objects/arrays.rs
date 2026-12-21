@@ -1,10 +1,11 @@
+use super::helpers::object_is_instance_of;
 use crate::{
     StepResult,
     instructions::NULL_REF_MSG,
     layout::type_layout,
     stack::ops::{
-        EvalStackOps, ExceptionOps, LoaderOps, MemoryOps, RawMemoryOps, ResolutionOps,
-        TypedStackOps, VmResolutionOps,
+        EvalStackOps, ExceptionOps, LoaderOps, MemoryOps, RawMemoryOps, ReflectionOps,
+        ResolutionOps, TypedStackOps, VmResolutionOps,
     },
 };
 use dotnet_macros::dotnet_instruction;
@@ -13,7 +14,7 @@ use dotnet_utils::ByteOffset;
 use dotnet_value::{
     StackValue,
     layout::{HasLayout, LayoutManager, Scalar},
-    object::HeapStorage,
+    object::{HeapStorage, ObjectRef},
     pointer::{ManagedPtr, PointerOrigin},
 };
 use dotnetdll::prelude::*;
@@ -23,6 +24,8 @@ const INVALID_PROGRAM_MSG: &str = "Common Language Runtime detected an invalid p
 const INDEX_OUT_OF_RANGE_MSG: &str = "Index was outside the bounds of the array.";
 const OVERFLOW_MSG: &str = "Arithmetic operation resulted in an overflow.";
 const INVALID_CAST_MSG: &str = "Specified cast is not valid.";
+const ARRAY_TYPE_MISMATCH_MSG: &str =
+    "Attempted to access an element as a type incompatible with the array.";
 
 macro_rules! pop_array_index {
     ($ctx:expr) => {{
@@ -268,6 +271,198 @@ fn ldelema_internal<
     StepResult::Continue
 }
 
+/// The store check of ECMA-335 III.4.26 and III.4.27: a non-null reference stored into an array
+/// must be an instance of the array's own element type, which array covariance lets differ from
+/// the static type the instruction names (`object[] a = new string[1]; a[0] = 1;`).
+///
+/// An out-of-range `index` reports compatible, so the store itself raises the range error first,
+/// as the CLR orders the two checks.
+fn store_is_compatible<'gc, T: ResolutionOps<'gc> + ReflectionOps<'gc> + LoaderOps>(
+    ctx: &mut T,
+    array: ObjectRef<'gc>,
+    index: usize,
+    value: &StackValue<'gc>,
+) -> Result<bool, StepResult> {
+    let StackValue::ObjectRef(value @ ObjectRef(Some(_))) = value else {
+        return Ok(true);
+    };
+    let value_is_string = value.as_heap_storage(|storage| matches!(storage, HeapStorage::Str(_)));
+    let element = array.as_heap_storage(|storage| match storage {
+        HeapStorage::Vec(v) if index < v.layout.length => match v.element.get() {
+            // The two commonest element types need no hierarchy walk.
+            BaseType::Object => None,
+            BaseType::String if value_is_string => None,
+            _ => Some(v.element.clone()),
+        },
+        _ => None,
+    });
+    let Some(element) = element else {
+        return Ok(true);
+    };
+    // Probe with the object header borrowed, so a hit clones nothing.
+    let cached = value
+        .as_heap_storage(|stored| STORE_CHECK_MEMO.with_borrow(|memo| memo.get(&element, stored)));
+    if let Some(compatible) = cached {
+        return Ok(compatible);
+    }
+    let compatible = object_is_instance_of(ctx, *value, element.clone())?;
+    let (slot, stored) = value.as_heap_storage(|stored| {
+        (
+            StoreCheckMemo::slot(&element, stored),
+            StoredType::of(stored),
+        )
+    });
+    let entry = StoreCheckEntry {
+        element,
+        stored,
+        compatible,
+    };
+    STORE_CHECK_MEMO.with_borrow_mut(|memo| memo.insert(slot, entry));
+    Ok(compatible)
+}
+
+/// The runtime type of a heap object, as its header records it without resolving anything.
+enum StoredType {
+    Object {
+        description: dotnet_types::TypeDescription,
+        type_generics: std::sync::Arc<[dotnet_types::generics::ConcreteType]>,
+    },
+    String,
+    Array {
+        element: dotnet_types::generics::ConcreteType,
+        rank: usize,
+    },
+}
+
+impl StoredType {
+    fn of(storage: &HeapStorage<'_>) -> Self {
+        match storage {
+            HeapStorage::Obj(object) | HeapStorage::Boxed(object) => Self::Object {
+                description: object.description.clone(),
+                type_generics: object.generics.type_generics.clone(),
+            },
+            HeapStorage::Str(_) => Self::String,
+            HeapStorage::Vec(v) => Self::Array {
+                element: v.element.clone(),
+                rank: v.dims.len(),
+            },
+        }
+    }
+
+    fn describes(&self, storage: &HeapStorage<'_>) -> bool {
+        match (self, storage) {
+            (
+                Self::Object {
+                    description,
+                    type_generics,
+                },
+                HeapStorage::Obj(object) | HeapStorage::Boxed(object),
+            ) => {
+                *description == object.description
+                    && *type_generics == object.generics.type_generics
+            }
+            (Self::String, HeapStorage::Str(_)) => true,
+            (Self::Array { element, rank }, HeapStorage::Vec(v)) => {
+                *rank == v.dims.len() && *element == v.element
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Direct-mapped memo of store-check verdicts, keyed by the array's element type and the stored
+/// object's runtime type. A loop storing into an array repeats one such pair, and answering it
+/// here skips the type normalisation the shared hierarchy cache needs before it can be probed.
+struct StoreCheckMemo {
+    slots: [Option<StoreCheckEntry>; Self::SLOTS],
+}
+
+struct StoreCheckEntry {
+    element: dotnet_types::generics::ConcreteType,
+    stored: StoredType,
+    compatible: bool,
+}
+
+impl StoreCheckMemo {
+    const SLOTS: usize = 64;
+
+    fn slot(element: &dotnet_types::generics::ConcreteType, stored: &HeapStorage<'_>) -> usize {
+        use std::hash::{Hash, Hasher};
+        // `ConcreteType` hashes to a value computed when it was built, so this is a few words of
+        // hashing whatever the types' shapes.
+        let mut hasher = WordMixer(0);
+        element.hash(&mut hasher);
+        match stored {
+            HeapStorage::Obj(object) | HeapStorage::Boxed(object) => {
+                object.description.index.hash(&mut hasher);
+            }
+            HeapStorage::Str(_) => {}
+            HeapStorage::Vec(v) => {
+                v.element.hash(&mut hasher);
+                v.dims.len().hash(&mut hasher);
+            }
+        }
+        hasher.finish() as usize % Self::SLOTS
+    }
+
+    fn get(
+        &self,
+        element: &dotnet_types::generics::ConcreteType,
+        stored: &HeapStorage<'_>,
+    ) -> Option<bool> {
+        self.slots[Self::slot(element, stored)]
+            .as_ref()
+            .filter(|entry| entry.element == *element && entry.stored.describes(stored))
+            .map(|entry| entry.compatible)
+    }
+
+    fn insert(&mut self, slot: usize, entry: StoreCheckEntry) {
+        self.slots[slot] = Some(entry);
+    }
+}
+
+thread_local! {
+    static STORE_CHECK_MEMO: std::cell::RefCell<StoreCheckMemo> =
+        const { std::cell::RefCell::new(StoreCheckMemo { slots: [const { None }; StoreCheckMemo::SLOTS] }) };
+}
+
+/// Slot selector for [`StoreCheckMemo`]: a multiply-rotate mix, since the inputs are already
+/// well-distributed hashes and small indices.
+struct WordMixer(u64);
+
+impl std::hash::Hasher for WordMixer {
+    fn write(&mut self, bytes: &[u8]) {
+        for chunk in bytes.chunks(8) {
+            let mut word = [0u8; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            self.write_u64(u64::from_le_bytes(word));
+        }
+    }
+
+    fn write_u64(&mut self, word: u64) {
+        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    fn finish(&self) -> u64 {
+        self.0 >> 32
+    }
+}
+
+macro_rules! check_array_store {
+    ($ctx:expr, $array:expr, $index:expr, $value:expr) => {{
+        match store_is_compatible($ctx, $array, $index, $value) {
+            Ok(true) => {}
+            Ok(false) => {
+                return $ctx.throw_by_name_with_message(
+                    "System.ArrayTypeMismatchException",
+                    ARRAY_TYPE_MISMATCH_MSG,
+                );
+            }
+            Err(result) => return result,
+        }
+    }};
+}
+
 #[dotnet_instruction(StoreElement { param0 })]
 pub fn stelem<
     'gc,
@@ -276,6 +471,7 @@ pub fn stelem<
         + ResolutionOps<'gc>
         + VmResolutionOps<'gc>
         + LoaderOps
+        + ReflectionOps<'gc>
         + RawMemoryOps<'gc>
         + MemoryOps<'gc>
         + TypedStackOps<'gc>,
@@ -286,6 +482,7 @@ pub fn stelem<
     let value = vm_pop!(ctx);
     let index = pop_array_index!(ctx);
     let obj = check_array_obj!(ctx, null_first, vm_pop!(ctx));
+    check_array_store!(ctx, obj, index, &value);
 
     let res_ctx = ctx.current_context();
     let store_type = dotnet_vm_ops::vm_try!(res_ctx.make_concrete(param0));
@@ -308,6 +505,7 @@ pub fn stelem_primitive<
         + ResolutionOps<'gc>
         + VmResolutionOps<'gc>
         + LoaderOps
+        + ReflectionOps<'gc>
         + RawMemoryOps<'gc>
         + MemoryOps<'gc>
         + TypedStackOps<'gc>,
@@ -318,6 +516,9 @@ pub fn stelem_primitive<
     let value = vm_pop!(ctx);
     let index = pop_array_index!(ctx);
     let obj = check_array_obj!(ctx, null_first, vm_pop!(ctx));
+    if matches!(param0, StoreType::Object) {
+        check_array_store!(ctx, obj, index, &value);
+    }
 
     let layout = match param0 {
         StoreType::Int8 => Scalar::Int8,

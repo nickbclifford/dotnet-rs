@@ -119,6 +119,13 @@ where
         let enum_type = self.loader.corlib_wkt(WellKnown::Enum)?;
         let value_type = self.loader.corlib_wkt(WellKnown::ValueType)?;
 
+        // ECMA-335 I.8.9.10: `System.ValueType` and `System.Enum` are themselves classes. Only the
+        // types deriving from them are value types.
+        if td == enum_type || td == value_type {
+            self.caches.set_value_type_cached(td, false);
+            return Ok(false);
+        }
+
         for (a, _) in self.loader.ancestors(td.clone()) {
             if a == enum_type || a == value_type {
                 self.caches.set_value_type_cached(td.clone(), true);

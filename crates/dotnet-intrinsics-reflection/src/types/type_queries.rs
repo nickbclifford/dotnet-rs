@@ -187,6 +187,9 @@ pub(crate) fn preflight_runtime_type_query<'gc, T: ReflectionIntrinsicHost<'gc>>
     };
     let mut outputs = Vec::new();
     match name {
+        "GetBaseType" | "get_BaseType" if is_array_type(&target) => {
+            outputs.push(array_base_type(ctx)?);
+        }
         "GetBaseType" | "get_BaseType" => {
             let (td, lookup) = match &target {
                 RuntimeType::Type(td) | RuntimeType::Generic(td, _) => (
@@ -1059,6 +1062,45 @@ pub fn handle_is_array_impl<'gc, T: ReflectionIntrinsicHost<'gc>>(
     StepResult::Continue
 }
 
+fn is_array_type(ty: &RuntimeType) -> bool {
+    matches!(ty, RuntimeType::Vector(_) | RuntimeType::Array(_, _))
+}
+
+/// Array types have no metadata row of their own; every one derives from `System.Array`.
+fn array_base_type<'gc, T: ReflectionIntrinsicHost<'gc>>(ctx: &T) -> Option<RuntimeType> {
+    ctx.loader()
+        .corlib_wkt(WellKnown::Array)
+        .ok()
+        .map(RuntimeType::Type)
+}
+
+pub fn handle_get_array_rank<'gc, T: ReflectionIntrinsicHost<'gc>>(
+    ctx: &mut T,
+    _generics: &GenericLookup,
+) -> StepResult {
+    let obj = ctx.pop_obj();
+    let rank = match dotnet_vm_ops::vm_try!(crate::common::resolve_runtime_type(ctx, obj)) {
+        RuntimeType::Vector(_) => 1,
+        RuntimeType::Array(_, rank) => rank as i32,
+        _ => {
+            return ctx
+                .throw_by_name_with_message("System.ArgumentException", "Must be an array type.");
+        }
+    };
+    ctx.push_i32(rank);
+    StepResult::Continue
+}
+
+pub fn handle_is_sz_array<'gc, T: ReflectionIntrinsicHost<'gc>>(
+    ctx: &mut T,
+    _generics: &GenericLookup,
+) -> StepResult {
+    let obj = ctx.pop_obj();
+    let rt = dotnet_vm_ops::vm_try!(crate::common::resolve_runtime_type(ctx, obj));
+    ctx.push_i32(i32::from(matches!(rt, RuntimeType::Vector(_))));
+    StepResult::Continue
+}
+
 pub fn handle_is_by_ref_impl<'gc, T: ReflectionIntrinsicHost<'gc>>(
     ctx: &mut T,
     _generics: &GenericLookup,
@@ -1271,6 +1313,17 @@ pub fn handle_get_base_type<'gc, T: ReflectionIntrinsicHost<'gc>>(
 ) -> StepResult {
     let obj = ctx.pop_obj();
     let target_type = dotnet_vm_ops::vm_try!(crate::common::resolve_runtime_type(ctx, obj));
+
+    if is_array_type(&target_type) {
+        match array_base_type(ctx) {
+            Some(base) => {
+                let rt_obj = crate::common::get_runtime_type(ctx, base);
+                ctx.push_obj(rt_obj);
+            }
+            None => ctx.push(StackValue::null()),
+        }
+        return StepResult::Continue;
+    }
 
     let (td, lookup) = match &target_type {
         RuntimeType::Type(td) | RuntimeType::Generic(td, _) => (
