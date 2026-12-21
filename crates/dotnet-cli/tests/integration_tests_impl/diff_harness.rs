@@ -360,6 +360,10 @@ diff_test!(
     gc_collect_negative_generation_matches_dotnet,
     "tests/fixtures/exceptions/gc_collect_negative_count_smoke_42.cs"
 );
+diff_test!(
+    fresh_string_storage_unshared_matches_dotnet,
+    "tests/fixtures/strings/fresh_string_storage_unshared_42.cs"
+);
 diff_test!(flags_format_42, "tests/fixtures/enums/flags_format_42.cs");
 #[cfg(feature = "multithreading")]
 diff_test!(

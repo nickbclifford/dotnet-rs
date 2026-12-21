@@ -103,7 +103,8 @@ pub fn intrinsic_string_fast_allocate_string<
         Err(step) => return step,
     };
 
-    let value = CLRString::new(vec![0u16; len]);
+    // CoreLib writes the characters through a pinned pointer afterwards.
+    let value = CLRString::unshared(vec![0u16; len]);
     ctx.push_string(value);
     StepResult::Continue
 }
@@ -348,7 +349,12 @@ pub fn intrinsic_string_ctor_char_count<
         );
     }
 
-    push_string_or_empty(ctx, vec![c; len]);
+    if len == 0 {
+        ctx.push_empty_string();
+    } else {
+        // Programs fill `new string('\0', n)` through a pinned pointer, so it shares no storage.
+        ctx.push_string(CLRString::unshared(vec![c; len]));
+    }
     StepResult::Continue
 }
 

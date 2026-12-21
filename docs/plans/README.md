@@ -120,6 +120,15 @@ Evidence and IDs (p01…, R01…) are defined in the
     `ArrayTypeMismatchException`.
   - `typeof(T[]).GetConstructors()` returns no constructors (the CLR reports one per rank
     overload), and `typeof(Array)` prints as `DotnetRs.Array`.
+- **String storage interning:** `CLRString::new` (`crates/dotnet-value/src/string.rs`) looks every
+  new string up in a content-keyed table, process-wide and behind one mutex in multithreaded
+  builds, and shares the buffer on a hit. `String.FastAllocateString` and `new string(char, int)`
+  opt out because their results are filled through pinned pointers; a program that writes
+  through `fixed` into any other string still writes to every string sharing that buffer. The
+  table's cost and benefit are unmeasured.
+- **Pointer `string` constructors:** `new string(char*, int, int)` binds to the
+  `String::.ctor(char[], int, int)` intrinsic and fails with a type mismatch, and
+  `new string(sbyte*, int, int, Encoding)` has no implementation.
 - **Case-insensitive `Type.GetType`:** `Type.GetType(name, throwOnError, ignoreCase: true)` and
   `Assembly.GetType` with `ignoreCase` throw `NotSupportedException`.
 - **`ExceptionDispatchInfo.Throw` loses the captured stack trace:** the rethrown exception's

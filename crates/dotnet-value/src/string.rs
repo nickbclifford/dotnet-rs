@@ -204,6 +204,16 @@ impl CLRString {
         Self(maybe_intern(chars))
     }
 
+    /// A string whose character storage no other string shares.
+    ///
+    /// CoreLib fills `String.FastAllocateString` results through a pinned `char*`, which
+    /// writes to [`Self::raw_data_ptr`] without the copy-on-write step `as_mut_slice` performs.
+    /// Interned storage would let two strings of equal initial content alias one buffer.
+    pub fn unshared(mut chars: Vec<u16>) -> Self {
+        chars.push(0);
+        Self(StringStorage::Owned(chars))
+    }
+
     pub fn len(&self) -> usize {
         self.0.terminated().len() - 1
     }
