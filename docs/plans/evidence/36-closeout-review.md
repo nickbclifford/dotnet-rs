@@ -147,6 +147,35 @@ elsewhere ("compact identities require an equally long-lived metadata owner", [f
 1](../../TRACING_FINDINGS.md#1-descriptor-and-ownership-lifecycle)), which is a soundness design,
 not a refactor.
 
+**Disposition (2026-12-22).** The `Copy` direction is done for `ResolutionS`, `TypeDescription` and
+`FieldDescription` (`6e46710d`, `72a17449`, `0b12f2bf`): the `AssemblyLoader` owns the arenas, and
+`handle-validation` and Miri builds assert arena liveness on every dereference ([descriptor
+ownership model](../../ARCHITECTURE.md#descriptor-ownership-model)). Against the previous commit
+`6533f7e8`, default-lane release builds on a quiet machine (median of four interleaved rounds of
+`perf stat -r 5`):
+
+| Workload | Before | After | Wall | `instructions:u` |
+|---|---|---|---|---|
+| `json` | 0.200 s | 0.180 s | −10.2% | −2.6% |
+| `generics` | 10.60 s | 8.98 s | −15.3% | −2.5% |
+| `dispatch` | 0.448 s | 0.399 s | −11.0% | −2.6% |
+| `linq_pipeline` | 0.569 s | 0.466 s | −18.2% | −4.0% |
+| `ef_inmemory` host rung | 2.197 s | 1.861 s | −15.3% | −3.6% |
+| Newtonsoft roundtrip host rung | 0.276 s | 0.245 s | −11.5% | −3.0% |
+
+An atomic increment or decrement is about one instruction, so instruction counts understate this
+change several times over; wall time over interleaved rounds is the measure. A throwaway build that
+leaked the arenas and did no liveness or epoch work measured within one point of these on every
+workload, so the shipped ownership model costs nothing measurable in release. The `string` benchmark
+that 28b's reverts turned on was not part of this run.
+
+What remains is `ConcreteType` and `GenericLookup`, whose `Arc`s keep `MethodDescription` clones
+atomic. A second throwaway build that leaked those as well gained a further 1 to 6 points of wall
+time (−15% `json`, −20% `generics`, −16% `dispatch`, −18% `linq_pipeline`, −15% `ef_inmemory`,
+−11% Newtonsoft) and raised peak RSS from 138 MB to 1,106 MB on `generics`, 299 MB to 734 MB on
+`ef_inmemory` and 141 MB to 292 MB on `linq_pipeline`: the VM builds the same types and lookups
+repeatedly, so removing their reference counts needs interning, not leaking.
+
 ### 2. Method-token resolution on every call
 
 `call` and `callvirt` resolve their method token on every execution:

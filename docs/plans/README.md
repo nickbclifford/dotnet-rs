@@ -236,7 +236,11 @@ Evidence and IDs (p01…, R01…) are defined in the
   [Architecture](../ARCHITECTURE.md#descriptor-ownership-model)), but `ConcreteType` and
   `GenericLookup` still hold `Arc`s, so `MethodDescription` and generic-instantiation clones and
   drops remain atomic reference counting. Interning them is the remaining part of
-  [plan 36 closeout lead 1](evidence/36-closeout-review.md#1-reference-counted-metadata-handles).
+  [plan 36 closeout lead 1](evidence/36-closeout-review.md#1-reference-counted-metadata-handles),
+  whose disposition has the measurements: the handle change cut wall time 10–18%, and leaking
+  these two types instead of counting them gains at most 6 points more while multiplying peak RSS
+  up to eight times, because the VM rebuilds identical types and lookups. Start by counting
+  constructions and distinct values per workload.
 - **Per-execution token resolution and intrinsic classification:** `call`, `callvirt` and the
   field instructions resolve their token on every execution (`find_generic_method` 5.8% mean
   inclusive, up to 18%; `locate_field` 3.1%, up to 19%), and `dispatch_resolved_method`

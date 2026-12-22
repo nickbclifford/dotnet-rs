@@ -1078,7 +1078,8 @@ each needs a matched A/B before a change is kept. In brief:
 
 - Reference counting of metadata handles (`ResolutionS` holds an `Arc<MetadataArena>`) is 32–45%
   of CPU in `json`, `linq_pipeline`, `ef_inmemory` and `generics`; a `perf` capture of `json`
-  agrees (44.5%).
+  agrees (44.5%). `ResolutionS` has since become a `Copy` handle
+  ([disposition](evidence/36-closeout-review.md#1-reference-counted-metadata-handles)).
 - `call` and `callvirt` resolve their token and classify intrinsics on every execution; non-virtual
   `callvirt` also inserted an unread VMT cache entry, removed after the review (lead 3).
 - Building a VM calls `available_parallelism` and allocates DashMap shards each time; on MT each
