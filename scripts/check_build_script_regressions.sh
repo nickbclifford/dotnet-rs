@@ -202,7 +202,7 @@ use dotnetdll::prelude::MethodMemberIndex;
 #[dotnet_intrinsic("static void DotnetRs.AsyncProbe::Nested()")]
 pub fn nested<'gc, T: VesOps<'gc>>(ctx: &mut T, method: MethodDescription, generics: &GenericLookup) -> StepResult {
     let index = method.parent.definition().methods.iter().position(|m| m.name == "Unselected").unwrap();
-    let target = MethodDescription::new(method.parent.clone(), method.parent_generics.clone(), method.resolution(), MethodMemberIndex::Method(index));
+    let target = MethodDescription::new(method.parent.clone(), method.parent_generics.clone(), MethodMemberIndex::Method(index));
     ctx.redirect_method(target, generics.clone())
 }
 EOF

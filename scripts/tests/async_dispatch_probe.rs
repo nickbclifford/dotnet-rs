@@ -33,7 +33,6 @@ fn async_probe_dispatch_modes() {
             let method = MethodDescription::new(
                 ty,
                 GenericLookup::default(),
-                res,
                 MethodMemberIndex::Method(index),
             );
             let result = executor
@@ -150,7 +149,6 @@ fn async_probe_il_routes() {
         let caller = MethodDescription::new(
             ty.clone(),
             GenericLookup::default(),
-            res,
             MethodMemberIndex::Method(idx),
         );
         let info = executor
