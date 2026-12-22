@@ -1110,7 +1110,6 @@ fn event_method(
             let description = MethodDescription::new(
                 ty,
                 GenericLookup::default(),
-                ty.resolution,
                 MethodMemberIndex::Method(index),
             );
             (description.signature().parameters.len() == parameters).then_some(description)
@@ -1131,12 +1130,8 @@ fn event_method(
                         .as_ref()
                         .filter(|method| method.name == method_name)
                         .map(|_| MethodMemberIndex::PropertySetter(index));
-                    let description = MethodDescription::new(
-                        ty,
-                        GenericLookup::default(),
-                        ty.resolution,
-                        getter.or(setter)?,
-                    );
+                    let description =
+                        MethodDescription::new(ty, GenericLookup::default(), getter.or(setter)?);
                     (description.signature().parameters.len() == parameters).then_some(description)
                 })
         });

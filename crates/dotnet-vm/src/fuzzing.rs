@@ -975,7 +975,6 @@ fn execute_cil_program_with_loader_result(
     let entrypoint = MethodDescription::new(
         td,
         GenericLookup::default(),
-        res_s,
         MethodMemberIndex::Method(method_index),
     );
 

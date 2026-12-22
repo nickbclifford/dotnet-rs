@@ -340,12 +340,7 @@ mod vmt_key_tests {
         let ty = loader.corlib_type(type_name).unwrap();
         let methods = (0..ty.definition().methods.len())
             .map(|i| {
-                MethodDescription::new(
-                    ty,
-                    GenericLookup::default(),
-                    ty.resolution,
-                    MethodMemberIndex::Method(i),
-                )
+                MethodDescription::new(ty, GenericLookup::default(), MethodMemberIndex::Method(i))
             })
             .collect();
         (ty, methods)

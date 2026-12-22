@@ -1308,13 +1308,12 @@ mod byte_operand_tests {
 
     #[test]
     fn min_max_decode_each_operand_in_stack_order() {
-        use dotnet_types::{TypeDescription, resolution::ResolutionS};
+        use dotnet_types::TypeDescription;
         use dotnet_vm_ops::ops::EvalStackOps;
         use dotnetdll::prelude::MethodMemberIndex;
         let method = MethodDescription::new(
             TypeDescription::NULL,
             GenericLookup::default(),
-            ResolutionS::NULL,
             MethodMemberIndex::Method(0),
         );
         let lookup = GenericLookup::default();

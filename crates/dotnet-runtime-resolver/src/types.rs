@@ -174,7 +174,6 @@ where
                 let d = dotnet_types::members::MethodDescription::new(
                     td,
                     GenericLookup::default(),
-                    td.resolution,
                     MethodMemberIndex::Method(i),
                 );
                 d.signature().parameters.is_empty()

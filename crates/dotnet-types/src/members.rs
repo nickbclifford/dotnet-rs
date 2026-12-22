@@ -13,7 +13,6 @@ use std::{
 pub struct MethodDescription {
     pub parent: TypeDescription,
     pub parent_generics: GenericLookup,
-    pub method_resolution: ResolutionS,
     pub method_member_index: MethodMemberIndex,
 }
 
@@ -23,19 +22,11 @@ impl MethodDescription {
     pub fn new(
         parent: TypeDescription,
         parent_generics: GenericLookup,
-        method_resolution: ResolutionS,
         method_member_index: MethodMemberIndex,
     ) -> Self {
-        // The separate field is kept, but every known construction passes the parent's own
-        // resolution; a mismatch would mean a method is read against the wrong assembly.
-        debug_assert_eq!(
-            method_resolution, parent.resolution,
-            "MethodDescription::new: method resolution differs from its parent's"
-        );
         Self {
             parent,
             parent_generics,
-            method_resolution,
             method_member_index,
         }
     }
@@ -121,8 +112,9 @@ impl MethodDescription {
         }
     }
 
+    /// The resolution that defines this method: its declaring type's.
     pub fn resolution(&self) -> ResolutionS {
-        self.method_resolution
+        self.parent.resolution
     }
 
     /// Maps a `(TypeIndex, MethodMemberIndex)` pair to the corresponding [`MethodIndex`].
@@ -196,7 +188,7 @@ impl MethodDescription {
     /// Reconstructs the `dotnetdll` [`MethodIndex`] for this method.
     pub fn method_index(&self) -> MethodIndex {
         Self::index_for(
-            self.method_resolution.definition(),
+            self.parent.resolution.definition(),
             self.parent.index,
             self.method_member_index,
         )
@@ -210,7 +202,8 @@ impl MethodDescription {
     /// lazy mode — a deferred IL decode error. Prefer this over `self.method().body`, which is
     /// always `None` when the owning resolution was parsed with `lazy_method_bodies`.
     pub fn body(&self) -> Option<&'static body::Method> {
-        self.method_resolution
+        self.parent
+            .resolution
             .definition()
             .method_body(self.method_index())
             .ok()
@@ -223,7 +216,8 @@ impl MethodDescription {
     /// cached on first access). Prefer this over `self.signature()`, which returns a
     /// placeholder when the owning resolution was parsed with `lazy_method_signatures`.
     pub fn signature(&self) -> &'static ManagedMethod<MethodType> {
-        self.method_resolution
+        self.parent
+            .resolution
             .definition()
             .method_signature(self.method_index())
             .expect("failed to decode method signature")
@@ -254,32 +248,23 @@ impl Debug for MethodDescription {
 #[derive(Clone, Copy)]
 pub struct FieldDescription {
     pub parent: TypeDescription,
-    pub field_resolution: ResolutionS,
     pub index: usize,
 }
 
 static_collect!(FieldDescription);
 
 impl FieldDescription {
-    pub fn new(parent: TypeDescription, field_resolution: ResolutionS, index: usize) -> Self {
-        // See the matching assertion in `MethodDescription::new`.
-        debug_assert_eq!(
-            field_resolution, parent.resolution,
-            "FieldDescription::new: field resolution differs from its parent's"
-        );
-        Self {
-            parent,
-            field_resolution,
-            index,
-        }
+    pub const fn new(parent: TypeDescription, index: usize) -> Self {
+        Self { parent, index }
     }
 
     pub fn field(&self) -> &'static Field<'static> {
         &self.parent.definition().fields[self.index]
     }
 
+    /// The resolution that defines this field: its declaring type's.
     pub fn resolution(&self) -> ResolutionS {
-        self.field_resolution
+        self.parent.resolution
     }
 }
 
@@ -311,7 +296,7 @@ mod method_description_eq_hash_tests {
     //!
     //! Root cause: `PartialEq` and `Hash` for `MethodDescription` both exclude
     //! `parent` (the declaring type).  Two descriptors from *different* types that
-    //! share the same `method_index`, `method_resolution`, and `parent_generics`
+    //! share the same `method_index` and `parent_generics`
     //! will therefore compare equal and produce identical hashes, causing silent
     //! false cache-hits in reflection registries and VMT caches.
     use super::*;
@@ -360,13 +345,11 @@ mod method_description_eq_hash_tests {
         let method_a = MethodDescription::new(
             parent_a,
             GenericLookup::default(),
-            ResolutionS::NULL,
             MethodMemberIndex::Method(0),
         );
         let method_b = MethodDescription::new(
             parent_b,
             GenericLookup::default(),
-            ResolutionS::NULL,
             MethodMemberIndex::Method(0),
         );
 
@@ -402,13 +385,11 @@ mod method_description_eq_hash_tests {
         let method_a = MethodDescription::new(
             parent_a,
             GenericLookup::default(),
-            ResolutionS::NULL,
             MethodMemberIndex::Method(0),
         );
         let method_b = MethodDescription::new(
             parent_b,
             GenericLookup::default(),
-            ResolutionS::NULL,
             MethodMemberIndex::Method(0),
         );
 
@@ -427,7 +408,6 @@ mod method_description_eq_hash_tests {
         let method = MethodDescription::new(
             TypeDescription::new(ResolutionS::NULL, make_type_index(3)),
             GenericLookup::default(),
-            ResolutionS::NULL,
             MethodMemberIndex::Method(2),
         );
         let same = method.clone();
@@ -485,7 +465,6 @@ mod generic_slot_tests {
         MethodDescription::new(
             TypeDescription::new(res, index),
             GenericLookup::default(),
-            res,
             MethodMemberIndex::Method(0),
         )
     }

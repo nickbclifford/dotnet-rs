@@ -105,7 +105,6 @@ fn executor() -> Executor {
     let method = MethodDescription::new(
         ty,
         GenericLookup::default(),
-        res,
         MethodMemberIndex::Method(index),
     );
     #[allow(
@@ -373,7 +372,6 @@ fn queue_test_redirect(executor: &mut Executor) -> StepResult {
                 let method = MethodDescription::new(
                     source.parent,
                     GenericLookup::default(),
-                    source.resolution(),
                     MethodMemberIndex::Method(1),
                 );
                 let string =
@@ -1049,7 +1047,6 @@ fn substring_method(executor: &Executor, explicit_length: bool) -> MethodDescrip
     MethodDescription::new(
         ty,
         GenericLookup::default(),
-        res,
         MethodMemberIndex::Method(index),
     )
 }
@@ -1651,7 +1648,6 @@ fn foreign_byref_owner_survives_collection_and_child_call(cross_origin: bool) {
                 let target = MethodDescription::new(
                     parent,
                     GenericLookup::default(),
-                    parent.resolution,
                     MethodMemberIndex::Method(index),
                 );
                 CALL_TARGET.with(|slot| *slot.borrow_mut() = Some(target));
@@ -1888,7 +1884,6 @@ fn ordinary_managed_invocations_do_not_allocate_native_state() {
         MethodDescription::new(
             ty,
             GenericLookup::default(),
-            resolution,
             MethodMemberIndex::Method(index),
         )
     };
@@ -2151,7 +2146,6 @@ fn malformed_managed_return(
     let method = MethodDescription::new(
         owner,
         GenericLookup::default(),
-        resolution,
         MethodMemberIndex::Method(method_index),
     );
     let info = executor
@@ -3128,7 +3122,6 @@ fn native_typed_reference_local_survives_collection_between_calls() {
                     *slot.borrow_mut() = Some(MethodDescription::new(
                         parent,
                         GenericLookup::default(),
-                        parent.resolution,
                         MethodMemberIndex::Method(index),
                     ))
                 });
@@ -3543,7 +3536,6 @@ fn native_operation_destination_is_segment_bound_and_single_use() {
                 let target = MethodDescription::new(
                     source_method.parent,
                     GenericLookup::default(),
-                    source_method.method_resolution,
                     MethodMemberIndex::Method(index),
                 );
                 CALL_TARGET.with(|slot| *slot.borrow_mut() = Some(target));
@@ -3643,7 +3635,6 @@ fn native_activation_nested_return_is_copied() {
                 let target = MethodDescription::new(
                     source_method.parent,
                     GenericLookup::default(),
-                    source_method.method_resolution,
                     MethodMemberIndex::Method(index),
                 );
                 CALL_TARGET.with(|slot| *slot.borrow_mut() = Some(target));
@@ -4014,12 +4005,8 @@ fn bounded_driver_handles_managed_depth_past_legacy_limit_and_gc_safepoint() {
     ));
     let resolution = executor.shared.loader.register_owned_assembly(resolution);
     let ty = TypeDescription::new(resolution, type_index);
-    let recursive = MethodDescription::new(
-        ty,
-        GenericLookup::default(),
-        resolution,
-        MethodMemberIndex::Method(0),
-    );
+    let recursive =
+        MethodDescription::new(ty, GenericLookup::default(), MethodMemberIndex::Method(0));
     executor
         .with_arena(|arena| {
             arena.mutate_root(|gc, engine| {
@@ -4266,7 +4253,6 @@ fn retained_sync_invocation_returns_value_after_initializer_gc() {
     let caller = MethodDescription::new(
         TypeDescription::new(core, caller),
         GenericLookup::default(),
-        core,
         MethodMemberIndex::Method(0),
     );
     let caller = executor
@@ -4460,7 +4446,6 @@ fn queued_redirect_keeps_changed_operand_rooted_through_initializer() {
     let target = MethodDescription::new(
         subject,
         GenericLookup::default(),
-        res,
         MethodMemberIndex::Method(index),
     );
     let nested_index = subject
@@ -4472,7 +4457,6 @@ fn queued_redirect_keeps_changed_operand_rooted_through_initializer() {
     let nested = MethodDescription::new(
         subject,
         GenericLookup::default(),
-        res,
         MethodMemberIndex::Method(nested_index),
     );
 
@@ -4704,7 +4688,6 @@ fn start_queued_real_sync_redirect(prime_arguments: bool) -> Executor {
     let caller = MethodDescription::new(
         method.parent,
         GenericLookup::default(),
-        method.method_resolution,
         MethodMemberIndex::Method(caller_index),
     );
     let info = executor
@@ -4968,7 +4951,6 @@ fn committed_redirect_initializer_resumes_without_replay() {
     let target = MethodDescription::new(
         ty,
         GenericLookup::default(),
-        res,
         MethodMemberIndex::Method(index),
     );
     CALL_TARGET.with(|slot| *slot.borrow_mut() = Some(target));
@@ -5359,7 +5341,6 @@ fn committed_type_get_generic_arguments_fixture(
     let method = MethodDescription::new(
         type_description,
         GenericLookup::default(),
-        core,
         MethodMemberIndex::Method(method_index),
     );
 
@@ -5438,7 +5419,6 @@ fn direct_sync_invocation_resumes_selected_backend() {
     let caller = MethodDescription::new(
         target.parent,
         GenericLookup::default(),
-        target.method_resolution,
         MethodMemberIndex::Method(caller_index),
     );
     let info = executor
@@ -5529,7 +5509,6 @@ fn direct_make_generic_type_resumes_across_gc() {
     let caller = MethodDescription::new(
         method.parent,
         GenericLookup::default(),
-        method.method_resolution,
         MethodMemberIndex::Method(caller_index),
     );
     let info = executor
@@ -6582,7 +6561,6 @@ fn native_activation_foreign_child_return_survives_collection() {
                 let target = MethodDescription::new(
                     source_method.parent,
                     GenericLookup::default(),
-                    source_method.method_resolution,
                     MethodMemberIndex::Method(index),
                 );
                 CALL_TARGET.with(|slot| *slot.borrow_mut() = Some(target));
@@ -7275,7 +7253,7 @@ fn static_store_operand_collection(complete: bool) {
     assembly.push_method(index, cctor);
     let assembly = executor.shared.loader.register_owned_assembly(assembly);
     let subject = TypeDescription::new(assembly, index);
-    let field = FieldDescription::new(subject, assembly, 1);
+    let field = FieldDescription::new(subject, 1);
     let result = executor
         .with_arena(|arena| {
             arena.mutate_root(|gc, engine| {
@@ -7592,7 +7570,7 @@ fn cold_static_field_operation(
     let assembly = executor.shared.loader.register_owned_assembly(assembly);
     let source = TypeDescription::new(assembly, source_index);
     let subject = TypeDescription::new(assembly, index);
-    let field = FieldDescription::new(subject, assembly, 0);
+    let field = FieldDescription::new(subject, 0);
     let mut expected_pointer = 0usize;
     let result = executor
         .with_arena(|arena| {
@@ -7891,7 +7869,7 @@ fn finalizer_cannot_reenter_parked_initializer_fast_paths() {
         assembly.push_method(index, cctor);
         let assembly = executor.shared.loader.register_owned_assembly(assembly);
         let subject = TypeDescription::new(assembly, index);
-        let field = FieldDescription::new(subject, assembly, 0);
+        let field = FieldDescription::new(subject, 0);
         let claim = executor
             .with_arena(|arena| {
                 arena.mutate_root(|gc, engine| {
@@ -9612,7 +9590,6 @@ fn native_replacement_target(executor: &Executor, tail: bool) -> MethodDescripti
     MethodDescription::new(
         desc,
         GenericLookup::default(),
-        res,
         MethodMemberIndex::Method(index),
     )
 }
@@ -11370,7 +11347,7 @@ fn static_fields_complete_without_activation(recursive: bool) {
     assembly.push_method(index, cctor);
     let assembly = executor.shared.loader.register_owned_assembly(assembly);
     let subject = TypeDescription::new(assembly, index);
-    let field = FieldDescription::new(subject, assembly, 0);
+    let field = FieldDescription::new(subject, 0);
     executor
         .with_arena(|arena| {
             arena.mutate_root(|gc, engine| {
@@ -11977,7 +11954,6 @@ public sealed class RedirectImplementation : RedirectBase {
     let entry = MethodDescription::new(
         owner,
         GenericLookup::default(),
-        resolution,
         MethodMemberIndex::Method(index),
     );
     #[allow(
@@ -12070,14 +12046,12 @@ public sealed class RedirectImplementation : RedirectBase {
     let abstract_method = MethodDescription::new(
         base,
         GenericLookup::default(),
-        resolution,
         MethodMemberIndex::Method(abstract_method_index),
     );
     assert!(abstract_method.method().abstract_member);
     let concrete_method = MethodDescription::new(
         concrete,
         GenericLookup::default(),
-        resolution,
         MethodMemberIndex::Method(concrete_method_index),
     );
     let mut info = shared
@@ -12236,12 +12210,8 @@ public static class Program {
         .iter()
         .position(|m| std::ptr::eq(m, &res.definition()[entry]))
         .unwrap();
-    let method = MethodDescription::new(
-        ty,
-        GenericLookup::default(),
-        res,
-        MethodMemberIndex::Method(idx),
-    );
+    let method =
+        MethodDescription::new(ty, GenericLookup::default(), MethodMemberIndex::Method(idx));
     #[allow(
         clippy::arc_with_non_send_sync,
         reason = "the executor owns its loader"
@@ -12411,7 +12381,6 @@ fn test_constructor_method(executor: &Executor) -> MethodDescription {
     MethodDescription::new(
         TypeDescription::new(res, owner),
         GenericLookup::default(),
-        res,
         MethodMemberIndex::Method(0),
     )
 }
@@ -12894,7 +12863,7 @@ fn operation_thread_static_byref_rejects_retired_owner_and_lease() {
     assembly.push_method(subject_index, cctor);
     let assembly = shared.loader.register_owned_assembly(assembly);
     let subject = TypeDescription::new(assembly, subject_index);
-    let field = FieldDescription::new(subject, assembly, 0);
+    let field = FieldDescription::new(subject, 0);
     let worker_field = field;
     let worker_state = shared.clone();
     let worker_subject = subject;
@@ -13401,7 +13370,6 @@ fn managed_newobj_case(is_value: bool, outcome: &str) {
         let caller = MethodDescription::new(
             TypeDescription::new(assembly, caller),
             GenericLookup::default(),
-            assembly,
             MethodMemberIndex::Method(0),
         );
         let caller = executor
@@ -13571,7 +13539,6 @@ fn string_newobj_selects_sync_or_retained_result() {
         let caller = MethodDescription::new(
             TypeDescription::new(core, owner),
             GenericLookup::default(),
-            core,
             MethodMemberIndex::Method(index),
         );
         let caller = executor

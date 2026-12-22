@@ -328,7 +328,6 @@ fn worker_start_failure_retires_and_shutdown_reaps() {
     let method = MethodDescription::new(
         ty,
         GenericLookup::default(),
-        res,
         MethodMemberIndex::Method(index),
     );
     let state = Arc::new(SharedGlobalState::new(Arc::new(loader)));

@@ -179,7 +179,6 @@ fn run_tail_chain_and_measure_max_depth(
     let entrypoint = MethodDescription::new(
         td,
         GenericLookup::default(),
-        res_s,
         MethodMemberIndex::Method(method_index),
     );
 

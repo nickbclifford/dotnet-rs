@@ -375,12 +375,11 @@ fn run_token_homing(fail: bool, close: bool, array: bool) {
     let run_method = MethodDescription::new(
         TypeDescription::new(res, runner),
         GenericLookup::default(),
-        res,
         MethodMemberIndex::Method(0),
     );
     let lookup = GenericLookup::default();
-    let method = MethodDescription::new(ty, lookup.clone(), res, MethodMemberIndex::Method(0));
-    let field = FieldDescription::new(ty, res, 0);
+    let method = MethodDescription::new(ty, lookup.clone(), MethodMemberIndex::Method(0));
+    let field = FieldDescription::new(ty, 0);
     let runtime_type = RuntimeType::Type(ty);
     let state = Arc::new(SharedGlobalState::new(Arc::new(loader)));
     let _shutdown = ShutdownOnDrop(state.clone());
@@ -607,7 +606,6 @@ fn canonical_homing_field_type_accessor_owner() {
     let method = MethodDescription::new(
         ty,
         GenericLookup::default(),
-        res,
         MethodMemberIndex::Method(index),
     );
     let state = Arc::new(SharedGlobalState::new(Arc::new(loader)));
@@ -705,7 +703,6 @@ fn compile_threading_fixture(
     let method = dotnet_types::members::MethodDescription::new(
         parent,
         dotnet_types::generics::GenericLookup::default(),
-        resolution,
         dotnetdll::prelude::MethodMemberIndex::Method(index),
     );
     (loader, method, output)
@@ -926,13 +923,11 @@ fn canonical_homing_nested_failure() {
     let accessor = MethodDescription::new(
         owner,
         GenericLookup::default(),
-        resolution,
         MethodMemberIndex::Method(0),
     );
     let entry = MethodDescription::new(
         TypeDescription::new(accessor.resolution(), runner),
         GenericLookup::default(),
-        accessor.resolution(),
         MethodMemberIndex::Method(0),
     );
     let state = Arc::new(SharedGlobalState::new(Arc::new(loader)));

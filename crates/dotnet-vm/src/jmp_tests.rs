@@ -124,7 +124,6 @@ mod tests {
         let entrypoint = MethodDescription::new(
             td,
             GenericLookup::default(),
-            res_s,
             MethodMemberIndex::Method(method_index),
         );
         let mut arena = new_test_arena(&shared);
@@ -248,7 +247,6 @@ mod tests {
         let entrypoint = MethodDescription::new(
             td,
             GenericLookup::default(),
-            res_s,
             MethodMemberIndex::Method(method_index),
         );
         let mut arena = new_test_arena(&shared);
@@ -368,7 +366,6 @@ mod tests {
         let entrypoint = MethodDescription::new(
             td,
             GenericLookup::default(),
-            res_s,
             MethodMemberIndex::Method(method_index),
         );
         let step_res = run_jmp_until_error(&shared, entrypoint);
@@ -448,7 +445,6 @@ mod tests {
         let entrypoint = MethodDescription::new(
             td,
             GenericLookup::default(),
-            res_s,
             MethodMemberIndex::Method(method_index),
         );
         let step_res = run_jmp_until_error(&shared, entrypoint);
@@ -518,7 +514,6 @@ mod tests {
         let entrypoint = MethodDescription::new(
             td,
             GenericLookup::default(),
-            res_s,
             MethodMemberIndex::Method(method_index),
         );
         let step_res = run_jmp_until_error(&shared, entrypoint);

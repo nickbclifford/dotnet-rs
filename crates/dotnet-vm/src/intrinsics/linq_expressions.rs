@@ -35,7 +35,6 @@ fn dispatch_support_static<'gc, T: VmCallOps<'gc> + VmLoaderOps>(
     let method = MethodDescription::new(
         ty,
         GenericLookup::default(),
-        ty.resolution,
         MethodMemberIndex::Method(index),
     );
     ctx.redirect_method(method, GenericLookup::default())
@@ -116,7 +115,6 @@ pub fn object_array_delegate_create_emitted<'gc, T: VmCallOps<'gc> + VmLoaderOps
     let method = MethodDescription::new(
         ty,
         GenericLookup::default(),
-        resolution,
         MethodMemberIndex::Method(index),
     );
     ctx.redirect_method(method, GenericLookup::default())

@@ -263,11 +263,11 @@ Metadata descriptors are index-based and do not own their metadata:
 
 - `ResolutionS` is a `Copy` pair of raw pointers, to the `Resolution` and to the `MetadataArena` that owns it. It takes no reference count.
 - `TypeDescription` stores `(ResolutionS, TypeIndex)` and is `Copy`.
-- `MethodDescription` stores `(parent, parent_generics, method_resolution, MethodMemberIndex)` so accessors/events are represented without raw pointer identity tricks. It is not `Copy` because `GenericLookup` holds an `Arc`.
-- `FieldDescription` stores `(parent, field_resolution, index)` and is `Copy`.
+- `MethodDescription` stores `(parent, parent_generics, MethodMemberIndex)` so accessors/events are represented without raw pointer identity tricks. It is not `Copy` because `GenericLookup` holds an `Arc`.
+- `FieldDescription` stores `(parent, index)` and is `Copy`.
 
-`method_resolution` and `field_resolution` always equal `parent.resolution`; the constructors
-`debug_assert!` it.
+A member's resolution is its declaring type's: `MethodDescription::resolution()` and
+`FieldDescription::resolution()` return `parent.resolution`.
 
 The `AssemblyLoader` owns every arena (its own and one per registered `DynamicMethod`) and must
 outlive every dereference of a descriptor (`F9.MetadataArenaOutlivesDescriptors`); using a

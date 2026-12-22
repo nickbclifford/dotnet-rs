@@ -633,13 +633,9 @@ impl AssemblyLoader {
                 //   members such as `CreateInstanceImpl`.
                 let parent_type_name = parent_type.type_name();
                 let canonical_parent = self.canonical_type_name(&parent_type_name);
-                let method_sig = MethodDescription::new(
-                    parent_type,
-                    GenericLookup::default(),
-                    resolution,
-                    member_index,
-                )
-                .signature();
+                let method_sig =
+                    MethodDescription::new(parent_type, GenericLookup::default(), member_index)
+                        .signature();
                 let should_redirect_array_copy = canonical_parent == "System.Array"
                     && method.name == "Copy"
                     && !method_sig.instance;
@@ -685,7 +681,6 @@ impl AssemblyLoader {
                 Ok(MethodDescription::new(
                     parent_type,
                     parent_lookup,
-                    resolution,
                     member_index,
                 ))
             }
@@ -711,7 +706,6 @@ impl AssemblyLoader {
                                     return Ok(MethodDescription::new(
                                         array_type,
                                         GenericLookup::default(),
-                                        array_type.resolution,
                                         MethodMemberIndex::Method(idx),
                                     ));
                                 }
@@ -839,10 +833,7 @@ impl AssemblyLoader {
                     .ok_or_else(|| {
                         TypeResolutionError::FieldNotFound(field.name.as_ref().into())
                     })?;
-                Ok((
-                    FieldDescription::new(parent, resolution, index),
-                    generic_inst.clone(),
-                ))
+                Ok((FieldDescription::new(parent, index), generic_inst.clone()))
             }
             FieldSource::Reference(r) => {
                 let field_ref = &resolution.definition()[r];
@@ -866,7 +857,7 @@ impl AssemblyLoader {
                                 };
 
                                 return Ok((
-                                    FieldDescription::new(parent_type, parent_type.resolution, i),
+                                    FieldDescription::new(parent_type, i),
                                     GenericLookup::new(type_generics),
                                 ));
                             }

@@ -2592,7 +2592,6 @@ mod tests {
             method: dotnet_types::members::MethodDescription::new(
                 dotnet_types::TypeDescription::NULL,
                 dotnet_types::generics::GenericLookup::default(),
-                dotnet_types::resolution::ResolutionS::NULL,
                 dotnetdll::prelude::MethodMemberIndex::Method(0),
             ),
             generics: Default::default(),
@@ -2972,7 +2971,6 @@ mod tests {
         let method = dotnet_types::members::MethodDescription::new(
             dotnet_types::TypeDescription::NULL,
             dotnet_types::generics::GenericLookup::default(),
-            dotnet_types::resolution::ResolutionS::NULL,
             MethodMemberIndex::Method(0),
         );
         let result = host.start_native(

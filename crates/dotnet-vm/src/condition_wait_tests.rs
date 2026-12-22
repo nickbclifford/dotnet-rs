@@ -43,7 +43,6 @@ fn condition_wait_method(executor: &Executor, object: bool) -> MethodDescription
     MethodDescription::new(
         ty,
         GenericLookup::default(),
-        res,
         MethodMemberIndex::Method(method),
     )
 }
@@ -353,7 +352,6 @@ fn finalizer_wait_executor(test_self_wait: bool, cctor: bool) {
     let initializer = MethodDescription::new(
         initializer_type,
         GenericLookup::default(),
-        res,
         MethodMemberIndex::Method(index),
     );
     let initializer_info = executor
@@ -1329,7 +1327,6 @@ fn monitor_byref_method(executor: &Executor) -> MethodDescription {
     MethodDescription::new(
         ty,
         GenericLookup::default(),
-        res,
         MethodMemberIndex::Method(method),
     )
 }
@@ -1550,7 +1547,6 @@ fn timed_monitor_method(executor: &Executor) -> MethodDescription {
     MethodDescription::new(
         ty,
         GenericLookup::default(),
-        res,
         MethodMemberIndex::Method(index),
     )
 }
@@ -3678,7 +3674,6 @@ fn validation_method(
     MethodDescription::new(
         ty,
         GenericLookup::default(),
-        res,
         MethodMemberIndex::Method(index),
     )
 }
@@ -3917,7 +3912,6 @@ fn sleep_invalid_timeout_throws_without_waiting() {
     let method = MethodDescription::new(
         ty,
         GenericLookup::default(),
-        res,
         MethodMemberIndex::Method(index),
     );
     executor.with_arena(|arena| arena.mutate_root(|gc, engine| {
@@ -4130,7 +4124,6 @@ fn unmanaged_monitor_uses_common_dispatch() {
     let method = MethodDescription::new(
         TypeDescription::new(res, ty_index),
         GenericLookup::default(),
-        res,
         MethodMemberIndex::Method(0),
     );
     let mut flag = Box::new(0u8);
@@ -4207,12 +4200,7 @@ fn pool_worker_parks_participates_in_gc_reuses_executor_and_shuts_down() {
             .iter()
             .position(|m| std::ptr::eq(m, &res.definition()[index]))
             .unwrap();
-        MethodDescription::new(
-            ty,
-            GenericLookup::default(),
-            res,
-            MethodMemberIndex::Method(i),
-        )
+        MethodDescription::new(ty, GenericLookup::default(), MethodMemberIndex::Method(i))
     };
     let setter = describe(setter_idx);
     let dispatch = describe(dispatch_idx);
@@ -4921,7 +4909,6 @@ fn join_timeout_survives_collection() {
     let method = MethodDescription::new(
         TypeDescription::new(res, owner),
         GenericLookup::default(),
-        res,
         MethodMemberIndex::Method(0),
     );
     let (release, held) = std::sync::mpsc::channel();

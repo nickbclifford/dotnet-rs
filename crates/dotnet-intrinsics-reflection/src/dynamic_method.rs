@@ -1460,7 +1460,6 @@ fn build<'gc, T: ReflectionIntrinsicHost<'gc>>(
     Ok(MethodDescription::new(
         TypeDescription::new(res, holder_idx),
         GenericLookup::default(),
-        res,
         MethodMemberIndex::Method(0),
     ))
 }

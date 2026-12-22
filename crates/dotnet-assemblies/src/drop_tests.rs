@@ -253,7 +253,6 @@ fn test_memory_extensions_slow_path_signature_uses_read_only_span() {
     let slow_path_desc = MethodDescription::new(
         td,
         dotnet_types::generics::GenericLookup::default(),
-        td.resolution,
         MethodMemberIndex::Method(slow_path_idx),
     );
     let sig = slow_path_desc.signature();

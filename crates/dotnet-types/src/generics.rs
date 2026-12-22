@@ -213,7 +213,6 @@ impl ConcreteType {
                     let desc = crate::members::MethodDescription::new(
                         td,
                         GenericLookup::default(),
-                        td.resolution,
                         dotnetdll::prelude::MethodMemberIndex::Method(idx),
                     );
                     if desc.signature().parameters.is_empty() {

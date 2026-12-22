@@ -670,7 +670,6 @@ impl<'a, 'gc> dotnet_intrinsics_threading::ManagedThreadHost<'gc> for VesContext
             let runner = MethodDescription::new(
                 ty,
                 GenericLookup::default(),
-                support,
                 MethodMemberIndex::Method(index),
             );
             if self.shared.workers.begin_managed_thread(ptr).is_none() {
@@ -806,12 +805,7 @@ impl<'a, 'gc> dotnet_intrinsics_threading::PoolHost<'gc> for VesContext<'a, 'gc>
                             .position(|p| p.setter.as_ref().is_some_and(|m| m.name == method_name))
                             .map(MethodMemberIndex::PropertySetter)
                     })?;
-                Some(MethodDescription::new(
-                    ty,
-                    GenericLookup::default(),
-                    corlib,
-                    index,
-                ))
+                Some(MethodDescription::new(ty, GenericLookup::default(), index))
             };
             let Some(dispatch) = resolve("System.Threading.ThreadPoolWorkQueue", "Dispatch") else {
                 return StepResult::Error(
@@ -1272,7 +1266,6 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
                                 let d = MethodDescription::new(
                                     object_type,
                                     GenericLookup::default(),
-                                    object_type.resolution,
                                     MethodMemberIndex::Method(i),
                                 );
                                 d.signature().parameters.is_empty().then_some(d)

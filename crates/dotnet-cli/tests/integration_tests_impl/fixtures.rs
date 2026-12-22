@@ -742,7 +742,6 @@ fn shutdown_interrupts_active_finalizer() {
     let method = MethodDescription::new(
         program,
         dotnet_vm::GenericLookup::default(),
-        resolution,
         MethodMemberIndex::Method(index),
     );
     let shared = Arc::new(state::SharedGlobalState::new(Arc::clone(&harness.loader)));

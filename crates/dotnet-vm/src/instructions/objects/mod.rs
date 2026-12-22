@@ -194,7 +194,6 @@ pub fn new_object<'gc, T: VesOps<'gc>>(ctx: &mut T, ctor: &UserMethod) -> StepRe
             method = MethodDescription::new(
                 base,
                 crate::GenericLookup::default(),
-                base.resolution,
                 MethodMemberIndex::Method(idx),
             );
         }

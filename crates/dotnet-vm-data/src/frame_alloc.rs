@@ -365,10 +365,7 @@ mod tests {
     #[test]
     fn frame_blocks_survive_suspension_and_restoration() {
         use crate::{BasePointer, FrameStack, MethodInfo};
-        use dotnet_types::{
-            TypeDescription, generics::GenericLookup, members::MethodDescription,
-            resolution::ResolutionS,
-        };
+        use dotnet_types::{TypeDescription, generics::GenericLookup, members::MethodDescription};
         use dotnetdll::{binary::signature::kinds::CallingConvention, prelude::*};
 
         static SIGNATURE: ManagedMethod<MethodType> = ManagedMethod {
@@ -389,7 +386,6 @@ mod tests {
             source: MethodDescription::new(
                 TypeDescription::NULL,
                 GenericLookup::default(),
-                ResolutionS::NULL,
                 MethodMemberIndex::Method(0),
             ),
             is_cctor: false,

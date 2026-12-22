@@ -367,7 +367,6 @@ impl TestHarness {
         let method = MethodDescription::new(
             td,
             vm::GenericLookup::default(),
-            resolution,
             MethodMemberIndex::Method(method_index),
         );
         if let Err(e) = executor.entrypoint(method) {

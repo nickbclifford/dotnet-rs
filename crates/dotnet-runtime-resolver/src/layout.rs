@@ -374,7 +374,7 @@ impl LayoutFactory {
                     let t = resolver.get_field_type(
                         resolution,
                         generics,
-                        FieldDescription::new(td, td.resolution, i),
+                        FieldDescription::new(td, i),
                     )?;
                     resolver.type_layout_cached_with_lookup(t, resolution, generics)?
                 }

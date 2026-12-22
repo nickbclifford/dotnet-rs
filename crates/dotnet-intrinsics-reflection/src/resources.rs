@@ -27,7 +27,6 @@ fn find_unmanaged_memory_stream_ctor(
             MethodDescription::new(
                 *memory_stream_type,
                 lookup.clone(),
-                memory_stream_type.resolution,
                 MethodMemberIndex::Method(idx),
             )
         })

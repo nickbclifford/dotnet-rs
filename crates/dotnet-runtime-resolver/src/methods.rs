@@ -227,19 +227,19 @@ where
             let comparer = self.loader.comparer();
             let signatures_match = if allow_variance {
                 comparer.signatures_compatible_with_variance(
-                    &method_for_lookup.method_resolution,
+                    &method_for_lookup.resolution(),
                     method_for_lookup.signature(),
                     Some(&method_for_lookup.parent_generics),
-                    &decl.method_resolution,
+                    &decl.resolution(),
                     decl.signature(),
                     Some(&decl.parent_generics),
                 )?
             } else {
                 comparer.signatures_equal(
-                    &method_for_lookup.method_resolution,
+                    &method_for_lookup.resolution(),
                     method_for_lookup.signature(),
                     Some(&method_for_lookup.parent_generics),
-                    &decl.method_resolution,
+                    &decl.resolution(),
                     decl.signature(),
                     Some(&decl.parent_generics),
                 )

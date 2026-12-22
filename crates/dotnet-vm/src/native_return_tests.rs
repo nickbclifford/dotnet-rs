@@ -122,7 +122,6 @@ fn method(executor: &Executor, case: ReturnCase) -> MethodDescription {
     MethodDescription::new(
         TypeDescription::new(res, owner),
         GenericLookup::default(),
-        res,
         MethodMemberIndex::Method(0),
     )
 }

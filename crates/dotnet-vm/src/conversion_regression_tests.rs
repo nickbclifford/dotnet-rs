@@ -232,7 +232,6 @@ mod tests {
         let entrypoint = MethodDescription::new(
             td,
             GenericLookup::default(),
-            res_s,
             MethodMemberIndex::Method(method_index),
         );
 
@@ -311,7 +310,6 @@ mod tests {
         let entrypoint = MethodDescription::new(
             td,
             GenericLookup::default(),
-            res_s,
             MethodMemberIndex::Method(method_index),
         );
 

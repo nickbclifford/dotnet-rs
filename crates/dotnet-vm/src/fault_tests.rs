@@ -222,7 +222,6 @@ mod tests {
         let entrypoint = MethodDescription::new(
             td,
             GenericLookup::default(),
-            res_s,
             MethodMemberIndex::Method(method_index),
         );
         let final_int = run_fault_entrypoint(&shared, entrypoint);
@@ -319,7 +318,6 @@ mod tests {
         let entrypoint = MethodDescription::new(
             td,
             GenericLookup::default(),
-            res_s,
             MethodMemberIndex::Method(method_index),
         );
         let final_int = run_fault_entrypoint(&shared, entrypoint);
@@ -400,7 +398,6 @@ mod tests {
         let entrypoint = MethodDescription::new(
             td,
             GenericLookup::default(),
-            res_s,
             MethodMemberIndex::Method(method_index),
         );
         let final_int = run_fault_entrypoint(&shared, entrypoint);
@@ -495,7 +492,6 @@ mod tests {
         let entrypoint = MethodDescription::new(
             td,
             GenericLookup::default(),
-            res_s,
             MethodMemberIndex::Method(method_index),
         );
         let final_int = run_fault_entrypoint(&shared, entrypoint);

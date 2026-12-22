@@ -1017,7 +1017,6 @@ impl<'a, R: TypeResolver> TypeComparer<'a, R> {
                             return Ok(Some(MethodDescription::new(
                                 desc.clone(),
                                 type_generics.cloned().unwrap_or_default(),
-                                desc.resolution.clone(),
                                 $member_index,
                             )));
                         }

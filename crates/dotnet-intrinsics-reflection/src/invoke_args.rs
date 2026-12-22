@@ -423,12 +423,8 @@ pub(crate) fn select_constructor<'gc, T: ReflectionIntrinsicHost<'gc>>(
         {
             continue;
         }
-        let candidate = MethodDescription::new(
-            *td,
-            lookup.clone(),
-            td.resolution,
-            MethodMemberIndex::Method(index),
-        );
+        let candidate =
+            MethodDescription::new(*td, lookup.clone(), MethodMemberIndex::Method(index));
         let signature = candidate.signature();
         if !signature.instance || signature.parameters.len() != args.len() {
             continue;

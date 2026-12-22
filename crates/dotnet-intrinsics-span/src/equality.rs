@@ -221,7 +221,6 @@ pub fn intrinsic_memory_extensions_sequence_equal<'gc, T: SpanIntrinsicHost<'gc>
         let slow_path_method = MethodDescription::new(
             memory_extensions_type,
             GenericLookup::default(),
-            memory_extensions_type.resolution,
             MethodMemberIndex::Method(method_idx),
         );
 

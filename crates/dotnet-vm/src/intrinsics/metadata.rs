@@ -510,7 +510,6 @@ mod tests {
         let method = MethodDescription::new(
             ty,
             GenericLookup::default(),
-            ty.resolution,
             MethodMemberIndex::Method(index),
         );
         let registry = IntrinsicRegistry::initialize();
@@ -536,7 +535,6 @@ mod tests {
                     MethodDescription::new(
                         ty,
                         GenericLookup::default(),
-                        ty.resolution,
                         MethodMemberIndex::Method(index),
                     )
                 })
@@ -578,7 +576,6 @@ mod tests {
                         MethodDescription::new(
                             ty,
                             GenericLookup::default(),
-                            ty.resolution,
                             MethodMemberIndex::Method(index),
                         )
                     })
@@ -609,7 +606,6 @@ mod tests {
                 MethodDescription::new(
                     ty,
                     GenericLookup::default(),
-                    ty.resolution,
                     MethodMemberIndex::Method(index),
                 )
             })
@@ -637,7 +633,6 @@ mod tests {
                 MethodDescription::new(
                     exception_type,
                     GenericLookup::default(),
-                    exception_type.resolution,
                     MethodMemberIndex::Method(index),
                 )
             })
@@ -690,7 +685,6 @@ mod tests {
                 MethodDescription::new(
                     type_type,
                     GenericLookup::default(),
-                    type_type.resolution,
                     MethodMemberIndex::Method(index),
                 )
             })
@@ -718,14 +712,7 @@ mod tests {
             let find = |parent: &dotnet_types::TypeDescription| {
                 declared_method_indices(parent)
                     .into_iter()
-                    .map(|index| {
-                        MethodDescription::new(
-                            *parent,
-                            GenericLookup::default(),
-                            parent.resolution,
-                            index,
-                        )
-                    })
+                    .map(|index| MethodDescription::new(*parent, GenericLookup::default(), index))
                     .find(|method| {
                         method.method().name == name && method.signature().parameters.is_empty()
                     })
@@ -764,7 +751,6 @@ mod tests {
                 let method = MethodDescription::new(
                     ty,
                     GenericLookup::default(),
-                    ty.resolution,
                     MethodMemberIndex::Method(index),
                 );
                 if !method.method().internal_call && method.body().is_some() {
@@ -931,12 +917,8 @@ mod tests {
                     continue;
                 }
                 for method_index in declared_method_indices(&parent) {
-                    let method = MethodDescription::new(
-                        parent,
-                        GenericLookup::default(),
-                        *corelib,
-                        method_index,
-                    );
+                    let method =
+                        MethodDescription::new(parent, GenericLookup::default(), method_index);
                     if method.method().accessibility
                         != MemberAccessibility::Access(MemberAccess::Public)
                         || method.method().abstract_member
@@ -1266,7 +1248,6 @@ mod tests {
                                         let method = MethodDescription::new(
                                             parent,
                                             GenericLookup::default(),
-                                            *resolution,
                                             member_index,
                                         );
                                         let mut key_buffer = [0u8; 512];
@@ -1307,8 +1288,7 @@ mod tests {
                                         continue;
                                     }
                                     for index in 0..parent.definition().fields.len() {
-                                        let field =
-                                            FieldDescription::new(parent, *resolution, index);
+                                        let field = FieldDescription::new(parent, index);
                                         let mut key_buffer = [0u8; 512];
                                         let Some(actual_key) = registry.field_key_for_test(
                                             &field,
@@ -1447,8 +1427,7 @@ mod tests {
         for (type_index, _) in support.definition().enumerate_type_definitions() {
             let parent = TypeDescription::new(support, type_index);
             for method_index in declared_method_indices(&parent) {
-                let method =
-                    MethodDescription::new(parent, GenericLookup::default(), support, method_index);
+                let method = MethodDescription::new(parent, GenericLookup::default(), method_index);
                 if !method.method().internal_call {
                     continue;
                 }

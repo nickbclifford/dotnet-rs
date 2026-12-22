@@ -33,12 +33,8 @@ pub fn find_parameterless_ctor(
                 return None;
             }
 
-            let description = MethodDescription::new(
-                *td,
-                lookup.clone(),
-                td.resolution,
-                MethodMemberIndex::Method(i),
-            );
+            let description =
+                MethodDescription::new(*td, lookup.clone(), MethodMemberIndex::Method(i));
             let signature = description.signature();
             (signature.instance && signature.parameters.is_empty()).then_some(description)
         })

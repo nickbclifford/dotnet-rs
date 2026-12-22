@@ -556,7 +556,6 @@ impl BenchHarness {
         let entrypoint = MethodDescription::new(
             td,
             vm::GenericLookup::default(),
-            resolution,
             MethodMemberIndex::Method(method_index),
         );
         RepeatedBenchmark {
@@ -685,7 +684,6 @@ fn cold_run_observed(
     let entrypoint = MethodDescription::new(
         td,
         vm::GenericLookup::default(),
-        resolution,
         MethodMemberIndex::Method(method_index),
     );
     executor

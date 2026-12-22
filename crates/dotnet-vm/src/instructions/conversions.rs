@@ -329,7 +329,6 @@ mod tests {
             let method = MethodDescription::new(
                 TypeDescription::NULL,
                 GenericLookup::default(),
-                ResolutionS::NULL,
                 MethodMemberIndex::Method(0),
             );
             assert_eq!(

@@ -316,7 +316,6 @@ fn run_il(
     let entrypoint = MethodDescription::new(
         td,
         GenericLookup::default(),
-        res_s,
         MethodMemberIndex::Method(method_index),
     );
     run_i32_entrypoint(shared, entrypoint)
@@ -652,7 +651,6 @@ fn build_program(
     let entrypoint = MethodDescription::new(
         td,
         GenericLookup::default(),
-        res_s,
         MethodMemberIndex::Method(method_index),
     );
     (shared, entrypoint)
@@ -1742,7 +1740,6 @@ fn unsafe_as_pointer_heap_array_element_round_trips_raw_write_read() {
             let ignored_method = MethodDescription::new(
                 TypeDescription::NULL,
                 GenericLookup::default(),
-                ResolutionS::NULL,
                 MethodMemberIndex::Method(0),
             );
             assert!(matches!(
@@ -2243,7 +2240,6 @@ fn p24_unsafe_byte_offset_direction_and_deref() {
     let is_address_less_than = MethodDescription::new(
         method_type,
         GenericLookup::default(),
-        method_res,
         MethodMemberIndex::Method(method_member_index),
     );
     let add_generics = GenericLookup::from_arcs(
@@ -2414,7 +2410,6 @@ fn byte_memmove_ignores_leaked_method_generics() {
     let memmove = MethodDescription::new(
         method_type,
         GenericLookup::default(),
-        method_res,
         MethodMemberIndex::Method(member_index),
     );
     // The lookup an enclosing `Method<long>` would hand a non-generic callee if it leaked.
@@ -3026,7 +3021,6 @@ fn p31_localloc_blocks_released_on_return_and_pooling() {
     let entrypoint = MethodDescription::new(
         td,
         GenericLookup::default(),
-        res_s,
         MethodMemberIndex::Method(method_index),
     );
 
@@ -3198,7 +3192,6 @@ fn p32_localloc_blocks_released_on_tail_call_replacement() {
     let entrypoint = MethodDescription::new(
         td,
         GenericLookup::default(),
-        res_s,
         MethodMemberIndex::Method(method_index),
     );
 
@@ -3463,7 +3456,6 @@ fn frame_blocks_exception_lifecycle(filter_result: Option<i32>) {
     let entrypoint = MethodDescription::new(
         td,
         GenericLookup::default(),
-        res_s,
         MethodMemberIndex::Method(method_index),
     );
 
@@ -3735,7 +3727,6 @@ fn p34_localloc_blocks_released_on_executor_teardown() {
     let entrypoint = MethodDescription::new(
         td,
         GenericLookup::default(),
-        res_s,
         MethodMemberIndex::Method(method_index),
     );
 

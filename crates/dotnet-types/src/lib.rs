@@ -187,7 +187,6 @@ impl TypeDescription {
                 let desc = MethodDescription::new(
                     *self,
                     GenericLookup::default(),
-                    self.resolution,
                     MethodMemberIndex::Method(idx),
                 );
                 let sig = desc.signature();

@@ -773,12 +773,7 @@ fn get_runtime_method_metadata<'gc, T: ReflectionIntrinsicHost<'gc>>(
     lookup: &GenericLookup,
     idx: usize,
 ) -> ObjectRef<'gc> {
-    let desc = MethodDescription::new(
-        *td,
-        lookup.clone(),
-        td.resolution,
-        MethodMemberIndex::Method(idx),
-    );
+    let desc = MethodDescription::new(*td, lookup.clone(), MethodMemberIndex::Method(idx));
     crate::common::get_runtime_method_obj(ctx, desc, lookup.clone())
 }
 
@@ -951,8 +946,7 @@ pub(crate) fn preflight_type_member_objects<'gc, T: ReflectionIntrinsicHost<'gc>
             {
                 continue;
             }
-            let description =
-                dotnet_types::members::FieldDescription::new(td, td.resolution, index);
+            let description = dotnet_types::members::FieldDescription::new(td, index);
             keys.push(CanonicalKey::Field(description, lookup.clone()));
         }
     }
@@ -1027,12 +1021,7 @@ pub fn handle_get_method_impl<'gc, T: ReflectionIntrinsicHost<'gc>>(
             }
 
             let is_public = m.accessibility == MemberAccessibility::Access(Accessibility::Public);
-            let desc = MethodDescription::new(
-                td,
-                lookup.clone(),
-                td.resolution,
-                MethodMemberIndex::Method(idx),
-            );
+            let desc = MethodDescription::new(td, lookup.clone(), MethodMemberIndex::Method(idx));
             let is_static = !desc.signature().instance;
 
             let match_public = if is_public {
@@ -1131,12 +1120,7 @@ pub fn handle_get_constructor_impl<'gc, T: ReflectionIntrinsicHost<'gc>>(
                 continue;
             }
             let is_public = m.accessibility == MemberAccessibility::Access(Accessibility::Public);
-            let desc = MethodDescription::new(
-                *td,
-                lookup.clone(),
-                td.resolution,
-                MethodMemberIndex::Method(idx),
-            );
+            let desc = MethodDescription::new(*td, lookup.clone(), MethodMemberIndex::Method(idx));
             let is_static = !desc.signature().instance;
 
             let match_public = if is_public {
@@ -1156,12 +1140,8 @@ pub fn handle_get_constructor_impl<'gc, T: ReflectionIntrinsicHost<'gc>>(
             let fit = match &wanted {
                 None => TypeFit::Exact,
                 Some(wanted) => {
-                    let candidate = MethodDescription::new(
-                        *td,
-                        lookup.clone(),
-                        td.resolution,
-                        MethodMemberIndex::Method(idx),
-                    );
+                    let candidate =
+                        MethodDescription::new(*td, lookup.clone(), MethodMemberIndex::Method(idx));
                     match constructor_type_fit(ctx, &candidate, &lookup, wanted) {
                         Ok(fit) => fit,
                         Err(error) => return StepResult::Error(error),
@@ -1179,13 +1159,11 @@ pub fn handle_get_constructor_impl<'gc, T: ReflectionIntrinsicHost<'gc>>(
                         let candidate = MethodDescription::new(
                             *td,
                             lookup.clone(),
-                            td.resolution,
                             MethodMemberIndex::Method(idx),
                         );
                         let previous = MethodDescription::new(
                             *td,
                             lookup.clone(),
-                            td.resolution,
                             MethodMemberIndex::Method(current),
                         );
                         let candidate_more_specific =
@@ -1224,12 +1202,8 @@ pub fn handle_get_constructor_impl<'gc, T: ReflectionIntrinsicHost<'gc>>(
         if let Some((_, idx)) = found_constructor {
             #[cfg(feature = "multithreading")]
             {
-                let desc = MethodDescription::new(
-                    *td,
-                    lookup.clone(),
-                    td.resolution,
-                    MethodMemberIndex::Method(idx),
-                );
+                let desc =
+                    MethodDescription::new(*td, lookup.clone(), MethodMemberIndex::Method(idx));
                 if let Some(step) = ctx.reflection_push_canonical_on_miss(
                     dotnet_vm_ops::effects::CanonicalKey::Method(desc, lookup.clone()),
                     0,
@@ -1305,21 +1279,13 @@ fn declared_method_descriptions(
     lookup: &GenericLookup,
 ) -> Vec<MethodDescription> {
     let mut methods = (0..td.definition().methods.len())
-        .map(|index| {
-            MethodDescription::new(
-                *td,
-                lookup.clone(),
-                td.resolution,
-                MethodMemberIndex::Method(index),
-            )
-        })
+        .map(|index| MethodDescription::new(*td, lookup.clone(), MethodMemberIndex::Method(index)))
         .collect::<Vec<_>>();
     for (property, definition) in td.definition().properties.iter().enumerate() {
         if definition.getter.is_some() {
             methods.push(MethodDescription::new(
                 *td,
                 lookup.clone(),
-                td.resolution,
                 MethodMemberIndex::PropertyGetter(property),
             ));
         }
@@ -1327,7 +1293,6 @@ fn declared_method_descriptions(
             methods.push(MethodDescription::new(
                 *td,
                 lookup.clone(),
-                td.resolution,
                 MethodMemberIndex::PropertySetter(property),
             ));
         }
@@ -1335,7 +1300,6 @@ fn declared_method_descriptions(
             methods.push(MethodDescription::new(
                 *td,
                 lookup.clone(),
-                td.resolution,
                 MethodMemberIndex::PropertyOther { property, other },
             ));
         }
@@ -1344,20 +1308,17 @@ fn declared_method_descriptions(
         methods.push(MethodDescription::new(
             *td,
             lookup.clone(),
-            td.resolution,
             MethodMemberIndex::EventAdd(event),
         ));
         methods.push(MethodDescription::new(
             *td,
             lookup.clone(),
-            td.resolution,
             MethodMemberIndex::EventRemove(event),
         ));
         if definition.raise_event.is_some() {
             methods.push(MethodDescription::new(
                 *td,
                 lookup.clone(),
-                td.resolution,
                 MethodMemberIndex::EventRaise(event),
             ));
         }
@@ -1365,7 +1326,6 @@ fn declared_method_descriptions(
             methods.push(MethodDescription::new(
                 *td,
                 lookup.clone(),
-                td.resolution,
                 MethodMemberIndex::EventOther { event, other },
             ));
         }
@@ -1463,7 +1423,7 @@ fn event_matches_binding_flags(
         MethodMemberIndex::EventAdd(index),
         MethodMemberIndex::EventRemove(index),
     ]
-    .map(|member| MethodDescription::new(*td, lookup.clone(), td.resolution, member));
+    .map(|member| MethodDescription::new(*td, lookup.clone(), member));
     let instance = signatures.iter().any(|method| method.signature().instance);
     let static_member = signatures.iter().any(|method| !method.signature().instance);
     ((public && flags & BINDING_FLAGS_PUBLIC != 0)
@@ -1551,12 +1511,8 @@ fn select_events<'gc, T: ReflectionIntrinsicHost<'gc>>(
             if !event_name_matches(prefix.or(name), &event.name, ignore_case, prefix.is_some()) {
                 continue;
             }
-            let accessor = MethodDescription::new(
-                td,
-                lookup.clone(),
-                td.resolution,
-                MethodMemberIndex::EventAdd(index),
-            );
+            let accessor =
+                MethodDescription::new(td, lookup.clone(), MethodMemberIndex::EventAdd(index));
             events.push((accessor, lookup.clone()));
         }
         if flags & BINDING_FLAGS_DECLARED_ONLY != 0 {
@@ -1589,7 +1545,7 @@ fn create_runtime_event_obj<'gc, T: ReflectionIntrinsicHost<'gc>>(
     let td = &accessor.parent;
     let event = &td.definition().events[index];
     let method_obj = |ctx: &mut T, index| -> Result<ObjectRef<'gc>, VmError> {
-        let desc = MethodDescription::new(*td, lookup.clone(), td.resolution, index);
+        let desc = MethodDescription::new(*td, lookup.clone(), index);
         #[cfg(feature = "multithreading")]
         if owner_materialization {
             return crate::common::materialize_runtime_method_obj(ctx, desc, lookup.clone())
@@ -1739,8 +1695,7 @@ fn collect_type_member_infos<'gc, T: ReflectionIntrinsicHost<'gc>>(
                 if member_name_matches(name_filter, &field.name, ignore_case)
                     && member_matches_binding_flags(is_public, is_static, flags)
                 {
-                    let desc =
-                        dotnet_types::members::FieldDescription::new(td, td.resolution, index);
+                    let desc = dotnet_types::members::FieldDescription::new(td, index);
                     member_objs.push(crate::common::get_runtime_field_obj(
                         ctx,
                         desc,
@@ -1910,7 +1865,7 @@ fn select_members<'gc, T: ReflectionIntrinsicHost<'gc>>(
                 && member_matches_binding_flags(is_public, field.static_member, level_flags)
             {
                 result.push(SelectedMember::Field(
-                    dotnet_types::members::FieldDescription::new(td, td.resolution, index),
+                    dotnet_types::members::FieldDescription::new(td, index),
                     lookup.clone(),
                 ));
             }
@@ -2146,7 +2101,7 @@ pub fn handle_get_fields<'gc, T: ReflectionIntrinsicHost<'gc>>(
             };
 
             if match_public && match_static {
-                let desc = dotnet_types::members::FieldDescription::new(td, td.resolution, index);
+                let desc = dotnet_types::members::FieldDescription::new(td, index);
                 fields_objs.push(crate::common::get_runtime_field_obj(
                     ctx,
                     desc,
@@ -2198,7 +2153,7 @@ pub fn handle_get_field<'gc, T: ReflectionIntrinsicHost<'gc>>(
             };
 
             if match_public && match_static {
-                let desc = dotnet_types::members::FieldDescription::new(td, td.resolution, index);
+                let desc = dotnet_types::members::FieldDescription::new(td, index);
                 #[cfg(feature = "multithreading")]
                 if let Some(step) = ctx.reflection_push_canonical_on_miss(
                     dotnet_vm_ops::effects::CanonicalKey::Field(desc, lookup.clone()),
@@ -2281,7 +2236,6 @@ fn property_accessor_descriptions(
                 (m.name == accessor_name).then_some(MethodDescription::new(
                     *td,
                     lookup.clone(),
-                    td.resolution,
                     MethodMemberIndex::Method(i),
                 ))
             })
@@ -2291,7 +2245,6 @@ fn property_accessor_descriptions(
         Some(MethodDescription::new(
             *td,
             lookup.clone(),
-            td.resolution,
             MethodMemberIndex::PropertyGetter(index),
         ))
     } else {
@@ -2302,7 +2255,6 @@ fn property_accessor_descriptions(
         Some(MethodDescription::new(
             *td,
             lookup.clone(),
-            td.resolution,
             MethodMemberIndex::PropertySetter(index),
         ))
     } else {
@@ -2347,20 +2299,10 @@ fn collect_property_candidates(
         .map(|(name, (getter_index, setter_index))| PropertyCandidate {
             name,
             getter: getter_index.map(|method_index| {
-                MethodDescription::new(
-                    *td,
-                    lookup.clone(),
-                    td.resolution,
-                    MethodMemberIndex::Method(method_index),
-                )
+                MethodDescription::new(*td, lookup.clone(), MethodMemberIndex::Method(method_index))
             }),
             setter: setter_index.map(|method_index| {
-                MethodDescription::new(
-                    *td,
-                    lookup.clone(),
-                    td.resolution,
-                    MethodMemberIndex::Method(method_index),
-                )
+                MethodDescription::new(*td, lookup.clone(), MethodMemberIndex::Method(method_index))
             }),
         })
         .collect()
@@ -2769,12 +2711,7 @@ pub fn handle_get_constructors<'gc, T: ReflectionIntrinsicHost<'gc>>(
                 continue;
             }
             let is_public = m.accessibility == MemberAccessibility::Access(Accessibility::Public);
-            let desc = MethodDescription::new(
-                *td,
-                lookup.clone(),
-                td.resolution,
-                MethodMemberIndex::Method(idx),
-            );
+            let desc = MethodDescription::new(*td, lookup.clone(), MethodMemberIndex::Method(idx));
             let is_static = !desc.signature().instance;
 
             let match_public = if is_public {

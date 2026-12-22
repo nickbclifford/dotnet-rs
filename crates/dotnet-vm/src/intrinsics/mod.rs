@@ -802,7 +802,6 @@ mod generic_slot_tests {
             MethodDescription::new(
                 TypeDescription::new(res, ty),
                 GenericLookup::default(),
-                res,
                 MethodMemberIndex::Method(0),
             )
         };

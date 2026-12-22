@@ -621,7 +621,7 @@ where
                                     .position(|f| f.name == key.name)
                                     .expect("field not found during read_cts_value patching");
 
-                                let field_desc = FieldDescription::new(td, td.resolution, index);
+                                let field_desc = FieldDescription::new(td, index);
                                 let field_type =
                                     self.get_field_type(resolution, &new_lookup, field_desc)?;
 

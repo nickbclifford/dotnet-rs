@@ -46,7 +46,6 @@ fn synchronized_executor(
     let method = MethodDescription::new(
         target,
         GenericLookup::default(),
-        resolution,
         MethodMemberIndex::Method(method_index),
     );
     #[allow(
@@ -333,7 +332,6 @@ fn synchronized_entry_failure_skips_body_handlers() {
     let method = MethodDescription::new(
         target,
         GenericLookup::default(),
-        resolution,
         MethodMemberIndex::Method(method_index),
     );
     #[allow(

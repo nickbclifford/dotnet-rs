@@ -1054,7 +1054,7 @@ fn method_implementation_flags(method: &MethodDescription) -> i32 {
     use dotnetdll::resolved::members::{BodyFormat, BodyManagement};
 
     if let Some(flags) = method
-        .method_resolution
+        .resolution()
         .raw_method_impl_flags(method.parent.index, method.method_member_index)
     {
         return i32::from(flags);

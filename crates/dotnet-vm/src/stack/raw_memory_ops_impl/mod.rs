@@ -1093,7 +1093,6 @@ mod safe_api_tests {
         let entry = dotnet_types::members::MethodDescription::new(
             TypeDescription::new(resolution, ty),
             Default::default(),
-            resolution,
             MethodMemberIndex::Method(0),
         );
         let td = TypeDescription::new(resolution, ty);

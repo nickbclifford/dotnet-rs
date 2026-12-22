@@ -615,12 +615,8 @@ mod constrained_lookup_tests {
             vec![long.clone(), string.clone()].into(),
             vec![string.clone(), long.clone()].into(),
         );
-        let target = MethodDescription::new(
-            implementation,
-            leaked.clone(),
-            res,
-            MethodMemberIndex::Method(0),
-        );
+        let target =
+            MethodDescription::new(implementation, leaked.clone(), MethodMemberIndex::Method(0));
         let actual =
             static_constraint_dispatch_lookup(&target, &implementation, &concrete, &leaked);
         assert_eq!(&*actual.type_generics, std::slice::from_ref(&int));
@@ -628,7 +624,6 @@ mod constrained_lookup_tests {
         let mut default_target = MethodDescription::new(
             interface,
             GenericLookup::default(),
-            res,
             MethodMemberIndex::Method(0),
         );
         default_target

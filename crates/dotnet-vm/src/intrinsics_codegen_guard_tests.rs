@@ -42,7 +42,6 @@ mod tests {
                 MethodDescription::new(
                     ty,
                     GenericLookup::default(),
-                    ty.resolution,
                     MethodMemberIndex::Method(index),
                 )
             })

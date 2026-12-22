@@ -206,7 +206,6 @@ pub fn run_cli() -> ExitCode {
     let entrypoint = MethodDescription::new(
         td,
         vm::GenericLookup::default(),
-        resolution,
         MethodMemberIndex::Method(method_index),
     );
     if let Err(e) = executor.entrypoint(entrypoint) {

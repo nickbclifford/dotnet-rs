@@ -311,7 +311,7 @@ pub fn intrinsic_runtime_helpers_create_span<'gc, T: SpanIntrinsicHost<'gc>>(
         dotnet_vm_ops::vm_try!(ctx.span_resolve_runtime_field(obj_ref))
     };
     let field = field_desc.field();
-    let field_resolution = field_desc.field_resolution;
+    let field_resolution = field_desc.resolution();
     let field_type = dotnet_vm_ops::vm_try!(lookup.make_concrete(
         field_resolution,
         field.return_type.clone(),

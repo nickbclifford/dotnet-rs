@@ -625,7 +625,6 @@ pub(super) fn enum_to_string<'gc, T: VesOps<'gc>>(
             let decimal_format = MethodDescription::new(
                 method.parent,
                 GenericLookup::default(),
-                method.resolution(),
                 MethodMemberIndex::Method(index),
             );
             ctx.push(receiver);
