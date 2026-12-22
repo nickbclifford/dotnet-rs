@@ -330,6 +330,79 @@ microseconds against the 0.28 ms difference, which points at plan 35's changes; 
 unverified. The A/B is unrun: build `bench-fat` at b3891846 and at HEAD and interleave them on a
 quiet host.
 
+## Re-capture after the handle change (2026-12-22)
+
+`main` at `87b7a83f`, against `6533f7e8` (the commit before the `Copy` handles).
+
+**Timing.** `bench-fat` `end_to_end` binaries on the default lane, run as the
+[timing baseline](#method) was (`taskset -c 8`, `RAYON_NUM_THREADS=4`, `--sample-size 10
+--warm-up-time 2 --measurement-time 4`, fresh `CRITERION_HOME`), before and after alternating, four
+rounds; the figure is the median of the per-round ratios. Another project's test run loaded the
+host for part of it, which produced single-round outliers and no disagreement between the
+remaining rounds.
+
+| Case | Before | After | Change |
+|---|---|---|---|
+| `alloc_throughput` | 359.3 ms | 279.5 ms | −22.4% |
+| `linq_pipeline` | 488.6 ms | 382.5 ms | −21.7% |
+| `gc` | 264.8 ms | 209.2 ms | −21.0% |
+| `conditional_weak_table_ops` | 4,774 ms | 3,771 ms | −20.8% |
+| `async_await` | 36.1 ms | 29.3 ms | −19.0% |
+| `ef_inmemory` | 1,914 ms | 1,562 ms | −18.6% |
+| `resource_warm_lookup` | 27.0 ms | 21.8 ms | −18.5% |
+| `gc_handle_ops` | 461.5 ms | 378.7 ms | −18.3% |
+| `generics` | 10,055 ms | 8,239 ms | −18.1% |
+| `json_dom` | 237.4 ms | 195.1 ms | −17.8% |
+| `reflection` | 326.9 ms | 270.7 ms | −17.4% |
+| `canonical_objects` | 1.42 ms | 1.19 ms | −17.1% |
+| `event_ready` | 12.7 ms | 10.4 ms | −16.9% |
+| `json` | 144.8 ms | 120.8 ms | −16.5% |
+| `exception_messages` | 33.1 ms | 27.7 ms | −16.1% |
+| `weak_reference_get` | 83.7 ms | 70.4 ms | −15.5% |
+| `gc_cross_arena` | 95.0 ms | 80.7 ms | −15.3% |
+| `dispatch` | 384.4 ms | 327.0 ms | −14.9% |
+| `resource_cold_load` | 6.54 ms | 5.66 ms | −13.5% |
+| `heap_access` | 442.7 ms | 391.1 ms | −10.9% |
+| `stack` | 481.6 ms | 452.9 ms | −6.4% |
+| `span_equality` | 202.2 ms | 188.2 ms | −6.0% |
+| `event_handoff` | 5.79 ms | 5.62 ms | −2.9% |
+| `unsafe_buffer` | 279.0 ms | 269.7 ms | −2.8% |
+| `arithmetic` | 228.9 ms | 230.2 ms | −0.9% |
+| `worker_join` | 9.01 ms | 8.96 ms | −0.5% |
+| `span` | 162.1 ms | 163.7 ms | +0.2% |
+| `memory` | 333.0 ms | 335.5 ms | +0.4% |
+| `string` | 343.0 ms | 340.6 ms | −1.2% |
+
+`json` and `string` are from a second run of six rounds each. `string`, the case plan 28b's
+reverts turned on, did not move.
+
+**Captures.** `target/perf-traces/36b/`: the 29 `end_to_end` cases, captured as [above](#method).
+Shares are of each case's CPU, averaged with each case weighing the same; "cases" counts those
+where the share reaches 5%.
+
+| Cost (inclusive unless noted) | Mean | Cases | Max |
+|---|---|---|---|
+| `Arc`/`Weak` self time | 18.5% | 21 | 28.6% |
+| `classify_intrinsic_with_signature` | 8.5% | 20 | 21.4% |
+| `pop_safe` | 7.3% | 14 | 25.5% |
+| `find_generic_method` | 7.0% | 19 | 19.8% |
+| `push` | 5.1% | 10 | 17.7% |
+| `build_method_key` | 5.0% | 14 | 13.9% |
+| `TypeDescription::type_name` | 4.3% | 15 | 10.4% |
+| `locate_field` | 3.5% | 7 | 19.5% |
+| `current_context` | 2.3% | 0 | 4.9% |
+
+`Arc`/`Weak` self time was 32–45% in the four cases [lead 1](#1-reference-counted-metadata-handles)
+quotes and is now 21–28% in them. By what is cloned or dropped:
+
+- `GenericLookup`'s two `Arc<[ConcreteType]>`: 5.6% dropping and 4.0% cloning. Cases with no
+  generic code (`gc`, `alloc_throughput`) are at 28%, so these are mostly empty argument lists;
+  `GenericLookup::default()` allocates two.
+- The resolver built by each `ctx.resolver()` call: about 5.5% across `VmResolverService::new` and
+  the drops of its `Arc`s (`ResolutionShared`, `VmResolverCaches`, `GlobalCaches`,
+  `SharedGlobalState`, `AssemblyLoader`, `LayoutManager`).
+- `ConcreteType`'s `Arc<BaseType>`: 1.2%.
+
 ## Finalizer startup failure hangs the main thread
 
 A correctness bug, not a performance finding, but this review hit it; it is now fixed, as the end of
