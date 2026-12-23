@@ -125,7 +125,7 @@
 use crate::{error::ExecutionError, stack::ops::VesOps};
 use dotnet_assemblies::AssemblyLoader;
 use dotnet_types::{
-    generics::{ConcreteType, GenericLookup},
+    generics::GenericLookup,
     members::{FieldDescription, MethodDescription},
 };
 
@@ -517,7 +517,7 @@ pub fn intrinsic_constructor_call<'gc, T: VesOps<'gc>>(
 pub fn intrinsic_field<'gc, T: VesOps<'gc>>(
     ctx: &mut T,
     field: FieldDescription,
-    type_generics: Arc<[ConcreteType]>,
+    type_generics: dotnet_types::generics::GenericArgs,
     is_address: bool,
 ) -> StepResult {
     vm_trace_intrinsic!(

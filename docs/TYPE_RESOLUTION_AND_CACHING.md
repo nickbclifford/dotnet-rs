@@ -216,8 +216,11 @@ Provides a scoped view of the resolution state. Its fields are:
 - Method-level generics (`Foo<M>` → `Foo<string>`)
 - Nested generics (e.g., `Dictionary<K, List<V>>`)
 
-`GenericLookup` contains two argument arrays, `type_generics` and `method_generics` (both
-`Arc<[ConcreteType]>`), plus a private hash computed eagerly from both arrays. Construct lookups
+`GenericLookup` contains two argument lists, `type_generics` and `method_generics` (both
+`GenericArgs`), plus a private hash computed eagerly from both lists. `GenericArgs` dereferences to
+`[ConcreteType]`; a non-empty list is a shared `Arc<[ConcreteType]>` and the empty list holds no
+allocation, so cloning or dropping the lookup of a non-generic method touches no reference count.
+Construct lookups
 through `new`, `from_type_arc`, or `from_arcs`. Replace an argument array only through
 `set_type_generics` or `set_method_generics`, which recompute the hash; direct assignment to the
 public fields would desynchronize the cache key. The fields remain public for read compatibility.

@@ -239,8 +239,7 @@ pub fn generate_intrinsic_phf(out_dir: &OsStr, entries: &[IntrinsicEntry]) {
     dispatch_code.push_str("    id: FieldIntrinsicId,\n");
     dispatch_code.push_str("    ctx: &mut T,\n");
     dispatch_code.push_str("    field: dotnet_types::members::FieldDescription,\n");
-    dispatch_code
-        .push_str("    type_generics: std::sync::Arc<[dotnet_types::generics::ConcreteType]>,\n");
+    dispatch_code.push_str("    type_generics: dotnet_types::generics::GenericArgs,\n");
     dispatch_code.push_str("    is_address: bool,\n");
     dispatch_code.push_str(") -> crate::StepResult {\n");
     dispatch_code.push_str("    match id {\n");

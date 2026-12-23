@@ -1184,11 +1184,10 @@ mod host_adapter_trait_tests {
     use super::VesContext;
     use crate::StepResult;
     use dotnet_types::{
-        generics::{ConcreteType, GenericLookup},
+        generics::GenericLookup,
         members::{FieldDescription, MethodDescription},
     };
     use dotnet_vm_ops::ops as vm_ops;
-    use std::sync::Arc;
 
     #[test]
     fn ves_context_implements_vm_ops_host_traits() {
@@ -1211,7 +1210,12 @@ mod host_adapter_trait_tests {
     #[test]
     fn vm_ops_hosts_cover_intrinsic_handler_bounds() {
         fn assert_string_handler<'gc, T: vm_ops::StringIntrinsicHost<'gc>>() {
-            let _handler: fn(&mut T, FieldDescription, Arc<[ConcreteType]>, bool) -> StepResult =
+            let _handler: fn(
+                &mut T,
+                FieldDescription,
+                dotnet_types::generics::GenericArgs,
+                bool,
+            ) -> StepResult =
                 dotnet_intrinsics_string::accessors::intrinsic_field_string_empty::<T>;
         }
 

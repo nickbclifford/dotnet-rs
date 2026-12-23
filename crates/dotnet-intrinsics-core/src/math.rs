@@ -9,7 +9,6 @@ use dotnet_value::{StackValue, object::ObjectRef, pointer::PointerOrigin};
 use dotnet_vm_data::StepResult;
 use dotnet_vm_ops::ops::{ExceptionOps, RawMemoryOps, TypeLayoutOps, TypedStackOps};
 use dotnetdll::prelude::BaseType;
-use std::sync::Arc;
 
 #[dotnet_intrinsic("static bool System.Runtime.Intrinsics.Vector512::get_IsHardwareAccelerated()")]
 #[dotnet_intrinsic("static bool System.Numerics.Vector::get_IsHardwareAccelerated()")]
@@ -1051,7 +1050,7 @@ where
 pub fn intrinsic_bitconverter_is_little_endian<'gc, T: TypedStackOps<'gc>>(
     ctx: &mut T,
     _field: FieldDescription,
-    _type_generics: Arc<[ConcreteType]>,
+    _type_generics: dotnet_types::generics::GenericArgs,
     _is_address: bool,
 ) -> StepResult {
     ctx.push_i32(1);

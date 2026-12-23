@@ -2,7 +2,7 @@ use crate::UnsafeIntrinsicHost;
 use dotnet_macros::{dotnet_intrinsic, dotnet_intrinsic_field};
 use dotnet_types::{
     error::ExecutionError,
-    generics::{ConcreteType, GenericLookup},
+    generics::GenericLookup,
     members::{FieldDescription, MethodDescription},
 };
 use dotnet_value::{
@@ -11,7 +11,6 @@ use dotnet_value::{
 };
 use dotnet_vm_data::StepResult;
 use dotnet_vm_ops::ops::{EvalStackOps, TypedStackOps};
-use std::sync::Arc;
 
 pub(super) fn offset_ptr<'gc>(
     val: StackValue<'gc>,
@@ -133,7 +132,7 @@ pub fn intrinsic_marshal_offset_of<'gc, T: UnsafeIntrinsicHost<'gc>>(
 pub fn intrinsic_field_intptr_zero<'gc, T: EvalStackOps<'gc> + TypedStackOps<'gc>>(
     ctx: &mut T,
     _field: FieldDescription,
-    _type_generics: Arc<[ConcreteType]>,
+    _type_generics: dotnet_types::generics::GenericArgs,
     _is_address: bool,
 ) -> StepResult {
     ctx.push(StackValue::NativeInt(0));

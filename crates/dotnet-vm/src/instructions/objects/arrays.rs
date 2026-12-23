@@ -326,7 +326,7 @@ fn store_is_compatible<'gc, T: ResolutionOps<'gc> + ReflectionOps<'gc> + LoaderO
 enum StoredType {
     Object {
         description: dotnet_types::TypeDescription,
-        type_generics: std::sync::Arc<[dotnet_types::generics::ConcreteType]>,
+        type_generics: dotnet_types::generics::GenericArgs,
     },
     String,
     Array {

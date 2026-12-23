@@ -70,7 +70,7 @@ where
                 tracing::debug!("find_generic_method: User method={:?}", m);
                 // Without a MethodSpec the callee has no method generics of its own; the caller's
                 // must not leak into the callee's lookup (intrinsics read them as the callee's).
-                new_lookup.set_method_generics(Arc::new([]));
+                new_lookup.set_method_generics(Default::default());
                 m
             }
             MethodSource::Generic(g) => {
@@ -100,7 +100,7 @@ where
                 .generic_parameters
                 .len();
             if parent_arity == 0 {
-                new_lookup.set_type_generics(Arc::new([]));
+                new_lookup.set_type_generics(Default::default());
             } else if !parent_lookup.type_generics.is_empty() {
                 new_lookup.set_type_generics(parent_lookup.type_generics);
             }
@@ -120,7 +120,7 @@ where
                 .generic_parameters
                 .is_empty()
         {
-            new_lookup.set_type_generics(Arc::new([]));
+            new_lookup.set_type_generics(Default::default());
         }
 
         #[cfg(feature = "generic-constraint-validation")]

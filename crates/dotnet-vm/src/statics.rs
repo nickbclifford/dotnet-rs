@@ -231,7 +231,7 @@ pub struct StaticStorageManager {
     thread_statics: RwLock<ThreadStatics>,
     /// Loader-resolved canonical type arguments, remembered per raw spelling by `init` so the
     /// loader-free lookups (`get`, `get_init_state`, ...) agree with the keys `init` created.
-    canonical_args: RwLock<HashMap<GenericLookup, Arc<[ConcreteType]>>>,
+    canonical_args: RwLock<HashMap<GenericLookup, dotnet_types::generics::GenericArgs>>,
     /// Active initialization dependencies, including independently parked segments on one thread.
     wait_graph: OrderedMutex<levels::StaticWaitGraph, WaitGraph>,
     pool_placeholder: FieldStorage,
@@ -648,7 +648,7 @@ impl StaticStorageManager {
         if let Some(known) = self.canonical_args.read().get(&raw) {
             return GenericLookup::from_arcs(known.clone(), generics.method_generics.clone());
         }
-        let canonical: Arc<[ConcreteType]> = generics
+        let canonical: dotnet_types::generics::GenericArgs = generics
             .type_generics
             .iter()
             .map(|arg| canonical_concrete(arg, loader))

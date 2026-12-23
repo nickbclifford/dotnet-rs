@@ -2243,7 +2243,7 @@ fn p24_unsafe_byte_offset_direction_and_deref() {
         MethodMemberIndex::Method(method_member_index),
     );
     let add_generics = GenericLookup::from_arcs(
-        Arc::new([]),
+        Default::default(),
         vec![ConcreteType::new(ResolutionS::NULL, BaseType::Int32)].into(),
     );
 
@@ -2414,7 +2414,7 @@ fn byte_memmove_ignores_leaked_method_generics() {
     );
     // The lookup an enclosing `Method<long>` would hand a non-generic callee if it leaked.
     let leaked = GenericLookup::from_arcs(
-        Arc::new([]),
+        Default::default(),
         vec![ConcreteType::new(ResolutionS::NULL, BaseType::Int64)].into(),
     );
 

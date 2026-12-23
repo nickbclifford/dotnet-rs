@@ -2,7 +2,7 @@ use crate::NULL_REF_MSG;
 use dotnet_macros::{dotnet_intrinsic, dotnet_intrinsic_field};
 use dotnet_types::{
     WellKnown,
-    generics::{ConcreteType, GenericLookup},
+    generics::GenericLookup,
     members::{FieldDescription, MethodDescription},
 };
 use dotnet_utils::ByteOffset;
@@ -11,7 +11,6 @@ use dotnet_vm_data::StepResult;
 use dotnet_vm_ops::ops::{
     ExceptionOps, LoaderOps, RawMemoryOps, StringIntrinsicHost, TypedStackOps,
 };
-use std::sync::Arc;
 
 /// System.String::get_Chars(int)
 #[dotnet_intrinsic("char System.String::get_Chars(int)")]
@@ -104,7 +103,7 @@ pub fn intrinsic_string_get_raw_data<'gc, T: TypedStackOps<'gc> + ExceptionOps<'
 pub fn intrinsic_field_string_empty<'gc, T: StringIntrinsicHost<'gc>>(
     ctx: &mut T,
     _field: FieldDescription,
-    _type_generics: Arc<[ConcreteType]>,
+    _type_generics: dotnet_types::generics::GenericArgs,
     _is_address: bool,
 ) -> StepResult {
     ctx.push_empty_string();
@@ -115,7 +114,7 @@ pub fn intrinsic_field_string_empty<'gc, T: StringIntrinsicHost<'gc>>(
 pub fn intrinsic_field_string_length<'gc, T: StringIntrinsicHost<'gc>>(
     ctx: &mut T,
     _field: FieldDescription,
-    _type_generics: Arc<[ConcreteType]>,
+    _type_generics: dotnet_types::generics::GenericArgs,
     is_address: bool,
 ) -> StepResult {
     if is_address {

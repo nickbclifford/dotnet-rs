@@ -242,7 +242,7 @@ impl ConcreteType {
                 cache.put(self.clone(), arc.clone());
                 arc
             });
-            GenericLookup::from_type_arc(type_generics)
+            GenericLookup::from_type_arc(type_generics.into())
         } else {
             GenericLookup::default()
         }
@@ -390,23 +390,131 @@ pub fn member_to_method_type(src: &TypeSource<dotnetdll::prelude::MemberType>) -
     }
 }
 
+/// An immutable, cheaply cloned list of generic arguments.
+///
+/// Most lookups carry no arguments, and those are cloned and dropped on every call and field
+/// access. The empty list is therefore stored without an allocation or a reference count; only a
+/// non-empty list shares an `Arc`. The type dereferences to `[ConcreteType]`, and equality and
+/// hashing are the slice's.
+#[derive(Clone, Default)]
+pub struct GenericArgs(Option<Arc<[ConcreteType]>>);
+
+impl GenericArgs {
+    /// The empty argument list.
+    pub const EMPTY: Self = Self(None);
+
+    /// Whether both lists are the same allocation, or both are empty.
+    pub fn ptr_eq(this: &Self, other: &Self) -> bool {
+        match (&this.0, &other.0) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+}
+
+impl std::ops::Deref for GenericArgs {
+    type Target = [ConcreteType];
+
+    #[inline]
+    fn deref(&self) -> &[ConcreteType] {
+        match &self.0 {
+            Some(args) => args,
+            None => &[],
+        }
+    }
+}
+
+impl From<Arc<[ConcreteType]>> for GenericArgs {
+    fn from(args: Arc<[ConcreteType]>) -> Self {
+        if args.is_empty() {
+            Self(None)
+        } else {
+            Self(Some(args))
+        }
+    }
+}
+
+impl From<Vec<ConcreteType>> for GenericArgs {
+    fn from(args: Vec<ConcreteType>) -> Self {
+        if args.is_empty() {
+            Self(None)
+        } else {
+            Self(Some(args.into()))
+        }
+    }
+}
+
+impl<const N: usize> From<Arc<[ConcreteType; N]>> for GenericArgs {
+    fn from(args: Arc<[ConcreteType; N]>) -> Self {
+        if N == 0 { Self(None) } else { Self(Some(args)) }
+    }
+}
+
+impl From<&[ConcreteType]> for GenericArgs {
+    fn from(args: &[ConcreteType]) -> Self {
+        if args.is_empty() {
+            Self(None)
+        } else {
+            Self(Some(args.into()))
+        }
+    }
+}
+
+impl FromIterator<ConcreteType> for GenericArgs {
+    fn from_iter<I: IntoIterator<Item = ConcreteType>>(iter: I) -> Self {
+        iter.into_iter().collect::<Vec<_>>().into()
+    }
+}
+
+impl<'a> IntoIterator for &'a GenericArgs {
+    type Item = &'a ConcreteType;
+    type IntoIter = std::slice::Iter<'a, ConcreteType>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl PartialEq for GenericArgs {
+    fn eq(&self, other: &Self) -> bool {
+        Self::ptr_eq(self, other) || **self == **other
+    }
+}
+
+impl Eq for GenericArgs {}
+
+impl Hash for GenericArgs {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        (**self).hash(state);
+    }
+}
+
+impl Debug for GenericArgs {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        (**self).fmt(f)
+    }
+}
+
+static_collect!(GenericArgs);
+
 /// Type and method arguments used when specializing metadata descriptors.
 ///
-/// The argument slices remain public for read compatibility, but their values form the input to
+/// The argument lists remain public for read compatibility, but their values form the input to
 /// a private memoized hash. Replace them only through [`Self::set_type_generics`] and
 /// [`Self::set_method_generics`]; direct field assignment would leave that hash stale.
 #[derive(Clone)]
 pub struct GenericLookup {
-    /// Type-level generic arguments. Use [`Self::set_type_generics`] to replace this slice.
-    pub type_generics: Arc<[ConcreteType]>,
-    /// Method-level generic arguments. Use [`Self::set_method_generics`] to replace this slice.
-    pub method_generics: Arc<[ConcreteType]>,
+    /// Type-level generic arguments. Use [`Self::set_type_generics`] to replace this list.
+    pub type_generics: GenericArgs,
+    /// Method-level generic arguments. Use [`Self::set_method_generics`] to replace this list.
+    pub method_generics: GenericArgs,
     hash: u64,
 }
 
 impl Default for GenericLookup {
     fn default() -> Self {
-        Self::from_arcs(Arc::new([]), Arc::new([]))
+        Self::from_arcs(GenericArgs::EMPTY, GenericArgs::EMPTY)
     }
 }
 
@@ -445,17 +553,14 @@ impl GenericLookup {
 
     /// Construct a lookup from an already-owned `Arc<[ConcreteType]>`, avoiding the
     /// `Vec → Arc` allocation that `new` incurs. Method arguments are empty.
-    pub fn from_type_arc(type_generics: Arc<[ConcreteType]>) -> Self {
-        Self::from_arcs(type_generics, Arc::new([]))
+    pub fn from_type_arc(type_generics: GenericArgs) -> Self {
+        Self::from_arcs(type_generics, GenericArgs::EMPTY)
     }
 
     /// Constructs a lookup from already-owned type and method argument slices.
     ///
     /// The memoized hash is computed eagerly from both slices.
-    pub fn from_arcs(
-        type_generics: Arc<[ConcreteType]>,
-        method_generics: Arc<[ConcreteType]>,
-    ) -> Self {
+    pub fn from_arcs(type_generics: GenericArgs, method_generics: GenericArgs) -> Self {
         let hash = Self::compute_hash(&type_generics, &method_generics);
         Self {
             type_generics,
@@ -467,7 +572,7 @@ impl GenericLookup {
     /// Replaces the type-level arguments and refreshes the memoized hash.
     ///
     /// Use this instead of assigning to [`Self::type_generics`] directly.
-    pub fn set_type_generics(&mut self, type_generics: Arc<[ConcreteType]>) {
+    pub fn set_type_generics(&mut self, type_generics: GenericArgs) {
         self.hash = Self::compute_hash(&type_generics, &self.method_generics);
         self.type_generics = type_generics;
     }
@@ -475,7 +580,7 @@ impl GenericLookup {
     /// Replaces the method-level arguments and refreshes the memoized hash.
     ///
     /// Use this instead of assigning to [`Self::method_generics`] directly.
-    pub fn set_method_generics(&mut self, method_generics: Arc<[ConcreteType]>) {
+    pub fn set_method_generics(&mut self, method_generics: GenericArgs) {
         self.hash = Self::compute_hash(&self.type_generics, &method_generics);
         self.method_generics = method_generics;
     }
@@ -599,7 +704,8 @@ impl GenericLookup {
                             }
 
                             let td = _loader.locate_type(res, base)?;
-                            let lookup = GenericLookup::from_arcs(parameters.into(), Arc::new([]));
+                            let lookup =
+                                GenericLookup::from_arcs(parameters.into(), GenericArgs::EMPTY);
                             let generic_parameters = &td.definition().generic_parameters;
 
                             // A zero-arity definition has nothing to validate; this occurs on
@@ -1239,7 +1345,7 @@ mod generic_lookup_arg_tests {
     #[test]
     fn type_arg_returns_requested_slot() {
         let ty = sample_type();
-        let lookup = GenericLookup::from_arcs(vec![ty.clone()].into(), Arc::new([]));
+        let lookup = GenericLookup::from_arcs(vec![ty.clone()].into(), GenericArgs::EMPTY);
 
         assert_eq!(lookup.type_arg(0), Ok(&ty));
         assert_eq!(lookup.cloned_type_arg(0), Ok(ty));
@@ -1248,7 +1354,7 @@ mod generic_lookup_arg_tests {
     #[test]
     fn method_arg_returns_requested_slot() {
         let ty = sample_method_type();
-        let lookup = GenericLookup::from_arcs(Arc::new([]), vec![ty.clone()].into());
+        let lookup = GenericLookup::from_arcs(GenericArgs::EMPTY, vec![ty.clone()].into());
 
         assert_eq!(lookup.method_arg(0), Ok(&ty));
         assert_eq!(lookup.cloned_method_arg(0), Ok(ty));
@@ -1280,7 +1386,8 @@ mod generic_lookup_arg_tests {
     #[test]
     fn structural_equality_checks_both_argument_slices_despite_hash_collisions() {
         let mut type_only = GenericLookup::new(vec![sample_type()]);
-        let mut method_only = GenericLookup::from_arcs(Arc::new([]), vec![sample_type()].into());
+        let mut method_only =
+            GenericLookup::from_arcs(GenericArgs::EMPTY, vec![sample_type()].into());
         let different_type = GenericLookup::new(vec![sample_method_type()]);
         type_only.hash = different_type.hash;
         method_only.hash = different_type.hash;

@@ -282,7 +282,7 @@ pub trait IntrinsicDispatchOps<'gc> {
     fn execute_intrinsic_field(
         &mut self,
         field: FieldDescription,
-        type_generics: Arc<[ConcreteType]>,
+        type_generics: dotnet_types::generics::GenericArgs,
         is_address: bool,
     ) -> StepResult;
     fn dispatch_intrinsic_constructor(

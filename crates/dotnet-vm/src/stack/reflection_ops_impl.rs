@@ -14,7 +14,7 @@ use crate::{
 use dotnet_types::{
     TypeDescription,
     error::{ExecutionError, TypeResolutionError},
-    generics::{ConcreteType, GenericLookup},
+    generics::GenericLookup,
     members::{FieldDescription, MethodDescription},
     resolution::ResolutionS,
     runtime::RuntimeType,
@@ -190,7 +190,7 @@ impl<'a, 'gc> IntrinsicDispatchOps<'gc> for VesContext<'a, 'gc> {
     fn execute_intrinsic_field(
         &mut self,
         field: FieldDescription,
-        type_generics: Arc<[ConcreteType]>,
+        type_generics: dotnet_types::generics::GenericArgs,
         is_address: bool,
     ) -> StepResult {
         crate::intrinsics::intrinsic_field(self, field, type_generics, is_address)
