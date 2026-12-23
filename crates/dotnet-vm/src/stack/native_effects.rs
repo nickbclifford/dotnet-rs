@@ -2980,12 +2980,11 @@ impl<'gc> VesContext<'_, 'gc> {
                                 "yielded synchronous native changed its operand window",
                             );
                         }
-                        let intrinsic = crate::intrinsics::classify_intrinsic(
-                            &method,
-                            self.loader(),
-                            Some(&self.shared.caches.intrinsic_registry),
-                        )
-                        .map(|metadata| metadata.handler);
+                        let intrinsic = self
+                            .shared
+                            .caches
+                            .classify_intrinsic(&method, self.loader())
+                            .map(|metadata| metadata.handler);
                         if let Some(intrinsic) = intrinsic {
                             let backend = self.selected_sync_backend(
                                 method,
@@ -3556,12 +3555,7 @@ impl<'gc> VesContext<'_, 'gc> {
             )
             && let Some(return_contract) = invocation.return_contract
             && self.queued_type_arguments_are_canonical(&invocation)
-            && let Some(metadata) = crate::intrinsics::classify_intrinsic_with_signature(
-                method,
-                self.loader(),
-                Some(&self.shared.caches.intrinsic_registry),
-                method.signature(),
-            )
+            && let Some(metadata) = self.shared.caches.classify_intrinsic(method, self.loader())
             && !metadata.uses_native_entry
             && metadata.handler != crate::intrinsics::MethodIntrinsicId::Missing
         {

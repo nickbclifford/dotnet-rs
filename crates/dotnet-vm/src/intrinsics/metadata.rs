@@ -139,7 +139,7 @@ pub fn classify_intrinsic(
 }
 
 /// Reuse the decoded target signature when the invocation also needs its operand/result shape.
-pub(crate) fn classify_intrinsic_with_signature(
+fn classify_intrinsic_with_signature(
     method: &MethodDescription,
     loader: &AssemblyLoader,
     registry: Option<&IntrinsicRegistry>,

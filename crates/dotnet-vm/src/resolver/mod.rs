@@ -120,16 +120,8 @@ impl VmResolverCaches {
 }
 
 impl IntrinsicCacheAdapter for VmResolverCaches {
-    fn get_intrinsic_cached(&self, method: &MethodDescription) -> Option<bool> {
-        self.caches.intrinsic_cache.get(method)
-    }
-
-    fn set_intrinsic_cached(&self, method: MethodDescription, is_intrinsic: bool) {
-        self.caches.intrinsic_cache.insert(method, is_intrinsic);
-    }
-
-    fn compute_is_intrinsic(&self, method: MethodDescription, loader: &AssemblyLoader) -> bool {
-        intrinsics::is_intrinsic(method, loader, &self.caches.intrinsic_registry)
+    fn is_intrinsic(&self, method: &MethodDescription, loader: &AssemblyLoader) -> bool {
+        self.caches.classify_intrinsic(method, loader).is_some()
     }
 
     fn get_intrinsic_field_cached(&self, field: &FieldDescription) -> Option<bool> {

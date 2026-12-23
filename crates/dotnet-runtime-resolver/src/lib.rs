@@ -44,9 +44,9 @@ pub trait ResolverThreadSafety {}
 impl<T> ResolverThreadSafety for T {}
 
 pub trait IntrinsicCacheAdapter: ResolverThreadSafety + 'static {
-    fn get_intrinsic_cached(&self, method: &MethodDescription) -> Option<bool>;
-    fn set_intrinsic_cached(&self, method: MethodDescription, is_intrinsic: bool);
-    fn compute_is_intrinsic(&self, method: MethodDescription, loader: &AssemblyLoader) -> bool;
+    /// Whether `method` has a native implementation. The adapter owns the cache, because it keeps
+    /// the full classification and this answer is derived from it.
+    fn is_intrinsic(&self, method: &MethodDescription, loader: &AssemblyLoader) -> bool;
 
     fn get_intrinsic_field_cached(&self, field: &FieldDescription) -> Option<bool>;
     fn set_intrinsic_field_cached(&self, field: FieldDescription, is_intrinsic: bool);

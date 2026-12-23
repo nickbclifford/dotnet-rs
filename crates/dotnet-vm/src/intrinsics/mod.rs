@@ -150,7 +150,6 @@ include!(concat!(env!("OUT_DIR"), "/intrinsics_phf.rs"));
 pub mod text_ops;
 pub mod value_type;
 
-pub(crate) use metadata::classify_intrinsic_with_signature;
 pub use metadata::{IntrinsicKind, IntrinsicMetadata, classify_intrinsic};
 
 use super::{StepResult, context::ResolutionContext};
@@ -388,15 +387,6 @@ impl<'a> std::fmt::Write for StackWrite<'a> {
     }
 }
 
-/// Checks if a method is an intrinsic that should be handled by the VM.
-pub fn is_intrinsic(
-    method: MethodDescription,
-    loader: &AssemblyLoader,
-    registry: &IntrinsicRegistry,
-) -> bool {
-    classify_intrinsic(&method, loader, Some(registry)).is_some()
-}
-
 pub fn is_intrinsic_field(
     field: FieldDescription,
     loader: &AssemblyLoader,
@@ -459,11 +449,10 @@ pub fn intrinsic_constructor_call<'gc, T: VesOps<'gc>>(
             .record_intrinsic_signature_call(signature);
     }
 
-    let metadata = classify_intrinsic(
-        &method,
-        ctx.loader(),
-        Some(&ctx.shared().caches.intrinsic_registry),
-    );
+    let metadata = ctx
+        .shared()
+        .caches
+        .classify_intrinsic(&method, ctx.loader());
     // `intrinsic_constructor_call` is entered from paths that already classify/cached the method as
     // intrinsic, so this branch should almost always be taken.
     if vm_likely!(metadata.is_some()) {

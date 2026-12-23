@@ -178,8 +178,10 @@ define_global_caches! {
             MethodDescription
         )
     };
-    /// Cache for intrinsic checks: method -> `is_intrinsic`.
-    intrinsic_cache: LockedCache<MethodDescription, bool> => {
+    /// Cache for intrinsic classification: method -> its handler metadata, or `None` for a
+    /// method the VM does not implement natively. Read through
+    /// [`GlobalCaches::classify_intrinsic`].
+    intrinsic_cache: LockedCache<MethodDescription, Option<crate::intrinsics::IntrinsicMetadata>> => {
         kind: CacheKind::Intrinsic,
         capacity: unbounded,
         front: (none)
@@ -435,6 +437,26 @@ pub struct SharedGlobalState {
 static_assertions::assert_not_impl_all!(SharedGlobalState: Send);
 
 impl GlobalCaches {
+    /// Classifies `method` as intrinsic or not, computing the answer once per method.
+    ///
+    /// Every call dispatch asks this. The uncached classification formats the declaring type's
+    /// name into a registry key and, on a registry miss, walks the method's custom attributes, so
+    /// it must not run per call. The answer depends only on the method's metadata and the
+    /// registry, both fixed for the lifetime of these caches.
+    pub(crate) fn classify_intrinsic(
+        &self,
+        method: &MethodDescription,
+        loader: &AssemblyLoader,
+    ) -> Option<crate::intrinsics::IntrinsicMetadata> {
+        if let Some(cached) = self.intrinsic_cache.get(method) {
+            return cached;
+        }
+        let result =
+            crate::intrinsics::classify_intrinsic(method, loader, Some(&self.intrinsic_registry));
+        self.intrinsic_cache.insert(method.clone(), result.clone());
+        result
+    }
+
     pub fn get_method_info(
         &self,
         method: MethodDescription,

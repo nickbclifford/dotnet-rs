@@ -75,7 +75,7 @@ Multi-phase process:
 1. **Token → descriptor**: `VmResolverService::locate_method()` maps a metadata token (`UserMethod`) to a `MethodDescription`, applying generic substitutions.
 2. **Virtual dispatch**: For `callvirt`, `resolve_virtual_method()` finds the most-derived implementation. It first checks the `vmt_cache` in `GlobalCaches`. If missing, it iterates through ancestors (via `AssemblyLoader::ancestors`) and uses `find_and_cache_method()` to locate the implementation matching the base method's signature.
 3. **Generic instantiation**: `find_generic_method()` applies `GenericLookup` from the `ResolutionContext` to specialize the method and its parent type.
-4. **Intrinsic check**: the resolver's `is_intrinsic_cached()` answers whether a method has a native implementation (`GlobalCaches::intrinsic_cache` over the `IntrinsicRegistry`). The dispatch-time classification is `crate::intrinsics::classify_intrinsic`, called from `dispatch_resolved_method_with_mode` (see [Resolution ↔ Intrinsics](#resolution--intrinsics)).
+4. **Intrinsic check**: the resolver's `is_intrinsic_cached()` answers whether a method has a native implementation. `GlobalCaches::classify_intrinsic` computes the classification once per method with `crate::intrinsics::classify_intrinsic` and keeps it in `GlobalCaches::intrinsic_cache`; the yes/no answer is whether that classification exists. Dispatch reads the same cache from `dispatch_resolved_method` (see [Resolution ↔ Intrinsics](#resolution--intrinsics)).
 
 ### Field Resolution
 
@@ -278,7 +278,7 @@ accesses to the `Failed` type throw it again.
 ## Non-Obvious Connections
 
 ### Resolution ↔ Intrinsics
-`dispatch_resolved_method_with_mode` (`dotnet-vm/src/stack/call_ops_impl.rs`) calls `crate::intrinsics::classify_intrinsic` before dispatching a method call. If a method is intrinsic, execution bypasses CIL interpretation entirely. Instead, the `IntrinsicRegistry` uses a Perfect Hash Function (PHF) to map the method signature to a stable `MethodIntrinsicId`. This ID is then passed to a monomorphic dispatcher that calls the native Rust handler. This pipeline ensures that intrinsic lookups are fast and that the final call is a direct, inlinable function call. The resolver's `is_intrinsic_cached` (`dotnet-runtime-resolver/src/methods.rs`) caches the yes/no answer in `GlobalCaches`.
+`dispatch_resolved_method` (`dotnet-vm/src/stack/call_ops_impl.rs`) calls `GlobalCaches::classify_intrinsic` before dispatching a method call. If a method is intrinsic, execution bypasses CIL interpretation entirely. Instead, the `IntrinsicRegistry` uses a Perfect Hash Function (PHF) to map the method signature to a stable `MethodIntrinsicId`. This ID is then passed to a monomorphic dispatcher that calls the native Rust handler. This pipeline ensures that intrinsic lookups are fast and that the final call is a direct, inlinable function call. The classification is cached per method in `GlobalCaches::intrinsic_cache`, so the registry key is formatted once per method and not on every call; the resolver's `is_intrinsic_cached` (`dotnet-runtime-resolver/src/methods.rs`) derives its yes/no answer from the same entry.
 
 ### Resolution ↔ Layout ↔ GC
 Layout computation produces `GcDesc` which the GC uses during tracing to know which bytes in an object are managed references. This connects the type system to the garbage collector.

@@ -982,12 +982,10 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
             return self.dispatch_managed_method_frame(method, lookup, invocation);
         }
 
-        let intrinsic_metadata = crate::intrinsics::classify_intrinsic_with_signature(
-            &method,
-            self.loader(),
-            Some(&self.shared.caches.intrinsic_registry),
-            signature,
-        );
+        let intrinsic_metadata = self
+            .shared
+            .caches
+            .classify_intrinsic(&method, self.loader());
         // Instrumented benchmarks for current workloads report intrinsic_call_total=0.
         if vm_unlikely!(intrinsic_metadata.is_some()) {
             let metadata = intrinsic_metadata.expect("intrinsic metadata must exist");
@@ -1445,12 +1443,11 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
         lookup: GenericLookup,
     ) -> StepResult {
         // If we can't safely tail-call, fall back to the regular call path.
-        if crate::intrinsics::classify_intrinsic(
-            &method,
-            self.loader(),
-            Some(&self.shared.caches.intrinsic_registry),
-        )
-        .is_some()
+        if self
+            .shared
+            .caches
+            .classify_intrinsic(&method, self.loader())
+            .is_some()
         {
             return self.dispatch_method(method, lookup);
         }

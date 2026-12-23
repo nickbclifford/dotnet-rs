@@ -30,15 +30,7 @@ where
 
     #[inline]
     pub fn is_intrinsic_cached(&self, method: MethodDescription) -> bool {
-        if let Some(cached) = self.caches.get_intrinsic_cached(&method) {
-            return cached;
-        }
-
-        let result = self
-            .caches
-            .compute_is_intrinsic(method.clone(), self.loader());
-        self.caches.set_intrinsic_cached(method, result);
-        result
+        self.caches.is_intrinsic(&method, self.loader())
     }
 
     #[inline]
