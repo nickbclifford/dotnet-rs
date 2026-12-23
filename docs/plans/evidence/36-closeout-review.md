@@ -403,6 +403,41 @@ quotes and is now 21–28% in them. By what is cloned or dropped:
   `SharedGlobalState`, `AssemblyLoader`, `LayoutManager`).
 - `ConcreteType`'s `Arc<BaseType>`: 1.2%.
 
+### Call-path batch (2026-12-22)
+
+Three changes followed from this capture, each measured against the one before it with the
+`end_to_end` method above (three interleaved rounds, median of per-round ratios, times in ms):
+
+1. `69c39750`: `GenericArgs` holds an empty argument list without an `Arc`.
+2. `957108a5`: `GlobalCaches::intrinsic_cache` stores each method's classification, so dispatch no
+   longer formats a registry key per call.
+3. `ed5f5ba6`: `SharedGlobalState` owns one `VmResolverService` and `ctx.resolver()` borrows it.
+
+| Case | Before | After all three | 1 | 2 | 3 | Total |
+|---|---|---|---|---|---|---|
+| json | 120.89 | 79.06 | −17.0% | −13.2% | −8.9% | −34.6% |
+| exception_messages | 27.72 | 19.87 | −13.0% | −10.5% | −7.0% | −28.0% |
+| reflection | 271.09 | 198.13 | −15.6% | −9.7% | −4.4% | −26.8% |
+| json_dom | 195.03 | 145.44 | −8.2% | −14.6% | −4.4% | −25.4% |
+| dispatch | 323.62 | 252.74 | −11.3% | −6.1% | −5.2% | −22.3% |
+| generics | 8190.89 | 6404.12 | −7.5% | −12.9% | −3.0% | −22.2% |
+| alloc_throughput | 278.06 | 218.02 | −11.3% | −5.1% | −6.9% | −21.3% |
+| gc | 206.34 | 163.53 | −11.0% | −5.5% | −5.7% | −20.8% |
+| async_await | 29.01 | 22.98 | −7.7% | −10.2% | −4.4% | −20.8% |
+| ef_inmemory | 1542.69 | 1244.48 | −7.4% | −9.3% | −4.1% | −19.3% |
+| linq_pipeline | 380.84 | 312.06 | −6.7% | −7.8% | −4.7% | −18.2% |
+| heap_access | 392.15 | 352.70 | −5.3% | −3.4% | −3.1% | −10.1% |
+| stack | 437.81 | 414.58 | −3.1% | −3.1% | −0.7% | −5.9% |
+| string | 346.49 | 333.58 | −5.5% | +3.0% | −0.7% | −2.9% |
+| arithmetic | 224.32 | 224.20 | +1.0% | −1.4% | −0.6% | −1.0% |
+| span | 157.99 | 159.16 | −1.2% | +1.1% | +0.8% | −0.0% |
+
+The other 13 `end_to_end` cases were not run. A first two-way run of change 1 alone showed
+`arithmetic` +3.9% and `span` +2.6%; the four-way run put them at +1.0% and
+−1.2%, and both end level with the baseline, so those are read as code-layout noise. The
+profile was not re-captured after the batch, so the shares in the table above describe the tree
+before it.
+
 ## Finalizer startup failure hangs the main thread
 
 A correctness bug, not a performance finding, but this review hit it; it is now fixed, as the end of

@@ -241,8 +241,11 @@ Evidence and IDs (p01…, R01…) are defined in the
   these two types instead of counting them gains at most 6 points more while multiplying peak RSS
   up to eight times, because the VM rebuilds identical types and lookups. The
   [December re-capture](evidence/36-closeout-review.md#re-capture-after-the-handle-change-2026-12-22)
-  puts `GenericLookup` clones and drops at 9.6% of mean CPU, mostly of empty argument lists, and
-  the `Arc`s of the resolver built by each `ctx.resolver()` call at about 5.5%.
+  put `GenericLookup` clones and drops at 9.6% of mean CPU, mostly of empty argument lists, and
+  the `Arc`s of the resolver built by each `ctx.resolver()` call at about 5.5%. Both are fixed
+  ([call-path batch](evidence/36-closeout-review.md#call-path-batch-2026-12-22): `GenericArgs`
+  keeps an empty list without an `Arc`, and the shared state owns one resolver), so what remains
+  here is non-empty argument lists and `ConcreteType`'s `Arc<BaseType>`.
 - **Per-execution token resolution and intrinsic classification:** `call`, `callvirt` and the
   field instructions resolve their token on every execution (`find_generic_method` 5.8% mean
   inclusive, up to 18%; `locate_field` 3.1%, up to 19%), and `dispatch_resolved_method`
@@ -254,6 +257,9 @@ Evidence and IDs (p01…, R01…) are defined in the
   handle change the shares are 7.0% for `find_generic_method`, 3.5% for `locate_field` and 8.5%
   for intrinsic classification
   ([re-capture](evidence/36-closeout-review.md#re-capture-after-the-handle-change-2026-12-22)).
+  Classification is now cached per method
+  ([call-path batch](evidence/36-closeout-review.md#call-path-batch-2026-12-22)); token
+  resolution is the open part.
 - **VM construction and a finalizer thread per VM:** every VM calls `available_parallelism`
   (uncached in std; 36–49% of building a VM) and allocates DashMap shards sized by it, and on MT
   starts its own finalizer OS thread, which is most of what MT `static_fields_cold`
