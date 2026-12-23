@@ -138,8 +138,8 @@ impl<'a> dotnet_intrinsics_reflection::RuntimeTypeContext for ResolutionContext<
 
 impl<'a, 'gc> VmLoaderOps for VesContext<'a, 'gc> {
     #[inline]
-    fn resolver(&self) -> VmResolverService {
-        VmResolverService::new(self.shared.clone())
+    fn resolver(&self) -> &VmResolverService {
+        &self.shared.resolver
     }
 
     #[inline]

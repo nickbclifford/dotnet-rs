@@ -420,6 +420,9 @@ pub struct SharedGlobalState {
     pub empty_generics: GenericLookup,
     /// Grouped caches for type resolution and layout computation
     pub caches: Arc<GlobalCaches>,
+    /// The resolver over `loader` and `caches`. Built once here because execution contexts ask
+    /// for it on most instructions, and building one allocates and clones three `Arc`s.
+    pub(crate) resolver: crate::resolver::VmResolverService,
     pub statics: Arc<StaticStorageManager>,
     pub gc_handles: dotnet_runtime_memory::handles::SharedGcHandles,
     pub last_instructions: Arc<Mutex<InstructionRingBuffer>>,
@@ -553,6 +556,8 @@ impl SharedGlobalState {
         )]
         let last_instructions = Arc::new(Mutex::new(InstructionRingBuffer::new()));
 
+        let resolver =
+            crate::resolver::VmResolverService::from_parts(loader.clone(), caches.clone());
         let state = Self {
             pinvoke: {
                 let p = NativeLibraries::new(loader.get_root())
@@ -584,6 +589,7 @@ impl SharedGlobalState {
             tracer_enabled,
             empty_generics: GenericLookup::default(),
             caches,
+            resolver,
             statics,
             gc_handles: Default::default(),
             last_instructions,

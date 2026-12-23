@@ -355,7 +355,7 @@ pub trait VmReflectionOps<'gc>:
 }
 
 pub trait VmLoaderOps: LoaderOps {
-    fn resolver(&self) -> VmResolverService;
+    fn resolver(&self) -> &VmResolverService;
     fn shared(&self) -> &Arc<SharedGlobalState>;
 }
 

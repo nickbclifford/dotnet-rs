@@ -38,19 +38,10 @@ impl Deref for VmResolverService {
 }
 
 impl VmResolverService {
+    /// A resolver equal to `shared.resolver`, for callers that need an owned one. Execution
+    /// contexts borrow `shared.resolver` instead.
     pub fn new(shared: Arc<SharedGlobalState>) -> Self {
-        #[allow(
-            clippy::arc_with_non_send_sync,
-            reason = "no-MT resolver caches are executor-confined; Arc preserves feature-neutral ownership"
-        )]
-        let caches = Arc::new(VmResolverCaches::new(shared.caches.clone()));
-        let layout = VmResolverLayout::new(shared.caches.clone());
-        let inner = dotnet_runtime_resolver::ResolverService::from_parts(
-            shared.loader.clone(),
-            caches,
-            layout,
-        );
-        Self { inner }
+        Self::from_parts(shared.loader.clone(), shared.caches.clone())
     }
 
     pub fn from_parts(loader: Arc<AssemblyLoader>, caches: Arc<GlobalCaches>) -> Self {
