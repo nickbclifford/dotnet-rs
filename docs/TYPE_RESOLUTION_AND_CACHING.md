@@ -74,7 +74,7 @@ without adding GC tracing edges.
 Multi-phase process:
 1. **Token → descriptor**: `VmResolverService::locate_method()` maps a metadata token (`UserMethod`) to a `MethodDescription`, applying generic substitutions.
 2. **Virtual dispatch**: For `callvirt`, `resolve_virtual_method()` finds the most-derived implementation. It first checks the `vmt_cache` in `GlobalCaches`. If missing, it iterates through ancestors (via `AssemblyLoader::ancestors`) and uses `find_and_cache_method()` to locate the implementation matching the base method's signature.
-3. **Generic instantiation**: `find_generic_method()` applies `GenericLookup` from the `ResolutionContext` to specialize the method and its parent type.
+3. **Generic instantiation**: `find_generic_method()` applies `GenericLookup` from the `ResolutionContext` to specialize the method and its parent type. Its successful results are cached per `(resolution, token, caller GenericLookup)` in the method token cache, and debug builds resolve again on every hit and assert that the method and the lookup match. `ResolverService::locate_field` caches field tokens the same way.
 4. **Intrinsic check**: the resolver's `is_intrinsic_cached()` answers whether a method has a native implementation. `GlobalCaches::classify_intrinsic` computes the classification once per method with `crate::intrinsics::classify_intrinsic` and keeps it in `GlobalCaches::intrinsic_cache`; the yes/no answer is whether that classification exists. Dispatch reads the same cache from `dispatch_resolved_method` (see [Resolution ↔ Intrinsics](#resolution--intrinsics)).
 
 ### Field Resolution
@@ -131,10 +131,12 @@ generic primitive.
 | Method info cache           | `ShardedStore` | `(MethodDescription, GenericLookup)`                  | `Arc<MethodInfo<'static>>`               | Full resolved method info (instructions, exceptions, locals) |
 | Delegate dispatch cache     | `LockedStore`  | `MethodDescription`                                   | `DelegateDispatchKind`                   | Classification of a body-less method on a delegate type      |
 | Static constrained cache    | `ShardedStore` | `StaticConstrainedCacheKey`                           | `MethodDescription`                      | Exact `constrained.` static-virtual target, kept apart from the VMT |
+| Method token cache          | `ShardedStore` | `MethodTokenCacheKey`                                 | `MethodTokenCacheEntry`                  | `find_generic_method`'s result for a token under one caller lookup; never a virtual target |
+| Field token cache           | `ShardedStore` | `FieldTokenCacheKey`                                  | `FieldTokenCacheEntry`                   | `locate_field`'s result for a `FieldDef`, or a `FieldRef` under one caller lookup |
 
 ### Global Cache Registry, Metrics, and Capacity
 
-`define_global_caches!` in `state.rs` is the single thirteen-entry registry. From
+`define_global_caches!` in `state.rs` is the single fifteen-entry registry. From
 each entry it generates the `GlobalCaches` field, construction with its
 `CacheKind`/capacity/front policy, indexed size-report entry, and, where needed,
 a typed TLS companion. The registry order matches `CacheKind::GLOBAL`, whose first twelve entries keep

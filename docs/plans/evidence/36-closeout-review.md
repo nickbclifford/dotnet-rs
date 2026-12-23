@@ -438,6 +438,42 @@ The other 13 `end_to_end` cases were not run. A first two-way run of change 1 al
 profile was not re-captured after the batch, so the shares in the table above describe the tree
 before it.
 
+### Token cache (2026-12-22)
+
+Leads 2 and 6 are closed by two per-runtime caches in `GlobalCaches`. `method_token_cache` holds
+`find_generic_method`'s result per `(resolution, token, caller GenericLookup)`, and
+`field_token_cache` holds `locate_field`'s result per `FieldDef`, or per `FieldRef` and caller
+lookup. Neither is keyed by instruction offset and neither holds a virtual target, as the
+[rejected inline caches](../../TRACING_FINDINGS.md#rejected-design-instruction-offset-inline-caches)
+require. A `MethodSpec`'s arguments enter the key as a hash and are compared on a hit, so a lookup
+does not copy them. Debug builds resolve again on every hit and assert that the method and the
+lookup both match, which runs the comparison over every fixture in every test lane.
+
+Measured against `8821e5c6` with the same method (three interleaved rounds, times in ms):
+
+| Case | Before | After | Change |
+|---|---|---|---|
+| linq_pipeline | 313.11 | 260.08 | −16.8% |
+| conditional_weak_table_ops | 3231.71 | 2715.78 | −16.0% |
+| json | 79.81 | 66.75 | −15.9% |
+| generics | 6468.08 | 5839.03 | −9.8% |
+| reflection | 199.72 | 182.05 | −8.7% |
+| json_dom | 144.88 | 134.94 | −7.1% |
+| async_await | 22.84 | 21.20 | −7.0% |
+| ef_inmemory | 1241.98 | 1163.53 | −6.4% |
+| heap_access | 348.81 | 333.61 | −4.6% |
+| alloc_throughput | 218.54 | 214.61 | −2.5% |
+| gc | 163.65 | 160.04 | −2.4% |
+| exception_messages | 19.99 | 19.41 | −2.4% |
+| span | 158.25 | 154.83 | −2.3% |
+| arithmetic | 225.00 | 220.27 | −2.1% |
+| dispatch | 257.46 | 254.14 | +0.4% |
+| string | 339.92 | 344.44 | +0.4% |
+| stack | 407.89 | 410.18 | +0.0% |
+
+`dispatch`, `string` and `stack` are within their per-round spread (−3.1% to +1.3%). The other 12
+`end_to_end` cases were not run, and the profile was not re-captured.
+
 ## Finalizer startup failure hangs the main thread
 
 A correctness bug, not a performance finding, but this review hit it; it is now fixed, as the end of

@@ -1,5 +1,7 @@
 use crate::{
-    ResolverExecutionContext, ResolverService, StaticConstrainedCacheKey, StaticConstrainedCallKind,
+    FieldTokenCacheEntry, FieldTokenCacheKey, MethodTokenCacheEntry, MethodTokenCacheKey,
+    ResolverExecutionContext, ResolverService, StaticConstrainedCacheKey,
+    StaticConstrainedCallKind,
 };
 use dotnet_types::{
     TypeDescription, WellKnown,
@@ -10,7 +12,8 @@ use dotnet_types::{
 };
 use dotnetdll::prelude::*;
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashSet, VecDeque, hash_map::DefaultHasher},
+    hash::{Hash, Hasher},
     sync::Arc,
 };
 
@@ -44,7 +47,60 @@ where
         result
     }
 
+    /// Resolves a method token to its metadata method and the lookup the callee runs under.
+    ///
+    /// Successful results are cached per `(resolution, token, caller lookup)`; see
+    /// [`MethodTokenCacheKey`]. Errors are not cached, as a failed lookup can succeed after a
+    /// later assembly load. Debug builds resolve again on every hit and assert that the method
+    /// and the lookup both match.
     pub fn find_generic_method<Ctx: ResolverExecutionContext>(
+        &self,
+        source: &MethodSource,
+        ctx: &Ctx,
+    ) -> Result<(MethodDescription, GenericLookup), TypeResolutionError> {
+        let (base, instantiation) = match source {
+            MethodSource::User(u) => (*u, None),
+            MethodSource::Generic(g) => (g.base, Some(g.parameters.as_slice())),
+        };
+        let key = MethodTokenCacheKey {
+            resolution: *ctx.resolution(),
+            base,
+            instantiation_hash: instantiation.map(instantiation_hash),
+            caller: ctx.generics().clone(),
+        };
+
+        match self.caches.get_method_token_cached(&key) {
+            Some(entry) if entry.instantiation.as_deref() == instantiation => {
+                #[cfg(debug_assertions)]
+                {
+                    let uncached = self.find_generic_method_uncached(source, ctx)?;
+                    assert_eq!(
+                        (&entry.method, &entry.lookup),
+                        (&uncached.0, &uncached.1),
+                        "method token cache disagreed with resolver for {key:?}"
+                    );
+                }
+                Ok((entry.method, entry.lookup))
+            }
+            // Two instantiations whose hashes collide share a key. The first one keeps the
+            // entry and the other resolves every time.
+            Some(_) => self.find_generic_method_uncached(source, ctx),
+            None => {
+                let (method, lookup) = self.find_generic_method_uncached(source, ctx)?;
+                self.caches.set_method_token_cached(
+                    key,
+                    MethodTokenCacheEntry {
+                        instantiation: instantiation.map(Arc::from),
+                        method: method.clone(),
+                        lookup: lookup.clone(),
+                    },
+                );
+                Ok((method, lookup))
+            }
+        }
+    }
+
+    fn find_generic_method_uncached<Ctx: ResolverExecutionContext>(
         &self,
         source: &MethodSource,
         ctx: &Ctx,
@@ -752,15 +808,59 @@ where
             .locate_method(resolution, handle, generic_inst, pre_resolved_parent)
     }
 
-    #[inline]
+    /// Resolves a field token to its field and the lookup it is accessed under.
+    ///
+    /// Successful results are cached per [`FieldTokenCacheKey`], under the same rules as
+    /// [`Self::find_generic_method`].
     pub fn locate_field(
         &self,
         resolution: ResolutionS,
         field: FieldSource,
         generics: &GenericLookup,
     ) -> Result<(FieldDescription, GenericLookup), TypeResolutionError> {
-        self.loader.locate_field(resolution, field, generics)
+        let key = match field {
+            FieldSource::Definition(field) => FieldTokenCacheKey::Definition { resolution, field },
+            FieldSource::Reference(field) => FieldTokenCacheKey::Reference {
+                resolution,
+                field,
+                caller: generics.clone(),
+            },
+        };
+
+        let Some(entry) = self.caches.get_field_token_cached(&key) else {
+            let (description, lookup) = self.loader.locate_field(resolution, field, generics)?;
+            let entry = match field {
+                FieldSource::Definition(_) => FieldTokenCacheEntry::Definition(description),
+                FieldSource::Reference(_) => {
+                    FieldTokenCacheEntry::Reference(description, lookup.clone())
+                }
+            };
+            self.caches.set_field_token_cached(key, entry);
+            return Ok((description, lookup));
+        };
+
+        let cached = match entry {
+            FieldTokenCacheEntry::Definition(description) => (description, generics.clone()),
+            FieldTokenCacheEntry::Reference(description, lookup) => (description, lookup),
+        };
+        #[cfg(debug_assertions)]
+        {
+            let uncached = self.loader.locate_field(resolution, field, generics)?;
+            assert_eq!(
+                cached, uncached,
+                "field token cache disagreed with loader for {key:?}"
+            );
+        }
+        Ok(cached)
     }
+}
+
+/// Hashes a `MethodSpec`'s arguments for [`MethodTokenCacheKey::instantiation_hash`].
+/// `DefaultHasher::new` has fixed keys, so every thread hashes the same arguments to the same key.
+fn instantiation_hash(arguments: &[MethodType]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    arguments.hash(&mut hasher);
+    hasher.finish()
 }
 
 fn static_constrained_shadow_enabled() -> bool {

@@ -246,20 +246,6 @@ Evidence and IDs (p01…, R01…) are defined in the
   ([call-path batch](evidence/36-closeout-review.md#call-path-batch-2026-12-22): `GenericArgs`
   keeps an empty list without an `Arc`, and the shared state owns one resolver), so what remains
   here is non-empty argument lists and `ConcreteType`'s `Arc<BaseType>`.
-- **Per-execution token resolution and intrinsic classification:** `call`, `callvirt` and the
-  field instructions resolve their token on every execution (`find_generic_method` 5.8% mean
-  inclusive, up to 18%; `locate_field` 3.1%, up to 19%), and `dispatch_resolved_method`
-  classifies every callee as a possible intrinsic, formatting its type name (5.4% mean, up to
-  19%). The CLR resolves each once. A resolution cache must key on the exact caller
-  `GenericLookup` and leave the VMT as the only virtual-target cache: an instruction-offset cache
-  was [rejected](../TRACING_FINDINGS.md#rejected-design-instruction-offset-inline-caches) after
-  wrong targets under EF Core ([leads 2, 4 and 6](evidence/36-closeout-review.md#leads)). After the
-  handle change the shares are 7.0% for `find_generic_method`, 3.5% for `locate_field` and 8.5%
-  for intrinsic classification
-  ([re-capture](evidence/36-closeout-review.md#re-capture-after-the-handle-change-2026-12-22)).
-  Classification is now cached per method
-  ([call-path batch](evidence/36-closeout-review.md#call-path-batch-2026-12-22)); token
-  resolution is the open part.
 - **VM construction and a finalizer thread per VM:** every VM calls `available_parallelism`
   (uncached in std; 36–49% of building a VM) and allocates DashMap shards sized by it, and on MT
   starts its own finalizer OS thread, which is most of what MT `static_fields_cold`

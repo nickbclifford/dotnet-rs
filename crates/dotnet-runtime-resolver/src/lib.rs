@@ -23,6 +23,7 @@ use dotnet_types::{
     resolution::ResolutionS,
 };
 use dotnet_value::layout::{FieldLayoutManager, LayoutManager};
+use dotnetdll::prelude::{FieldIndex, FieldRefIndex, MethodType, UserMethod};
 use std::{collections::HashMap, sync::Arc};
 
 mod factory;
@@ -114,6 +115,70 @@ pub trait StaticConstrainedCacheAdapter: ResolverThreadSafety + 'static {
     fn record_static_constrained_key_clones(&self, _count: u64) {}
 }
 
+/// Owned key for one method token resolved under one caller instantiation.
+///
+/// A token's result is a function of the resolution it appears in, the token, and the caller's
+/// exact `GenericLookup`: the callee's lookup starts as a copy of the caller's, and a parent
+/// `TypeSpec` or a `MethodSpec` argument can mention the caller's type variables. An instruction
+/// offset is not part of the key, so shared generic code under two caller lookups cannot share an
+/// entry.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct MethodTokenCacheKey {
+    pub resolution: ResolutionS,
+    pub base: UserMethod,
+    /// Hash of a `MethodSpec`'s generic arguments, or `None` for a token without them. The
+    /// arguments themselves are in [`MethodTokenCacheEntry::instantiation`], so a lookup does
+    /// not have to copy them to build its key.
+    pub instantiation_hash: Option<u64>,
+    pub caller: GenericLookup,
+}
+
+/// What a method token resolves to: the metadata method and the lookup the callee runs under.
+///
+/// This is `find_generic_method`'s result and nothing later. Virtual, constrained and delegate
+/// targets are selected from it afterwards, and the VMT remains the only virtual-target cache.
+#[derive(Clone, Debug)]
+pub struct MethodTokenCacheEntry {
+    /// The `MethodSpec` arguments this entry was resolved for. A hit compares them with the
+    /// token's, because the key holds only their hash.
+    pub instantiation: Option<Arc<[MethodType]>>,
+    pub method: MethodDescription,
+    pub lookup: GenericLookup,
+}
+
+/// Owned key for one field token.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum FieldTokenCacheKey {
+    /// A `FieldDef` names its field directly, whatever the caller's instantiation.
+    Definition {
+        resolution: ResolutionS,
+        field: FieldIndex,
+    },
+    /// A `FieldRef`'s parent can mention the caller's type variables.
+    Reference {
+        resolution: ResolutionS,
+        field: FieldRefIndex,
+        caller: GenericLookup,
+    },
+}
+
+/// What a field token resolves to.
+#[derive(Clone, Debug)]
+pub enum FieldTokenCacheEntry {
+    /// A `FieldDef`'s field, which is accessed under the caller's own lookup.
+    Definition(FieldDescription),
+    /// A `FieldRef`'s field and its declaring type's instantiation.
+    Reference(FieldDescription, GenericLookup),
+}
+
+pub trait TokenCacheAdapter: ResolverThreadSafety + 'static {
+    fn get_method_token_cached(&self, key: &MethodTokenCacheKey) -> Option<MethodTokenCacheEntry>;
+    fn set_method_token_cached(&self, key: MethodTokenCacheKey, entry: MethodTokenCacheEntry);
+
+    fn get_field_token_cached(&self, key: &FieldTokenCacheKey) -> Option<FieldTokenCacheEntry>;
+    fn set_field_token_cached(&self, key: FieldTokenCacheKey, entry: FieldTokenCacheEntry);
+}
+
 pub trait TypePropertyCacheAdapter: ResolverThreadSafety + 'static {
     fn get_hierarchy_cached(&self, child: &ConcreteType, parent: &ConcreteType) -> Option<bool>;
     fn set_hierarchy_cached(&self, child: ConcreteType, parent: ConcreteType, is_match: bool);
@@ -127,7 +192,11 @@ pub trait TypePropertyCacheAdapter: ResolverThreadSafety + 'static {
 }
 
 pub trait ResolverCacheAdapter:
-    IntrinsicCacheAdapter + VmtCacheAdapter + StaticConstrainedCacheAdapter + TypePropertyCacheAdapter
+    IntrinsicCacheAdapter
+    + VmtCacheAdapter
+    + StaticConstrainedCacheAdapter
+    + TokenCacheAdapter
+    + TypePropertyCacheAdapter
 {
 }
 
@@ -135,6 +204,7 @@ impl<
     T: IntrinsicCacheAdapter
         + VmtCacheAdapter
         + StaticConstrainedCacheAdapter
+        + TokenCacheAdapter
         + TypePropertyCacheAdapter,
 > ResolverCacheAdapter for T
 {

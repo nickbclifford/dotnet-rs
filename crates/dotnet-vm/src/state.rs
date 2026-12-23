@@ -270,6 +270,25 @@ define_global_caches! {
         capacity: unbounded,
         front: (none)
     };
+    /// Method-token resolution: `(resolution, token, caller lookup)` -> method and callee lookup.
+    /// It holds `find_generic_method`'s result only; virtual targets stay in the VMT.
+    method_token_cache: ShardedCache<
+        dotnet_runtime_resolver::MethodTokenCacheKey,
+        dotnet_runtime_resolver::MethodTokenCacheEntry,
+    > => {
+        kind: CacheKind::MethodToken,
+        capacity: unbounded,
+        front: (none)
+    };
+    /// Field-token resolution: a `FieldDef`, or a `FieldRef` under a caller lookup -> field.
+    field_token_cache: ShardedCache<
+        dotnet_runtime_resolver::FieldTokenCacheKey,
+        dotnet_runtime_resolver::FieldTokenCacheEntry,
+    > => {
+        kind: CacheKind::FieldToken,
+        capacity: unbounded,
+        front: (none)
+    };
 }
 
 #[cfg(feature = "multithreading")]

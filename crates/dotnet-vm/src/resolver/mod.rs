@@ -7,8 +7,9 @@ use crate::{
 };
 use dotnet_assemblies::AssemblyLoader;
 use dotnet_runtime_resolver::{
-    IntrinsicCacheAdapter, ResolverLayoutAdapter, StaticConstrainedCacheAdapter,
-    StaticConstrainedCacheKey, TypePropertyCacheAdapter, VmtCacheAdapter,
+    FieldTokenCacheEntry, FieldTokenCacheKey, IntrinsicCacheAdapter, MethodTokenCacheEntry,
+    MethodTokenCacheKey, ResolverLayoutAdapter, StaticConstrainedCacheAdapter,
+    StaticConstrainedCacheKey, TokenCacheAdapter, TypePropertyCacheAdapter, VmtCacheAdapter,
 };
 use dotnet_types::{
     TypeDescription,
@@ -193,6 +194,24 @@ impl VmtCacheAdapter for VmResolverCaches {
         overrides: Arc<HashMap<MethodDescription, MethodDescription>>,
     ) {
         self.caches.overrides_cache.insert(key, overrides);
+    }
+}
+
+impl TokenCacheAdapter for VmResolverCaches {
+    fn get_method_token_cached(&self, key: &MethodTokenCacheKey) -> Option<MethodTokenCacheEntry> {
+        self.caches.method_token_cache.get(key)
+    }
+
+    fn set_method_token_cached(&self, key: MethodTokenCacheKey, entry: MethodTokenCacheEntry) {
+        self.caches.method_token_cache.insert(key, entry);
+    }
+
+    fn get_field_token_cached(&self, key: &FieldTokenCacheKey) -> Option<FieldTokenCacheEntry> {
+        self.caches.field_token_cache.get(key)
+    }
+
+    fn set_field_token_cached(&self, key: FieldTokenCacheKey, entry: FieldTokenCacheEntry) {
+        self.caches.field_token_cache.insert(key, entry);
     }
 }
 
