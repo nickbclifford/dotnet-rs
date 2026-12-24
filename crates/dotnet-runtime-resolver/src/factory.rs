@@ -50,7 +50,11 @@ where
     ) -> Result<ObjectRef<'gc>, TypeResolutionError> {
         let t = self.normalize_type(t.clone())?;
 
-        if self.loader.find_concrete_type(t.clone())?.type_name() == "System.TypedReference" {
+        if self
+            .loader
+            .find_concrete_type(t.clone())?
+            .has_type_name("System.TypedReference")
+        {
             return Err(TypeResolutionError::InvalidLayout(
                 "ECMA-335 typedref values cannot be boxed".into(),
             ));
@@ -388,7 +392,7 @@ where
                     );
                 }
 
-                if td.type_name() == "System.TypedReference" {
+                if td.has_type_name("System.TypedReference") {
                     return Err(TypeResolutionError::InvalidLayout(
                         "ECMA-335 typedref values may only occupy parameters and locals".into(),
                     ));
@@ -597,7 +601,7 @@ where
                     );
                 }
 
-                if td.type_name() == "System.TypedReference" {
+                if td.has_type_name("System.TypedReference") {
                     return Err(TypeResolutionError::InvalidLayout(
                         "ECMA-335 typedref values may only occupy parameters and locals; they cannot be read from managed storage".into(),
                     ));

@@ -805,7 +805,7 @@ fn unbox_reflection_pointer<'gc>(
     let Some(description) = description else {
         return Ok(value);
     };
-    if description.type_name() != "System.Reflection.Pointer" {
+    if !description.has_type_name("System.Reflection.Pointer") {
         return Ok(value);
     }
     let bytes = read_instance_field_bytes(obj, description, "_ptr")?;

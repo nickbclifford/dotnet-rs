@@ -210,6 +210,42 @@ impl TypeDescription {
             .nested_type_name(self.resolution.definition())
     }
 
+    /// Whether [`type_name`](Self::type_name) would return `name`, without building the string.
+    ///
+    /// Field access and call dispatch test the declaring type against a fixed name on every
+    /// execution, so this compares the namespace and name in place.
+    pub fn has_type_name(&self, name: &str) -> bool {
+        let matches = self.has_type_name_unformatted(name);
+        debug_assert_eq!(
+            matches,
+            self.type_name() == name,
+            "has_type_name disagreed with type_name for {name}"
+        );
+        matches
+    }
+
+    fn has_type_name_unformatted(&self, name: &str) -> bool {
+        if self.is_null() {
+            return name == "UNRESOLVED_TYPE_DEF";
+        }
+        let definition = self.definition();
+        if self.resolution.is_null() {
+            return name == definition.name;
+        }
+        if definition.encloser.is_some() {
+            // A nested type's name is `Outer/Inner`, so a name without the separator cannot match
+            // and only a nested candidate pays for formatting.
+            return name.contains('/') && self.type_name() == name;
+        }
+        match definition.namespace.as_deref() {
+            Some(namespace) => name
+                .strip_prefix(namespace)
+                .and_then(|rest| rest.strip_prefix('.'))
+                .is_some_and(|rest| rest == definition.name),
+            None => name == definition.name,
+        }
+    }
+
     /// Returns the underlying primitive member type when this type is an enum.
     pub fn is_enum(&self) -> Option<&MemberType> {
         match &self.definition().extends {

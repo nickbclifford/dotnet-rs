@@ -237,7 +237,7 @@ fn type_virtual_throw_fallback(
 ) -> bool {
     use dotnetdll::prelude::Instruction;
 
-    method.parent.type_name() == "System.Type"
+    method.parent.has_type_name("System.Type")
         && method.method().virtual_member
         && method.signature().parameters.is_empty()
         && matches!(

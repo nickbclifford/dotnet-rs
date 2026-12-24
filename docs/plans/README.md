@@ -211,16 +211,14 @@ Evidence and IDs (p01…, R01…) are defined in the
   `pool.rs`, `thread.rs`): Monitor wait/pulse against parking, event signalling and thread-pool
   wakeups are covered only by fixtures, which find an interleaving bug as an intermittent CI
   timeout rather than a reproducible failing schedule.
-- **Per-call resolution contexts and type names:** `VesContext::current_context` clones the
-  resolution state, source resolution, owner type and method on every call (5.7% of
-  `linq_pipeline` and 4.1% of `ef_inmemory` CPU, inclusive; the largest source of 28a's Arc/Weak
-  self time). `TypeDescription::type_name()` formats a `String` on hot paths (6.3% and 6.8%):
-  `IntrinsicRegistry::build_method_key` on every resolved call, and the `ldfld`/`stfld` type-name
-  comparisons. Profiler evidence and callers are in
-  [plan 36's slice 2 results](36-vm-profiler.md#slice-2-results-2026-12-14). Over all 47 closeout
-  captures `current_context` is 3.1% mean inclusive, and one `callvirt` builds three contexts;
-  `format_inner` is 2.3% mean self and 7–10% of `conditional_weak_table_ops`, `async_await`,
-  `ef_inmemory` and `json_dom` ([closeout leads 1 and 5](evidence/36-closeout-review.md#leads)).
+- **Per-call resolution contexts:** `VesContext::current_context` clones the resolution state,
+  source resolution, owner type and method on every call, and one `callvirt` builds three
+  contexts. It is 1.8% mean inclusive over the 29 `end_to_end` captures of 2026-12-24 (3.8% at
+  most), and dropping each context's `Arc<ResolutionShared>` is another 1.1%
+  ([closeout review](evidence/36-closeout-review.md#re-capture-and-cache-hit-batch-2026-12-24)).
+  The type-name half of this entry is done: comparisons against a literal use
+  `TypeDescription::has_type_name`. `type_name()` still formats for the callers that look the
+  name up (`is_type_or_ancestor_named`, `reflection_index_field`, `Ancestors`), about 1% together.
 - **Canonical-request parks in reflection:** one `ef_inmemory` run parks 8,463 times (about 3 µs
   each) for canonical requests under reflection operations in EF static constructors, each a full
   scheduler park and wake ([plan 36](36-vm-profiler.md#slice-2-results-2026-12-14)).

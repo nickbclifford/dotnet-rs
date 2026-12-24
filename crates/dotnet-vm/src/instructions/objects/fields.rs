@@ -94,7 +94,7 @@ fn static_field_thread<'gc, T: VesOps<'gc>>(ctx: &T, field: &FieldDescription) -
         .any(|attribute| {
             ctx.loader()
                 .locate_attribute(field.parent.resolution, attribute)
-                .is_ok_and(|ctor| ctor.parent.type_name() == "System.ThreadStaticAttribute")
+                .is_ok_and(|ctor| ctor.parent.has_type_name("System.ThreadStaticAttribute"))
         })
         .then(|| ctx.thread_id().as_u64())
 }
@@ -135,7 +135,7 @@ pub fn ldfld<'gc, T: VesOps<'gc>>(ctx: &mut T, param0: &FieldSource, volatile: b
     // `String.GetHashCode`), so intercept them here, mirroring the `ldflda`
     // handling of `System.String._firstChar`.
     if let StackValue::ObjectRef(ObjectRef(Some(h))) = &parent
-        && field.parent.type_name() == "System.String"
+        && field.parent.has_type_name("System.String")
     {
         let data = h.borrow();
         if let HeapStorage::Str(ref s) = data.storage {
@@ -177,7 +177,9 @@ pub fn ldfld<'gc, T: VesOps<'gc>>(ctx: &mut T, param0: &FieldSource, volatile: b
     };
 
     if let StackValue::ObjectRef(ObjectRef(Some(h))) = &parent
-        && field.parent.type_name() == "System.Runtime.CompilerServices.RawArrayData"
+        && field
+            .parent
+            .has_type_name("System.Runtime.CompilerServices.RawArrayData")
     {
         let data = h.borrow();
         if let HeapStorage::Vec(ref vector) = data.storage {
@@ -276,7 +278,7 @@ pub fn stfld<'gc, T: VesOps<'gc>>(ctx: &mut T, param0: &FieldSource, volatile: b
         "field was resolved from field.parent by locate_field, so it exists in that type's layout",
     );
 
-    let offset = if field.parent.type_name() == "System.String" && name == "_firstChar" {
+    let offset = if field.parent.has_type_name("System.String") && name == "_firstChar" {
         base_offset
     } else {
         base_offset + field_layout.position
@@ -659,7 +661,10 @@ pub fn ldflda<'gc, T: VesOps<'gc>>(ctx: &mut T, param0: &FieldSource) -> StepRes
     let parent = vm_pop!(ctx);
 
     if let StackValue::ObjectRef(ObjectRef(Some(h))) = &parent {
-        if field.parent.type_name() == "System.Runtime.CompilerServices.RawData" {
+        if field
+            .parent
+            .has_type_name("System.Runtime.CompilerServices.RawData")
+        {
             let data = h.borrow();
             let ptr = match &data.storage {
                 // SAFETY: F1.GcHandleRooted — The active object borrow keeps the matched instance storage allocation
@@ -691,7 +696,10 @@ pub fn ldflda<'gc, T: VesOps<'gc>>(ctx: &mut T, param0: &FieldSource) -> StepRes
             }
         }
 
-        if field.parent.type_name() == "System.Runtime.CompilerServices.RawArrayData" {
+        if field
+            .parent
+            .has_type_name("System.Runtime.CompilerServices.RawArrayData")
+        {
             let data = h.borrow();
             if let HeapStorage::Vec(ref vector) = data.storage {
                 let ptr = if field.field().name == "Data" {
@@ -756,7 +764,7 @@ pub fn ldflda<'gc, T: VesOps<'gc>>(ctx: &mut T, param0: &FieldSource) -> StepRes
         "field was resolved from field.parent by locate_field, so it exists in that type's layout",
     );
 
-    let field_offset = if field.parent.type_name() == "System.String" && name == "_firstChar" {
+    let field_offset = if field.parent.has_type_name("System.String") && name == "_firstChar" {
         base_offset
     } else {
         base_offset + field_layout.position

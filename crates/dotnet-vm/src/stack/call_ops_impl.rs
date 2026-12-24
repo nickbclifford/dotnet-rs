@@ -706,7 +706,7 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
             return StepResult::internal_error("redirect transition already queued");
         }
         let string_constructor =
-            method.method().name == ".ctor" && method.parent.type_name() == "System.String";
+            method.method().name == ".ctor" && method.parent.has_type_name("System.String");
         let count = method.signature().parameters.len()
             + usize::from(method.signature().instance && !string_constructor);
         let destination = match destination {
@@ -809,7 +809,7 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
 
         let signature = method.signature();
         let string_constructor =
-            method.method().name == ".ctor" && method.parent.type_name() == "System.String";
+            method.method().name == ".ctor" && method.parent.has_type_name("System.String");
         let argument_count =
             signature.parameters.len() + usize::from(signature.instance && !string_constructor);
         let pending = match self.retain_invocation(

@@ -111,7 +111,10 @@ fn visible(attributes: &[Attribute<'_>], td: &TypeDescription, loader: &Assembly
         let Ok(ctor) = loader.locate_attribute(td.resolution, attr) else {
             continue;
         };
-        if ctor.parent.type_name() == "System.Runtime.InteropServices.ComVisibleAttribute" {
+        if ctor
+            .parent
+            .has_type_name("System.Runtime.InteropServices.ComVisibleAttribute")
+        {
             return matches!(
                 attr.instantiation_data(&AlwaysFailsResolver, td.resolution.definition())
                     .ok()

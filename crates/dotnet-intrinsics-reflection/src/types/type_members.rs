@@ -132,7 +132,7 @@ pub fn intrinsic_assembly_get_custom_attributes<'gc, T: ReflectionIntrinsicHost<
         }
     };
 
-    if method.parent.type_name() == "System.Attribute" && assembly_obj.0.is_some() {
+    if method.parent.has_type_name("System.Attribute") && assembly_obj.0.is_some() {
         let assembly_base =
             dotnet_vm_ops::vm_try!(ctx.loader().corlib_wkt(WellKnown::ReflectionAssembly));
         let assembly_base_concrete =

@@ -241,7 +241,8 @@ cost.
 field paths do the same (`fields.rs:97,283,669,701,767`). `format_inner` is 2.3% mean self, 9.9% of
 `conditional_weak_table_ops`, 8.2% of `async_await`, 7.7% of `ef_inmemory` and 7.0% of
 `json_dom`. Comparing type identity against well-known types resolved once would replace the
-string comparisons. Already listed in the [plans README](../README.md#not-yet-planned).
+string comparisons. Done on 2026-12-24 for the comparisons against a literal; see the
+[cache-hit batch](#re-capture-and-cache-hit-batch-2026-12-24).
 
 ### 6. Field-token resolution on every field access
 
@@ -473,6 +474,72 @@ Measured against `8821e5c6` with the same method (three interleaved rounds, time
 
 `dispatch`, `string` and `stack` are within their per-round spread (−3.1% to +1.3%). The other 12
 `end_to_end` cases were not run, and the profile was not re-captured.
+
+### Re-capture and cache-hit batch (2026-12-24)
+
+**Captures.** `target/perf-traces/36c/`: the 29 `end_to_end` cases on `fa28f4b1`, captured as
+[above](#method), with no dropped samples or broken chains. Shares as in the `36b` table.
+
+| Cost (inclusive unless noted) | 36b | 36c | Cases | Max |
+|---|---|---|---|---|
+| Everything in `stack_ops_impl` | n/a | 18.6% | n/a | n/a |
+| `Cache::get` | n/a | 9.1% | 22 | 18.4% |
+| `pop_safe` | 7.3% | 8.9% | 19 | 24.5% |
+| `push` | 5.1% | 6.1% | 13 | 17.0% |
+| `Arc`/`Weak` self time | 18.5% | 4.7% | 4 | 8.9% |
+| `format_inner` (type names) | n/a | 4.1% | 13 | 13.2% |
+| `find_generic_method` | 7.0% | 3.9% | 13 | 11.6% |
+| `classify_intrinsic_with_signature`, now `GlobalCaches::classify_intrinsic` | 8.5% | 2.5% | 2 | 5.8% |
+| `current_context` | 2.3% | 1.8% | 0 | 3.8% |
+| `build_method_key` | 5.0% | 0.04% | 0 | n/a |
+
+The stack rows rose because the totals shrank. `Cache::get` by cache: method token 2.9%, intrinsic
+classification 2.1%, instance field layout 1.2%, field token 1.2%, value-type property 0.8%.
+`DashMap::get` is 5.0% inclusive and the `LockedStore` `HashMap` 2.6%. Of `format_inner`, 2.6% is
+under `ldfld`, `stfld`, `ldflda` and `init_locals`. Dropping each `ResolutionContext`'s
+`Arc<ResolutionShared>` is 1.1% and `ConcreteType`'s `Arc<BaseType>` 0.6%, so
+[lead 1](#1-reference-counted-metadata-handles)'s remainder is no longer a speed lead.
+
+**Changes.** Two, timed separately against `fa28f4b1`:
+
+- `TypeDescription::has_type_name` compares the namespace and name in place, and rejects a nested
+  type without formatting when the wanted name has no `/`. It replaces the 31 comparisons of
+  `type_name()` against a literal ([lead 5](#5-type-names-formatted-on-hot-paths)). Debug builds
+  assert that it agrees with `type_name()`.
+- `ShardedStore` and `LockedStore` (`crates/dotnet-vm/src/cache.rs`) hash with hashbrown's default
+  hasher instead of SipHash.
+
+Three interleaved rounds as in the [call-path batch](#call-path-batch-2026-12-22); median ms, and
+the median of the per-round ratios against `fa28f4b1`:
+
+| Case | `fa28f4b1` | Names | Names and hasher | Names | Both |
+|---|---|---|---|---|---|
+| conditional_weak_table_ops | 2678.43 | 2260.33 | 2153.80 | −15.9% | −19.6% |
+| async_await | 21.19 | 18.81 | 17.93 | −11.3% | −15.6% |
+| linq_pipeline | 259.33 | 235.34 | 224.70 | −8.7% | −13.6% |
+| alloc_throughput | 214.49 | 196.73 | 189.11 | −8.3% | −12.3% |
+| json_dom | 134.51 | 127.53 | 119.55 | −5.2% | −11.3% |
+| ef_inmemory | 1161.22 | 1081.03 | 1033.46 | −7.0% | −10.9% |
+| exception_messages | 19.42 | 18.26 | 17.43 | −6.1% | −10.3% |
+| string | 348.02 | 328.20 | 317.54 | −5.2% | −7.7% |
+| gc_handle_ops | 224.74 | 225.52 | 208.14 | +0.2% | −7.5% |
+| reflection | 181.79 | 178.82 | 172.53 | −1.8% | −5.5% |
+| json | 67.84 | 67.60 | 64.83 | −0.4% | −4.4% |
+| generics | 5809.80 | 5906.05 | 5638.52 | +1.8% | −2.8% |
+| dispatch | 259.08 | 257.50 | 253.92 | −0.2% | −2.0% |
+| arithmetic | 225.91 | 224.42 | 220.93 | −0.7% | −0.8% |
+| heap_access | 322.46 | 333.35 | 321.75 | +3.1% | −0.2% |
+| stack | 402.65 | 412.05 | 411.66 | +1.9% | +2.7% |
+
+An earlier run timed two identical binaries against each other and they differed by up to 2% in
+either direction, so `arithmetic`, `heap_access`, `stack` and `dispatch` did not move. The other 13
+`end_to_end` cases were not run.
+
+**Rejected: front caches for the token and intrinsic caches.** Per-thread `FrontCache`s on
+`method_token_cache`, `field_token_cache` and `intrinsic_cache`, timed in the same run on top of the
+type-name change and without the hasher: `gc_handle_ops` −8.0%, `conditional_weak_table_ops` −3.4%,
+`linq_pipeline` −3.1%, `alloc_throughput` −2.8%, `ef_inmemory` +1.3%, the rest within 2%. The
+hasher gains as much or more on every case with less code, and the two were not timed together.
 
 ## Finalizer startup failure hangs the main thread
 

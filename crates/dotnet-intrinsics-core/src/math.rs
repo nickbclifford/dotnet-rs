@@ -635,7 +635,7 @@ pub fn intrinsic_math_transcendental<'gc, T: TypedStackOps<'gc>>(
     _generics: &GenericLookup,
 ) -> StepResult {
     let operation = method.method().name.as_ref();
-    if method.parent.type_name() == "System.MathF" {
+    if method.parent.has_type_name("System.MathF") {
         if operation == "Atan2" {
             let x = ctx.pop_f64() as f32;
             let y = ctx.pop_f64() as f32;
@@ -737,7 +737,7 @@ pub fn intrinsic_numeric_reciprocal_estimate<'gc, T: TypedStackOps<'gc>>(
     _generics: &GenericLookup,
 ) -> StepResult {
     let value = ctx.pop_f64();
-    let is_float = method.parent.type_name() == "System.MathF";
+    let is_float = method.parent.has_type_name("System.MathF");
     let result = if method.method().name == "ReciprocalSqrtEstimate" {
         if is_float {
             (value as f32).sqrt().recip() as f64
@@ -763,7 +763,7 @@ pub fn intrinsic_numeric_multiply_add_estimate<'gc, T: TypedStackOps<'gc>>(
     let addend = ctx.pop_f64();
     let right = ctx.pop_f64();
     let left = ctx.pop_f64();
-    if method.parent.type_name() == "System.Single" {
+    if method.parent.has_type_name("System.Single") {
         ctx.push_f64(((left as f32).mul_add(right as f32, addend as f32)) as f64);
     } else {
         ctx.push_f64(left.mul_add(right, addend));
@@ -777,7 +777,7 @@ pub fn intrinsic_numeric_convert_to_integer_native<'gc, T: TypedStackOps<'gc>>(
     generics: &GenericLookup,
 ) -> StepResult {
     let value = ctx.pop_f64();
-    let value = if method.parent.type_name() == "System.Single" {
+    let value = if method.parent.has_type_name("System.Single") {
         (value as f32) as f64
     } else {
         value

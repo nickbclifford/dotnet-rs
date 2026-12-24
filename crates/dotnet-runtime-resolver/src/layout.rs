@@ -58,7 +58,10 @@ impl LayoutFactory {
             let Ok(ctor) = resolver.loader.locate_attribute(td.resolution, &attr) else {
                 continue;
             };
-            if ctor.parent.type_name() != "System.Runtime.CompilerServices.InlineArrayAttribute" {
+            if !ctor
+                .parent
+                .has_type_name("System.Runtime.CompilerServices.InlineArrayAttribute")
+            {
                 continue;
             }
 

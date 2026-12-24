@@ -129,7 +129,7 @@ fn variable_home(
             let description = ctx.loader().find_concrete_type(concrete.clone())?;
             if !description.is_value_type(ctx)? {
                 (ctx.resolver().type_layout_cached(concrete, ctx)?, None)
-            } else if description.type_name() == "System.TypedReference" {
+            } else if description.has_type_name("System.TypedReference") {
                 return Ok(None);
             } else if description.is_enum().is_some()
                 || !matches!(normalized.get(), BaseType::Type { .. })

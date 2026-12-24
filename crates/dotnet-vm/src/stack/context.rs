@@ -785,7 +785,7 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
                         Object | String | Array(_, _) | Vector(_, _) => StackValue::null(),
                         Type { .. } => {
                             let desc = self.loader().find_concrete_type(concrete_local.clone())?;
-                            if desc.type_name() == "System.TypedReference" {
+                            if desc.has_type_name("System.TypedReference") {
                                 StackValue::UninitializedTypedRef
                             } else if desc.is_value_type(&ctx)? {
                                 let mut new_lookup = concrete_local.make_lookup();

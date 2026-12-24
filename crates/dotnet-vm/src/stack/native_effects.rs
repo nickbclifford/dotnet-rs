@@ -1856,7 +1856,7 @@ impl<'gc> NativeBackend<'gc> for Adapter<'_, '_, 'gc> {
         };
         let is_constructor = method.method().name == ".ctor";
         let string_constructor =
-            is_constructor && receiver.is_none() && method.parent.type_name() == "System.String";
+            is_constructor && receiver.is_none() && method.parent.has_type_name("System.String");
         if let Some(receiver) = &receiver {
             dotnet_intrinsics_reflection::methods::validate_invoke_target(
                 self.context,
@@ -2058,7 +2058,7 @@ impl<'gc> NativeBackend<'gc> for Adapter<'_, '_, 'gc> {
         generics: &GenericLookup,
         value: Option<StackValue<'gc>>,
     ) -> Result<StackValue<'gc>, NativePrepareError<'gc>> {
-        if method.method().name == ".ctor" && method.parent.type_name() == "System.String" {
+        if method.method().name == ".ctor" && method.parent.has_type_name("System.String") {
             return value.ok_or_else(|| {
                 dotnet_types::error::ExecutionError::InternalError(
                     "missing string constructor result".into(),
@@ -2135,7 +2135,7 @@ impl<'gc> NativeBackend<'gc> for Adapter<'_, '_, 'gc> {
         generics: &GenericLookup,
         value: StackValue<'gc>,
     ) -> Result<StackValue<'gc>, VmError> {
-        if method.parent.type_name() != "System.Nullable`1" {
+        if !method.parent.has_type_name("System.Nullable`1") {
             return Ok(value);
         }
         let runtime_args = (0..method.parent.definition().generic_parameters.len())
@@ -3508,7 +3508,7 @@ impl<'gc> VesContext<'_, 'gc> {
         let method = &invocation.method.0;
         let signature = method.signature();
         let string_constructor =
-            method.method().name == ".ctor" && method.parent.type_name() == "System.String";
+            method.method().name == ".ctor" && method.parent.has_type_name("System.String");
         let has_return = signature.return_type.1.is_some();
         let argument_count =
             signature.parameters.len() + usize::from(signature.instance && !string_constructor);
@@ -4475,7 +4475,7 @@ impl<'gc> VesContext<'_, 'gc> {
         };
         let signature = method.signature();
         let string_constructor = method.method().name == ".ctor"
-            && method.parent.type_name() == "System.String"
+            && method.parent.has_type_name("System.String")
             && argument_count == signature.parameters.len();
         let expected =
             signature.parameters.len() + usize::from(signature.instance && !string_constructor);

@@ -386,7 +386,7 @@ pub fn intrinsic_json_converter_get_type<'gc, T: ReflectionIntrinsicHost<'gc>>(
                 immediate.or_else(|| {
                     let mut current_rt = this_rt;
                     while let RuntimeType::Type(td) | RuntimeType::Generic(td, _) = &current_rt {
-                        if td.type_name() == "System.Text.Json.Serialization.JsonConverter`1" {
+                        if td.has_type_name("System.Text.Json.Serialization.JsonConverter`1") {
                             if let RuntimeType::Generic(_, args) = &current_rt {
                                 return args.first().cloned();
                             }
@@ -470,7 +470,7 @@ pub fn intrinsic_json_converter_get_type<'gc, T: ReflectionIntrinsicHost<'gc>>(
             build_generic_lookup_from_runtime_type(ctx, &current_rt),
         );
 
-        if current_td.type_name() == "System.Text.Json.Serialization.JsonConverter`1" {
+        if current_td.has_type_name("System.Text.Json.Serialization.JsonConverter`1") {
             if let RuntimeType::Generic(_, args) = &current_rt
                 && let Some(arg) = args.first()
             {
@@ -761,7 +761,10 @@ pub fn handle_get_guid<'gc, T: ReflectionIntrinsicHost<'gc>>(
         let Ok(ctor) = ctx.loader().locate_attribute(td.resolution, attribute) else {
             continue;
         };
-        if ctor.parent.type_name() != "System.Runtime.InteropServices.GuidAttribute" {
+        if !ctor
+            .parent
+            .has_type_name("System.Runtime.InteropServices.GuidAttribute")
+        {
             continue;
         }
         let Ok(data) =

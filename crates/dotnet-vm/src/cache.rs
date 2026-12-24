@@ -2,10 +2,10 @@ use dashmap::DashMap;
 use dotnet_metrics::{CacheEvent, CacheKind, CacheSize, RuntimeMetrics};
 use dotnet_types::resolution::MetadataEpoch;
 use dotnet_utils::sync::RwLock;
+use hashbrown::{DefaultHashBuilder, HashMap};
 use lru::LruCache;
 use std::{
-    cell::RefCell, collections::HashMap, hash::Hash, mem::size_of, num::NonZeroUsize, sync::Arc,
-    thread::LocalKey,
+    cell::RefCell, hash::Hash, mem::size_of, num::NonZeroUsize, sync::Arc, thread::LocalKey,
 };
 
 pub(crate) const DEFAULT_CAPACITY: usize = 128;
@@ -291,8 +291,12 @@ where
 }
 
 /// A `DashMap`-backed [`CacheStore`] for caches with concurrent write pressure.
+///
+/// Both stores hash with hashbrown's default hasher instead of the standard library's SipHash.
+/// Every interpreted call and field access reads several of these caches, and the keys are
+/// metadata handles and precomputed hashes that the guest program cannot choose.
 pub(crate) struct ShardedStore<K, V> {
-    entries: DashMap<K, V>,
+    entries: DashMap<K, V, DefaultHashBuilder>,
 }
 
 impl<K, V> Default for ShardedStore<K, V>
@@ -301,7 +305,7 @@ where
 {
     fn default() -> Self {
         Self {
-            entries: DashMap::new(),
+            entries: DashMap::with_hasher(DefaultHashBuilder::default()),
         }
     }
 }
