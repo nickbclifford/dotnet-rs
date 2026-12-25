@@ -264,6 +264,9 @@ updates the current frame's own `stack_height` count, with a checked subtraction
 whether tracing is enabled (`crates/dotnet-vm/src/stack/context.rs:671–732`). Measure `StackValue`'s
 actual size and the share of each part before changing anything: these run on every instruction.
 
+Done on 2026-12-25; see [Stack value size](#stack-value-size-2026-12-25). The size was the cause,
+not the bookkeeping.
+
 ### 8. VM construction
 
 Building a VM is 23–27 µs (baseline `static_fields_cold/cold_setup_*`: ST 22.9–24.8, MT
@@ -540,6 +543,70 @@ either direction, so `arithmetic`, `heap_access`, `stack` and `dispatch` did not
 type-name change and without the hasher: `gc_handle_ops` −8.0%, `conditional_weak_table_ops` −3.4%,
 `linq_pipeline` −3.1%, `alloc_throughput` −2.8%, `ef_inmemory` +1.3%, the rest within 2%. The
 hasher gains as much or more on every case with less code, and the two were not timed together.
+
+### Stack value size (2026-12-25)
+
+**Measurement.** `perf record -F 4999` on `arithmetic` with a `profiling` build of `8f37562f`,
+annotated per instruction. `StackValue` was 112 bytes in release builds (120 with the debug
+validation tag) because `ValueType` held an `Object` inline; every other variant needs at most 16.
+`pop_safe` and `push` were 21.0% and 16.2% of the benchmark as self time. Within them, 79% of
+`pop_safe` and 94% of `push` sat on one 16-byte load in the copy of the value: the bytes it reads
+had just been written by narrower stores (the tag byte and a 4- or 8-byte payload, or two
+overlapping 16-byte stores around the tag), so the load cannot be forwarded from the store buffer
+and waits for the stores to retire. The `stack_height` update and the tracing check were under 2%
+of either function.
+
+**Variants tried**, each profiled the same way:
+
+| Variant | `StackValue` | `push` + `pop_safe` in `arithmetic` | Result |
+|---|---|---|---|
+| `8f37562f` | 112 bytes | 37.1% | baseline |
+| `ValueType(Box<Object>)` | 24 bytes | 17.0% | the load of the argument in `push` still stalls |
+| also `TypedRef(Box<…>)` | 16 bytes | 22.9% | same: a 16-byte enum is still passed by pointer |
+| `#[inline(always)]` only | 112 bytes | inlined | stall moves into `ldc_i4`, `ldloc` and the other callers, which build the value in one temporary and copy it twice |
+| 16 bytes and inlined | 16 bytes | inlined | stall gone from the handlers; `coerce_enum_to_underlying`, which takes and returns the value through memory, rose to 30.8% |
+| plus an inline tag test in `coerce_enum_to_underlying` | 16 bytes | inlined | kept |
+
+Neither half works alone. At 112 bytes LLVM copies the whole enum through memory even when the
+handler is inlined, and at 16 bytes a non-inlined `push` still receives it by pointer.
+
+**Change.** `StackValue::ValueType` and `StackValue::TypedRef` hold a `Box`, and the compile-time
+size limit in `crates/dotnet-value/src/stack_value.rs` is 16 bytes. `EvalStackOps::push`, `pop` and
+`pop_safe` on `VesContext` are `#[inline(always)]`, with `trace_push` and `trace_pop` cold and out of
+line behind `Tracer::is_enabled`. `coerce_enum_to_underlying` tests the tag inline and calls out of
+line only for a struct. A struct on the evaluation stack now costs one more allocation.
+
+**Timing** against `8f37562f`, three interleaved rounds as [above](#call-path-batch-2026-12-22),
+median of the per-round ratios:
+
+| Case | `8f37562f` (ms) | After (ms) | Change |
+|---|---|---|---|
+| `arithmetic` | 222.1 | 120.0 | −46.0% |
+| `span` | 160.3 | 97.4 | −38.5% |
+| `stack` | 408.3 | 287.4 | −29.6% |
+| `heap_access` | 323.7 | 237.7 | −27.7% |
+| `dispatch` | 253.5 | 190.9 | −24.7% |
+| `json` | 65.4 | 52.8 | −19.7% |
+| `generics` | 5684 | 4726 | −15.5% |
+| `string` | 322.7 | 275.7 | −15.2% |
+| `alloc_throughput` | 192.3 | 161.6 | −14.8% |
+| `gc` | 141.5 | 122.7 | −13.3% |
+| `reflection` | 174.1 | 154.1 | −11.2% |
+| `exception_messages` | 17.4 | 15.6 | −10.2% |
+| `json_dom` | 120.0 | 110.0 | −8.3% |
+| `linq_pipeline` | 222.4 | 208.6 | −6.8% |
+| `ef_inmemory` | 1059 | 1005 | −5.5% |
+| `async_await` | 18.0 | 17.1 | −5.5% |
+
+The first round of `gc` (306 ms against 123 and 122) and of `alloc_throughput` (198 ms against 162
+and 161) are outliers on the changed binary; the machine was still settling from other work when
+the run began, and the median discards them. The struct-heavy cases (`linq_pipeline`, `generics`,
+`ef_inmemory`) improve despite the extra allocation.
+
+**Next in the same profile.** With the stack cost gone, `ExecutionEngine::step_normal` and
+`run_outcome` are 28.2% and 12.2% of `arithmetic`, and 80% of `run_outcome` is again one 16-byte
+load in a copy of a large value, this time the `StepResult` returned by each instruction. Not
+investigated further.
 
 ## Finalizer startup failure hangs the main thread
 

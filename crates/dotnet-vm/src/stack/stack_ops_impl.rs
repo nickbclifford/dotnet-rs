@@ -21,14 +21,19 @@ use dotnet_vm_data::{
 use std::ptr::NonNull;
 
 impl<'a, 'gc> EvalStackOps<'gc> for VesContext<'a, 'gc> {
-    #[inline]
+    // `push`, `pop` and `pop_safe` are forced inline, with tracing out of line behind the enabled
+    // check, so that a value goes from the instruction handler's registers straight into the
+    // stack slot. As separate functions they received the value through memory.
+    #[inline(always)]
     fn push(&mut self, value: StackValue<'gc>) {
-        self.trace_push(&value);
+        if self.tracer().is_enabled() {
+            self.trace_push(&value);
+        }
         self.evaluation_stack.push(value);
         self.on_push();
     }
 
-    #[inline]
+    #[inline(always)]
     fn pop(&mut self) -> StackValue<'gc> {
         // invariant: infallible stack pops are only for call sites where stack availability was
         // proven by instruction metadata or prior VM checks; fallible paths should use pop_safe().
@@ -36,11 +41,13 @@ impl<'a, 'gc> EvalStackOps<'gc> for VesContext<'a, 'gc> {
             .expect("infallible EvalStackOps::pop called with empty evaluation stack")
     }
 
-    #[inline]
+    #[inline(always)]
     fn pop_safe(&mut self) -> Result<StackValue<'gc>, crate::error::VmError> {
         self.on_pop_safe()?;
         let val = self.evaluation_stack.pop_safe()?;
-        self.trace_pop(&val);
+        if self.tracer().is_enabled() {
+            self.trace_pop(&val);
+        }
         Ok(val)
     }
 
@@ -429,11 +436,11 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
             // SAFETY: F10.RawMemoryAccessValid — `address` starts this local's `size`-byte home in
             // the current frame's live block, which `data` does not overlap.
             unsafe { std::ptr::copy_nonoverlapping(address.as_ptr(), data.as_mut_ptr(), size) };
-            return StackValue::ValueType(ObjectInstance::new(
+            return StackValue::ValueType(Box::new(ObjectInstance::new(
                 value_type.description,
                 value_type.generics.clone(),
                 FieldStorage::new(value_type.fields.clone(), data),
-            ));
+            )));
         }
         let memory = RawMemoryAccess::new(&self.local.heap);
         // SAFETY: F10.RawMemoryAccessValid — `address` starts this local's home in the current
@@ -661,7 +668,7 @@ mod scalar_home_audit_tests {
                     ctx.store_home(
                         NonNull::from(&mut destination).cast(),
                         &home,
-                        StackValue::ValueType(value)
+                        StackValue::ValueType(Box::new(value))
                     )
                     .is_err()
                 );
@@ -710,7 +717,7 @@ mod scalar_home_audit_tests {
                     ctx.store_home(
                         NonNull::from(&mut destination).cast(),
                         &home,
-                        StackValue::ValueType(value),
+                        StackValue::ValueType(Box::new(value)),
                     )
                     .is_err()
                 );

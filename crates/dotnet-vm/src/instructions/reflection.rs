@@ -95,7 +95,7 @@ pub(crate) fn complete_type_token<'gc>(
         .expect("validated RuntimeTypeHandle support slot")
         .write(rt_obj);
 
-    Ok(StackValue::ValueType(instance))
+    Ok(StackValue::ValueType(Box::new(instance)))
 }
 
 #[dotnet_instruction(LoadTokenMethod(param0))]
@@ -130,7 +130,7 @@ pub(crate) fn complete_method_token<'gc>(
         .expect("validated RuntimeMethodHandle support slot")
         .write(method_obj);
 
-    Ok(StackValue::ValueType(instance))
+    Ok(StackValue::ValueType(Box::new(instance)))
 }
 
 #[dotnet_instruction(LoadTokenField(param0))]
@@ -162,5 +162,5 @@ pub(crate) fn complete_field_token<'gc>(
         .expect("validated RuntimeFieldHandle support slot")
         .write(field_obj);
 
-    Ok(StackValue::ValueType(instance))
+    Ok(StackValue::ValueType(Box::new(instance)))
 }

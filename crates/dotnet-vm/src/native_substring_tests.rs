@@ -3172,10 +3172,10 @@ fn native_typed_reference_local_survives_collection_between_calls() {
                 ctx.set_local(crate::LocalIndex::new(0), StackValue::Int32(2))
                     .unwrap();
                 ctx.push(StackValue::null());
-                ctx.push(StackValue::TypedRef(TypedReferenceSlot::new(
+                ctx.push(StackValue::TypedRef(Box::new(TypedReferenceSlot::new(
                     pointer.into(),
                     Arc::new(TypeDescription::NULL),
-                )));
+                ))));
                 ctx.push(StackValue::Int32(0));
                 (
                     ctx.start_native(
@@ -12580,11 +12580,11 @@ fn stack_slot_value_type_writes_charge_once() {
                 for _ in 0..3 {
                     ctx.evaluation_stack.push(StackValue::Int32(0));
                 }
-                let value = StackValue::ValueType(Object::new(
+                let value = StackValue::ValueType(Box::new(Object::new(
                     description,
                     Default::default(),
                     FieldStorage::new(layout.clone(), vec![7; 16]),
-                ));
+                )));
                 let bytes = value.size_bytes();
                 ctx.set_argument(crate::ArgumentIndex::new(0), value.clone())
                     .unwrap();

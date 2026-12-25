@@ -403,7 +403,7 @@ fn owner_retention_retained_ptr_rejects_non_pointer_values() {
         (StackValue::Int64(7), "Int64"),
         (StackValue::NativeFloat(1.0), "NativeFloat"),
         (StackValue::ObjectRef(ObjectRef(None)), "ObjectRef"),
-        (StackValue::ValueType(obj), "ValueType"),
+        (StackValue::ValueType(Box::new(obj)), "ValueType"),
         (StackValue::UninitializedTypedRef, "UninitializedTypedRef"),
     ] {
         assert_eq!(
@@ -424,10 +424,10 @@ fn owner_retention_retained_ptr_null() {
     let values = [
         StackValue::NativeInt(0),
         StackValue::ManagedPtr(null_managed.clone().into()),
-        StackValue::TypedRef(TypedReferenceSlot::new(
+        StackValue::TypedRef(Box::new(TypedReferenceSlot::new(
             null_managed.into(),
             Arc::new(TypeDescription::NULL),
-        )),
+        ))),
     ];
     for value in values {
         let retained = RetainedPtr::try_from_stack_value(value).unwrap();
@@ -2429,10 +2429,10 @@ mod owner_retention_cross_arena {
             let fresh = managed.clone();
             let after_teardown = managed.clone();
             let value = if typed_ref {
-                StackValue::TypedRef(TypedReferenceSlot::new(
+                StackValue::TypedRef(Box::new(TypedReferenceSlot::new(
                     managed.into(),
                     Arc::new(TypeDescription::NULL),
-                ))
+                )))
             } else {
                 StackValue::ManagedPtr(managed.into())
             };
@@ -2453,10 +2453,10 @@ mod owner_retention_cross_arena {
             let byte = unsafe { retained.as_ptr().read() };
             assert_eq!(byte, 0xA5);
             let fresh = if typed_ref {
-                StackValue::TypedRef(TypedReferenceSlot::new(
+                StackValue::TypedRef(Box::new(TypedReferenceSlot::new(
                     fresh.into(),
                     Arc::new(TypeDescription::NULL),
-                ))
+                )))
             } else {
                 StackValue::ManagedPtr(fresh.into())
             };

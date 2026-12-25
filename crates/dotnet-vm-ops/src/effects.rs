@@ -233,9 +233,12 @@ impl RootedValue {
             {
                 RootCellValue::Value(value) => value.clone(),
                 RootCellValue::Pointer(pointer) => StackValue::ManagedPtr(pointer.fetch(backend)?),
-                RootCellValue::TypedReference { pointer, type_desc } => StackValue::TypedRef(
-                    TypedReferenceSlot::new(pointer.fetch(backend)?, type_desc.clone()),
-                ),
+                RootCellValue::TypedReference { pointer, type_desc } => {
+                    StackValue::TypedRef(Box::new(TypedReferenceSlot::new(
+                        pointer.fetch(backend)?,
+                        type_desc.clone(),
+                    )))
+                }
             },
         })
     }
@@ -3518,10 +3521,10 @@ mod tests {
             let typed = RootedValue::stash(
                 mc,
                 roots,
-                StackValue::TypedRef(TypedReferenceSlot::new(
+                StackValue::TypedRef(Box::new(TypedReferenceSlot::new(
                     pointer.clone().into(),
                     type_desc.clone(),
-                )),
+                ))),
             )
             .unwrap();
             let value =
@@ -3626,10 +3629,10 @@ mod tests {
                 RootedValue::stash(
                     mc,
                     roots,
-                    StackValue::TypedRef(TypedReferenceSlot::new(
+                    StackValue::TypedRef(Box::new(TypedReferenceSlot::new(
                         transient.clone().into(),
                         type_desc,
-                    ))
+                    )))
                 )
                 .is_err()
             );
@@ -3725,11 +3728,11 @@ mod tests {
             });
             let mut bytes = vec![0; 8 + ManagedPtr::SIZE];
             pointer.write(&mut bytes[8..]);
-            let value = StackValue::ValueType(Object::new(
+            let value = StackValue::ValueType(Box::new(Object::new(
                 dotnet_types::TypeDescription::NULL,
                 Default::default(),
                 FieldStorage::new(layout, bytes),
-            ));
+            )));
             saved = Some(RootedValue::stash(mc, roots, value).unwrap());
             TestRoots {
                 roots,
@@ -3819,10 +3822,10 @@ mod tests {
                 RootedValue::stash(
                     mc,
                     roots,
-                    StackValue::TypedRef(TypedReferenceSlot::new(
+                    StackValue::TypedRef(Box::new(TypedReferenceSlot::new(
                         pointer.into(),
                         std::sync::Arc::new(dotnet_types::TypeDescription::NULL),
-                    )),
+                    ))),
                 )
                 .unwrap(),
             );

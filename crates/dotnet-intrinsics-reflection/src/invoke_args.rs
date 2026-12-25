@@ -315,7 +315,7 @@ pub(crate) fn nullable_with_value<'gc, T: ReflectionIntrinsicHost<'gc>>(
             "Nullable<T> argument is not boxed",
         ));
     }
-    Ok(StackValue::ValueType(instance))
+    Ok(StackValue::ValueType(Box::new(instance)))
 }
 
 /// How well a requested parameter type matches a declared one in `Type.GetConstructor`.

@@ -142,17 +142,21 @@ pub enum StackValue<'gc> {
     ObjectRef(ObjectRef<'gc>),
     UnmanagedPtr(UnmanagedPtr),
     ManagedPtr(StackManagedPtr<'gc>),
-    ValueType(Object<'gc>),
-    /// A valid frame-owned typed reference.
-    TypedRef(TypedReferenceSlot<'gc>),
+    /// A struct value. Boxed to keep `StackValue` at two words; see `STACK_VALUE_SIZE_LIMIT`.
+    ValueType(Box<Object<'gc>>),
+    /// A valid frame-owned typed reference. Boxed for the same reason as `ValueType`.
+    TypedRef(Box<TypedReferenceSlot<'gc>>),
     /// The distinct zero-initialized state of a `typedref` local.
     UninitializedTypedRef,
 }
 
-// Evaluation-stack values are moved through interpreter operations. Keep their payload within
-// the current largest (validation-tagged) footprint while allowing any smaller representation.
+// Every interpreter instruction moves evaluation-stack values, so a value must stay two words:
+// the compiler then keeps it in registers. At 112 bytes, with the struct variant stored inline,
+// each push and pop copied the value through memory with a wide load of bytes that narrower
+// stores had just written; that load cannot be forwarded from the store buffer, and it took 37%
+// of the `arithmetic` benchmark. The variants wider than one word are boxed for this reason.
 #[cfg(all(not(loom), target_pointer_width = "64"))]
-const STACK_VALUE_SIZE_LIMIT: usize = 120;
+const STACK_VALUE_SIZE_LIMIT: usize = 16;
 #[cfg(all(not(loom), target_pointer_width = "64"))]
 const _: () = assert!(std::mem::size_of::<StackValue<'static>>() <= STACK_VALUE_SIZE_LIMIT);
 
@@ -169,10 +173,10 @@ impl<'a, 'gc> Arbitrary<'a> for StackValue<'gc> {
             5 => Ok(StackValue::UnmanagedPtr(u.arbitrary()?)),
             6 => Ok(StackValue::ManagedPtr(StackManagedPtr::new(u.arbitrary()?))),
             7 => Ok(StackValue::ValueType(u.arbitrary()?)),
-            8 => Ok(StackValue::TypedRef(TypedReferenceSlot::new(
+            8 => Ok(StackValue::TypedRef(Box::new(TypedReferenceSlot::new(
                 StackManagedPtr::new(u.arbitrary()?),
                 Arc::new(u.arbitrary()?),
-            ))),
+            )))),
             9 => Ok(StackValue::UninitializedTypedRef),
             _ => unreachable!(),
         }
@@ -677,7 +681,7 @@ impl<'gc> StackValue<'gc> {
 
     pub fn try_as_value_type(&self) -> Result<Object<'gc>, ExecutionError> {
         match self {
-            Self::ValueType(v) => Ok(v.clone()),
+            Self::ValueType(v) => Ok(Object::clone(v)),
             v => Err(ExecutionError::TypeMismatch {
                 expected: "ValueType",
                 actual: stack_value_kind(v).into(),
@@ -687,7 +691,7 @@ impl<'gc> StackValue<'gc> {
 
     pub fn as_value_type(&self) -> Object<'gc> {
         match self {
-            Self::ValueType(v) => v.clone(),
+            Self::ValueType(v) => Object::clone(v),
             v => panic!("expected ValueType, received {:?}", v),
         }
     }
@@ -704,13 +708,22 @@ impl<'gc> StackValue<'gc> {
     /// underlying primitive before those operations. Non-enum values and other
     /// variants are returned unchanged.
     #[must_use]
+    #[inline(always)]
     pub fn coerce_enum_to_underlying(self) -> Self {
-        if let StackValue::ValueType(ref obj) = self
-            && let Some(coerced) = enum_value_type_to_underlying(obj)
-        {
-            return coerced;
+        match self {
+            StackValue::ValueType(obj) => Self::coerce_enum_value_type(obj),
+            other => other,
         }
-        self
+    }
+
+    /// The struct case of [`Self::coerce_enum_to_underlying`], kept out of line so the inlined
+    /// caller is only a tag test for every other variant.
+    #[inline(never)]
+    fn coerce_enum_value_type(obj: Box<Object<'gc>>) -> Self {
+        match enum_value_type_to_underlying(&obj) {
+            Some(coerced) => coerced,
+            None => StackValue::ValueType(obj),
+        }
     }
 
     /// Tests for null or zero. An `UnmanagedPtr` is never null: unmanaged null

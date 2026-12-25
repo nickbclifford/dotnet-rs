@@ -156,7 +156,7 @@ impl CtsToCli {
             ValueType::Pointer(v) => StackValue::ManagedPtr(v.into()),
             ValueType::Float32(v) => StackValue::NativeFloat(v as f64),
             ValueType::Float64(v) => StackValue::NativeFloat(v),
-            ValueType::Struct(obj) => StackValue::ValueType(obj),
+            ValueType::Struct(obj) => StackValue::ValueType(Box::new(obj)),
         }
     }
 

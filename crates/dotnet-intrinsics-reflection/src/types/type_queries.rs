@@ -707,7 +707,7 @@ pub fn intrinsic_runtime_type_handle_from_int_ptr<'gc, T: ReflectionIntrinsicHos
         dotnet_vm_ops::vm_try!(ctx.write_unaligned(
             pointer.origin().clone(),
             dotnet_vm_ops::vm_try!(pointer.byte_offset()),
-            StackValue::ValueType(handle),
+            StackValue::ValueType(Box::new(handle)),
             &layout,
         ));
     }
@@ -1503,6 +1503,6 @@ pub fn handle_get_type_handle<'gc, T: ReflectionIntrinsicHost<'gc>>(
         .expect("validated RuntimeTypeHandle support slot")
         .write(obj);
 
-    ctx.push(StackValue::ValueType(instance));
+    ctx.push(StackValue::ValueType(Box::new(instance)));
     StepResult::Continue
 }

@@ -132,7 +132,7 @@ pub trait TypedStackOps<'gc>: EvalStackOps<'gc> {
         self.push(StackValue::NativeInt(value));
     }
     fn push_value_type(&mut self, value: Object<'gc>) {
-        self.push(StackValue::ValueType(value));
+        self.push(StackValue::ValueType(Box::new(value)));
     }
     fn push_managed_ptr(&mut self, value: ManagedPtr<'gc>) {
         self.push(StackValue::ManagedPtr(value.into()));

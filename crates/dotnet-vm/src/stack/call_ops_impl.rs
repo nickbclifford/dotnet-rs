@@ -234,7 +234,7 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
             result.generics,
             FieldStorage::new(result.fields, bytes),
         );
-        Ok(StackValue::ValueType(instance))
+        Ok(StackValue::ValueType(Box::new(instance)))
     }
 }
 

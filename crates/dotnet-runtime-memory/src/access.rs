@@ -1611,7 +1611,7 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
                         let storage = FieldStorage::new(Arc::new(flm.clone()), data);
                         let obj = ObjectInstance::new(desc, GenericLookup::default(), storage);
 
-                        StackValue::ValueType(obj)
+                        StackValue::ValueType(Box::new(obj))
                     } else {
                         return Err(MemoryAccessError::TypeMismatch(
                             "Struct read requires TypeDescription, which is not passed to read_unaligned".into(),

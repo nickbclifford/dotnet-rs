@@ -181,7 +181,7 @@ pub(super) fn enum_object_from_stack<'gc, T: ExceptionOps<'gc>>(
             ptr.owner()
                 .and_then(|owner| owner.as_heap_storage(object_from_heap_storage))
         }
-        StackValue::ValueType(vt) => Some(vt),
+        StackValue::ValueType(vt) => Some(*vt),
         _ => None,
     };
 

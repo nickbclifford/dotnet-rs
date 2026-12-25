@@ -472,7 +472,7 @@ pub fn runtime_method_info_intrinsic_call<'gc, T: ReflectionIntrinsicHost<'gc>>(
                 .expect("validated RuntimeMethodHandle support slot")
                 .write(obj);
 
-            ctx.push(StackValue::ValueType(instance));
+            ctx.push(StackValue::ValueType(Box::new(instance)));
             Some(StepResult::Continue)
         }
         ("get_ReturnType", 0) => {

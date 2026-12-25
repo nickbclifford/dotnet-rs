@@ -468,7 +468,7 @@ pub fn intrinsic_string_concat_three_spans<'gc, T: IntrinsicStringHost<'gc>>(
         match arg {
             StackValue::ValueType(span) => {
                 let mut chars = Vec::new();
-                copy_span_chunked(ctx, span, &mut chars)?;
+                copy_span_chunked(ctx, *span, &mut chars)?;
                 Ok(chars)
             }
             StackValue::ObjectRef(ObjectRef(None)) => Ok(Vec::new()),

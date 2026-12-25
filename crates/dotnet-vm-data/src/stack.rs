@@ -279,6 +279,7 @@ impl<'gc> EvaluationStack<'gc> {
         self.stack.reserve(additional);
     }
 
+    #[inline(always)]
     pub fn push(&mut self, value: StackValue<'gc>) {
         self.stack.push(value);
     }
@@ -287,6 +288,7 @@ impl<'gc> EvaluationStack<'gc> {
         self.stack.pop().expect("Evaluation stack underflow")
     }
 
+    #[inline(always)]
     pub fn pop_safe(&mut self) -> Result<StackValue<'gc>, VmError> {
         self.stack
             .pop()
@@ -360,7 +362,7 @@ impl<'gc> EvaluationStack<'gc> {
     }
 
     pub fn push_value_type(&mut self, value: ObjectInstance<'gc>) {
-        self.push(StackValue::ValueType(value));
+        self.push(StackValue::ValueType(Box::new(value)));
     }
 
     pub fn push_managed_ptr(&mut self, value: ManagedPtr<'gc>) {
@@ -662,7 +664,7 @@ mod tests {
             panic!("expected managed pointer");
         };
         let slot = TypedReferenceSlot::new(p, Arc::new(TypeDescription::NULL));
-        stack.push(StackValue::TypedRef(slot));
+        stack.push(StackValue::TypedRef(Box::new(slot)));
         assert_eq!(Arc::strong_count(&probe), 2);
         let peeked = stack.peek_stack_at(0);
         assert_eq!(Arc::strong_count(&probe), 2);
@@ -865,6 +867,7 @@ impl<'gc> FrameStack<'gc> {
         self.frames.last().expect("Frame stack underflow")
     }
 
+    #[inline(always)]
     pub fn current_frame_opt_mut(&mut self) -> Option<&mut StackFrame<'gc>> {
         self.frames.last_mut()
     }

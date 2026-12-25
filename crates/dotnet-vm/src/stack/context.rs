@@ -667,14 +667,15 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
                 .is_some_and(|caller| caller.frame_stack.is_byref_home(serial, offset))
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn on_push(&mut self) {
         if let Some(frame) = self.frame_stack.current_frame_opt_mut() {
             frame.stack_height += 1usize;
         }
     }
 
-    #[inline]
+    #[cold]
+    #[inline(never)]
     pub(crate) fn trace_push(&self, value: &StackValue<'gc>) {
         let _ = self.tracer().enabled_emit(self.indent(), |trace| {
             let val_str = format!("{:?}", value);
@@ -682,7 +683,8 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
         });
     }
 
-    #[inline]
+    #[cold]
+    #[inline(never)]
     pub(crate) fn trace_pop(&self, value: &StackValue<'gc>) {
         let _ = self.tracer().enabled_emit(self.indent(), |trace| {
             let val_str = format!("{:?}", value);
@@ -720,7 +722,7 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
         true
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn on_pop_safe(&mut self) -> Result<(), VmError> {
         if let Some(frame) = self.frame_stack.current_frame_opt_mut() {
             frame.stack_height = frame
@@ -792,7 +794,7 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
                                 new_lookup.set_method_generics(generics.method_generics.clone());
                                 let new_ctx = ctx.with_generics(&new_lookup);
                                 let instance = new_ctx.new_object(desc)?;
-                                StackValue::ValueType(instance)
+                                StackValue::ValueType(Box::new(instance))
                             } else {
                                 StackValue::null()
                             }
@@ -1089,7 +1091,7 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
         self.shared.tracer_enabled.load(Ordering::Relaxed)
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn tracer(&self) -> &Tracer {
         &self.shared.tracer
     }

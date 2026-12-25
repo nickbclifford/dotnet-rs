@@ -210,7 +210,7 @@ pub fn intrinsic_string_ctor_char_array<'gc, T: IntrinsicStringHost<'gc>>(
                 result
             }
         }
-        StackValue::ValueType(span) => match readonly_span_to_vec(ctx, span) {
+        StackValue::ValueType(span) => match readonly_span_to_vec(ctx, *span) {
             Ok(chars) => chars,
             Err(step) => return step,
         },
@@ -367,7 +367,7 @@ pub fn intrinsic_string_ctor_readonly_span_char<'gc, T: IntrinsicStringHost<'gc>
 ) -> StepResult {
     let arg = ctx.pop();
     let chars: Vec<u16> = match arg {
-        StackValue::ValueType(span) => match readonly_span_to_vec(ctx, span) {
+        StackValue::ValueType(span) => match readonly_span_to_vec(ctx, *span) {
             Ok(chars) => chars,
             Err(step) => return step,
         },

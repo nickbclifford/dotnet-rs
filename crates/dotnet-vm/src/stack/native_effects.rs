@@ -1756,7 +1756,7 @@ impl<'gc> NativeBackend<'gc> for Adapter<'_, '_, 'gc> {
                         NativeOutput::Int64 => StackValue::Int64(0),
                         NativeOutput::NativeInt => StackValue::NativeInt(0),
                         NativeOutput::NativeFloat => StackValue::NativeFloat(0.0),
-                        _ => StackValue::ValueType(dotnet_intrinsics_reflection::ResolutionContextHost::reflection_new_object_with_lookup(self.context, td, &lookup)?),
+                        _ => StackValue::ValueType(Box::new(dotnet_intrinsics_reflection::ResolutionContextHost::reflection_new_object_with_lookup(self.context, td, &lookup)?)),
                     };
                     return Ok(dotnet_vm_ops::effects::NativeReflectionPlan::Value(value));
                 }
@@ -2166,7 +2166,7 @@ impl<'gc> NativeBackend<'gc> for Adapter<'_, '_, 'gc> {
             })?;
         let boxed = self
             .context
-            .box_value(&concrete, StackValue::ValueType(instance))?;
+            .box_value(&concrete, StackValue::ValueType(Box::new(instance)))?;
         Ok(StackValue::ObjectRef(boxed))
     }
     fn push_output(&mut self, value: StackValue<'gc>) -> Result<(), VmError> {

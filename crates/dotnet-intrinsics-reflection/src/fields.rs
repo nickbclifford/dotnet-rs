@@ -69,7 +69,7 @@ pub fn intrinsic_runtime_field_handle_from_int_ptr<'gc, T: ReflectionIntrinsicHo
         dotnet_vm_ops::vm_try!(ctx.write_unaligned(
             pointer.origin().clone(),
             dotnet_vm_ops::vm_try!(pointer.byte_offset()),
-            StackValue::ValueType(handle),
+            StackValue::ValueType(Box::new(handle)),
             &layout,
         ));
     }
@@ -956,7 +956,7 @@ pub fn intrinsic_field_info_get_field_handle<'gc, T: ReflectionIntrinsicHost<'gc
         .expect("validated RuntimeFieldHandle support slot")
         .write(obj_ref);
 
-    ctx.push(StackValue::ValueType(instance));
+    ctx.push(StackValue::ValueType(Box::new(instance)));
     StepResult::Continue
 }
 

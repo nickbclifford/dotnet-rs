@@ -95,7 +95,7 @@ pub(crate) fn ptr_info<'gc, T: dotnet_vm_ops::ops::ExceptionOps<'gc>>(
         )),
         dotnet_value::StackValue::ValueType(obj) => Ok((
             // Snapshot the stack value once; subsequent origin clones share it.
-            PointerOrigin::new_transient(obj.clone()),
+            PointerOrigin::new_transient((**obj).clone()),
             dotnet_utils::ByteOffset::new(0),
         )),
         _ => Err(ctx.throw_by_name_with_message(

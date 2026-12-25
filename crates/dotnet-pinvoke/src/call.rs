@@ -700,7 +700,7 @@ fn handle_pinvoke_return<'gc>(
                             };
                             cts.into_stack()
                         }
-                        None => StackValue::ValueType(instance),
+                        None => StackValue::ValueType(Box::new(instance)),
                     }
                 }
                 BaseType::Type { .. }
@@ -1387,10 +1387,10 @@ mod tests {
             )
         };
         let value = StackValue::ManagedPtr(StackManagedPtr::new(managed.clone()));
-        let typed = StackValue::TypedRef(TypedReferenceSlot::new(
+        let typed = StackValue::TypedRef(Box::new(TypedReferenceSlot::new(
             StackManagedPtr::new(managed),
             Arc::new(dotnet_types::TypeDescription::NULL),
-        ));
+        )));
         assert!(rejects_cross_arena_native_escape(&value, false));
         assert!(!rejects_cross_arena_native_escape(&value, true));
         assert!(rejects_cross_arena_native_escape(&typed, true));

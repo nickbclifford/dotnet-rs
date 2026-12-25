@@ -22,10 +22,10 @@ pub fn mkrefany<'gc, T: ResolutionOps<'gc> + LoaderOps + ExceptionOps<'gc> + Eva
     };
     let target_type = dotnet_vm_ops::vm_try!(ctx.make_concrete(class));
     let target_td = dotnet_vm_ops::vm_try!(ctx.loader().find_concrete_type(target_type));
-    ctx.push(StackValue::TypedRef(TypedReferenceSlot::new(
+    ctx.push(StackValue::TypedRef(Box::new(TypedReferenceSlot::new(
         m,
         Arc::new(target_td),
-    )));
+    ))));
     StepResult::Continue
 }
 

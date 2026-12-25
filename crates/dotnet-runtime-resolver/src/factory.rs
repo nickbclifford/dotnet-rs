@@ -420,7 +420,7 @@ where
                         o.generics = new_lookup.clone();
                         o.instance_storage = replacement;
                     }
-                    Ok(CTSValue::Value(Struct(o)))
+                    Ok(CTSValue::Value(Struct(*o)))
                 } else {
                     let mut instance = self.new_object_with_lookup(td, resolution, &new_lookup)?;
                     if let StackValue::ObjectRef(o) = data

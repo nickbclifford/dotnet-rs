@@ -88,7 +88,7 @@ pub fn unbox_any<'gc, T: VesOps<'gc>>(ctx: &mut T, param0: &MethodType) -> StepR
                 let ctx_with_generics = res_ctx.for_type_with_generics(td, &lookup);
                 let instance = dotnet_vm_ops::vm_try!(ctx_with_generics.new_object(td));
 
-                ctx.push(StackValue::ValueType(instance));
+                ctx.push(StackValue::ValueType(Box::new(instance)));
                 StepResult::Continue
             } else {
                 // unbox.any on null value type throws NullReferenceException (III.4.33)
@@ -179,7 +179,7 @@ pub fn unbox_any<'gc, T: VesOps<'gc>>(ctx: &mut T, param0: &MethodType) -> StepR
                                     })
                                 });
 
-                            return Ok(StackValue::ValueType(nullable_instance));
+                            return Ok(StackValue::ValueType(Box::new(nullable_instance)));
                         }
 
                         // If the target is a primitive, we need to extract it.
@@ -202,10 +202,10 @@ pub fn unbox_any<'gc, T: VesOps<'gc>>(ctx: &mut T, param0: &MethodType) -> StepR
                                         .map_err(|_| ())?;
                                     Ok(cts.into_stack())
                                 }
-                                _ => Ok(StackValue::ValueType((**o).clone())),
+                                _ => Ok(StackValue::ValueType(Box::new((**o).clone()))),
                             }
                         } else {
-                            Ok(StackValue::ValueType((**o).clone()))
+                            Ok(StackValue::ValueType(Box::new((**o).clone())))
                         }
                     }
                     _ => Err(()),

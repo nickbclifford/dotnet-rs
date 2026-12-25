@@ -219,6 +219,12 @@ Evidence and IDs (p01…, R01…) are defined in the
   The type-name half of this entry is done: comparisons against a literal use
   `TypeDescription::has_type_name`. `type_name()` still formats for the callers that look the
   name up (`is_type_or_ancestor_named`, `reflection_index_field`, `Ancestors`), about 1% together.
+- **Large values returned by every instruction:** after `StackValue` was cut to 16 bytes,
+  `ExecutionEngine::step_normal` and `run_outcome` are 28.2% and 12.2% of the `arithmetic`
+  benchmark, and 80% of `run_outcome` is one stalled 16-byte load in a copy of the `StepResult`
+  each instruction returns ([closeout review](evidence/36-closeout-review.md#stack-value-size-2026-12-25)).
+  The same cause as the stack value: a wide enum built with narrow stores and then copied through
+  memory. Measure `StepResult`'s size and which variant makes it wide before changing it.
 - **Canonical-request parks in reflection:** one `ef_inmemory` run parks 8,463 times (about 3 µs
   each) for canonical requests under reflection operations in EF static constructors, each a full
   scheduler park and wake ([plan 36](36-vm-profiler.md#slice-2-results-2026-12-14)).
