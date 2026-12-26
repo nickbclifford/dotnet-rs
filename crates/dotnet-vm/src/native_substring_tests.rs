@@ -517,7 +517,8 @@ fn abort_at_scheduler_boundary_publishes_the_current_ring_snapshot() {
     let mut executor = executor();
     executor
         .with_arena(|arena| {
-            arena.mutate_root(|_, engine| engine.ring_buffer.push(0x2a, "TimeoutProbe"))
+            static PROBE: Instruction = Instruction::NoOperation;
+            arena.mutate_root(|_, engine| engine.ring_buffer.push(0x2a, &PROBE))
         })
         .unwrap();
     executor.shared.abort_signal().request_abort();
@@ -531,7 +532,7 @@ fn abort_at_scheduler_boundary_publishes_the_current_ring_snapshot() {
             .last_instructions
             .lock()
             .dump()
-            .contains("[002a] TimeoutProbe"),
+            .contains("[002a] NoOperation"),
         "the abort boundary must publish the most recent instruction ring"
     );
 }

@@ -1,13 +1,13 @@
 use dotnet_types::error::MemoryAccessError;
 use dotnet_value::{
     StackValue,
-    layout::{HasLayout, LayoutManager, Scalar},
+    layout::{HasLayout, LayoutManager, LayoutRef, Scalar},
 };
 
 /// Integrity Checks
 pub fn check_read_safety(
     result_layout: &LayoutManager,
-    src_layout: Option<&LayoutManager>,
+    src_layout: Option<LayoutRef<'_>>,
     src_ptr_offset: usize,
 ) -> Result<(), MemoryAccessError> {
     let mut err = Ok(());
@@ -34,23 +34,23 @@ pub fn check_read_safety(
     err
 }
 
-pub fn has_ref_at(layout: &LayoutManager, offset: usize) -> bool {
+pub fn has_ref_at(layout: LayoutRef<'_>, offset: usize) -> bool {
     match layout {
-        LayoutManager::Scalar(s) => match s {
+        LayoutRef::Scalar(s) => match s {
             Scalar::ObjectRef | Scalar::ManagedPtr => offset == 0,
             _ => false,
         },
-        LayoutManager::Field(fm) => {
+        LayoutRef::Field(fm) => {
             for f in fm.fields.values() {
                 if offset >= f.position.as_usize()
                     && offset < (f.position + f.layout.size()).as_usize()
                 {
-                    return has_ref_at(&f.layout, offset - f.position.as_usize());
+                    return has_ref_at(f.layout.as_ref().into(), offset - f.position.as_usize());
                 }
             }
             false
         }
-        LayoutManager::Array(am) => {
+        LayoutRef::Array(am) => {
             let elem_size = am.element_layout.size();
             if elem_size.as_usize() == 0 {
                 return false;
@@ -60,7 +60,7 @@ pub fn has_ref_at(layout: &LayoutManager, offset: usize) -> bool {
                 return false;
             }
             let rel = offset % elem_size.as_usize();
-            has_ref_at(&am.element_layout, rel)
+            has_ref_at(am.element_layout.as_ref().into(), rel)
         }
     }
 }
@@ -91,14 +91,14 @@ where
 }
 
 pub(crate) fn validate_ref_integrity(
-    dest_layout: &LayoutManager,
+    dest_layout: LayoutRef<'_>,
     base_offset: usize,
     range_start: usize,
     range_end: usize,
     src_layout: &LayoutManager,
 ) -> Result<(), MemoryAccessError> {
     match dest_layout {
-        LayoutManager::Scalar(s) => match s {
+        LayoutRef::Scalar(s) => match s {
             Scalar::ObjectRef | Scalar::ManagedPtr => {
                 let ref_start = base_offset;
                 let ref_end = base_offset + 8;
@@ -125,7 +125,7 @@ pub(crate) fn validate_ref_integrity(
                     }
 
                     let src_offset = ref_start - range_start;
-                    if !has_ref_at(src_layout, src_offset) {
+                    if !has_ref_at(src_layout.into(), src_offset) {
                         return Err(MemoryAccessError::TypeMismatch(
                             format!(
                                 "Heap Corruption: Writing non-ref data over ObjectRef at offset {}",
@@ -142,16 +142,22 @@ pub(crate) fn validate_ref_integrity(
             }
             _ => {}
         },
-        LayoutManager::Field(fm) => {
+        LayoutRef::Field(fm) => {
             for f in fm.fields.values() {
                 let f_start = base_offset + f.position.as_usize();
                 let f_end = f_start + f.layout.size().as_usize();
                 if f_start < range_end && f_end > range_start {
-                    validate_ref_integrity(&f.layout, f_start, range_start, range_end, src_layout)?;
+                    validate_ref_integrity(
+                        f.layout.as_ref().into(),
+                        f_start,
+                        range_start,
+                        range_end,
+                        src_layout,
+                    )?;
                 }
             }
         }
-        LayoutManager::Array(am) => {
+        LayoutRef::Array(am) => {
             if am.element_layout.is_or_contains_refs() {
                 let elem_size = am.element_layout.size();
                 if elem_size.as_usize() == 0 {
@@ -167,7 +173,7 @@ pub(crate) fn validate_ref_integrity(
 
                 for i in start_idx..end_idx {
                     validate_ref_integrity(
-                        &am.element_layout,
+                        am.element_layout.as_ref().into(),
                         base_offset + (elem_size * i).as_usize(),
                         range_start,
                         range_end,

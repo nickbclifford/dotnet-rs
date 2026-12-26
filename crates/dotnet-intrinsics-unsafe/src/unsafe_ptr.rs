@@ -5,7 +5,7 @@ use dotnet_types::{generics::GenericLookup, members::MethodDescription};
 use dotnet_utils::{ByteOffset, atomic::validate_atomic_access};
 use dotnet_value::{
     StackValue,
-    layout::{HasLayout, LayoutManager, Scalar},
+    layout::{HasLayout, LayoutManager, OwnerLayout, Scalar},
     object::ObjectRef,
     pointer::{ManagedPtr, PointerOrigin, RetainedPtr, unmanaged_ptr_from_addr},
 };
@@ -306,7 +306,11 @@ pub fn intrinsic_unsafe_as_generic<'gc, T: UnsafeIntrinsicHost<'gc>>(
 
     // Safety Check: Casting ref TFrom to ref TTo
     // TTo must be compatible with TFrom's memory layout regarding References
-    dotnet_vm_ops::vm_try!(ctx.unsafe_check_read_safety(&dest_layout, Some(&src_layout), 0));
+    dotnet_vm_ops::vm_try!(ctx.unsafe_check_read_safety(
+        &dest_layout,
+        Some(src_layout.as_ref().into()),
+        0
+    ));
 
     let target_type = dotnet_vm_ops::vm_try!(ctx.loader().find_concrete_type(dest_type_gen));
     let m_val = ctx.pop();
@@ -635,7 +639,7 @@ pub fn intrinsic_unsafe_as_ref_ptr<'gc, T: UnsafeIntrinsicHost<'gc>>(
         let offset = ptr_addr.wrapping_sub(base_addr);
         dotnet_vm_ops::vm_try!(ctx.unsafe_check_read_safety(
             &dest_layout,
-            src_layout_obj.as_ref(),
+            src_layout_obj.as_ref().map(OwnerLayout::as_layout_ref),
             offset
         ));
     } else if dest_layout.is_or_contains_refs() {

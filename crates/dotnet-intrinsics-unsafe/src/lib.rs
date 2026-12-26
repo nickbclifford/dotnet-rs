@@ -25,7 +25,11 @@ use dotnet_types::{
     error::{ExecutionError, MemoryAccessError, TypeResolutionError},
     generics::ConcreteType,
 };
-use dotnet_value::{layout::LayoutManager, object::ObjectRef, pointer::PointerOrigin};
+use dotnet_value::{
+    layout::{LayoutManager, LayoutRef, OwnerLayout},
+    object::ObjectRef,
+    pointer::PointerOrigin,
+};
 use dotnet_vm_data::StepResult;
 use dotnet_vm_ops::{
     NULL_REF_MSG,
@@ -50,7 +54,7 @@ pub trait UnsafeIntrinsicHost<'gc>: UnsafeBaseOps<'gc> + TypeLayoutOps {
     fn unsafe_check_read_safety(
         &self,
         result_layout: &LayoutManager,
-        src_layout: Option<&LayoutManager>,
+        src_layout: Option<LayoutRef<'_>>,
         src_ptr_offset: usize,
     ) -> Result<(), MemoryAccessError>;
 
@@ -58,7 +62,7 @@ pub trait UnsafeIntrinsicHost<'gc>: UnsafeBaseOps<'gc> + TypeLayoutOps {
         &self,
         ptr: *mut u8,
         origin: &PointerOrigin<'gc>,
-    ) -> (Option<LayoutManager>, Option<usize>);
+    ) -> (Option<OwnerLayout>, Option<usize>);
 
     fn unsafe_get_last_pinvoke_error(&self) -> i32;
 

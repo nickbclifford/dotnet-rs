@@ -924,7 +924,7 @@ impl<'a, 'gc> dotnet_intrinsics_unsafe::UnsafeIntrinsicHost<'gc> for VesContext<
     fn unsafe_check_read_safety(
         &self,
         result_layout: &dotnet_value::layout::LayoutManager,
-        src_layout: Option<&dotnet_value::layout::LayoutManager>,
+        src_layout: Option<dotnet_value::layout::LayoutRef<'_>>,
         src_ptr_offset: usize,
     ) -> Result<(), dotnet_types::error::MemoryAccessError> {
         dotnet_runtime_memory::check_read_safety(result_layout, src_layout, src_ptr_offset)
@@ -935,7 +935,7 @@ impl<'a, 'gc> dotnet_intrinsics_unsafe::UnsafeIntrinsicHost<'gc> for VesContext<
         &self,
         ptr: *mut u8,
         origin: &dotnet_value::pointer::PointerOrigin<'gc>,
-    ) -> (Option<dotnet_value::layout::LayoutManager>, Option<usize>) {
+    ) -> (Option<dotnet_value::layout::OwnerLayout>, Option<usize>) {
         let memory = dotnet_runtime_memory::RawMemoryAccess::new(&self.local.heap);
         let owner = match origin {
             dotnet_value::pointer::PointerOrigin::Heap(o) => Some(*o),

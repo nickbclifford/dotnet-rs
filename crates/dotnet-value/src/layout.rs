@@ -21,6 +21,44 @@ pub enum LayoutManager {
     Array(ArrayLayoutManager),
     Scalar(Scalar),
 }
+/// The layout of a heap object's own storage, as memory checks need it after the object's lock
+/// is released. An object shares its field layout here; copying it would clone the field map on
+/// every heap read and write.
+#[derive(Clone, Debug, PartialEq)]
+pub enum OwnerLayout {
+    Field(Arc<FieldLayoutManager>),
+    Array(ArrayLayoutManager),
+}
+
+impl OwnerLayout {
+    #[must_use]
+    pub fn as_layout_ref(&self) -> LayoutRef<'_> {
+        match self {
+            OwnerLayout::Field(f) => LayoutRef::Field(f),
+            OwnerLayout::Array(a) => LayoutRef::Array(a),
+        }
+    }
+}
+
+/// A borrowed layout of any kind, so checks can walk a [`LayoutManager`] and an [`OwnerLayout`]
+/// through the same code.
+#[derive(Clone, Copy, Debug)]
+pub enum LayoutRef<'a> {
+    Field(&'a FieldLayoutManager),
+    Array(&'a ArrayLayoutManager),
+    Scalar(&'a Scalar),
+}
+
+impl<'a> From<&'a LayoutManager> for LayoutRef<'a> {
+    fn from(layout: &'a LayoutManager) -> Self {
+        match layout {
+            LayoutManager::Field(f) => LayoutRef::Field(f),
+            LayoutManager::Array(a) => LayoutRef::Array(a),
+            LayoutManager::Scalar(s) => LayoutRef::Scalar(s),
+        }
+    }
+}
+
 impl HasLayout for LayoutManager {
     fn size(&self) -> crate::ByteOffset {
         match self {

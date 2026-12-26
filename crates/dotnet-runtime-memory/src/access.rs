@@ -12,7 +12,7 @@ use dotnet_utils::{
 };
 use dotnet_value::{
     StackValue,
-    layout::{FieldLayoutManager, HasLayout, LayoutManager, Scalar},
+    layout::{FieldLayoutManager, HasLayout, LayoutManager, OwnerLayout, Scalar},
     object::{HeapStorage, Object as ObjectInstance, ObjectRef},
     pointer::{ManagedPtr, NoManagedPtrResolver, PointerOrigin, unmanaged_ptr_from_addr},
     storage::FieldStorage,
@@ -292,7 +292,11 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
 
                 // 2. Read Safety Check
                 if offset.as_usize() != 0 || src_layout.is_some() {
-                    check_read_safety(layout, src_layout.as_ref(), offset.as_usize())?;
+                    check_read_safety(
+                        layout,
+                        src_layout.as_ref().map(OwnerLayout::as_layout_ref),
+                        offset.as_usize(),
+                    )?;
                 }
 
                 // 3. Perform Read
@@ -367,7 +371,7 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
                             let layout_scan_start = Instant::now();
                             // SAFETY: F10.RawMemoryAccessValid — `base` is the start of `obj_data` and `[offset, offset + data.len())` was bounds-checked above; the `with_data_mut` guard excludes concurrent writers for the scan.
                             unsafe {
-                                self.record_refs_in_range_with_recorder(
+                                self.record_owner_refs_in_range_with_recorder(
                                     gc,
                                     base,
                                     &layout,
@@ -915,7 +919,7 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
     fn check_integrity_internal_with_layout(
         &self,
         ptr: *const u8,
-        dest_layout: Option<LayoutManager>,
+        dest_layout: Option<OwnerLayout>,
         base: *const u8,
         src_layout: &LayoutManager,
     ) -> Result<(), MemoryAccessError> {
@@ -926,7 +930,7 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
 
             if let Some(dl) = dest_layout {
                 validate_ref_integrity(
-                    &dl,
+                    dl.as_layout_ref(),
                     0,
                     offset,
                     offset + src_layout.size().as_usize(),
@@ -940,16 +944,13 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
     pub fn get_layout_from_owner(
         &self,
         owner: MemoryOwner<'gc>,
-    ) -> Result<Option<LayoutManager>, MemoryAccessError> {
+    ) -> Result<Option<OwnerLayout>, MemoryAccessError> {
         owner.as_heap_storage(|storage| match storage {
-            HeapStorage::Obj(o) => Some(LayoutManager::Field(
-                o.instance_storage.layout().as_ref().clone(),
-            )),
-            HeapStorage::Vec(v) => Some(LayoutManager::Array(v.layout.clone())),
-            HeapStorage::Boxed(o) => Some(LayoutManager::Field(
-                o.instance_storage.layout().as_ref().clone(),
-            )),
-            _ => None,
+            HeapStorage::Obj(o) | HeapStorage::Boxed(o) => {
+                Some(OwnerLayout::Field(Arc::clone(o.instance_storage.layout())))
+            }
+            HeapStorage::Vec(v) => Some(OwnerLayout::Array(v.layout.clone())),
+            HeapStorage::Str(_) => None,
         })
     }
 
@@ -960,7 +961,7 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
         offset: ByteOffset,
         value: StackValue<'gc>,
         layout: &LayoutManager,
-        dest_layout: Option<LayoutManager>,
+        dest_layout: Option<OwnerLayout>,
     ) -> Result<(), MemoryAccessError> {
         // The panic-flush guard drains WB_LOCAL_BUF only during unwinding;
         // normal-path writes batch until threshold or safepoint flush.
@@ -1462,62 +1463,156 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
                 // SAFETY: F10.RawMemoryAccessValid — this function's `# Safety` contract makes `ptr` the base of a live, initialized allocation for this scalar `layout`, which is the recursive scan's contract.
                 unsafe { self.record_refs_recursive_with_recorder(gc, ptr, layout, recorder) };
             }
-            LayoutManager::Field(flm) => {
-                for field in flm.fields.values() {
-                    let f_start = field.position.as_usize();
-                    // Saturation conservatively includes an overlapping field even if a
-                    // malformed layout's end cannot be represented.
-                    let f_end = f_start.saturating_add(field.layout.size().as_usize());
-                    if f_start < range_end && f_end > range_start {
-                        // SAFETY: F10.RawMemoryAccessValid — `f_start` is a layout-provided field offset within the
-                        // caller-validated live struct storage.
-                        let child = unsafe { ptr.add(f_start) };
-                        // SAFETY: F10.RawMemoryAccessValid — `child` is the validated field base derived above.
-                        unsafe {
-                            self.record_refs_in_range_with_recorder(
-                                gc,
-                                child,
-                                &field.layout,
-                                range_start.saturating_sub(f_start),
-                                range_end.saturating_sub(f_start),
-                                recorder,
-                            )
-                        };
-                    }
-                }
-            }
-            LayoutManager::Array(alm) => {
-                let elem_size = alm.element_layout.size().as_usize();
-                let Some(start_idx) = range_start.checked_div(elem_size) else {
-                    return;
-                };
-                let Some(end_quot) = range_end.checked_div(elem_size) else {
-                    return;
-                };
-                let end_idx = end_quot + usize::from(!range_end.is_multiple_of(elem_size));
-
-                let start_idx = start_idx.min(alm.length);
-                let end_idx = end_idx.min(alm.length);
-
-                for i in start_idx..end_idx {
-                    let f_start = i * elem_size;
-                    // SAFETY: F10.RawMemoryAccessValid — `f_start = i * elem_size` with `i < alm.length`, so it lies in the
-                    // caller-validated live array storage.
-                    let child = unsafe { ptr.add(f_start) };
-                    // SAFETY: F10.RawMemoryAccessValid — `child` is the validated element base derived above.
-                    unsafe {
-                        self.record_refs_in_range_with_recorder(
-                            gc,
-                            child,
-                            &alm.element_layout,
-                            range_start.saturating_sub(f_start),
-                            range_end.saturating_sub(f_start),
-                            recorder,
-                        )
-                    };
-                }
-            }
+            // SAFETY: F10.RawMemoryAccessValid — forwarded under this function's own `# Safety` contract.
+            LayoutManager::Field(flm) => unsafe {
+                self.record_field_refs_in_range_with_recorder(
+                    gc,
+                    ptr,
+                    flm,
+                    range_start,
+                    range_end,
+                    recorder,
+                );
+            },
+            // SAFETY: F10.RawMemoryAccessValid — forwarded under this function's own `# Safety` contract.
+            LayoutManager::Array(alm) => unsafe {
+                self.record_array_refs_in_range_with_recorder(
+                    gc,
+                    ptr,
+                    alm,
+                    range_start,
+                    range_end,
+                    recorder,
+                );
+            },
             _ => {}
+        }
+    }
+
+    /// The object-storage entry to [`Self::record_refs_in_range_with_recorder`].
+    ///
+    /// # Safety
+    ///
+    /// Same contract as [`Self::record_refs_in_range_with_recorder`], with `ptr` the base of the
+    /// storage `layout` describes.
+    #[cfg(feature = "multithreading")]
+    unsafe fn record_owner_refs_in_range_with_recorder(
+        &self,
+        gc: GCHandle<'gc>,
+        ptr: *const u8,
+        layout: &OwnerLayout,
+        range_start: usize,
+        range_end: usize,
+        recorder: &mut WriteBarrierRecorder<'_, 'gc>,
+    ) {
+        match layout {
+            // SAFETY: F10.RawMemoryAccessValid — forwarded under this function's own `# Safety` contract.
+            OwnerLayout::Field(flm) => unsafe {
+                self.record_field_refs_in_range_with_recorder(
+                    gc,
+                    ptr,
+                    flm,
+                    range_start,
+                    range_end,
+                    recorder,
+                );
+            },
+            // SAFETY: F10.RawMemoryAccessValid — forwarded under this function's own `# Safety` contract.
+            OwnerLayout::Array(alm) => unsafe {
+                self.record_array_refs_in_range_with_recorder(
+                    gc,
+                    ptr,
+                    alm,
+                    range_start,
+                    range_end,
+                    recorder,
+                );
+            },
+        }
+    }
+
+    /// The struct case of [`Self::record_refs_in_range_with_recorder`].
+    ///
+    /// # Safety
+    ///
+    /// Same contract as [`Self::record_refs_in_range_with_recorder`].
+    #[cfg(feature = "multithreading")]
+    unsafe fn record_field_refs_in_range_with_recorder(
+        &self,
+        gc: GCHandle<'gc>,
+        ptr: *const u8,
+        flm: &FieldLayoutManager,
+        range_start: usize,
+        range_end: usize,
+        recorder: &mut WriteBarrierRecorder<'_, 'gc>,
+    ) {
+        for field in flm.fields.values() {
+            let f_start = field.position.as_usize();
+            // Saturation conservatively includes an overlapping field even if a
+            // malformed layout's end cannot be represented.
+            let f_end = f_start.saturating_add(field.layout.size().as_usize());
+            if f_start < range_end && f_end > range_start {
+                // SAFETY: F10.RawMemoryAccessValid — `f_start` is a layout-provided field offset within the
+                // caller-validated live struct storage.
+                let child = unsafe { ptr.add(f_start) };
+                // SAFETY: F10.RawMemoryAccessValid — `child` is the validated field base derived above.
+                unsafe {
+                    self.record_refs_in_range_with_recorder(
+                        gc,
+                        child,
+                        &field.layout,
+                        range_start.saturating_sub(f_start),
+                        range_end.saturating_sub(f_start),
+                        recorder,
+                    )
+                };
+            }
+        }
+    }
+
+    /// The array case of [`Self::record_refs_in_range_with_recorder`].
+    ///
+    /// # Safety
+    ///
+    /// Same contract as [`Self::record_refs_in_range_with_recorder`].
+    #[cfg(feature = "multithreading")]
+    unsafe fn record_array_refs_in_range_with_recorder(
+        &self,
+        gc: GCHandle<'gc>,
+        ptr: *const u8,
+        alm: &dotnet_value::layout::ArrayLayoutManager,
+        range_start: usize,
+        range_end: usize,
+        recorder: &mut WriteBarrierRecorder<'_, 'gc>,
+    ) {
+        let elem_size = alm.element_layout.size().as_usize();
+        let Some(start_idx) = range_start.checked_div(elem_size) else {
+            return;
+        };
+        let Some(end_quot) = range_end.checked_div(elem_size) else {
+            return;
+        };
+        let end_idx = end_quot + usize::from(!range_end.is_multiple_of(elem_size));
+
+        let start_idx = start_idx.min(alm.length);
+        let end_idx = end_idx.min(alm.length);
+
+        for i in start_idx..end_idx {
+            let f_start = i * elem_size;
+            // SAFETY: F10.RawMemoryAccessValid — `f_start = i * elem_size` with `i < alm.length`, so it lies in the
+            // caller-validated live array storage.
+            let child = unsafe { ptr.add(f_start) };
+            // SAFETY: F10.RawMemoryAccessValid — `child` is the validated element base derived above.
+            unsafe {
+                self.record_refs_in_range_with_recorder(
+                    gc,
+                    child,
+                    &alm.element_layout,
+                    range_start.saturating_sub(f_start),
+                    range_end.saturating_sub(f_start),
+                    recorder,
+                )
+            };
         }
     }
 

@@ -608,6 +608,51 @@ the run began, and the median discards them. The struct-heavy cases (`linq_pipel
 load in a copy of a large value, this time the `StepResult` returned by each instruction. Not
 investigated further.
 
+### Per-step overheads (2026-12-25)
+
+A third capture of all 29 `end_to_end` cases on `5cf66685` is in `target/perf-traces/36d/`.
+`pop_safe` self time fell from 6.62% of the mean case to under 0.5% and `push` from 3.72% to
+0.60%. Three costs the stack had been hiding were each small to fix:
+
+| Cost | Mean share | Worst case | Cause | Fix |
+|---|---|---|---|---|
+| Eager error in pop | 3.0% | 8.0% `arithmetic` | `ok_or(VmError::…)` in `EvaluationStack::pop_safe` and `VesContext::on_pop_safe` built a `VmError` before testing the option and dropped it through an out-of-line call on every successful pop | Both are `match` expressions. Clippy's `unnecessary_lazy_evaluations` rejects `ok_or_else` here |
+| `Instruction::name` | 2.4% | 8.2% `arithmetic` | `step_normal` computed the opcode name for `InstructionRingBuffer` on every instruction, a second data-dependent indirect branch per step | The buffer stores `&'static Instruction` and calls `name()` in `dump` |
+| Layout clone | 2.3% | 7.8% `alloc_throughput` | `RawMemoryAccess::get_layout_from_owner` cloned the object's `FieldLayoutManager`, a hash map of fields, on every heap read and write | It returns `OwnerLayout`, which shares the object's `Arc<FieldLayoutManager>`; the integrity checks walk a borrowed `LayoutRef` |
+
+Three interleaved rounds against `5cf66685`, median of the per-round ratios, times in ms:
+
+| Case | Before | After | Change |
+|---|---|---|---|
+| `arithmetic` | 118.9 | 100.5 | −15.4% |
+| `alloc_throughput` | 161.4 | 139.9 | −12.9% |
+| `stack` | 292.3 | 261.3 | −11.5% |
+| `async_await` | 17.0 | 15.2 | −11.1% |
+| `linq_pipeline` | 209.2 | 187.7 | −10.3% |
+| `span` | 96.6 | 87.8 | −9.1% |
+| `heap_access` | 233.2 | 212.1 | −9.0% |
+| `exception_messages` | 15.5 | 14.2 | −8.6% |
+| `gc` | 122.9 | 113.4 | −7.7% |
+| `ef_inmemory` | 989.5 | 931.3 | −5.9% |
+| `json` | 50.7 | 47.9 | −5.7% |
+| `dispatch` | 193.3 | 185.7 | −4.7% |
+| `generics` | 4724 | 4565 | −3.4% |
+| `reflection` | 153.4 | 150.0 | −2.1% |
+| `json_dom` | 110.2 | 108.5 | −1.6% |
+| `string` | 271.1 | 276.8 | +2.3% |
+
+That table timed the `ok_or_else` form. The final tree with the `match` form was re-timed over
+five rounds on three cases: `arithmetic` −15.4%, `stack` −9.0%, `string` +3.1% (every round
+between +2.7% and +5.6%). `string` executes 2.3% fewer instructions with the change
+(239.9 against 245.6 billion under `perf stat`) and spends 72% of its time in the native
+whitespace loop of `String.IsNullOrWhiteSpace`, which the change does not touch, so the slowdown
+is in cycles per instruction there, most likely code placement. Not pursued.
+
+Still leading the capture, as mean inclusive share: `find_generic_method` 3.8%
+(9.9% of `gc_handle_ops`), token cache lookups 3.6% (8.8% of `gc_handle_ops`),
+`GenericLookup::make_concrete` 3.2% (15.9% of `conditional_weak_table_ops`, mostly under
+`get_field_type` in `ldfld`), `init_locals` 2.4% (13.0% of `stack`).
+
 ## Finalizer startup failure hangs the main thread
 
 A correctness bug, not a performance finding, but this review hit it; it is now fixed, as the end of

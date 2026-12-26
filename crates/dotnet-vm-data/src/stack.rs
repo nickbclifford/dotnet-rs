@@ -290,9 +290,12 @@ impl<'gc> EvaluationStack<'gc> {
 
     #[inline(always)]
     pub fn pop_safe(&mut self) -> Result<StackValue<'gc>, VmError> {
-        self.stack
-            .pop()
-            .ok_or(VmError::Execution(ExecutionError::StackUnderflow))
+        // A match, not `ok_or`: `ok_or` builds the `VmError` before the test and drops it on
+        // the success path, and that drop is an out-of-line call on every pop.
+        match self.stack.pop() {
+            Some(value) => Ok(value),
+            None => Err(VmError::Execution(ExecutionError::StackUnderflow)),
+        }
     }
 
     pub fn pop_i32(&mut self) -> i32 {

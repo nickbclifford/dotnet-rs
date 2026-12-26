@@ -725,10 +725,11 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
     #[inline(always)]
     pub(crate) fn on_pop_safe(&mut self) -> Result<(), VmError> {
         if let Some(frame) = self.frame_stack.current_frame_opt_mut() {
-            frame.stack_height = frame
-                .stack_height
-                .checked_sub(1usize)
-                .ok_or(VmError::Execution(ExecutionError::StackUnderflow))?;
+            // A match, not `ok_or`, for the reason given on `EvaluationStack::pop_safe`.
+            frame.stack_height = match frame.stack_height.checked_sub(1usize) {
+                Some(height) => height,
+                None => return Err(VmError::Execution(ExecutionError::StackUnderflow)),
+            };
         }
         Ok(())
     }
