@@ -1,9 +1,9 @@
 {
-  "A01": "drop_tests::test_assembly_loader_drop_keeps_descriptors_valid",
+  "A01": "drop_tests::dropping_the_loader_frees_its_metadata",
   "A02": "drop_tests::test_corlib_wkt_resolution_failures_are_retryable",
   "A03": "drop_tests::test_exception_dispatch_state_prefers_slash_then_falls_back_to_plus",
   "A04": "drop_tests::test_memory_extensions_slow_path_signature_uses_read_only_span",
-  "A05": "drop_tests::test_type_description_keeps_arena_alive",
+  "A05": "drop_tests::using_a_type_description_after_its_loader_drops_is_caught",
   "A06": "host::tests::classifies_bundle_signature_as_single_file",
   "A07": "host::tests::classifies_elf_as_nativeaot",
   "A08": "host::tests::classifies_managed_pe_with_cli_header",

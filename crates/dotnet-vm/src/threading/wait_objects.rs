@@ -421,8 +421,8 @@ impl ObjectWait {
         thread: ArenaId,
         deadline: Option<Instant>,
     ) -> Self {
-        objects.sort_by_key(|object| EventRef::as_ptr(object) as usize);
-        objects.dedup_by_key(|object| EventRef::as_ptr(object) as usize);
+        objects.sort_by_key(|object| EventRef::as_ptr(object).addr());
+        objects.dedup_by_key(|object| EventRef::as_ptr(object).addr());
         Self {
             sources: objects.iter().map(|o| o.wake_source.clone()).collect(),
             mode: Mode::All { objects, thread },

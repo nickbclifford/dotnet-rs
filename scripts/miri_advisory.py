@@ -122,7 +122,8 @@ def verify_result(text, selector):
     running = re.findall(r"^running (\d+) tests?$", text, re.MULTILINE)
     result = re.findall(r"^test result: ok\. (\d+) passed; (\d+) failed; (\d+) ignored;", text, re.MULTILINE)
     # Miri diagnostics can appear between libtest's `...` and its eventual `ok`.
-    started = re.findall(r"^test ([A-Za-z0-9_:]+) \.\.\.", text, re.MULTILINE)
+    # libtest names a `#[should_panic]` test as `name - should panic`.
+    started = re.findall(r"^test ([A-Za-z0-9_:]+)(?: - should panic)? \.\.\.", text, re.MULTILINE)
     if running != ["1"] or result != [("1", "0", "0")] or started != [selector]:
         raise ValueError("zero-ignored-or-unverified-count: expected exactly the named test, 1 passed, 0 failed, 0 ignored")
 
