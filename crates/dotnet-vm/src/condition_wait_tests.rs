@@ -4409,8 +4409,12 @@ fn event_wait_body(
 #[test]
 fn event_wait_signaled_before_registration() {
     let mut executor = executor();
-    let id = executor.shared.events.create(false, false).unwrap();
-    let event = executor.shared.events.get(id).unwrap();
+    let id = executor
+        .shared
+        .wait_objects
+        .create_event(false, false)
+        .unwrap();
+    let event = executor.shared.wait_objects.get(id).unwrap();
     event.set();
     assert_eq!(
         start_sleep(&mut executor, event_wait_body),
@@ -4426,8 +4430,12 @@ fn event_wait_registration_rechecks_set() {
     use crate::stack::native_effects::{WAIT_TEST_HOOK, WaitTestPoint};
     for after_registration in [false, true] {
         let mut executor = executor();
-        let id = executor.shared.events.create(false, false).unwrap();
-        let event = executor.shared.events.get(id).unwrap();
+        let id = executor
+            .shared
+            .wait_objects
+            .create_event(false, false)
+            .unwrap();
+        let event = executor.shared.wait_objects.get(id).unwrap();
         let signal = event.clone();
         WAIT_TEST_HOOK.with(|hook| {
             let mut fired = false;
@@ -4521,7 +4529,7 @@ fn start_rooted_event_wait_with_body(
 fn event_wait_notification_to_authoritative_reprobe_latency_samples() {
     use crate::{
         stack::native_effects::{WAIT_TEST_HOOK, WaitTestPoint},
-        threading::events::EVENT_SET_TEST_HOOK,
+        threading::wait_objects::EVENT_SET_TEST_HOOK,
         wake::{WAKE_WAIT_TEST_HOOK, reset_wait_return_counts, wait_return_counts},
     };
     use std::{
@@ -4534,9 +4542,13 @@ fn event_wait_notification_to_authoritative_reprobe_latency_samples() {
     let mut executor = executor();
     // Only native event parks belong in these samples, not canonical startup wakes.
     executor.start_finalizer_thread();
-    let id = executor.shared.events.create(false, false).unwrap();
+    let id = executor
+        .shared
+        .wait_objects
+        .create_event(false, false)
+        .unwrap();
     assert_eq!(id, 1);
-    let event = executor.shared.events.get(id).unwrap();
+    let event = executor.shared.wait_objects.get(id).unwrap();
     let (permit_tx, permit_rx) = std::sync::mpsc::channel();
     let (commit_tx, commit_rx) = std::sync::mpsc::channel();
     let latency_ns = StdArc::new(Mutex::new(Vec::with_capacity(SAMPLES)));
@@ -4619,8 +4631,12 @@ fn event_wait_parked_gc_and_signal() {
     use crate::test_utils::worker::Worker;
     use std::{sync::mpsc, thread, time::Duration};
     let mut executor = executor();
-    let id = executor.shared.events.create(false, false).unwrap();
-    let event = executor.shared.events.get(id).unwrap();
+    let id = executor
+        .shared
+        .wait_objects
+        .create_event(false, false)
+        .unwrap();
+    let event = executor.shared.wait_objects.get(id).unwrap();
     assert_eq!(start_rooted_event_wait(&mut executor), StepResult::Yield);
     assert_eq!(event.wake_subscriber_count(), 1);
     let shared = executor.shared.clone();
@@ -4654,8 +4670,12 @@ fn event_wait_parked_gc_and_signal() {
 #[test]
 fn event_wait_spurious_wakes_and_abort_remove_registration() {
     let mut executor = executor();
-    let id = executor.shared.events.create(false, false).unwrap();
-    let event = executor.shared.events.get(id).unwrap();
+    let id = executor
+        .shared
+        .wait_objects
+        .create_event(false, false)
+        .unwrap();
+    let event = executor.shared.wait_objects.get(id).unwrap();
     assert_eq!(
         start_sleep(&mut executor, event_wait_body),
         StepResult::Yield
@@ -4670,7 +4690,10 @@ fn event_wait_spurious_wakes_and_abort_remove_registration() {
     assert_eq!(event.waiter_count(), 0);
     assert_eq!(event.wake_subscriber_count(), 0);
     event.set();
-    assert_eq!(event.begin(None).poll(), Some(true));
+    assert_eq!(
+        event.begin(dotnet_utils::ArenaId::new(0), None).poll(),
+        Some(true)
+    );
 }
 
 #[cfg(not(feature = "multithreading"))]
@@ -4689,8 +4712,12 @@ fn timed_event_wait_body(
 #[test]
 fn event_wait_single_thread_timeout_and_deadlock() {
     let mut timed_executor = executor();
-    let id = timed_executor.shared.events.create(false, false).unwrap();
-    let event = timed_executor.shared.events.get(id).unwrap();
+    let id = timed_executor
+        .shared
+        .wait_objects
+        .create_event(false, false)
+        .unwrap();
+    let event = timed_executor.shared.wait_objects.get(id).unwrap();
     assert_eq!(
         start_sleep(&mut timed_executor, timed_event_wait_body),
         StepResult::Yield
@@ -4698,8 +4725,12 @@ fn event_wait_single_thread_timeout_and_deadlock() {
     assert!(matches!(timed_executor.run(), ExecutorResult::Exited(0)));
     assert_eq!(event.waiter_count(), 0);
     let mut executor = executor();
-    let id = executor.shared.events.create(false, false).unwrap();
-    let event = executor.shared.events.get(id).unwrap();
+    let id = executor
+        .shared
+        .wait_objects
+        .create_event(false, false)
+        .unwrap();
+    let event = executor.shared.wait_objects.get(id).unwrap();
     assert!(matches!(
         start_sleep(&mut executor, event_wait_body),
         StepResult::Error(_)
@@ -4713,8 +4744,12 @@ fn event_wait_parked_spurious_wakes_recheck_without_grant() {
     use crate::test_utils::worker::Worker;
     use std::{sync::mpsc, thread, time::Duration};
     let mut executor = executor();
-    let id = executor.shared.events.create(false, false).unwrap();
-    let event = executor.shared.events.get(id).unwrap();
+    let id = executor
+        .shared
+        .wait_objects
+        .create_event(false, false)
+        .unwrap();
+    let event = executor.shared.wait_objects.get(id).unwrap();
     assert_eq!(
         start_sleep(&mut executor, event_wait_body),
         StepResult::Yield
@@ -4781,8 +4816,12 @@ fn event_wait_timeout_and_set_both_orders() {
     use crate::stack::native_effects::{WAIT_TEST_HOOK, WaitTestPoint};
     for set_first in [true, false] {
         let mut executor = executor();
-        let id = executor.shared.events.create(false, false).unwrap();
-        let event = executor.shared.events.get(id).unwrap();
+        let id = executor
+            .shared
+            .wait_objects
+            .create_event(false, false)
+            .unwrap();
+        let event = executor.shared.wait_objects.get(id).unwrap();
         let signal = event.clone();
         WAIT_TEST_HOOK.with(|hook| {
             let mut fired = false;
@@ -4807,7 +4846,12 @@ fn event_wait_timeout_and_set_both_orders() {
         assert_eq!(start_sleep(&mut executor, body), StepResult::Jump(1));
         WAIT_TEST_HOOK.with(|hook| drop(hook.borrow_mut().take()));
         assert_eq!(
-            event.begin(Some(std::time::Instant::now())).poll(),
+            event
+                .begin(
+                    dotnet_utils::ArenaId::new(0),
+                    Some(std::time::Instant::now())
+                )
+                .poll(),
             Some(!set_first)
         );
     }
@@ -4835,8 +4879,12 @@ fn event_wait_rejects_unknown_handle() {
 fn event_wait_deadline_survives_collection() {
     use crate::stack::native_effects::PendingWait;
     let mut executor = executor();
-    let id = executor.shared.events.create(false, false).unwrap();
-    let event = executor.shared.events.get(id).unwrap();
+    let id = executor
+        .shared
+        .wait_objects
+        .create_event(false, false)
+        .unwrap();
+    let event = executor.shared.wait_objects.get(id).unwrap();
     assert_eq!(
         start_sleep(&mut executor, timed_event_expected_signal),
         StepResult::Yield
@@ -5047,14 +5095,21 @@ fn event_wait_cancelled_grant_hands_off_or_is_retained() {
     use std::time::{Duration, Instant};
     for successor in [false, true] {
         let mut executor = executor();
-        let id = executor.shared.events.create(false, false).unwrap();
-        let event = executor.shared.events.get(id).unwrap();
+        let id = executor
+            .shared
+            .wait_objects
+            .create_event(false, false)
+            .unwrap();
+        let event = executor.shared.wait_objects.get(id).unwrap();
         assert_eq!(
             start_sleep(&mut executor, event_wait_body),
             StepResult::Yield
         );
-        let mut expired = event.begin(Some(Instant::now() + Duration::from_secs(60)));
-        let mut next = successor.then(|| event.begin(None));
+        let mut expired = event.begin(
+            dotnet_utils::ArenaId::new(0),
+            Some(Instant::now() + Duration::from_secs(60)),
+        );
+        let mut next = successor.then(|| event.begin(dotnet_utils::ArenaId::new(0), None));
         event.set();
         // The executor owns the grant; the timed registration expires before cancellation.
         event.expire_waiters_for_test();
@@ -5064,8 +5119,18 @@ fn event_wait_cancelled_grant_hands_off_or_is_retained() {
         if let Some(ref mut next) = next {
             assert_eq!(next.poll(), Some(true));
         }
-        assert_eq!(event.begin(Some(Instant::now())).poll(), Some(!successor));
-        assert_eq!(event.begin(Some(Instant::now())).poll(), Some(false));
+        assert_eq!(
+            event
+                .begin(dotnet_utils::ArenaId::new(0), Some(Instant::now()))
+                .poll(),
+            Some(!successor)
+        );
+        assert_eq!(
+            event
+                .begin(dotnet_utils::ArenaId::new(0), Some(Instant::now()))
+                .poll(),
+            Some(false)
+        );
     }
 }
 

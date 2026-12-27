@@ -69,6 +69,13 @@ Known problems without a plan. Write a plan for one only when it is chosen as th
 Evidence and IDs (p01…, R01…) are defined in the
 [pointer-provenance inventory](../pointer-provenance/INVENTORY.md).
 
+- **Named and abandoned mutexes:** `System.Threading.Mutex` is a support-library type over a
+  VM wait object (`crates/dotnet-assemblies/src/support/Mutex.cs`,
+  `crates/dotnet-vm/src/threading/wait_objects.rs`). A non-empty name throws
+  `PlatformNotSupportedException`, where the CLR implements named mutexes on every platform, and
+  `OpenExisting`/`TryOpenExisting` throw the same. A thread that exits while owning a mutex
+  leaves it owned: the CLR releases it and the next acquirer gets `AbandonedMutexException`
+  (wait status 128 + index). The named `EventWaitHandle` constructors are still unhooked.
 - **Unicode whitespace path:** the amplified `string` fixture shows a 39.30% disjoint
   conversion/whitespace self union, not demonstrated general-workload reach. Design a
   semantics-preserving UTF-16/Unicode path with representative cases and async/safepoint coverage;

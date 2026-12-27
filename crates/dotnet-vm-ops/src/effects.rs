@@ -386,6 +386,53 @@ pub struct NativeEventMethods {
     pub get_handle: dotnet_types::members::MethodDescription,
 }
 
+/// A VM-owned wait object to create.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaitObjectSpec {
+    Event {
+        manual: bool,
+        signaled: bool,
+    },
+    /// `owned` makes the creating thread the initial owner.
+    Mutex {
+        owned: bool,
+    },
+    Semaphore {
+        initial: i32,
+        maximum: i32,
+    },
+}
+
+/// A state change applied to a wait object by the current thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaitSignal {
+    SetEvent,
+    ResetEvent,
+    ReleaseMutex,
+    ReleaseSemaphore(i32),
+    /// What `WaitHandle.SignalAndWait` does to its first handle: set an event, release a
+    /// mutex, or release a semaphore once.
+    ForSignalAndWait,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaitSignalError {
+    /// The handle names an object the signal does not apply to.
+    WrongKind,
+    /// The current thread does not own the mutex.
+    NotOwner,
+    /// The release would exceed the semaphore's maximum count.
+    SemaphoreFull,
+}
+
+/// The wait objects one blocking request names.
+pub enum NativeWaitTarget {
+    /// Complete when any one object is acquired; the reply is its index.
+    Any(Vec<isize>),
+    /// Complete when every object has been acquired together.
+    All(Vec<isize>),
+}
+
 /// Bytes a bulk memory intrinsic moves between GC safepoint polls.
 pub const BULK_CHUNK_SIZE: usize = 1024 * 1024;
 
@@ -408,8 +455,20 @@ pub trait NativeBackend<'gc> {
     ) -> Result<(ObjectRef<'gc>, isize), VmError> {
         Err(internal("native events unavailable"))
     }
-    fn event_update(&mut self, _id: isize, _set: bool) -> Result<(), VmError> {
-        Err(internal("native events unavailable"))
+    fn wait_object_create(&mut self, _spec: WaitObjectSpec) -> Result<isize, VmError> {
+        Err(internal("native wait objects unavailable"))
+    }
+    /// `Ok(None)` means the handle names no wait object.
+    fn wait_object_signal(
+        &mut self,
+        _id: isize,
+        _signal: WaitSignal,
+    ) -> Result<Option<Result<i32, WaitSignalError>>, VmError> {
+        Err(internal("native wait objects unavailable"))
+    }
+    /// Pop a `ReadOnlySpan<nint>` operand and copy its elements.
+    fn pop_native_int_span(&mut self) -> Result<Vec<isize>, VmError> {
+        Err(internal("native span operands unavailable"))
     }
 
     fn active_scope_depth(&self) -> usize;
@@ -912,10 +971,36 @@ impl<'gc, 'a> NativeRegion<'gc, 'a> {
         ))
     }
     pub fn event_update(&mut self, id: isize, set: bool) -> Result<(), VmError> {
-        self.backend.event_update(id, set)
+        let signal = if set {
+            WaitSignal::SetEvent
+        } else {
+            WaitSignal::ResetEvent
+        };
+        match self.backend.wait_object_signal(id, signal)? {
+            Some(Ok(_)) => Ok(()),
+            _ => Err(internal("unsupported event handle")),
+        }
+    }
+    pub fn wait_object_create(&mut self, spec: WaitObjectSpec) -> Result<isize, VmError> {
+        self.backend.wait_object_create(spec)
+    }
+    /// `Ok(None)` means the handle names no wait object.
+    pub fn wait_object_signal(
+        &mut self,
+        id: isize,
+        signal: WaitSignal,
+    ) -> Result<Option<Result<i32, WaitSignalError>>, VmError> {
+        self.backend.wait_object_signal(id, signal)
+    }
+    /// Pop a `ReadOnlySpan<nint>` operand and copy its elements.
+    pub fn pop_native_int_span(&mut self) -> Result<Vec<isize>, VmError> {
+        self.backend.pop_native_int_span()
     }
     pub fn push_int(&mut self, value: i32) -> Result<(), VmError> {
         self.backend.push_output(StackValue::Int32(value))
+    }
+    pub fn push_native_int(&mut self, value: isize) -> Result<(), VmError> {
+        self.backend.push_output(StackValue::NativeInt(value))
     }
     /// Return a value only while this region's brand is live.
     pub fn fetch(&self, value: &RootedValue) -> Result<StackValue<'gc>, VmError> {
@@ -1392,6 +1477,20 @@ impl<'gc, 'a> NativeRegion<'gc, 'a> {
         operands.truncate(start);
         Ok(())
     }
+    fn pop_int(&mut self) -> Result<i32, VmError> {
+        match self.backend.operands().pop() {
+            Some(StackValue::Int32(value)) => Ok(value),
+            Some(_) => Err(internal("native operand is not an int32")),
+            None => Err(internal("native operand underflow")),
+        }
+    }
+    fn pop_native_int(&mut self) -> Result<isize, VmError> {
+        match self.backend.operands().pop() {
+            Some(StackValue::NativeInt(value)) => Ok(value),
+            Some(_) => Err(internal("native operand is not a native int")),
+            None => Err(internal("native operand underflow")),
+        }
+    }
 }
 
 /// A resolved managed call and its activation-owned arguments, in stack order.
@@ -1405,7 +1504,7 @@ enum Request {
     Yield,
     Call(NativeCall, bool),
     Monitor(RootedValue, Option<std::time::Instant>, bool),
-    Event(isize, Option<std::time::Instant>),
+    Event(NativeWaitTarget, Option<std::time::Instant>),
     Finalizers,
     Sleep(Option<std::time::Instant>),
     Initializer(Box<dyn NativeInitWait>),
@@ -1426,7 +1525,7 @@ impl Request {
 enum Reply {
     Call(Result<NativeValue, RootedValue>),
     Monitor(bool),
-    Event(bool),
+    Event(Option<usize>),
     Finalizers,
     Sleep,
     Initializer,
@@ -1484,7 +1583,7 @@ pub enum NativeRequest {
     Yield,
     Call(u64, NativeCall, bool),
     Monitor(u64, RootedValue, Option<std::time::Instant>, bool),
-    Event(u64, isize, Option<std::time::Instant>),
+    Event(u64, NativeWaitTarget, Option<std::time::Instant>),
     Finalizers(u64),
     Sleep(u64, Option<std::time::Instant>),
     Initializer(u64, Box<dyn NativeInitWait>),
@@ -1498,7 +1597,7 @@ impl NativeRequest {
             Request::Monitor(object, deadline, wait) => {
                 Self::Monitor(generation, object, deadline, wait)
             }
-            Request::Event(id, deadline) => Self::Event(generation, id, deadline),
+            Request::Event(target, deadline) => Self::Event(generation, target, deadline),
             Request::Finalizers => Self::Finalizers(generation),
             Request::Sleep(deadline) => Self::Sleep(generation, deadline),
             Request::Initializer(wait) => Self::Initializer(generation, wait),
@@ -1609,8 +1708,10 @@ impl NativeControl {
         self.transition(ControlEvent::Reply(generation, Reply::Monitor(acquired)))?;
         Ok(())
     }
-    pub fn reply_event(&self, generation: u64, signaled: bool) -> Result<(), VmError> {
-        self.transition(ControlEvent::Reply(generation, Reply::Event(signaled)))?;
+    /// `acquired` is the index of the object a wait-any acquired, zero for a wait-all, and
+    /// `None` on timeout.
+    pub fn reply_event(&self, generation: u64, acquired: Option<usize>) -> Result<(), VmError> {
+        self.transition(ControlEvent::Reply(generation, Reply::Event(acquired)))?;
         Ok(())
     }
     pub fn reply_finalizers(&self, generation: u64) -> Result<(), VmError> {
@@ -1930,14 +2031,26 @@ impl VmEffects {
             _ => unreachable!(),
         }
     }
-    /// Wait on a VM-owned event until granted or its absolute deadline expires.
+    /// Wait on one VM-owned wait object until it is acquired or the absolute deadline expires.
     pub async fn event_wait(
         &mut self,
         id: isize,
         deadline: Option<std::time::Instant>,
     ) -> Result<bool, NativeFailure> {
-        match self.request(Request::Event(id, deadline)).await? {
-            Reply::Event(signaled) => Ok(signaled),
+        Ok(self
+            .wait_objects(NativeWaitTarget::Any(vec![id]), deadline)
+            .await?
+            .is_some())
+    }
+    /// Wait on VM-owned wait objects. Returns the index a wait-any acquired, zero for a
+    /// wait-all, and `None` once the absolute deadline expires.
+    pub async fn wait_objects(
+        &mut self,
+        target: NativeWaitTarget,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<Option<usize>, NativeFailure> {
+        match self.request(Request::Event(target, deadline)).await? {
+            Reply::Event(acquired) => Ok(acquired),
             _ => unreachable!(),
         }
     }
@@ -2170,6 +2283,12 @@ impl<'fx> VmAccess<'fx> {
     }
     pub fn pop_pointer(&mut self) -> Result<RootedValue, NativeFailure> {
         Ok(self.with(|region| region.pop_pointer())??)
+    }
+    pub fn pop_int(&mut self) -> Result<i32, NativeFailure> {
+        Ok(self.with(|region| region.pop_int())??)
+    }
+    pub fn pop_native_int(&mut self) -> Result<isize, NativeFailure> {
+        Ok(self.with(|region| region.pop_native_int())??)
     }
     /// Copy one bounded chunk of a memmove and return its length.
     ///
@@ -2665,7 +2784,7 @@ mod tests {
                 0 => Request::Yield,
                 1 => Request::Call(test_call(), true),
                 2 => Request::Monitor(RootedValue(RootedValueInner::Null), None, true),
-                3 => Request::Event(42, None),
+                3 => Request::Event(NativeWaitTarget::Any(vec![42]), None),
                 4 => Request::Finalizers,
                 5 => Request::Sleep(None),
                 6 => Request::Initializer(Box::new(Wait)),
@@ -2676,7 +2795,7 @@ mod tests {
             match kind {
                 1 => Reply::Call(Ok(NativeValue::Void)),
                 2 => Reply::Monitor(true),
-                3 => Reply::Event(true),
+                3 => Reply::Event(Some(0)),
                 4 => Reply::Finalizers,
                 5 => Reply::Sleep,
                 6 => Reply::Initializer,
@@ -3038,7 +3157,7 @@ mod tests {
             let mut region = NativeRegion::new(mc, *roots, &mut backend);
             assert!(matches!(poll_native(&control, future.as_mut(), &mut region),
                 Ok(NativePoll::Pending(NativeRequest::Monitor(1, RootedValue(RootedValueInner::Null), Some(d), false))) if d == deadline));
-            assert!(control.reply_event(1, true).is_err());
+            assert!(control.reply_event(1, Some(0)).is_err());
             assert!(control.reply_monitor(2, true).is_err());
             control.reply_monitor(1, true).unwrap();
             assert!(control.reply_monitor(1, true).is_err());
@@ -3063,13 +3182,17 @@ mod tests {
             let mut region = NativeRegion::new(mc, *roots, &mut backend);
             assert!(matches!(
                 poll_native(&control, future.as_mut(), &mut region),
-                Ok(NativePoll::Pending(NativeRequest::Event(1, 3, None)))
+                Ok(NativePoll::Pending(NativeRequest::Event(
+                    1,
+                    NativeWaitTarget::Any(ids),
+                    None
+                ))) if ids == [3]
             ));
 
             assert!(control.reply_monitor(1, true).is_err());
-            assert!(control.reply_event(2, true).is_err());
-            control.reply_event(1, true).unwrap();
-            assert!(control.reply_event(1, true).is_err());
+            assert!(control.reply_event(2, Some(0)).is_err());
+            control.reply_event(1, Some(0)).unwrap();
+            assert!(control.reply_event(1, Some(0)).is_err());
             assert!(matches!(
                 poll_native(&control, future.as_mut(), &mut region),
                 Ok(NativePoll::Ready(Ok(())))

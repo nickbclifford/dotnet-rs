@@ -313,7 +313,7 @@ impl PendingWait {
         match self {
             Self::Monitor(wait) => wait.subscription = None,
             Self::MonitorWait(wait) => wait.subscription = None,
-            Self::Event(wait) => wait.subscription = None,
+            Self::Event(wait) => wait.subscriptions.clear(),
             Self::Finalizers(_, _, subscriptions) => subscriptions.clear(),
             Self::Sleep(..) => {}
             Self::Initializer(..) => {
@@ -467,9 +467,10 @@ impl PartialEq for ParkTicket {
 impl Eq for ParkTicket {}
 
 pub(crate) struct PendingEvent {
-    pub(crate) wait: crate::threading::events::EventWait,
+    pub(crate) wait: crate::threading::wait_objects::ObjectWait,
     generation: u64,
-    subscription: Option<crate::wake::WakeSubscription>,
+    /// One per waited object; empty until the first probe fails.
+    subscriptions: Vec<crate::wake::WakeSubscription>,
 }
 
 pub(crate) struct PendingMonitor {
@@ -1272,26 +1273,79 @@ impl<'gc> NativeBackend<'gc> for Adapter<'_, '_, 'gc> {
             .corlib_type("Microsoft.Win32.SafeHandles.SafeWaitHandle")?;
         let object = self.context.new_object(ty)?;
         let object = self.context.alloc_obj_ref(self.context.gc, object);
-        let id = self
-            .context
-            .shared
-            .events
-            .create(manual, signaled)
-            .ok_or_else(|| {
-                dotnet_types::error::ExecutionError::InternalError("event IDs exhausted".into())
-            })?;
+        let id = self.wait_object_create(dotnet_vm_ops::effects::WaitObjectSpec::Event {
+            manual,
+            signaled,
+        })?;
         Ok((object, id))
     }
-    fn event_update(&mut self, id: isize, set: bool) -> Result<(), VmError> {
-        let event = self.context.shared.events.get(id).ok_or_else(|| {
-            dotnet_types::error::ExecutionError::InternalError("unsupported event handle".into())
-        })?;
-        if set {
-            event.set();
-        } else {
-            event.reset();
+    fn wait_object_create(
+        &mut self,
+        spec: dotnet_vm_ops::effects::WaitObjectSpec,
+    ) -> Result<isize, VmError> {
+        let thread = self.context.thread_id();
+        self.context
+            .shared
+            .wait_objects
+            .create(spec, thread)
+            .ok_or_else(|| {
+                dotnet_types::error::ExecutionError::InternalError(
+                    "wait object IDs exhausted".into(),
+                )
+                .into()
+            })
+    }
+    fn wait_object_signal(
+        &mut self,
+        id: isize,
+        signal: dotnet_vm_ops::effects::WaitSignal,
+    ) -> Result<Option<Result<i32, dotnet_vm_ops::effects::WaitSignalError>>, VmError> {
+        let thread = self.context.thread_id();
+        Ok(self
+            .context
+            .shared
+            .wait_objects
+            .get(id)
+            .map(|object| object.signal(signal, thread)))
+    }
+    fn pop_native_int_span(&mut self) -> Result<Vec<isize>, VmError> {
+        use dotnet_intrinsics_span::helpers::{read_span_length, read_span_reference};
+        use dotnet_vm_ops::ops::RawMemoryOps;
+        let invalid = || -> VmError {
+            dotnet_types::error::ExecutionError::InternalError("native span operand invalid".into())
+                .into()
+        };
+        let Some(StackValue::ValueType(span)) = self.operands.last() else {
+            return Err(invalid());
+        };
+        let loader = self.context.shared.loader.clone();
+        let reference =
+            read_span_reference(span, &*self.context, loader.as_ref()).map_err(|_| invalid())?;
+        let length =
+            usize::try_from(read_span_length(span, loader.as_ref()).map_err(|_| invalid())?)
+                .map_err(|_| invalid())?;
+        self.operands.pop();
+        const WIDTH: usize = size_of::<isize>();
+        let mut bytes = vec![0u8; length.checked_mul(WIDTH).ok_or_else(invalid)?];
+        if length != 0 {
+            let element = loader.corlib_type("System.IntPtr")?;
+            let pointer =
+                dotnet_value::pointer::ManagedPtr::from_info_full(reference, element, false);
+            // SAFETY: F10.RawMemoryAccessValid — the span's reference and length describe live
+            // native-int storage that the caller keeps alive for the call; read_bytes resolves
+            // the origin afresh and checks the complete range.
+            unsafe {
+                self.context.read_bytes(
+                    pointer.origin().clone(),
+                    pointer.byte_offset()?,
+                    &mut bytes,
+                )?
+            };
         }
-        Ok(())
+        Ok(bytes
+            .chunks_exact(WIDTH)
+            .map(|chunk| isize::from_ne_bytes(chunk.try_into().expect("exact chunk")))
+            .collect())
     }
 
     fn stop_requested(&self) -> bool {
@@ -3779,18 +3833,17 @@ impl<'gc> VesContext<'_, 'gc> {
             if result.is_none() {
                 #[cfg(test)]
                 wait_test_hook(WaitTestPoint::Probed);
-                if pending.subscription.is_none() {
-                    pending.subscription =
-                        Some(pending.wait.event.subscribe_wake(&self.local.wake));
+                if pending.subscriptions.is_empty() {
+                    pending.subscriptions = pending.wait.subscribe_wake(&self.local.wake);
                 }
                 #[cfg(test)]
                 wait_test_hook(WaitTestPoint::Registered);
                 result = pending.wait.poll();
             }
-            if let Some(signaled) = result {
+            if let Some(acquired) = result {
                 #[cfg(test)]
                 wait_test_hook(WaitTestPoint::Ready);
-                if let Err(error) = work.owner.control.reply_event(pending.generation, signaled) {
+                if let Err(error) = work.owner.control.reply_event(pending.generation, acquired) {
                     return DriverTransition::Step(StepResult::Error(error));
                 }
                 self.call_state.native.push(work);
@@ -4021,19 +4074,34 @@ impl<'gc> VesContext<'_, 'gc> {
                 NativeRequest::Initializer(generation, wait) if work.operands.is_empty() => {
                     self.advance_initializer(work, generation, wait, None)
                 }
-                NativeRequest::Event(generation, id, deadline) if work.operands.is_empty() => {
-                    let Some(event) = self.shared.events.get(id) else {
+                NativeRequest::Event(generation, target, deadline) if work.operands.is_empty() => {
+                    use crate::threading::wait_objects::ObjectWait;
+                    use dotnet_vm_ops::effects::NativeWaitTarget;
+                    let (ids, all) = match &target {
+                        NativeWaitTarget::Any(ids) => (ids, false),
+                        NativeWaitTarget::All(ids) => (ids, true),
+                    };
+                    let Some(objects) = ids
+                        .iter()
+                        .map(|id| self.shared.wait_objects.get(*id))
+                        .collect::<Option<Vec<_>>>()
+                    else {
                         return DriverTransition::Step(StepResult::internal_error(
                             "unsupported wait handle",
                         ));
                     };
-                    let wait = event.begin(deadline);
+                    let thread = self.thread_id();
+                    let wait = if all {
+                        ObjectWait::all(objects, thread, deadline)
+                    } else {
+                        ObjectWait::any(&objects, thread, deadline)
+                    };
                     self.advance_event_wait(
                         work,
                         PendingEvent {
                             wait,
                             generation,
-                            subscription: None,
+                            subscriptions: Vec::new(),
                         },
                     )
                 }

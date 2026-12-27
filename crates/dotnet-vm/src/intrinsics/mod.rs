@@ -714,6 +714,9 @@ mod async_registry_tests {
                     // By-value struct holding one RuntimeType object reference; consumed from
                     // the operand stack before the effect first suspends.
                     | "System.RuntimeTypeHandle"
+                    // Copied out of the operand stack before the effect first suspends; the
+                    // span's storage is not referenced afterwards.
+                    | "System.ReadOnlySpan`1"
                     | "Microsoft.Win32.SafeHandles.SafeWaitHandle"
             )
         };

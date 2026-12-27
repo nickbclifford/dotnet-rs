@@ -1355,27 +1355,9 @@ const KNOWN_CLUSTERS: &[(Provider, &str, Option<Major>, &str)] = &[
     ),
     (
         RUNTIME,
-        "System.Threading.Mutex",
-        Some(Major::Net10),
-        "Mutex's constructors, OpenExisting and ReleaseMutex",
-    ),
-    (
-        RUNTIME,
-        "System.Threading.Semaphore",
-        Some(Major::Net10),
-        "Semaphore's constructors, OpenExisting and Release",
-    ),
-    (
-        RUNTIME,
         "System.Threading.Thread",
         None,
         "Thread's public members beside the hooked ones: UnsafeStart(object), constructors with maxStackSize, Priority, ThreadState and Interrupt",
-    ),
-    (
-        RUNTIME,
-        "System.Threading.WaitHandle",
-        Some(Major::Net10),
-        "WaitHandle.WaitAny, WaitAll and SignalAndWait",
     ),
     (
         RUNTIME,
@@ -1495,12 +1477,6 @@ const KNOWN_CLUSTERS: &[(Provider, &str, Option<Major>, &str)] = &[
     ),
     (
         SYSTEM,
-        "System.IO.AutoReleaseFileLock",
-        Some(Major::Net11),
-        "SharedMemoryManager's file lock, reached through named mutexes: hook Mutex's constructors",
-    ),
-    (
-        SYSTEM,
         "System.IO.Directory",
         None,
         "Directory.CreateTempSubdirectory",
@@ -1531,12 +1507,6 @@ const KNOWN_CLUSTERS: &[(Provider, &str, Option<Major>, &str)] = &[
     ),
     (
         SYSTEM,
-        "System.IO.MemoryMappedFileHolder",
-        Some(Major::Net11),
-        "named mutexes: hook Mutex's constructors",
-    ),
-    (
-        SYSTEM,
         "System.IO.Path",
         None,
         "Path.Exists, GetFullPath, GetTempFileName and GetRandomFileName",
@@ -1552,24 +1522,6 @@ const KNOWN_CLUSTERS: &[(Provider, &str, Option<Major>, &str)] = &[
         "System.IO.RandomAccess",
         None,
         "RandomAccess.ReadAtOffset, WriteAtOffset and their scatter/gather forms",
-    ),
-    (
-        SYSTEM,
-        "System.IO.SharedMemoryHelpers",
-        Some(Major::Net11),
-        "named mutexes: hook Mutex's constructors",
-    ),
-    (
-        SYSTEM,
-        "System.IO.SharedMemoryId",
-        Some(Major::Net11),
-        "named mutexes: hook Mutex's constructors",
-    ),
-    (
-        SYSTEM,
-        "System.IO.SharedMemoryProcessDataHeader`1",
-        Some(Major::Net11),
-        "named mutexes: hook Mutex's constructors",
     ),
     (
         SYSTEM,
@@ -1638,18 +1590,6 @@ const KNOWN_CLUSTERS: &[(Provider, &str, Option<Major>, &str)] = &[
         "System.Threading.LowLevelMonitor",
         None,
         "WaitHandle, Mutex, Semaphore, EventWaitHandle and Thread.Interrupt: .NET 11's WaitSubsystem blocks in this monitor, where the VM sees no safepoint. .NET 10 reaches only its Dispose",
-    ),
-    (
-        SYSTEM,
-        "System.Threading.NamedMutexProcessDataBase",
-        Some(Major::Net11),
-        "named mutexes: hook Mutex's constructors",
-    ),
-    (
-        SYSTEM,
-        "System.Threading.NamedMutexProcessDataWithPThreads",
-        Some(Major::Net11),
-        "named mutexes: hook Mutex's constructors",
     ),
     (
         SYSTEM,

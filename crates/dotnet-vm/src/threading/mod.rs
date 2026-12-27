@@ -67,11 +67,11 @@ use dotnet_tracer::Tracer;
 mod basic;
 #[cfg(feature = "multithreading")]
 pub(crate) mod canonical;
-pub(crate) mod events;
 pub(crate) mod local;
 pub(crate) mod pool;
 #[cfg(not(feature = "multithreading"))]
 mod stub;
+pub(crate) mod wait_objects;
 pub(crate) mod workers;
 
 thread_local! {

@@ -412,7 +412,7 @@ pub struct SharedGlobalState {
     pub thread_manager: Arc<ThreadManager>,
     pub(crate) workers: crate::threading::workers::WorkerRegistry,
     pub(crate) pool: crate::threading::pool::ThreadPool,
-    pub(crate) events: crate::threading::events::Events,
+    pub(crate) wait_objects: crate::threading::wait_objects::WaitObjects,
     #[cfg(feature = "multithreading")]
     fatal_exception: Mutex<Option<dotnet_vm_data::ManagedException>>,
     #[cfg(feature = "multithreading")]
@@ -590,7 +590,7 @@ impl SharedGlobalState {
             thread_manager: ThreadManager::new(stw_in_progress.clone()),
             workers: crate::threading::workers::WorkerRegistry::default(),
             pool: crate::threading::pool::ThreadPool::default(),
-            events: crate::threading::events::Events::default(),
+            wait_objects: crate::threading::wait_objects::WaitObjects::default(),
             #[cfg(feature = "multithreading")]
             fatal_exception: Mutex::new(None),
             #[cfg(feature = "multithreading")]

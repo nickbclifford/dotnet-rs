@@ -349,6 +349,7 @@ fn main() {
             || file_name == "thread_background_42"
             || file_name == "monitor_wait_threads_42"
             || file_name == "event_workers_42"
+            || file_name == "wait_handles_workers_42"
             || file_name == "async_pool_run_result_42"
             || file_name == "async_pool_once_42"
             || file_name == "async_pool_continue_with_42"

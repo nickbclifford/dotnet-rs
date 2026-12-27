@@ -1363,6 +1363,15 @@ diff_test!(
     threading_event_workers_matches_dotnet,
     "tests/fixtures/threading/event_workers_42.cs"
 );
+diff_test!(
+    threading_wait_handles_matches_dotnet,
+    "tests/fixtures/threading/wait_handles_42.cs"
+);
+#[cfg(all(feature = "multithreading", not(feature = "fuzzing")))]
+diff_test!(
+    threading_wait_handles_workers_matches_dotnet,
+    "tests/fixtures/threading/wait_handles_workers_42.cs"
+);
 
 #[cfg(all(feature = "multithreading", not(feature = "fuzzing")))]
 diff_test!(
