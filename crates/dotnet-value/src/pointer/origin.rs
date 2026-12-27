@@ -190,11 +190,6 @@ impl<'gc> PointerOrigin<'gc> {
         }
     }
 
-    pub fn static_parts(&self) -> Option<(&TypeDescription, &GenericLookup)> {
-        self.static_metadata()
-            .map(|metadata| (&metadata.type_desc, &metadata.generics))
-    }
-
     pub fn is_null(&self) -> bool {
         match self {
             Self::Unmanaged => true,

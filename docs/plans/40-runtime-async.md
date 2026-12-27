@@ -1,13 +1,14 @@
 # Execute runtime-async methods
 
-**Status:** Proposed
+**Status:** Not started
 **Outcome:** A method with `MethodImplAttributes.Async` (0x2000) runs correctly however it is reached, by
 suspending and resuming its interpreter frames; framework async methods on .NET 11 and user code built
 with `runtime-async=on` match `dotnet` in differential fixtures; and no CoreCLR continuation internals
 (`Continuation`, `AsyncSuspend`, `TailAwait`, `RuntimeAsyncTask`) are executed or emulated.
 
 **Dependencies:** plan 30 (invocation and return destinations), plan 02 (frame homes), plan 15 (CoreLib's
-`Task` and thread pool run as IL). Needs a dotnetdll release that decodes the flag.
+`Task` and thread pool run as IL). dotnetdll 0.5.2, the workspace dependency, decodes the flag as
+`Method::runtime_async`.
 
 ## Problem
 
@@ -16,7 +17,8 @@ signature, carries impl flag 0x2000, and its IL returns nothing or the bare `T`;
 `System.Runtime.CompilerServices.AsyncHelpers`. 901 framework methods carry the flag in 11.0.1 against 10
 in 10.0.16 ([CoreLib diff, F1](evidence/corelib-10-vs-11.md)).
 
-The VM ignores the flag and dotnetdll 0.5.1 drops it. Observed on `ae6a8054`
+The VM ignores the flag; dotnetdll exposes it as `Method::runtime_async` and nothing reads it. Observed
+on `ae6a8054`
 ([evidence](evidence/40-runtime-async.md)):
 
 - An app built for net10.0, run on the 11.0.1 framework, fails at the first framework method that has to
@@ -196,8 +198,9 @@ semantics; making the .NET 11 framework the default (README ".NET 11 class libra
 
 ## Slices
 
-1. **Flag and failure mode.** Release dotnetdll with the 0x2000 flag on `Method` (read and write).
-   Add `MethodInfo::async_return`. Until slice 2 lands, invoking such a method throws
+1. **Flag and failure mode.** dotnetdll reads and writes the 0x2000 flag as `Method::runtime_async`
+   (done: 0.5.2 is the workspace dependency). Remaining:
+   add `MethodInfo::async_return`. Until slice 2 lands, invoking such a method throws
    `PlatformNotSupportedException` naming the method, which replaces the silent `T`-as-`Task` return.
    `MethodImplementationFlags` reports the flag. Confirm that an `InPlaceOf` stub redirects references
    made from inside CoreLib (the wait-handle stubs suggest so; `AsyncHelpers` depends on it).

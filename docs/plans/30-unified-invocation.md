@@ -12,7 +12,7 @@ to operation futures and root sets.
 ## Problem and dependency
 
 After plan 29 establishes the VM-operation activation and scoped-access contract, use it for the
-invocation boundary proposed in the [async runtime review](../async-runtime-review.html).
+invocation boundary proposed in the async runtime review (`docs/async-runtime-review.html`, deleted after plans 29–35 completed; last present at commit `5ff1f750`).
 The existing "unified" dispatch in `stack/call_ops_impl.rs` unifies method resolution, not call
 ownership. `dispatch_pending_native_call` in `stack/native_effects.rs` fetches rooted arguments,
 pushes them on the interrupted evaluation stack, sets `pending.staged`, substitutes

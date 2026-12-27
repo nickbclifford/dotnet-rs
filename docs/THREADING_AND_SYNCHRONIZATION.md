@@ -256,7 +256,7 @@ or `Materialization` (the owner could not build the object). The tables are root
 [Shared reflection roots](GC_AND_MEMORY_SAFETY.md#shared-reflection-roots).
 
 Other modules: `threading/pool.rs` (request accounting for CoreLib's work queue and the pool
-workers), `threading/events.rs` (VM-owned unnamed events), `threading/local.rs` (arena-local
+workers), `threading/wait_objects.rs` (VM-owned unnamed events, mutexes and semaphores), `threading/local.rs` (arena-local
 records that root managed `Thread` objects, delegates and start arguments).
 
 ## Safe Points
@@ -274,8 +274,8 @@ pending request:
   native resumption. Delegate, span slow-path and abstract-virtual redirects retain traced operands
   and the original return destination until this driver dispatches them. The same bounded driver
   serves `ExecutionEngine::run`, `ExecutionEngine::step`, and `VesOps::run`. It yields at exhaustion
-  or earlier for an explicit yield or observed stop. The fixed burst bound replaces
-  `DOTNET_SAFE_POINT_POLL_INTERVAL` (formerly 32, 64 or 128 instructions).
+  or earlier for an explicit yield or observed stop. The burst bound is fixed; no environment
+  variable configures it.
 - **Long-running operations.** Chunked intrinsics and handlers (string, span, `Unsafe`/`Buffer`
   block operations, `cpblk`/`initblk`, array operations, some reflection) call the scope-aware
   `RawMemoryOps::check_gc_safe_point` on `VesContext` between chunks and yield.
@@ -319,7 +319,7 @@ through the subscriber counter itself: a racing subscriber either receives that 
 rechecking even an atomic predicate, or is included in the fanout unless it has unsubscribed.
 
 Native-effect park reasons use this protocol without a polling interval: monitor entry rechecks
-ownership; `Monitor.Wait` observes pulse, timeout and monitor reacquisition; events observe grants
+ownership; `Monitor.Wait` observes pulse, timeout and monitor reacquisition; wait-handle waits observe grants
 and their original deadlines; `Thread.Sleep` uses its original absolute deadline; initializer, Join,
 canonical and finalizer waits observe their registered completion sources. GC stop, abort and service
 publication request a scheduler turn by notification. The entry executor also participates in GC
@@ -349,27 +349,65 @@ by setting its shutdown flag and unparking it. The 10 ms sleeps and 50 µs delay
 helpers are test-only. Lock-registration and coordinator-lock contention loops use scheduler
 `yield_now`, not timed host sleeps.
 
-### Unnamed events and single-handle waits
+### Wait handles
 
-`EventWaitHandle.CreateEventCore` creates a VM-owned event and installs a real non-owning
-`SafeWaitHandle` through its managed constructor and `WaitHandle.SafeWaitHandle` setter. Positive
-IDs are never reused; the shared registry retains all event records until VM teardown. Disposal and
-finalization therefore never close a native handle. CoreLib's `WaitOne` performs its usual
-`DangerousAddRef`/release and disposal checks; the event Set/Reset intrinsics check the managed
-handle state and reject unknown IDs. Named events, multi-handle waits, mutexes and semaphores remain
-unsupported.
+`threading/wait_objects.rs` implements unnamed events, mutexes and semaphores as VM-owned
+`WaitObject`s in the shared `WaitObjects` registry. A handle value is the object's positive
+registry ID. IDs are never reused and the registry retains every object until VM teardown, so
+disposal and finalization never close a native handle.
 
-`EventWait` registers and probes under the event lock. An auto-reset Set grants one live waiter or
-stores one signal; a manual-reset Set grants every live waiter and stays signaled until Reset.
-Reset cannot revoke a grant; timeouts, Set and cancellation are serialized. At Set and when
-handing off a canceled auto-reset grant, `State::expire_waiters` marks eligible timeouts before
-signal delivery. For an auto-reset Set or grant handoff, `State::deliver_auto_reset_signal` grants
-the first live waiter or retains the signal; manual-reset Set grants all live waiters. Each wait
-keeps its absolute deadline across stops. The native effect driver probes, records an epoch and
-rechecks; the executor parks outside mutation with no branded reference or arena lease until a
-notification or the unchanged deadline. Wakeups merely cause another probe. In single-threaded mode
-a signaled wait succeeds, a finite wait can time out, and an unsignaled infinite wait reports a host
-deadlock.
+`EventWaitHandle.CreateEventCore` creates an event and installs a real non-owning `SafeWaitHandle`
+through its managed constructor and the `WaitHandle.SafeWaitHandle` setter. The support library's
+`Mutex` and `Semaphore` (`DotnetRs.Mutex`, `DotnetRs.Semaphore`) replace CoreLib's types; they
+validate arguments and choose exception types in managed code, and create and signal their object
+through the `DotnetRs.WaitObjects` natives. CoreLib's `WaitHandle` keeps its usual
+`DangerousAddRef`/release, disposal and argument checks above the three wait hooks:
+`WaitOneCore`, `WaitMultipleIgnoringSyncContextCore` (`WaitAny` and `WaitAll`) and
+`SignalAndWaitCore`. The event Set/Reset intrinsics check the managed handle state themselves. An
+ID that names no object, or a signal applied to the wrong kind of object, is a host error.
+
+Each object has an `Availability` and a queue of waiters under its own `state` lock:
+
+- **Manual-reset event.** Stays signaled until Reset; a wait does not consume it, so a Set
+  releases every live waiter.
+- **Auto-reset event.** One wait consumes the signal. A Set grants the first live waiter or
+  stores the signal.
+- **Mutex.** Owned by one thread, identified by its `ArenaId`, with a recursion count. The owner
+  can acquire it again; a release by another thread is `ApplicationException`. Ownership is not
+  released when the owning thread exits, so a later waiter blocks instead of receiving
+  `AbandonedMutexException`.
+- **Semaphore.** A wait takes one count. A release that would exceed the maximum is
+  `SemaphoreFullException`.
+
+`WaitObject::begin` registers a waiter and tries to acquire in the same critical section.
+`WaitObject::signal` applies the Set, Reset, mutex release or semaphore release, then
+`State::expire_waiters` marks waiters whose deadline has passed and `State::grant_waiters` grants
+the remaining waiters in arrival order for as long as the object stays available. Reset cannot
+revoke a grant; timeouts, signals and cancellation are serialized by the lock. A `Registration`
+dropped after a grant it never observed returns the grant to the object (re-signals the auto-reset
+event, releases the mutex recursion, restores the semaphore count) and grants the next waiter.
+
+`ObjectWait` is the wait owned by the pending native activation. A single-handle wait and
+`WaitAny` hold one `Registration` per object in handle order, stopping at the first object that is
+granted at registration; the lowest granted index wins and dropping the other registrations
+returns any grant that raced with it. `WaitAll` queues nothing: each probe locks the distinct
+objects in address order and acquires all of them only when every one is available, so it never
+holds part of the set. A `WaitAll` naming the same handle twice throws
+`DuplicateWaitObjectException`. `SignalAndWait` signals the first object (Set for an event, one
+release for a mutex or semaphore) and then waits on the second as a single-handle wait; the two
+steps are not atomic.
+
+Each wait keeps its absolute deadline across stops. The native effect driver probes, subscribes
+the executor's wake endpoint to every object's wake source, and probes again; the executor then
+parks outside mutation with no branded reference or arena lease until a notification or the
+unchanged deadline. Wakeups merely cause another probe. In single-threaded mode an available
+object is acquired, a finite wait can time out, and an infinite wait on an unavailable object
+reports a host deadlock.
+
+Named events, mutexes and semaphores are not implemented. A named `Mutex` or `Semaphore` request
+throws `PlatformNotSupportedException` before any object is created. `CreateEventCore` is hooked
+only in its unnamed form, so a named event runs CoreLib's own implementation, whose native
+imports the VM does not provide.
 
 ### Managed timers
 
@@ -463,13 +501,6 @@ which returns the object's existing index or, under the object's lock, calls `cr
 the new index. An object therefore receives at most one index. Sync blocks are never removed, so a
 published index always resolves.
 
-### Configuration
-
-#### Environment Variables
-
-| Variable | Default | Description |
-|----------|---------|-------------|
-
 ### Single-Threaded Implementation (`sync/single_threaded.rs`)
 
 - Tracks a logical owner, recursion and condition waiters, rejecting wrong-owner operations.
@@ -498,7 +529,7 @@ publishes success or failure and wakes waiters; abandoning it publishes failure 
 managed code. Wait registrations are held by the activation and block outside mutations on the
 executor wake endpoint. `Executor` releases them before a GC stop or collection so the resumed effect
 probes and checks for a cycle again. Notifications make the waiter eligible to re-probe.
-`VesContext::initialize_static_storage` and `initialize_type_then` use the same path. A committed
+`VesContext::initialize_type_then` uses the same path. A committed
 workflow (managed `newobj`, retained invocation, reflection call) hands its retained invocation to
 the initializer activation, which enqueues it exactly once on success; on failure the invocation
 is dropped before the capturing boundary exposes `TypeInitializationException`. No workflow
@@ -540,7 +571,8 @@ an unqualified acquisition merely because another guard happens to be in scope.
 | GC cross-arena table | `GCCoordinator::collection_lock` → `GCCoordinator::cross_arena_refs` | `CollectionSession::collect_all_arenas` |
 | Static init deadlock detection | `StaticStorage::init_mutex` → `StaticStorageManager::wait_graph` | `StaticStorageManager::init` (`InitState::Initializing` branch) |
 | Monitor metadata allocation | `SyncBlockManager::blocks` → `SyncBlockManager::next_index` | `SyncBlockManager::create_sync_block` |
-| Event state | `Event::state` is a leaf lock (convention outside the typed DAG) | event grants, reset, wait registration and cancellation |
+| Wait-object registry | `WaitObjects::objects` is a leaf lock (convention outside the typed DAG) | `WaitObjects::{create,get}`; released before any `WaitObject::state` is taken |
+| Wait-object state | `WaitObject::state` nests only under other `WaitObject::state` locks, in ascending object address order (convention outside the typed DAG) | one lock for `WaitObject::{begin,signal}`, `Registration::poll` and registration drop; several at once only in the wait-all probe of `ObjectWait::poll` |
 | Per-monitor ownership | `SyncBlock::state` is a leaf lock | `SyncBlock::{try_enter,enter,enter_with_timeout,exit}` and the wait methods |
 
 ### Forbidden Inversions
@@ -615,7 +647,7 @@ Following the direction of modern .NET (.NET 5+ and .NET Core), `dotnet-rs` **do
 
 ### `dashmap`: Deadlock Caveats (`len` / `iter_mut` / shard references)
 
-**Source reference:** `dashmap 6.1.0`, `DashMap::len`, `DashMap::iter_mut` and the `Ref`/`RefMut` guards.
+**Source reference:** `DashMap::len`, `DashMap::iter_mut` and the `Ref`/`RefMut` guards.
 
 `DashMap` shards its data across a fixed set of `RwLock`-protected buckets. Several operations lock **all** shards simultaneously, which interacts dangerously with live shard references:
 

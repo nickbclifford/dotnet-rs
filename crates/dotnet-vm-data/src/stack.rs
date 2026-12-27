@@ -111,16 +111,6 @@ pub struct FrameInstallation {
     pub return_destination: Option<FrameReturnDestination>,
 }
 
-/// A synchronization-only obligation owned by an initializer activation.
-///
-/// # Safety
-/// Implementations must contain no GC references: frames do not trace this interface.
-/// Dropping an implementation must never execute managed code.
-pub unsafe trait InitializerClaim: std::fmt::Debug {
-    fn succeed(&mut self);
-    fn fail(&mut self);
-}
-
 #[derive(Collect)]
 #[collect(no_drop, gc_lifetime = 'gc)]
 pub enum FrameConstruction<'gc> {

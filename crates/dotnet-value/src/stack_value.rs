@@ -588,30 +588,10 @@ impl<'gc> StackValue<'gc> {
         }
     }
 
-    pub fn try_as_i64(&self) -> Result<i64, ExecutionError> {
-        match self {
-            Self::Int64(i) => Ok(*i),
-            v => Err(ExecutionError::TypeMismatch {
-                expected: "Int64",
-                actual: stack_value_kind(v).into(),
-            }),
-        }
-    }
-
     pub fn as_i64(&self) -> i64 {
         match self {
             Self::Int64(i) => *i,
             v => panic!("expected Int64, received {:?}", v),
-        }
-    }
-
-    pub fn try_as_f64(&self) -> Result<f64, ExecutionError> {
-        match self {
-            Self::NativeFloat(f) => Ok(*f),
-            v => Err(ExecutionError::TypeMismatch {
-                expected: "NativeFloat",
-                actual: stack_value_kind(v).into(),
-            }),
         }
     }
 
@@ -672,20 +652,6 @@ impl<'gc> StackValue<'gc> {
         match self {
             Self::ManagedPtr(m) => m.deref().clone(),
             v => panic!("expected ManagedPtr, received {:?}", v),
-        }
-    }
-
-    pub fn is_managed_ptr(&self) -> bool {
-        matches!(self, Self::ManagedPtr(_))
-    }
-
-    pub fn try_as_value_type(&self) -> Result<Object<'gc>, ExecutionError> {
-        match self {
-            Self::ValueType(v) => Ok(Object::clone(v)),
-            v => Err(ExecutionError::TypeMismatch {
-                expected: "ValueType",
-                actual: stack_value_kind(v).into(),
-            }),
         }
     }
 

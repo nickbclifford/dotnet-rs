@@ -91,7 +91,34 @@ then need `DynamicMethod.InitLocals`, which the recording `DynamicMethod` does n
   [plan 25](plans/25-dynamicmethod-implementation.md).
 - **`AssemblyBuilder`, `TypeBuilder` and `ModuleBuilder`** are not supported and not planned.
 
+## Wait handles
+
+Unnamed `ManualResetEvent`, `AutoResetEvent`, `EventWaitHandle`, `Mutex` and `Semaphore` objects
+are VM-owned, and `WaitOne`, `WaitHandle.WaitAny`, `WaitHandle.WaitAll` and
+`WaitHandle.SignalAndWait` work across them, with timeouts. The differences from the CLR:
+
+- **Named objects.** A `Mutex` or `Semaphore` constructed with a non-empty name, and their
+  `OpenExisting`/`TryOpenExisting` methods, throw `PlatformNotSupportedException`. The CLR
+  supports named mutexes on every platform and named semaphores on Windows. Named events are not
+  implemented either.
+- **Abandoned mutexes.** A mutex is not released when its owning thread exits, and no wait
+  throws `AbandonedMutexException`; a later waiter blocks or times out.
+- **`SignalAndWait`** signals and then waits as two steps, not atomically.
+- **Without `multithreading`**, an infinite wait on an unavailable object reports a host
+  deadlock, because no other thread can signal it.
+
+See [Wait handles](THREADING_AND_SYNCHRONIZATION.md#wait-handles) for the mechanism.
+
 ## Remaining boundaries
+
+A managed call chain is limited to 100,000 frames per execution segment (`MAX_CALL_DEPTH` in
+[`dotnet-vm-data/src/stack.rs`](../crates/dotnet-vm-data/src/stack.rs)); frames live on the heap,
+so the limit is a frame count and not a native stack size. The call that would exceed it fails
+with the fatal host error `ExecutionError::StackOverflow`. No managed `StackOverflowException` is
+thrown and no `catch`, filter or `finally` runs, as in the CLR. The CLI prints `Stack overflow.`
+to stderr and exits with status 134, the status a shell reports for a CLR process aborted by
+stack exhaustion. The CLR's own limit depends on the thread's native stack size and each frame's
+size, so a program can overflow at a different depth here than under `dotnet`.
 
 Without `multithreading`, a finalizer runs in a separate managed segment with its own stable
 `Thread` identity and logical monitor/initializer owner key; arena allocation identity and pointer

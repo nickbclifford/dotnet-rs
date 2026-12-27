@@ -1,12 +1,11 @@
-//! Memory and heap operations.
+//! Heap-manager operations.
 //!
-//! This module defines the [`MemoryOps`] trait which provides an abstraction over
-//! object allocation and heap management.
+//! [`HeapOps`] extends `dotnet_vm_ops::ops::MemoryOps` (allocation) with access to the heap
+//! manager, GC handles and finalizer bookkeeping.
 use crate::heap::HeapManager;
+use dotnet_vm_ops::ops::MemoryOps;
 
-pub use dotnet_vm_ops::ops::MemoryOps as BaseMemoryOps;
-
-pub trait MemoryOps<'gc>: BaseMemoryOps<'gc> {
+pub trait HeapOps<'gc>: MemoryOps<'gc> {
     fn heap(&self) -> &HeapManager<'gc>;
     fn gc_handles(&self) -> &crate::handles::SharedGcHandles;
     fn has_global_pending_finalizers(&self) -> bool;

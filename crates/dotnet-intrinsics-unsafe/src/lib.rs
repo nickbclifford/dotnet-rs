@@ -11,8 +11,8 @@
 //! That trait extends [`UnsafeBaseOps<'gc>`] from `dotnet-vm-ops`
 //! with crate-specific hooks used by unsafe/marshalling handlers:
 //!
-//! - `unsafe_type_layout` and `unsafe_resolve_runtime_type` for runtime
-//!   type/layout lookup.
+//! - `unsafe_resolve_runtime_type` for runtime type lookup (layouts come from
+//!   `TypeLayoutOps::type_layout`).
 //! - `unsafe_check_read_safety` and `unsafe_lookup_owner_layout_and_base` for
 //!   pointer safety checks and owner/base recovery.
 //! - `unsafe_get_last_pinvoke_error` and `unsafe_set_last_pinvoke_error` for
@@ -22,7 +22,7 @@
 //! handlers are discovered and wired into generated intrinsic dispatch tables.
 
 use dotnet_types::{
-    error::{ExecutionError, MemoryAccessError, TypeResolutionError},
+    error::{ExecutionError, MemoryAccessError},
     generics::ConcreteType,
 };
 use dotnet_value::{
@@ -35,7 +35,6 @@ use dotnet_vm_ops::{
     NULL_REF_MSG,
     ops::{TypeLayoutOps, UnsafeBaseOps},
 };
-use std::sync::Arc;
 
 pub mod buffer;
 pub mod marshal;
@@ -43,14 +42,6 @@ pub(crate) mod mem_helpers;
 pub mod unsafe_ptr;
 
 pub trait UnsafeIntrinsicHost<'gc>: UnsafeBaseOps<'gc> + TypeLayoutOps {
-    #[inline]
-    fn unsafe_type_layout(
-        &self,
-        t: ConcreteType,
-    ) -> Result<Arc<LayoutManager>, TypeResolutionError> {
-        self.type_layout(t)
-    }
-
     fn unsafe_check_read_safety(
         &self,
         result_layout: &LayoutManager,

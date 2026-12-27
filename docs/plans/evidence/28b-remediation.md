@@ -1,7 +1,7 @@
 # 28b remediation evidence ledger
 
 This is the compact evidence index for 28b. The [governing plan](../28b-trace-remediation.md)
-owns scope and outcomes; [Protocol M](../../../REVIEW.md#protocol-m-used-verbatim-by-all-capture-steps)
+owns scope and outcomes; Protocol M (plan 28a working review `REVIEW.md`, never merged to main)
 owns capture commands and acceptance. Raw traces, full logs, Cargo JSON, exact lists, estimates,
 samples and binaries remain under ignored `target/perf-traces/28b/`; no raw artifacts are committed.
 The preflight smoke below is **not a row baseline** and supports no speedup claim.

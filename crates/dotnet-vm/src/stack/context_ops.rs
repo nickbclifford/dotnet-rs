@@ -64,20 +64,13 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
             )
             .expect("executing handler must contain its frame instruction pointer");
         let saved = dotnet_vm_data::SavedHandlerUnwind { state, handler };
-        match self.continuation {
-            dotnet_vm_data::VmContinuation::HandlerUnwinds(unwinds) => unwinds.push(saved),
-            _ => *self.continuation = dotnet_vm_data::VmContinuation::HandlerUnwinds(vec![saved]),
-        }
+        self.handler_unwinds.push(saved);
     }
 
     /// Discard suspended handlers in frames being removed.
     pub fn discard_handler_unwinds_from(&mut self, frame_index: usize) {
-        if let dotnet_vm_data::VmContinuation::HandlerUnwinds(unwinds) = self.continuation {
-            unwinds.retain(|saved| saved.handler.frame_index < frame_index);
-            if unwinds.is_empty() {
-                *self.continuation = dotnet_vm_data::VmContinuation::None;
-            }
-        }
+        self.handler_unwinds
+            .retain(|saved| saved.handler.frame_index < frame_index);
     }
 
     /// Discard exited handlers and resume the innermost handler containing the destination.
@@ -85,9 +78,7 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
         &mut self,
         destination: Option<(usize, usize)>,
     ) -> Option<dotnet_vm_data::UnwindState<'gc>> {
-        let dotnet_vm_data::VmContinuation::HandlerUnwinds(unwinds) = self.continuation else {
-            return None;
-        };
+        let unwinds = &mut *self.handler_unwinds;
         while let Some(saved) = unwinds.last() {
             let h = saved.handler;
             let contains = destination.is_some_and(|(frame, ip)| {
@@ -106,11 +97,7 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
             }
             unwinds.pop();
         }
-        let state = unwinds.pop().map(|saved| saved.state);
-        if unwinds.is_empty() {
-            *self.continuation = dotnet_vm_data::VmContinuation::None;
-        }
-        state
+        unwinds.pop().map(|saved| saved.state)
     }
 }
 
@@ -169,7 +156,7 @@ impl<'a, 'gc> ResolutionOps<'gc> for VesContext<'a, 'gc> {
 
 impl<'a, 'gc> StackOps<'gc> for VesContext<'a, 'gc> {}
 
-impl<'a, 'gc> dotnet_runtime_memory::ops::BaseMemoryOps<'gc> for VesContext<'a, 'gc> {
+impl<'a, 'gc> dotnet_vm_ops::MemoryOps<'gc> for VesContext<'a, 'gc> {
     #[inline]
     fn no_active_borrows_token(&self) -> dotnet_utils::GcReadyToken<'_> {
         self.gc_ready_token()
@@ -379,8 +366,6 @@ impl<'a, 'gc> dotnet_vm_ops::ops::TypeLayoutOps for VesContext<'a, 'gc> {
         crate::layout::type_layout(t, &self.current_context())
     }
 }
-
-impl<'a, 'gc> dotnet_intrinsics_span::LayoutQueryHost for VesContext<'a, 'gc> {}
 
 impl<'a, 'gc, 'resolver> ManagedPtrResolver<'resolver> for VesContext<'a, 'gc> {
     #[inline]
@@ -979,8 +964,6 @@ impl<'a, 'gc> dotnet_intrinsics_unsafe::UnsafeIntrinsicHost<'gc> for VesContext<
     }
 }
 
-impl<'a, 'gc> StaticsOps<'gc> for VesContext<'a, 'gc> {}
-
 impl<'a, 'gc> VesInternals<'gc> for VesContext<'a, 'gc> {
     #[inline]
     fn branch(&mut self, target: usize) {
@@ -1017,26 +1000,6 @@ impl<'a, 'gc> VesInternals<'gc> for VesContext<'a, 'gc> {
     #[inline]
     fn exception_mode_mut(&mut self) -> &mut dotnet_vm_data::ExceptionState<'gc> {
         self.exception_mode
-    }
-
-    #[inline]
-    fn original_ip(&self) -> usize {
-        *self.original_ip
-    }
-
-    #[inline]
-    fn original_ip_mut(&mut self) -> &mut usize {
-        self.original_ip
-    }
-
-    #[inline]
-    fn original_stack_height(&self) -> crate::StackSlotIndex {
-        *self.original_stack_height
-    }
-
-    #[inline]
-    fn original_stack_height_mut(&mut self) -> &mut crate::StackSlotIndex {
-        self.original_stack_height
     }
 
     fn current_intrinsic(&self) -> Option<MethodDescription> {
@@ -1179,8 +1142,6 @@ impl<'a, 'gc> VesBaseOps for VesContext<'a, 'gc> {
 
 impl<'a, 'gc> ExceptionContext<'gc> for VesContext<'a, 'gc> {}
 
-impl<'a, 'gc> VmExceptionContext<'gc> for VesContext<'a, 'gc> {}
-
 impl<'a, 'gc> PInvokeContext<'gc> for VesContext<'a, 'gc> {
     #[inline]
     fn pin_object(&mut self, object: ObjectRef<'gc>) {
@@ -1192,8 +1153,6 @@ impl<'a, 'gc> PInvokeContext<'gc> for VesContext<'a, 'gc> {
         VesContext::unpin_object(self, object)
     }
 }
-
-impl<'a, 'gc> VmPInvokeContext<'gc> for VesContext<'a, 'gc> {}
 
 impl<'a, 'gc> VesOps<'gc> for VesContext<'a, 'gc> {
     #[cfg(test)]

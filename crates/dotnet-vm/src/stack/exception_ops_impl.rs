@@ -6,12 +6,12 @@ use crate::{
         ops::{ExceptionOps, VmStackOps},
     },
 };
-use dotnet_runtime_memory::ops::BaseMemoryOps;
 use dotnet_types::{TypeDescription, WellKnown};
 use dotnet_value::{StackValue, object::ObjectRef, string::CLRString};
 use dotnet_vm_data::{
     ExceptionState, HandlerAddress, SearchState, UnwindState, UnwindTarget, exceptions::HandlerKind,
 };
+use dotnet_vm_ops::MemoryOps;
 use dotnet_vm_ops::VesInternals;
 
 // Private BCL fields may be absent; parameter names, when present, must be reference slots.

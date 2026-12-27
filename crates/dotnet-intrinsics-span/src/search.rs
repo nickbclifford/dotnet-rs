@@ -195,7 +195,7 @@ fn element_width<'gc, T: SpanIntrinsicHost<'gc>>(
         .cloned_own_method_arg(generics, 0)
         .map_err(|error| StepResult::Error(error.into()))?;
     let layout = ctx
-        .span_type_layout(element)
+        .type_layout(element)
         .map_err(|error| StepResult::Error(error.into()))?;
     match layout.as_ref() {
         LayoutManager::Scalar(

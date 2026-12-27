@@ -330,12 +330,6 @@ impl AssemblyLoader {
         self.read_options
     }
 
-    /// Overrides the `ReadOptions` used for subsequent `load_resolution_from_file` calls.
-    /// Primarily a benchmarking/diagnostics knob for comparing lazy vs eager decoding.
-    pub fn set_read_options(&mut self, options: ReadOptions) {
-        self.read_options = options;
-    }
-
     pub fn register_probing_path(&self, name: &str, path: PathBuf) {
         let mut external = self.external.write();
         if external.contains_key(name) {

@@ -1,6 +1,6 @@
 use crate::{
     StepResult,
-    stack::ops::{LoaderOps, MemoryOps, TypedStackOps},
+    stack::ops::{HeapOps, LoaderOps, TypedStackOps},
 };
 use dotnet_macros::dotnet_intrinsic;
 use dotnet_types::{WellKnown, generics::GenericLookup, members::MethodDescription};
@@ -8,7 +8,7 @@ use dotnet_types::{WellKnown, generics::GenericLookup, members::MethodDescriptio
 #[dotnet_intrinsic("System.Exception/DispatchState System.Exception::CaptureDispatchState()")]
 pub fn intrinsic_exception_capture_dispatch_state<
     'gc,
-    T: TypedStackOps<'gc> + LoaderOps + MemoryOps<'gc>,
+    T: TypedStackOps<'gc> + LoaderOps + HeapOps<'gc>,
 >(
     ctx: &mut T,
     _method: MethodDescription,

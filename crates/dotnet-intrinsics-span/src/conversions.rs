@@ -298,7 +298,7 @@ pub fn intrinsic_runtime_helpers_create_span<'gc, T: SpanIntrinsicHost<'gc>>(
 ) -> StepResult {
     let _gc = ctx.gc_with_token(&ctx.no_active_borrows_token());
     let element_type = dotnet_vm_ops::vm_try!(method.own_method_arg(generics, 0));
-    let element_size = dotnet_vm_ops::vm_try!(ctx.span_type_layout(element_type.clone())).size();
+    let element_size = dotnet_vm_ops::vm_try!(ctx.type_layout(element_type.clone())).size();
 
     let field_handle = ctx.pop_value_type();
 
@@ -411,7 +411,7 @@ pub fn intrinsic_runtime_helpers_get_span_data_from<'gc, T: SpanIntrinsicHost<'g
 
     let element_type: ConcreteType = element_type_runtime.to_concrete(ctx.loader().as_ref());
 
-    let element_size = dotnet_vm_ops::vm_try!(ctx.span_type_layout(element_type.clone())).size();
+    let element_size = dotnet_vm_ops::vm_try!(ctx.type_layout(element_type.clone())).size();
 
     let Some(initial_data) = &field.initial_value else {
         ctx.push_isize(0);
@@ -580,8 +580,7 @@ pub fn intrinsic_span_get_pinnable_reference<'gc, T: SpanIntrinsicHost<'gc>>(
     let element_desc =
         dotnet_vm_ops::vm_try!(ctx.loader().find_concrete_type(element_type.clone()));
 
-    let layout =
-        dotnet_vm_ops::vm_try!(ctx.span_type_layout(ConcreteType::from(span.inner_type())));
+    let layout = dotnet_vm_ops::vm_try!(ctx.type_layout(ConcreteType::from(span.inner_type())));
 
     let LayoutManager::Field(f) = &*layout else {
         return StepResult::Error(
@@ -640,9 +639,8 @@ pub fn intrinsic_memory_marshal_get_reference<'gc, T: SpanIntrinsicHost<'gc>>(
             ManagedPtr::from_info_full(info, element_desc, false)
         }
         StackValue::ManagedPtr(span_ptr) => {
-            let layout = dotnet_vm_ops::vm_try!(
-                ctx.span_type_layout(ConcreteType::from(span_ptr.inner_type(),))
-            );
+            let layout =
+                dotnet_vm_ops::vm_try!(ctx.type_layout(ConcreteType::from(span_ptr.inner_type(),)));
             let LayoutManager::Field(fields) = &*layout else {
                 return StepResult::Error(
                     ExecutionError::NotImplemented("Expected Field layout for Span".into()).into(),
@@ -692,12 +690,11 @@ pub fn intrinsic_span_slice<'gc, T: SpanIntrinsicHost<'gc>>(
     };
 
     let element_type = dotnet_vm_ops::vm_try!(method.own_type_arg(generics, 0));
-    let element_layout = dotnet_vm_ops::vm_try!(ctx.span_type_layout(element_type.clone()));
+    let element_layout = dotnet_vm_ops::vm_try!(ctx.type_layout(element_type.clone()));
     let element_size = element_layout.size().as_usize();
     let element_desc =
         dotnet_vm_ops::vm_try!(ctx.loader().find_concrete_type(element_type.clone()));
-    let span_layout =
-        dotnet_vm_ops::vm_try!(ctx.span_type_layout(ConcreteType::from(method.parent,)));
+    let span_layout = dotnet_vm_ops::vm_try!(ctx.type_layout(ConcreteType::from(method.parent,)));
 
     let (reference, total_length) = match ctx.pop() {
         StackValue::ValueType(span) => {
@@ -789,7 +786,7 @@ fn span_reference_and_length<'gc, T: SpanIntrinsicHost<'gc>>(
         }
         StackValue::ManagedPtr(span_ptr) => {
             let layout = ctx
-                .span_type_layout(ConcreteType::from(span_ptr.inner_type()))
+                .type_layout(ConcreteType::from(span_ptr.inner_type()))
                 .map_err(|err| StepResult::Error(err.into()))?;
             let LayoutManager::Field(fields) = &*layout else {
                 return Err(StepResult::Error(

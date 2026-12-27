@@ -12,7 +12,6 @@ use crate::sync::SyncBlockOps;
 use crate::threading::ThreadManagerOps;
 use crate::{StepResult, dispatch::DriverTransition};
 use dotnet_intrinsics_threading::MonitorHost;
-use dotnet_runtime_memory::ops::BaseMemoryOps;
 use dotnet_runtime_resolver::resolution::{TypeResolutionExt, ValueResolution};
 use dotnet_types::{
     TypeDescription, WellKnown, error::VmError, generics::GenericLookup, members::MethodDescription,
@@ -23,6 +22,7 @@ use dotnet_value::{
     object::{HeapStorage, ObjectRef},
 };
 use dotnet_vm_data::FrameReturnDestination;
+use dotnet_vm_ops::MemoryOps;
 use dotnet_vm_ops::SupportSlotOps;
 use dotnet_vm_ops::effects::{
     NativeBackend, NativeCall, NativeControl, NativeDispatchMode, NativeFailure,
@@ -557,13 +557,13 @@ impl dotnet_vm_ops::effects::NativeThreadCompletion for ThreadCompletion {
 
 impl NativeInitClaim for NativeInitializerClaim {
     fn succeed(&mut self) {
-        dotnet_vm_data::stack::InitializerClaim::succeed(&mut self.claim);
+        self.claim.succeed();
     }
 
     fn fail(&mut self, exception: ObjectRef<'_>) {
         self.manager
             .mark_failed_with_exception(self.description, &self.generics, exception);
-        dotnet_vm_data::stack::InitializerClaim::fail(&mut self.claim);
+        self.claim.fail();
     }
 }
 

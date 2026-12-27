@@ -17,7 +17,7 @@ Resolution converts metadata tokens (from parsed .NET assemblies) into runtime d
 
 ## Well-Known Type Registry
 
-Runtime code that refers to a fixed core-library or support-library type uses the `WellKnown` enum from `dotnet-types/src/wkt.rs` rather than repeatedly resolving a metadata name. The enum has 60 variants, is represented as a contiguous `usize` index, and provides `WellKnown::name()` for the canonical metadata name. `WellKnown::from_name()` performs the reverse mapping, including both supported spellings of the nested exception dispatch-state type. `WellKnown::Span1` identifies ``System.Span`1``, whose support fields participate in the generated storage ABI.
+Runtime code that refers to a fixed core-library or support-library type uses the `WellKnown` enum from `dotnet-types/src/wkt.rs` rather than repeatedly resolving a metadata name. The enum is represented as a contiguous `usize` index, and provides `WellKnown::name()` for the canonical metadata name. `WellKnown::from_name()` performs the reverse mapping, including both supported spellings of the nested exception dispatch-state type. `WellKnown::Span1` identifies ``System.Span`1``, whose support fields participate in the generated storage ABI.
 
 `AssemblyLoader` owns `wkt_table: Vec<OnceLock<TypeDescription>>`, initialized with `WellKnown::COUNT` empty cells. A handle's discriminant indexes its cell. `AssemblyLoader::corlib_wkt()` is the one-time resolution seam: on the first successful access to a variant it runs the normal corlib resolution path and stores the resulting descriptor; later accesses clone the cached descriptor. Resolution errors are deliberately not cached, so a type that is not available yet can be retried. Concurrent first accesses may both perform resolution, but `OnceLock` retains one successful result. `WellKnown::ExceptionDispatchState` has a specialized resolver that tries `System.Exception/DispatchState` before `System.Exception+DispatchState`.
 
@@ -92,8 +92,8 @@ This is a recursive algorithm: computing a struct's layout requires `LayoutFacto
 
 ## Caching Architecture (`state.rs` → `GlobalCaches`)
 
-`GlobalCaches` holds thirteen instances of the `Cache<K, V, S>` primitive defined in
-`dotnet-vm/src/cache.rs`. The primitive owns its monomorphized storage backend,
+`GlobalCaches` holds one instance of the `Cache<K, V, S>` primitive defined in
+`dotnet-vm/src/cache.rs` per row of the table below. The primitive owns its monomorphized storage backend,
 `CacheKind`, a direct `Arc<RuntimeMetrics>`, an optional capacity, and an optional
 front-cache policy. Its sealed `CacheStore<K, V>` contract returns owned values, so
 neither a `DashMap` shard guard nor an `RwLock` guard can escape a lookup. The
@@ -108,8 +108,8 @@ walk of specialized type trees or generic-argument slices on cache lookup.
 from sharding. In particular, VMT and hierarchy entries are created for new
 runtime type combinations, while the other sharded caches carry compound keys or
 `Arc` values; sharding avoids one global write lock on those paths. `LockedStore`
-is `RwLock<HashMap<...>>`-backed for the four descriptor-to-`bool` properties and the
-delegate-dispatch classification.
+is `RwLock<HashMap<...>>`-backed for the per-descriptor properties: the three `bool`
+properties, the intrinsic method classification and the delegate-dispatch classification.
 Those properties are immutable after resolution, read far more often than they
 are first computed, and are naturally bounded by the loaded metadata, so one
 read-write lock avoids per-shard overhead without requiring eviction.
@@ -120,7 +120,7 @@ generic primitive.
 |-----------------------------|----------------|-------------------------------------------------------|------------------------------------------|--------------------------------------------------------------|
 | Type layout cache           | `ShardedStore` | `ConcreteType`                                        | `Arc<LayoutManager>`                     | Computed memory layout for complete types                    |
 | Virtual dispatch cache      | `ShardedStore` | `(MethodDescription, TypeDescription, GenericLookup)` | `MethodDescription`                      | Resolved virtual target                                      |
-| Intrinsic method cache      | `LockedStore`  | `MethodDescription`                                   | `bool`                                   | Is this method natively implemented?                         |
+| Intrinsic method cache      | `LockedStore`  | `MethodDescription`                                   | `Option<IntrinsicMetadata>`              | The method's native handler metadata, or `None` if it has none |
 | Intrinsic field cache       | `LockedStore`  | `FieldDescription`                                    | `bool`                                   | Is this field natively implemented?                          |
 | Type hierarchy cache        | `ShardedStore` | `(ConcreteType, ConcreteType)`                        | `bool`                                   | Cached result of `is_a` relationship                         |
 | Static field layout cache   | `ShardedStore` | `(TypeDescription, GenericLookup)`                    | `Arc<FieldLayoutManager>`                | Computed static field layout                                 |

@@ -377,9 +377,7 @@ pub struct VesContext<'a, 'gc> {
     pub(crate) exception_mode: &'a mut ExceptionState<'gc>,
     pub(crate) current_intrinsic: &'a mut Option<crate::CollectableMethodDescription>,
     pub(crate) thread_id: &'a std::cell::Cell<dotnet_utils::ArenaId>,
-    pub(crate) original_ip: &'a mut usize,
-    pub(crate) original_stack_height: &'a mut crate::StackSlotIndex,
-    pub(crate) continuation: &'a mut dotnet_vm_data::VmContinuation<'gc>,
+    pub(crate) handler_unwinds: &'a mut Vec<dotnet_vm_data::SavedHandlerUnwind<'gc>>,
     pub(crate) call_state: &'a mut CallState<'gc>,
     pub(crate) heap_managed_ptr_decode_cache: &'a mut super::HeapManagedPtrDecodeCache<'gc>,
 }
@@ -542,8 +540,6 @@ impl VesContext<'_, '_> {
         let Some(instruction) = self.state().info_handle.instructions.get(ip) else {
             return StepResult::Error(ExecutionError::InvalidIP(ip).into());
         };
-        *self.original_ip = ip;
-        *self.original_stack_height = self.evaluation_stack.top_of_stack();
         let result = crate::dispatch::InstructionRegistry::dispatch(self, instruction);
         self.complete_driver_instruction(result)
     }
@@ -1161,9 +1157,8 @@ pub struct ThreadContext<'gc> {
     pub frame_stack: FrameStack<'gc>,
     pub exception_mode: ExceptionState<'gc>,
     pub current_intrinsic: Option<crate::CollectableMethodDescription>,
-    pub original_ip: usize,
-    pub original_stack_height: crate::StackSlotIndex,
-    pub continuation: dotnet_vm_data::VmContinuation<'gc>,
+    /// Handler unwinds suspended by control flow inside a handler, innermost last.
+    pub handler_unwinds: Vec<dotnet_vm_data::SavedHandlerUnwind<'gc>>,
     pub call_state: CallState<'gc>,
 }
 
@@ -1174,9 +1169,7 @@ impl Default for ThreadContext<'_> {
             frame_stack: FrameStack::new(),
             exception_mode: ExceptionState::None,
             current_intrinsic: None,
-            original_ip: 0,
-            original_stack_height: crate::StackSlotIndex::new(0),
-            continuation: dotnet_vm_data::VmContinuation::None,
+            handler_unwinds: Vec::new(),
             call_state: CallState::default(),
         }
     }

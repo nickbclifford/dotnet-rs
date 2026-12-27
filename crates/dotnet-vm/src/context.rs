@@ -118,10 +118,6 @@ impl<'a> ResolutionContext<'a> {
         &self.state.caches
     }
 
-    pub fn shared_state(&self) -> Option<Arc<SharedGlobalState>> {
-        self.state.shared.as_ref().and_then(|w| w.upgrade())
-    }
-
     pub fn resolver(&self) -> &VmResolverService {
         self.state.resolver()
     }
@@ -134,10 +130,6 @@ impl<'a> ResolutionContext<'a> {
             type_owner: self.type_owner,
             method_owner: self.method_owner.clone(),
         }
-    }
-
-    pub fn for_type(&self, td: TypeDescription) -> ResolutionContext<'a> {
-        self.for_type_with_generics(td, self.generics)
     }
 
     pub fn for_type_with_generics(

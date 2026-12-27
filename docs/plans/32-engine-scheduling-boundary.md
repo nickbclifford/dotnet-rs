@@ -7,7 +7,7 @@ resume the correct segment without inspecting an activation stack or holding an 
 
 ## Problem and dependencies
 
-The [async runtime review](../async-runtime-review.html#07-redesign-the-scheduler-boundary-not-necessarily-the-threading-model)
+The async runtime review (`docs/async-runtime-review.html`, deleted after plans 29–35 completed; last present at commit `5ff1f750`)
 identifies a mixed boundary. `StepResult` (vm-data) describes both individual instruction
 results and reasons to return from the engine. `dispatch::ExecutionEngine`'s stepping and
 running paths select native work, branch/return processing and EH separately; notably

@@ -38,7 +38,7 @@ fn merge_receiver_type_generics_into_lookup(
 
 #[dotnet_instruction(Jump(param0))]
 pub fn jmp<'gc, T: VmCallOps<'gc>>(ctx: &mut T, param0: &MethodSource) -> StepResult {
-    ctx.unified_dispatch_jmp(param0, None)
+    ctx.unified_dispatch_jmp(param0)
 }
 
 #[dotnet_instruction(ArgumentList)]
@@ -57,9 +57,9 @@ pub fn call<'gc, T: VmCallOps<'gc>>(
 ) -> StepResult {
     // Use unified dispatch pipeline for calls. If `tail.` is present, attempt to honor it.
     if tail_call {
-        ctx.unified_dispatch_tail(UnifiedDispatchTarget::Source(param0), None, None)
+        ctx.unified_dispatch_tail(UnifiedDispatchTarget::Source(param0), None)
     } else {
-        ctx.unified_dispatch(UnifiedDispatchTarget::Source(param0), None, None)
+        ctx.unified_dispatch(UnifiedDispatchTarget::Source(param0), None)
     }
 }
 
@@ -176,9 +176,9 @@ pub fn calli<'gc, T: VesOps<'gc>>(
     ctx.pop();
     let target = UnifiedDispatchTarget::Resolved(method, lookup);
     if tail_call {
-        ctx.unified_dispatch_tail(target, None, None)
+        ctx.unified_dispatch_tail(target, None)
     } else {
-        ctx.unified_dispatch(target, None, None)
+        ctx.unified_dispatch(target, None)
     }
 }
 
@@ -222,13 +222,11 @@ fn dispatch_callvirt<'gc, T: VesOps<'gc>>(
         ctx.unified_dispatch_tail(
             UnifiedDispatchTarget::Resolved(base_method, lookup),
             Some(this_type),
-            None,
         )
     } else {
         ctx.unified_dispatch(
             UnifiedDispatchTarget::Resolved(base_method, lookup),
             Some(this_type),
-            None,
         )
     }
 }
@@ -296,7 +294,6 @@ fn dispatch_constrained_static<'gc, T: VmCallOps<'gc> + VmResolutionOps<'gc> + V
     if tail_call {
         ctx.unified_dispatch_tail(
             UnifiedDispatchTarget::Resolved(target, dispatch_lookup),
-            None,
             None,
         )
     } else {
@@ -567,7 +564,6 @@ fn dispatch_constrained_virtual<'gc, T: VesOps<'gc>>(
     if tail_call {
         ctx.unified_dispatch_tail(
             UnifiedDispatchTarget::Resolved(method, dispatch_lookup),
-            None,
             None,
         )
     } else {

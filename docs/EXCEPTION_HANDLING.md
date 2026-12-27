@@ -59,13 +59,13 @@ flowchart LR
 
 ### `ExceptionState` and `StepResult` Relationship
 
-`ExceptionHandlingSystem::handle_exception` is intentionally conservative: while driving `Throwing`, `Searching`, and `Unwinding`, it primarily returns `StepResult::Exception` so the dispatch loop re-enters exception handling after each state mutation (instead of batching normal instruction execution). `StepResult::MethodThrew` is emitted when search finds no handler, after any required native-boundary unwind. `StepResult::Return` is used in a narrow unwind sentinel path (`UnwindTarget::Instruction(usize::MAX)`) to finish frame returns through the normal return machinery. It also returns `StepResult::Yield` at a GC safe point and `StepResult::Error` for host failures. For `None`, `Filtering` and `ExecutingHandler` it just returns `StepResult::Exception`; `step_inner` only routes `Throwing`, `Searching` and `Unwinding` to it. `StepResult::Continue` is not emitted by the core exception state machine; it appears only while normal instruction dispatch is executing code in `Filtering` or `ExecutingHandler` states.
+`ExceptionHandlingSystem::handle_exception` is intentionally conservative: while driving `Throwing`, `Searching`, and `Unwinding`, it primarily returns `StepResult::Exception` so the dispatch loop re-enters exception handling after each state mutation (instead of batching normal instruction execution). `StepResult::MethodThrew` is emitted when search finds no handler, after any required native-boundary unwind. `StepResult::Return` is used in a narrow unwind sentinel path (`UnwindTarget::Instruction(usize::MAX)`) to finish frame returns through the normal return machinery. It also returns `StepResult::Yield` at a GC safe point and `StepResult::Error` for host failures. For `None`, `Filtering` and `ExecutingHandler` it just returns `StepResult::Exception`; the driver's `DriverAction::select` only routes `Throwing`, `Searching` and `Unwinding` to it. `StepResult::Continue` is not emitted by the core exception state machine; it appears only while normal instruction dispatch is executing code in `Filtering` or `ExecutingHandler` states.
 
 ### Key Types
 
 - **`HandlerAddress`**: Cursor into the handler search space — tracks `frame_index`, `section_index` (index into the frame's `exceptions`/`ProtectedSection` list), and `handler_index`.
 - **`UnwindTarget`**: Where unwinding should stop — a `Handler(HandlerAddress)`, an `Instruction(usize)` (for `leave` targets), `Native { depth, destination: NativeReturnDestination }` for an exception captured by a native caller, or `Unhandled` for an exception escaping a transparent native boundary.
-- **`SavedHandlerUnwind`**: An unwind suspended while its `finally`/`fault` handler runs nested control flow; the saved states form the `VmContinuation::HandlerUnwinds` stack.
+- **`SavedHandlerUnwind`**: An unwind suspended while its `finally`/`fault` handler runs nested control flow; the saved states form the `ThreadContext::handler_unwinds` stack.
 - **`ProtectedSection`**: A try region with its associated handlers, parsed from metadata.
 - **`Handler`**: A single handler block with offset, length, and `HandlerKind`.
 - **`HandlerKind`**: `Catch(ConcreteType)`, `Filter { clause_offset }`, `Finally`, `Fault`.
@@ -102,6 +102,7 @@ flowchart LR
 
 ### Known Edge Cases
 
+- **Stack overflow is not a managed exception**: a call that would push the frame stack past `MAX_CALL_DEPTH` (100,000 frames per execution segment, checked in `install_invocation_frame`) returns the host error `ExecutionError::StackOverflow`. It never enters the exception state machine, so no handler, filter or `finally` runs; see [Compatibility Notes](COMPATIBILITY.md#remaining-boundaries).
 - **Nested exceptions while already handling another exception**: `begin_throwing` preempts the current exception mode and starts a new `Searching` phase for the new exception. When the prior mode was `Filtering` (or a `Searching` state already tied to a nested filter), the prior filter context is carried in `SearchState::nested_filter` so it can be resumed if the nested exception is not handled.
 - **Exceptions thrown inside `finally`/`fault` handlers**: when a `throw` happens while `ExecutingHandler` is running, the VM transitions to `Throwing` for the new exception and starts a new search/unwind sequence; the new exception becomes the active one.
 - **Exceptions thrown inside filters**: filter execution runs with suspended upper frames/stacks. If an exception escapes the filter and is unhandled, `search_for_handler` starts a special unwind (`UnwindTarget::Instruction(usize::MAX)`) and then `complete_nested_filter_unwind` restores suspended state and resumes searching for the original exception after the filter handler.

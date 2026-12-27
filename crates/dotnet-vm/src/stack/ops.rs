@@ -43,12 +43,12 @@ use dotnet_vm_data::frame_alloc::FrameAllocationError;
 use dotnetdll::prelude::{FieldSource, MethodSource, MethodType};
 use gc_arena::Mutation;
 
-pub use dotnet_runtime_memory::ops::MemoryOps;
+pub use dotnet_runtime_memory::ops::HeapOps;
 pub use dotnet_vm_ops::ops::{
     ArgumentOps, CallArgumentBufferOps, EvalStackOps, ExceptionContext, ExceptionOps, LoaderOps,
     LocalOps, PInvokeContext, RawMemoryOps, ReflectionOps, ResolutionOps, SimdCapabilityOps,
-    SimdIntrinsicHost as VmSimdIntrinsicHost, StackOps, StaticsOps, ThreadOps, TypedStackOps,
-    VariableOps, VesBaseOps, VesInternals,
+    SimdIntrinsicHost as VmSimdIntrinsicHost, StackOps, ThreadOps, TypedStackOps, VariableOps,
+    VesBaseOps, VesInternals,
 };
 
 pub trait VmStackOps<'gc>: StackOps<'gc> {
@@ -333,7 +333,7 @@ pub trait ReflectionLookupOps<'gc> {
 }
 
 pub trait VmReflectionOps<'gc>:
-    ReflectionOps<'gc> + IntrinsicDispatchOps<'gc> + ReflectionLookupOps<'gc> + MemoryOps<'gc>
+    ReflectionOps<'gc> + IntrinsicDispatchOps<'gc> + ReflectionLookupOps<'gc> + HeapOps<'gc>
 {
     fn pre_initialize_reflection(&mut self);
     fn make_runtime_type(&self, ctx: &ResolutionContext<'_>, source: &MethodType) -> RuntimeType;
@@ -373,7 +373,7 @@ pub struct StaticFieldAction {
     pub kind: StaticFieldKind,
 }
 
-pub trait VmStaticsOps<'gc>: StaticsOps<'gc> {
+pub trait VmStaticsOps<'gc> {
     fn statics(&self) -> &StaticStorageManager;
     fn start_static_field(&mut self, action: StaticFieldAction) -> StepResult;
 }
@@ -438,21 +438,15 @@ pub trait VmCallOps<'gc>: CallArgumentBufferOps<'gc> {
         &mut self,
         target: UnifiedDispatchTarget<'_>,
         this_type: Option<TypeDescription>,
-        ctx: Option<&ResolutionContext<'_>>,
     ) -> StepResult;
 
     fn unified_dispatch_tail(
         &mut self,
         target: UnifiedDispatchTarget<'_>,
         this_type: Option<TypeDescription>,
-        ctx: Option<&ResolutionContext<'_>>,
     ) -> StepResult;
 
-    fn unified_dispatch_jmp(
-        &mut self,
-        source: &MethodSource,
-        ctx: Option<&ResolutionContext<'_>>,
-    ) -> StepResult;
+    fn unified_dispatch_jmp(&mut self, source: &MethodSource) -> StepResult;
 
     /// After virtual resolution in `ldvirtftn`, enrich the lookup from the receiver object's
     /// type generics (parallel to `merge_receiver_lookup_for_virtual_dispatch`) and rebind it
@@ -465,31 +459,6 @@ pub trait VmCallOps<'gc>: CallArgumentBufferOps<'gc> {
         receiver: &ObjectRef<'gc>,
         resolved: &MethodDescription,
     );
-}
-
-pub trait VmExceptionContext<'gc>:
-    ExceptionContext<'gc>
-    + TypedStackOps<'gc>
-    + VmResolutionOps<'gc>
-    + VmReflectionOps<'gc>
-    + VmLoaderOps
-    + MemoryOps<'gc>
-    + VesInternals<'gc>
-    + VesBaseOps
-{
-}
-
-pub trait VmPInvokeContext<'gc>:
-    PInvokeContext<'gc>
-    + VmStackOps<'gc>
-    + VmRawMemoryOps<'gc>
-    + ExceptionOps<'gc>
-    + VmResolutionOps<'gc>
-    + VesInternals<'gc>
-    + VmLoaderOps
-    + MemoryOps<'gc>
-    + VesBaseOps
-{
 }
 
 pub trait VesOps<'gc>:

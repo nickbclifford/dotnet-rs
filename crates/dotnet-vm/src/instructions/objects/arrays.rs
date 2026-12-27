@@ -4,8 +4,8 @@ use crate::{
     instructions::NULL_REF_MSG,
     layout::type_layout,
     stack::ops::{
-        EvalStackOps, ExceptionOps, LoaderOps, MemoryOps, RawMemoryOps, ReflectionOps,
-        ResolutionOps, TypedStackOps, VmResolutionOps,
+        EvalStackOps, ExceptionOps, HeapOps, LoaderOps, RawMemoryOps, ReflectionOps, ResolutionOps,
+        TypedStackOps, VmResolutionOps,
     },
 };
 use dotnet_macros::dotnet_instruction;
@@ -91,7 +91,7 @@ pub fn ldelem<
         + VmResolutionOps<'gc>
         + LoaderOps
         + RawMemoryOps<'gc>
-        + MemoryOps<'gc>
+        + HeapOps<'gc>
         + TypedStackOps<'gc>,
 >(
     ctx: &mut T,
@@ -131,7 +131,7 @@ pub fn ldelem_primitive<
         + VmResolutionOps<'gc>
         + LoaderOps
         + RawMemoryOps<'gc>
-        + MemoryOps<'gc>
+        + HeapOps<'gc>
         + TypedStackOps<'gc>,
 >(
     ctx: &mut T,
@@ -179,7 +179,7 @@ pub fn ldelema<
         + VmResolutionOps<'gc>
         + LoaderOps
         + RawMemoryOps<'gc>
-        + MemoryOps<'gc>
+        + HeapOps<'gc>
         + TypedStackOps<'gc>,
 >(
     ctx: &mut T,
@@ -198,7 +198,7 @@ pub fn ldelema_readonly<
         + VmResolutionOps<'gc>
         + LoaderOps
         + RawMemoryOps<'gc>
-        + MemoryOps<'gc>
+        + HeapOps<'gc>
         + TypedStackOps<'gc>,
 >(
     ctx: &mut T,
@@ -215,7 +215,7 @@ fn ldelema_internal<
         + VmResolutionOps<'gc>
         + LoaderOps
         + RawMemoryOps<'gc>
-        + MemoryOps<'gc>
+        + HeapOps<'gc>
         + TypedStackOps<'gc>,
 >(
     ctx: &mut T,
@@ -492,7 +492,7 @@ pub fn stelem<
         + LoaderOps
         + ReflectionOps<'gc>
         + RawMemoryOps<'gc>
-        + MemoryOps<'gc>
+        + HeapOps<'gc>
         + TypedStackOps<'gc>,
 >(
     ctx: &mut T,
@@ -526,7 +526,7 @@ pub fn stelem_primitive<
         + LoaderOps
         + ReflectionOps<'gc>
         + RawMemoryOps<'gc>
-        + MemoryOps<'gc>
+        + HeapOps<'gc>
         + TypedStackOps<'gc>,
 >(
     ctx: &mut T,
@@ -569,7 +569,7 @@ pub fn newarr<
         + VmResolutionOps<'gc>
         + LoaderOps
         + RawMemoryOps<'gc>
-        + MemoryOps<'gc>
+        + HeapOps<'gc>
         + TypedStackOps<'gc>,
 >(
     ctx: &mut T,
@@ -622,7 +622,7 @@ pub fn ldlen<
         + VmResolutionOps<'gc>
         + LoaderOps
         + RawMemoryOps<'gc>
-        + MemoryOps<'gc>
+        + HeapOps<'gc>
         + TypedStackOps<'gc>,
 >(
     ctx: &mut T,

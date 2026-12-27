@@ -12,31 +12,16 @@
 //!
 //! ### Intrinsic Classification
 //!
-//! All intrinsics are classified into three categories via [`IntrinsicKind`]:
+//! [`classify_intrinsic`] maps a method to the handler that implements it, or to nothing when the
+//! method runs as managed code. A registered handler always replaces the managed body: selection
+//! is by declaring type, name, signature and optional overload filter, and a handler never
+//! declines back to IL at run time.
 //!
-//! - **`Static`**: VM-only implementations with no BCL equivalent.
-//!   - Examples: `GC.Collect`, `Monitor.Enter`, reflection internals.
-//!   - These methods provide VM-specific functionality.
+//! ### Virtual Dispatch
 //!
-//! - **`VirtualOverride`**: Runtime type-specific implementations.
-//!   - Examples: `DotnetRs.RuntimeType` overriding `System.Type` methods.
-//!   - Virtual dispatch selects the correct implementation based on runtime type.
-//!   - Integrated with standard CIL virtual method resolution.
-//!
-//! - **`DirectIntercept`**: Must bypass BCL for correctness.
-//!   - Examples: `String.get_Length`, `Unsafe.*`, `Buffer.Memmove`.
-//!   - VM's internal representation differs from BCL expectations.
-//!   - Must be intercepted even when BCL implementation exists.
-//!
-//! ### Virtual Dispatch Integration
-//!
-//! Virtual intrinsics are integrated into the standard virtual method resolution
-//! flow in `resolve_virtual_method()` (in `crates/dotnet-runtime-resolver/src/methods.rs`).
-//!
-//! When resolving a virtual call:
-//! 1. Check if the target method has a `VirtualOverride` intrinsic for the runtime type.
-//! 2. If yes, return the intrinsic override immediately (respects VMT cache).
-//! 3. Otherwise, fall back to standard ancestor search.
+//! Virtual calls are resolved to the runtime type's method first
+//! (`crates/dotnet-runtime-resolver/src/methods.rs`); the resolved method is then classified like
+//! any other call target.
 //!
 //! ### Unified Dispatch Pipeline
 //!
@@ -47,7 +32,7 @@
 //!    intrinsic metadata entry containing a `MethodIntrinsicId`.
 //! 4. **Execution**: Dispatch by ID (`dispatch_method_intrinsic`), P/Invoke, or managed bytecode.
 //!
-//! Dispatch priority: **Intrinsics (including DirectIntercept) → P/Invoke → Managed**.
+//! Dispatch priority: **Intrinsics → P/Invoke → Managed**.
 //!
 //! ## Adding a New Intrinsic
 //!
@@ -113,11 +98,10 @@
 //! Stage 1: find_generic_method()
 //!   ↓
 //! Stage 2: resolve_virtual_method() [if virtual]
-//!   ├─→ Check VirtualOverride intrinsics
-//!   └─→ Standard ancestor search
+//!   └─→ Ancestor search for the runtime type's implementation
 //!   ↓
 //! Stage 3: dispatch_method()
-//!   ├─→ is_intrinsic_cached() [checks DirectIntercept, Static, VirtualOverride]
+//!   ├─→ is_intrinsic_cached() [classify_intrinsic, cached per method]
 //!   ├─→ dispatch_method_intrinsic(id, ..., mode) [if intrinsic]
 //!   ├─→ external_call() [if P/Invoke]
 //!   └─→ call_frame() [managed CIL]
@@ -150,7 +134,7 @@ include!(concat!(env!("OUT_DIR"), "/intrinsics_phf.rs"));
 pub mod text_ops;
 pub mod value_type;
 
-pub use metadata::{IntrinsicKind, IntrinsicMetadata, classify_intrinsic};
+pub use metadata::{IntrinsicMetadata, classify_intrinsic};
 
 use super::{StepResult, context::ResolutionContext};
 
@@ -259,7 +243,6 @@ impl IntrinsicRegistry {
     }
 
     /// Looks up intrinsic metadata for the given method.
-    /// Returns full metadata including kind and documentation.
     pub fn get_metadata(
         &self,
         method: &MethodDescription,
@@ -287,18 +270,9 @@ impl IntrinsicRegistry {
             if let StaticIntrinsicHandler::Method(h) = entry.handler
                 && entry.filter.is_none_or(|f| f(method))
             {
-                // Map to IntrinsicMetadata
-                let kind = if entry.is_static {
-                    IntrinsicKind::Static
-                } else {
-                    IntrinsicKind::VirtualOverride
-                };
                 return Some(IntrinsicMetadata {
-                    kind,
                     handler: h,
                     uses_native_entry: entry.uses_native_entry,
-                    reason: "Registered via PHF",
-                    signature_filter: entry.filter,
                 });
             }
         }

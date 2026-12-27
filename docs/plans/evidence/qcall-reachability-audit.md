@@ -4,6 +4,8 @@ Recorded 2026-12-27 against CoreLib 10.0.16 and 11.0.1. The test is `reachable_n
 
 All of this is static analysis. No path was confirmed by running the VM.
 
+**Update, 2026-12-27:** commit `75e87967` (VM-owned mutexes, semaphores and multi-object waits) closed ten of the clusters below and removed them from the test's table: the runtime clusters `System.Threading.WaitHandle`, `System.Threading.Mutex` and `System.Threading.Semaphore`, and the seven `libSystem.Native` clusters reached through named mutexes on .NET 11 (`AutoReleaseFileLock`, `MemoryMappedFileHolder`, `SharedMemoryHelpers`, `SharedMemoryId`, ``SharedMemoryProcessDataHeader`1``, `NamedMutexProcessDataBase`, `NamedMutexProcessDataWithPThreads`). Every total and count in this file predates that commit and has not been recomputed. The affected rows and list items are marked closed in place.
+
 ## Result
 
 Public CoreLib methods can reach 386 natives without a handler on .NET 10 and 404 on .NET 11. The rule does not hold today; the test records the current places in a table and fails on new ones.
@@ -55,16 +57,16 @@ Ordered by the larger of the two majors.
 9. **`RuntimeTypeHandle`** (290 / 383). `Array.Sort(keys, items)` builds `ArraySortHelper<TKey, TValue>` through `CreateInstanceForAnotherGenericParameter`; `Type.IsVisible` has its own QCall. Hook those two. The rest serves CoreLib's `RuntimeType`, which the support assembly replaces.
 10. **`ModuleHandle`** (262 / 355), 11. **`GCHandle.InternalCompareExchange`** (252 / 345) and 12. **`RuntimeMethodHandle`** (249 / 334) are one problem: CoreLib code that builds its own `Runtime*Info` objects, starting at `RuntimeType.GetMethodBase`, `RuntimeType.InitializeCache` and `ModuleHandle.Resolve*Handle`. Return support reflection objects from those, and `MetadataImport`, `Signature` and `CustomAttribute` should go with them.
 13. **`StackTrace`** (218 / 303). `new StackFrame()` and `new StackTrace()` -> `GetStackFramesInternal`. Hook the constructors and fill the frames from VM frames.
-14. **`WaitHandle`** (115, .NET 10 only). `WaitAny` and `WaitAll` -> `WaitMultipleIgnoringSyncContext`, and `SignalAndWait`. Hook the managed methods, along with `Mutex` (12) and `Semaphore` (3), which are QCalls from their constructors on.
+14. **`WaitHandle`** (115, .NET 10 only). **Closed by `75e87967`.** `WaitAny` and `WaitAll` -> `WaitMultipleIgnoringSyncContext`, and `SignalAndWait`. Hook the managed methods, along with `Mutex` (12) and `Semaphore` (3), which are QCalls from their constructors on.
 15. **`AssemblyLoadContext`** (49 / 49). `new AssemblyLoadContext`, `LoadFromAssemblyPath`, `LoadFromStream`, `AppDomain.GetAssemblies`. Hook the public methods over the VM's `AssemblyLoader`.
 
-If you fix by likely user impact instead of root count, I would start with `WaitHandle`/`Mutex`/`Semaphore` on 10, then `Thread`, `Array.CreateInstance`, `StackTrace`, `Environment.GetEnvironmentVariables`/`SetEnvironmentVariable`/`Exit`, and the public `GC` methods. That order is judgment, not something the audit measures.
+If you fix by likely user impact instead of root count, I would start with `WaitHandle`/`Mutex`/`Semaphore` on 10, then `Thread`, `Array.CreateInstance`, `StackTrace`, `Environment.GetEnvironmentVariables`/`SetEnvironmentVariable`/`Exit`, and the public `GC` methods. That order is judgment, not something the audit measures. The first item, `WaitHandle`/`Mutex`/`Semaphore`, is closed by `75e87967`; the order starts at `Thread`.
 
 ## .NET 10 and .NET 11
 
-- Runtime clusters only on 10: `Mutex`, `Semaphore`, `WaitHandle`, `EventWaitHandle` (named events), `Monitor`, `SafeWaitHandle`, `IO.Win32Marshal`, `StubHelpers.MngdNativeArrayMarshaler`. Only on 11: `AppContext` (`AppDomain.FirstChanceException`).
-- On 11 the wait types go through managed `WaitSubsystem`, which leaves two problems. It blocks in `LowLevelMonitor_Wait`/`TimedWait` in `libSystem.Native`, a real OS wait where the VM sees no GC safepoint. It also calls the `Thread.SetWaitSleepJoinState` and `ClearWaitSleepJoinState` QCalls, which fail. A hook at `WaitHandle`, `Mutex` and `Semaphore` fixes both majors.
-- Named mutexes on 11 add seven `libSystem.Native` clusters (`SharedMemory*`, `NamedMutexProcessData*`, `AutoReleaseFileLock`, `MemoryMappedFileHolder`). Hooking `Mutex`'s constructors removes them.
+- Runtime clusters only on 10: `Mutex`, `Semaphore`, `WaitHandle`, `EventWaitHandle` (named events), `Monitor`, `SafeWaitHandle`, `IO.Win32Marshal`, `StubHelpers.MngdNativeArrayMarshaler`. Of these, `Mutex`, `Semaphore` and `WaitHandle` are closed by `75e87967`; the other five remain. Only on 11: `AppContext` (`AppDomain.FirstChanceException`).
+- On 11 the wait types go through managed `WaitSubsystem`, which leaves two problems. It blocks in `LowLevelMonitor_Wait`/`TimedWait` in `libSystem.Native`, a real OS wait where the VM sees no GC safepoint. It also calls the `Thread.SetWaitSleepJoinState` and `ClearWaitSleepJoinState` QCalls, which fail. A hook at `WaitHandle`, `Mutex` and `Semaphore` fixes both majors; `75e87967` added those hooks.
+- Named mutexes on 11 add seven `libSystem.Native` clusters (`SharedMemory*`, `NamedMutexProcessData*`, `AutoReleaseFileLock`, `MemoryMappedFileHolder`). Hooking `Mutex`'s constructors removes them; `75e87967` did, and the seven clusters are closed.
 - `QCall` imports fall from 357 to 328 and `libSystem.Native` imports rise from 96 to 123, partly because `NativeLibrary` moved.
 
 ## Runtime-async: found on the way, not enforced
@@ -125,7 +127,7 @@ Sorted by direct roots, the larger of the two majors. `-` means not reached on t
 | `System.Runtime.InteropServices.GCHandle` | 1/1 | 252/345 | 9507/10670 | RuntimeType.InitializeCache: keep CoreLib from using RuntimeType's native cache (see RuntimeTypeHandle) |
 | `System.RuntimeMethodHandle` | 24/26 | 249/334 | 9512/10675 | RuntimeType.GetMethodBase and MethodBase.GetMethodFromHandle: return support reflection objects, so CoreLib's Runtime*Info types never exist |
 | `System.Diagnostics.StackTrace` | 1/1 | 218/303 | 9507/10670 | StackTrace and StackFrame constructors: build StackFrame objects from VM frames |
-| `System.Threading.WaitHandle` | 2/- | 115/- | 9508/- | WaitHandle.WaitAny, WaitAll and SignalAndWait |
+| `System.Threading.WaitHandle` | 2/- | 115/- | 9508/- | **Closed by `75e87967`.** WaitHandle.WaitAny, WaitAll and SignalAndWait |
 | `System.Runtime.Loader.AssemblyLoadContext` | 11/11 | 49/49 | 9510/10673 | AssemblyLoadContext's public methods, on top of the VM's AssemblyLoader |
 | `System.IO.Stream` | 1/1 | 14/39 | 9507/10670 | Stream.HasOverriddenBeginEndRead and HasOverriddenBeginEndWrite: a method table question the VM can answer |
 | `System.Runtime.InteropServices.Marshal` | 8/7 | 39/20 | 9517/10682 | the public Marshal methods (GetDelegateForFunctionPointer, GetFunctionPointerForDelegate, StructureToPtr, PtrToStructure, GetExceptionForHR, Prelink, ...) |
@@ -133,13 +135,13 @@ Sorted by direct roots, the larger of the two majors. `-` means not reached on t
 | `System.Buffer` | 1/1 | 23/23 | 9507/10670 | Array.SetValue(object, params int[]) and Buffer.BulkMoveWithWriteBarrier |
 | `System.Reflection.Assembly` | 2/2 | 23/23 | 9509/10671 | Assembly.GetEntryAssembly and GetExecutingAssembly |
 | `System.Exception` | 1/1 | 21/22 | 22/23 | Exception.TargetSite |
-| `System.IO.Win32Marshal` | 1/- | 20/- | 20/- | the Mutex, Semaphore and EventWaitHandle members that report Win32 errors; goes away with hooks on those |
+| `System.IO.Win32Marshal` | 1/- | 20/- | 20/- | the Mutex, Semaphore and EventWaitHandle members that report Win32 errors; goes away with hooks on those (still open: `Mutex` and `Semaphore` are hooked since `75e87967`, the named `EventWaitHandle` constructors are not) |
 | `System.Reflection.RuntimeAssembly` | 7/7 | 18/20 | 9508/10671 | TypeNameResolver.GetType, Assembly.Load and the RuntimeAssembly name accessors, beside the hooked RuntimeAssembly.GetType and GetName |
 | `System.Runtime.CompilerServices.CastHelpers` | 2/2 | 17/17 | 9507/10670 | Array.SetValue(object, params int[]) and RuntimeHelpers.Box; casts in IL never get here |
 | `System.Runtime.CompilerServices.TypeHandle` | 2/2 | 15/15 | 9507/10670 | Array.ConstrainedCopy, ConstructorInvoker.Create and MethodInvoker.Create |
 | `System.Reflection.Emit.RuntimeAssemblyBuilder` | 1/1 | 14/14 | 9507/10670 | AssemblyBuilder.DefineDynamicAssembly: every other Emit cluster needs its result |
 | `System.Runtime.CompilerServices.MethodTable` | 2/2 | 12/12 | 9507/10670 | Array.SetValue(object, params int[]), RuntimeHelpers.Box and TypedReference.ToObject |
-| `System.Threading.Mutex` | 3/- | 12/- | 12/- | Mutex's constructors, OpenExisting and ReleaseMutex |
+| `System.Threading.Mutex` | 3/- | 12/- | 12/- | **Closed by `75e87967`.** Mutex's constructors, OpenExisting and ReleaseMutex |
 | `System.StubHelpers.MngdNativeArrayMarshaler` | 3/- | 11/- | 11/- | the object-taking Marshal.Read* and Write* overloads (Marshal.ReadValueSlow and WriteValueSlow) |
 | `System.Runtime.InteropServices.ComWrappers` | 6/6 | 10/10 | 10/10 | ComWrappers' public methods; the VM has no COM object model to put behind them yet |
 | `System.Reflection.MetadataImport` | 13/13 | 9/9 | 9507/10670 | the reflection entry points that produce CoreLib Runtime*Info objects (MethodBase.GetCurrentMethod, ModuleHandle.Resolve*): return support reflection objects instead |
@@ -153,7 +155,7 @@ Sorted by direct roots, the larger of the two majors. `-` means not reached on t
 | `System.Reflection.TypeNameResolver` | 1/1 | 3/3 | 9507/10670 | Type.GetType overloads that end in TypeNameResolver.GetType |
 | `System.Runtime.JitInfo` | 3/3 | 3/3 | 3/3 | the public JitInfo methods |
 | `System.Threading.Monitor` | 2/- | 3/- | 3/- | Monitor.TryEnter(object) and LockContentionCount |
-| `System.Threading.Semaphore` | 2/- | 3/- | 3/- | Semaphore's constructors, OpenExisting and Release |
+| `System.Threading.Semaphore` | 2/- | 3/- | 3/- | **Closed by `75e87967`.** Semaphore's constructors, OpenExisting and Release |
 | `System.Reflection.Metadata.MetadataUpdater` | 2/2 | 2/2 | 9508/10671 | MetadataUpdater.IsSupported (false) and ApplyUpdate |
 | `System.Runtime.GCFrameRegistration` | 2/2 | 2/2 | 9507/10670 | ConstructorInvoker.Invoke and MethodInvoker.Invoke |
 | `System.Runtime.InteropServices.TypeMapLazyDictionary` | 1/3 | 2/2 | 2/6 | TypeMapping.GetOrCreate{External,Proxy}TypeMapping |
@@ -166,7 +168,7 @@ Sorted by direct roots, the larger of the two majors. `-` means not reached on t
 | `System.Threading.Interlocked` | 1/1 | 1/1 | 1/1 | Interlocked.MemoryBarrierProcessWide |
 | `System.TypeLoadException` | 1/1 | 1/1 | 9507/10670 | TypeLoadException.Message (SetMessageField) |
 | `Internal.VersionResilientHashCode` | 1/1 | 0/0 | 4/4 | TypeMapping lookups: supply the maps from VM metadata at TypeMapping.GetOrCreate{External,Proxy}TypeMapping |
-| `Microsoft.Win32.SafeHandles.SafeWaitHandle` | 1/- | 0/- | 9507/- | SafeWaitHandle.ReleaseHandle: give VM wait objects their own release. VM events pass ownsHandle: false, so they do not get here |
+| `Microsoft.Win32.SafeHandles.SafeWaitHandle` | 1/- | 0/- | 9507/- | SafeWaitHandle.ReleaseHandle: give VM wait objects their own release. VM events pass ownsHandle: false, so they do not get here (still open after `75e87967`) |
 | `System.Diagnostics.Tracing.XplatEventLogger` | 1/1 | 0/0 | 9507/10670 | EventSource.Write; XplatEventLogger is created only if the hooked IsEventSourceLoggingEnabled says so |
 | `System.Reflection.CustomAttribute` | 3/3 | 0/0 | 9507/10670 | MemberInfo.GetCustomAttributes and IsDefined on CoreLib's Runtime*Info and Runtime*Builder types: return support reflection objects instead |
 | `System.Reflection.Emit.RuntimeModuleBuilder` | 9/9 | 0/0 | 9508/10671 | AssemblyBuilder.DefineDynamicAssembly, or the abstract ModuleBuilder surface with a VM subclass |
@@ -187,20 +189,20 @@ Sorted by direct roots, the larger of the two majors. `-` means not reached on t
 | `System.IO.RandomAccess` | 8/12 | 744/803 | 9507/10670 | RandomAccess.ReadAtOffset, WriteAtOffset and their scatter/gather forms |
 | `System.TimeZoneInfo` | 1/1 | 726/785 | 9507/10670 | TimeZoneInfo.Local (the /etc/localtime link) |
 | `System.Environment` | 16/16 | 580/670 | 9511/10674 | the public Environment members (CurrentDirectory, GetFolderPath, MachineName, ProcessId, TickCount64, UserName, ...) |
-| `System.Threading.LowLevelMonitor` | 1/5 | 0/621 | 9507/10670 | WaitHandle, Mutex, Semaphore, EventWaitHandle and Thread.Interrupt: .NET 11's WaitSubsystem blocks in this monitor, where the VM sees no safepoint. .NET 10 reaches only its Dispose |
+| `System.Threading.LowLevelMonitor` | 1/5 | 0/621 | 9507/10670 | WaitHandle, Mutex, Semaphore, EventWaitHandle and Thread.Interrupt: .NET 11's WaitSubsystem blocks in this monitor, where the VM sees no safepoint. .NET 10 reaches only its Dispose (still open; `Mutex`, `Semaphore` and the `WaitHandle` multi-waits are hooked since `75e87967`) |
 | `System.Diagnostics.Stopwatch` | 1/1 | 77/604 | 9517/10680 | Stopwatch.GetTimestamp |
 | `System.IO.FileStatus` | 17/17 | 95/95 | 9507/10670 | the internal FileStatus struct behind File and FileSystemInfo attributes and times |
 | `System.Threading.Lock` | 1/- | 65/- | 9507/- | Lock.TryEnterSlow's thread id |
 | `System.Diagnostics.DebugProvider` | 2/2 | 51/51 | 51/51 | DebugProvider.WriteCore |
 | `System.HashCode` | 1/1 | 37/43 | 9509/10671 | Interop.GetRandomBytes, called here for the hash seed |
 | `System.IO.PersistedFiles` | 5/5 | 3/12 | 3/10670 | PersistedFiles.GetHomeDirectory, behind TimeZoneInfo and Environment.GetFolderPath |
-| `System.IO.AutoReleaseFileLock` | -/1 | -/9 | -/10670 | SharedMemoryManager's file lock, reached through named mutexes: hook Mutex's constructors |
-| `System.IO.MemoryMappedFileHolder` | -/1 | -/9 | -/9 | named mutexes: hook Mutex's constructors |
-| `System.IO.SharedMemoryHelpers` | -/12 | -/9 | -/10670 | named mutexes: hook Mutex's constructors |
-| `System.IO.SharedMemoryId` | -/1 | -/9 | -/9 | named mutexes: hook Mutex's constructors |
-| `System.IO.SharedMemoryProcessDataHeader`1` | -/8 | -/9 | -/10670 | named mutexes: hook Mutex's constructors |
-| `System.Threading.NamedMutexProcessDataBase` | -/4 | -/9 | -/9 | named mutexes: hook Mutex's constructors |
-| `System.Threading.NamedMutexProcessDataWithPThreads` | -/8 | -/9 | -/10670 | named mutexes: hook Mutex's constructors |
+| `System.IO.AutoReleaseFileLock` | -/1 | -/9 | -/10670 | **Closed by `75e87967`.** SharedMemoryManager's file lock, reached through named mutexes: hook Mutex's constructors |
+| `System.IO.MemoryMappedFileHolder` | -/1 | -/9 | -/9 | **Closed by `75e87967`.** named mutexes: hook Mutex's constructors |
+| `System.IO.SharedMemoryHelpers` | -/12 | -/9 | -/10670 | **Closed by `75e87967`.** named mutexes: hook Mutex's constructors |
+| `System.IO.SharedMemoryId` | -/1 | -/9 | -/9 | **Closed by `75e87967`.** named mutexes: hook Mutex's constructors |
+| `System.IO.SharedMemoryProcessDataHeader`1` | -/8 | -/9 | -/10670 | **Closed by `75e87967`.** named mutexes: hook Mutex's constructors |
+| `System.Threading.NamedMutexProcessDataBase` | -/4 | -/9 | -/9 | **Closed by `75e87967`.** named mutexes: hook Mutex's constructors |
+| `System.Threading.NamedMutexProcessDataWithPThreads` | -/8 | -/9 | -/10670 | **Closed by `75e87967`.** named mutexes: hook Mutex's constructors |
 | `System.IO.Strategies.FileStreamHelpers` | 6/6 | 8/8 | 9507/10670 | FileStreamHelpers.Seek, Lock, Unlock and FlushToDisk |
 | `System.Marvin` | 1/1 | 8/8 | 9509/10672 | Marvin.GenerateSeed, hooked only for fuzzing |
 | `System.Runtime.InteropServices.NativeLibrary` | 1/5 | 1/6 | 1/6 | NativeLibrary (see the Runtime entry); .NET 11 moved most of it here from QCalls |

@@ -8,7 +8,7 @@ use dotnet_intrinsics_delegates::helpers::{
 };
 use dotnet_macros::dotnet_intrinsic;
 use dotnet_types::{
-    TypeDescription, WellKnown,
+    WellKnown,
     error::TypeResolutionError,
     generics::{ConcreteType, GenericLookup},
     members::MethodDescription,
@@ -738,23 +738,6 @@ pub fn runtime_method_info_intrinsic_call<'gc, T: ReflectionIntrinsicHost<'gc>>(
     StepResult::Continue
 }
 
-fn is_type_or_ancestor_named<'gc, T: ReflectionIntrinsicHost<'gc>>(
-    ctx: &T,
-    td: &TypeDescription,
-    canonical_name: &str,
-) -> bool {
-    let is_named = |candidate: &TypeDescription| {
-        let raw_type_name = candidate.type_name();
-        ctx.loader().canonical_type_name(&raw_type_name) == canonical_name
-    };
-
-    is_named(td)
-        || ctx
-            .loader()
-            .ancestors(*td)
-            .any(|(ancestor, _)| is_named(&ancestor))
-}
-
 fn create_method_info_delegate<'gc, T: ReflectionIntrinsicHost<'gc>>(
     ctx: &mut T,
     method_obj: ObjectRef<'gc>,
@@ -777,7 +760,9 @@ fn create_method_info_delegate<'gc, T: ReflectionIntrinsicHost<'gc>>(
     };
 
     let delegate_base = dotnet_vm_ops::vm_try!(ctx.loader().corlib_wkt(WellKnown::Delegate));
-    if !is_type_or_ancestor_named(ctx, &delegate_td, "System.Delegate") {
+    if !dotnet_intrinsics_delegates::helpers::is_type_or_ancestor_named(ctx, delegate_td, |name| {
+        name == "System.Delegate"
+    }) {
         return ctx.throw_by_name_with_message(
             "System.ArgumentException",
             "Type must derive from System.Delegate.",
@@ -795,7 +780,9 @@ fn create_method_info_delegate<'gc, T: ReflectionIntrinsicHost<'gc>>(
     let method_index = ctx.reflection_runtime_method_index_get_or_insert(method, lookup);
     set_delegate_target_method(ctx, delegate_ref, target_obj, method_index);
 
-    if is_type_or_ancestor_named(ctx, &delegate_td, "System.MulticastDelegate") {
+    if dotnet_intrinsics_delegates::helpers::is_type_or_ancestor_named(ctx, delegate_td, |name| {
+        name == "System.MulticastDelegate"
+    }) {
         let mut targets =
             dotnet_vm_ops::vm_try!(ctx.new_vector(ConcreteType::from(delegate_base), 1));
         targets.write_object_ref_elements_mut(&[delegate_ref]);
@@ -824,8 +811,7 @@ pub fn intrinsic_method_handle_get_function_pointer<'gc, T: ReflectionIntrinsicH
     let handle = match ctx.pop() {
         StackValue::ValueType(handle) => handle,
         StackValue::ManagedPtr(pointer) => {
-            let layout =
-                dotnet_vm_ops::vm_try!(ctx.reflection_type_layout(ConcreteType::from(handle_type)));
+            let layout = dotnet_vm_ops::vm_try!(ctx.type_layout(ConcreteType::from(handle_type)));
             // SAFETY: F2.DescriptorMatchesEcmaLayout; F10.RawMemoryAccessValid — the managed
             // pointer is the by-reference `this` argument for this exact RuntimeMethodHandle, and
             // the resolved support type supplies its full layout.
@@ -1513,6 +1499,7 @@ pub fn unmarshal_invoke_params<'gc, T: ReflectionIntrinsicHost<'gc>>(
 #[cfg(test)]
 mod invoke_selection_tests {
     use super::*;
+    use dotnet_types::TypeDescription;
     use dotnet_value::{ManagedPtr, pointer::FrameHomeSerial};
 
     #[test]

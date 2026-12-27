@@ -10,7 +10,7 @@ Newest first. Each plan's own `Status:` line is the only record of its status.
 
 | ID | Plan | Note |
 |---|---|---|
-| 40 | [Execute runtime-async methods](40-runtime-async.md) | Proposed; suspend and resume interpreter frames for impl flag 0x2000, with `AsyncHelpers` replaced at its public surface; [observations](evidence/40-runtime-async.md) |
+| 40 | [Execute runtime-async methods](40-runtime-async.md) | Not started; suspend and resume interpreter frames for impl flag 0x2000, with `AsyncHelpers` replaced at its public surface; [observations](evidence/40-runtime-async.md) |
 | 39 | [Reflection objects shaped like the runtimes' own](39-reflection-object-model.md) | Complete; reflection overrides, events, attributes, method bodies and string members |
 | 38 | [Check the intrinsic registry against the class library](38-intrinsic-registry-boundary.md) | Complete; boundary audits, .NET 11 metadata in CI, and Enum formatting/parsing seam with an accepted direct `ToString()` handler; from the [boundary survey](evidence/bcl-boundary-survey.md) |
 | 37 | [Compact benchmark and profiling artifacts](37-compact-artifacts.md) | Complete; streamed and compressed perf post-processing, run directories packed by rule with an integrity manifest; build-tree options left to the maintainer |
@@ -56,7 +56,7 @@ Newest first. Each plan's own `Status:` line is the only record of its status.
 Plan IDs normally follow dependency order. Never reuse an ID; a repair or prerequisite found
 while executing a plan gets the next free ID, even when it must precede that plan.
 
-Plans 29–34 follow the [async runtime review](../async-runtime-review.html). Plans 29–31 make
+Plans 29–34 follow the async runtime review (`docs/async-runtime-review.html`, deleted after plans 29–35 completed; last present at commit `5ff1f750`). Plans 29–31 make
 futures useful for implementing VM workflows; plans 32–33 make the driver and scheduler consume
 those operations through explicit execution and wait boundaries. Each plan must leave its new
 production path enabled and independently validated before the next begins. Plan 34 is conditional
@@ -77,12 +77,19 @@ Evidence and IDs (p01…, R01…) are defined in the
   `OpenExisting`/`TryOpenExisting` throw the same. A thread that exits while owning a mutex
   leaves it owned: the CLR releases it and the next acquirer gets `AbandonedMutexException`
   (wait status 128 + index). The named `EventWaitHandle` constructors are still unhooked.
+- **Natives reachable from public CoreLib methods without a handler:** the
+  [QCall reachability audit](evidence/qcall-reachability-audit.md) lists every cluster by owner
+  type with the public member to hook. The wait-handle, mutex, semaphore and named-mutex
+  clusters are closed; the rest are open, and the audit ranks `Thread`, `Array.CreateInstance`,
+  `StackTrace`, the `Environment` variable and exit members and the public `GC` methods first by
+  likely user impact. `reachable_natives_are_known`
+  (`crates/dotnet-vm/src/intrinsics/metadata/tests/native_reachability.rs`) holds the current
+  table and fails on a new cluster.
 - **Unicode whitespace path:** the amplified `string` fixture shows a 39.30% disjoint
   conversion/whitespace self union, not demonstrated general-workload reach. Design a
   semantics-preserving UTF-16/Unicode path with representative cases and async/safepoint coverage;
   do not remove correctness checks. [Evidence](../TRACING_FINDINGS.md#5-unicode-whitespace-open).
-- **Cold metadata/first-use optimization:** after 28b repairs benchmark integrity, identify a
-  concrete loader mechanism and design warm first-use, startup and RSS tradeoffs before proposing
+- **Cold metadata/first-use optimization:** identify a concrete loader mechanism and design warm first-use, startup and RSS tradeoffs before proposing
   an optimization; retain support validation. [Cold evidence](../TRACING_FINDINGS.md#5-cold-metadata-and-first-use).
 - **Warm-resource instrumentation:** the primed-VM runner emits no allocation/cache snapshot;
   missing counters are not zero. Design metrics with reused-VM scope rather than assuming ordinary
@@ -161,9 +168,10 @@ Evidence and IDs (p01…, R01…) are defined in the
   permit out-of-range dereferences. See [the memory-safety contract](../GC_AND_MEMORY_SAFETY.md#managed-pointer-displacement-and-access).
 - **Static field addresses (R03, p12):** `ldsflda; conv.u` writes and static payload alignment
   (`p12_ldsflda_convu_stind_static`, a suspected-UB diagnostic probe).
-- **Instance field alignment (R03, p12):** `FieldStorage` uses `Vec<u8>`, which does not promise
-  the alignment required by `get_field_mut_local`; callers of that path can trip its alignment
-  assertion under Miri.
+- **Instance field alignment (R03, p12):** `FieldStorage` has an aligned representation
+  (`FieldStorage::new_aligned`), but only static storage uses it. Instance storage is an ordinary
+  `Vec<u8>`, which does not promise the alignment required by `get_field_mut_local`; callers of
+  that path can trip its alignment assertion under Miri.
 - **Unmanaged pointer serialization (R04):** the managed-pointer codec stores an `Unmanaged`
   origin as a bare integer address and re-forms the pointer from it, so no provenance survives a
   round trip; only the single-allocation round trip (p05) is checked.
@@ -178,12 +186,12 @@ Evidence and IDs (p01…, R01…) are defined in the
   raw-alias accesses to shared storage (heap, statics) under `multithreading` (R09/R12).
   `FieldStorage`'s aligned byte-to-integer atomic path also discards pointer provenance when
   storing object references; a subsequent static-storage GC trace fails under Miri (found while
-  validating `thread_static_gc_on_worker_exit`, which does not exercise that path).
-- **Safe byte writes into reference slots:** `Vector::get_mut`, `FieldStorage::with_data_mut` and
-  `ObjectRef::with_data_mut` (`crates/dotnet-value`) hand out `&mut [u8]` over storage the
-  collector traces, so safe code can write forged pointer bytes; `ObjectPtr::with_data_mut` also
-  skips the owner barrier (`ThreadSafeLock::borrow_mut_unbarriered`). Fold into R09/R12 and
-  R10/R11.
+  validating `thread_static_gc_on_worker_exit`, which does not exercise that path). The protocol
+  also has to cover safe byte writes into reference slots: `Vector::get_mut`,
+  `FieldStorage::with_data_mut` and `ObjectRef::with_data_mut` (`crates/dotnet-value`) hand out
+  `&mut [u8]` over storage the collector traces, so safe code can write forged pointer bytes, and
+  `ObjectPtr::with_data_mut` skips the owner barrier (`ThreadSafeLock::borrow_mut_unbarriered`).
+  The barrier half overlaps the bulk-operation entry below (R10/R11).
 - **Bulk-operation barriers and count width (R10/R11):** `Memmove`, `ClearWithoutReferences` and
   byte `Fill` already keep progress across safepoints, and `cpblk`/`initblk` run to completion by
   design ([plan 16](16-retire-legacy-continuations.md#bulk-operations)). Open: GC write barriers
@@ -270,7 +278,9 @@ Evidence and IDs (p01…, R01…) are defined in the
 - **`event_handoff` regression lead:** MT `event_handoff` is 4.7% slower than at plan 34
   (6.11 against 5.83 ms) while every other row is within ±2.4%. Unbisected; the A/B of b3891846
   against HEAD needs a quiet host ([lead 11](evidence/36-closeout-review.md#11-event_handoff-is-47-slower-than-at-plan-34)).
-- **.NET 11 class library:** the VM implements net10.0's (`support.csproj`'s `TargetFramework`), and
+- **.NET 11 class library:** runtime-async methods, which most of the .NET 11 framework's `async`
+  code now uses, are [plan 40](40-runtime-async.md); the rest of this entry is everything else.
+  The VM implements net10.0's (`support.csproj`'s `TargetFramework`), and
   `find_dotnet_app_path` (`crates/dotnet-assemblies/src/host.rs`), which the test and benchmark
   harnesses use, resolves `Microsoft.NETCore.App` 10.x with the CLR's default roll-forward. It used
   to take the newest installed major, so from 2026-11-13 CI ran on the .NET 11 that its ubuntu-26.04

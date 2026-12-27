@@ -1,114 +1,31 @@
-//! Intrinsic metadata and classification.
+//! Intrinsic classification.
 //!
-//! This module provides a unified taxonomy for intrinsic methods, allowing
-//! the VM to understand WHY a method is intrinsic and HOW it should be dispatched.
-//!
-//! ## Intrinsic Categories
-//!
-//! ### Static
-//! Methods that are always implemented by the VM, with no BCL implementation.
-//! These are typically marked with `internal_call` or provide VM-specific functionality.
-//! Examples: GC.Collect, RuntimeHelpers.InitializeArray
-//!
-//! ### VirtualOverride
-//! Methods where the runtime type determines dispatch. The base type may have a BCL
-//! implementation, but derived types in the VM override it with intrinsic implementations.
-//! Examples: System.Type methods overridden by DotnetRs.RuntimeType
-//!
-//! ### DirectIntercept
-//! Methods that MUST bypass any BCL implementation for correctness or performance.
-//! The VM intercepts these calls even when a BCL implementation exists.
-//! Examples: String.Length (internal representation differs), Math functions (performance)
-use crate::intrinsics::{INTRINSIC_ATTR, IntrinsicMethodId, IntrinsicRegistry, MethodIntrinsicId};
+//! [`classify_intrinsic`] decides whether a call target is implemented by the VM and, if so, by
+//! which handler. The generated registry is the source of truth; hardware instruction-set probes
+//! are answered by rule; an `[Intrinsic]` method the registry does not know runs its managed body
+//! unless that body is a placeholder, in which case it classifies as
+//! [`MethodIntrinsicId::Missing`] and fails when called.
+use crate::intrinsics::{INTRINSIC_ATTR, IntrinsicRegistry, MethodIntrinsicId};
 use dotnet_assemblies::AssemblyLoader;
 use dotnet_types::members::MethodDescription;
 
-/// Classification of intrinsic methods based on their dispatch behavior.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum IntrinsicKind {
-    /// Always use VM implementation. No BCL code exists or is ignored.
-    /// Typically used for VM-specific operations (GC, reflection internals, etc.)
-    Static,
-
-    /// Runtime type determines dispatch. Used when derived types override base intrinsics.
-    /// The VM checks the actual runtime type of `this` to select the appropriate handler.
-    VirtualOverride,
-
-    /// Must intercept and bypass BCL implementation.
-    /// Used when VM's internal representation differs or for performance-critical operations.
-    DirectIntercept,
-}
-
-/// Metadata about an intrinsic method.
-///
-/// This provides documentation and classification for each intrinsic,
-/// making the codebase more maintainable and easier to understand.
-#[derive(Clone)]
+/// The VM handler selected for a method.
+#[derive(Clone, Copy)]
 pub struct IntrinsicMetadata {
-    /// The kind of intrinsic, determining dispatch behavior
-    pub kind: IntrinsicKind,
-
     /// The handler ID that implements this intrinsic
     pub handler: MethodIntrinsicId,
 
     /// Native entry owns fallback selection and retention; direct handlers do not.
     pub uses_native_entry: bool,
-
-    /// Human-readable explanation of why this method is intrinsic.
-    /// Should explain the technical reason (e.g., "VM internal representation",
-    /// "performance optimization", "no BCL implementation available")
-    pub reason: &'static str,
-
-    /// Optional filter to distinguish between overloads.
-    /// If present, this function must return true for the intrinsic to match.
-    pub signature_filter: Option<fn(&MethodDescription) -> bool>,
 }
 
 impl IntrinsicMetadata {
-    /// Creates new intrinsic metadata.
-    pub const fn new(
-        kind: IntrinsicKind,
-        handler: IntrinsicMethodId,
-        reason: &'static str,
-    ) -> Self {
+    /// Metadata for a handler that is called directly, without native entry.
+    pub const fn direct(handler: MethodIntrinsicId) -> Self {
         Self {
-            kind,
             handler,
             uses_native_entry: false,
-            reason,
-            signature_filter: None,
         }
-    }
-
-    /// Creates new intrinsic metadata with a signature filter.
-    pub const fn with_filter(
-        kind: IntrinsicKind,
-        handler: IntrinsicMethodId,
-        reason: &'static str,
-        filter: fn(&MethodDescription) -> bool,
-    ) -> Self {
-        Self {
-            kind,
-            handler,
-            uses_native_entry: false,
-            reason,
-            signature_filter: Some(filter),
-        }
-    }
-
-    /// Creates metadata for a static intrinsic.
-    pub const fn static_intrinsic(handler: IntrinsicMethodId, reason: &'static str) -> Self {
-        Self::new(IntrinsicKind::Static, handler, reason)
-    }
-
-    /// Creates metadata for a virtual override intrinsic.
-    pub const fn virtual_override(handler: IntrinsicMethodId, reason: &'static str) -> Self {
-        Self::new(IntrinsicKind::VirtualOverride, handler, reason)
-    }
-
-    /// Creates metadata for a direct intercept intrinsic.
-    pub const fn direct_intercept(handler: IntrinsicMethodId, reason: &'static str) -> Self {
-        Self::new(IntrinsicKind::DirectIntercept, handler, reason)
     }
 }
 
@@ -157,23 +74,11 @@ fn classify_intrinsic_with_signature(
         && is_hardware_instruction_set_probe(method, signature)
         && let Some(handler) = registry.hardware_instruction_set_probe()
     {
-        return Some(IntrinsicMetadata::static_intrinsic(
-            handler,
-            "Hardware instruction-set probe",
-        ));
+        return Some(IntrinsicMetadata::direct(handler));
     }
 
-    // 2. Check internal_call flag - fall back to generic static if registry didn't have it
+    // 2. An internal call the registry does not know has no handler.
     if method.method().internal_call {
-        // We still check registry.get(&method) in case it's registered without full metadata
-        if let Some(registry) = registry
-            && let Some(handler) = registry.get(method, loader)
-        {
-            return Some(IntrinsicMetadata::static_intrinsic(
-                handler,
-                "Marked as internal_call in metadata",
-            ));
-        }
         return None;
     }
 
@@ -197,10 +102,7 @@ fn classify_intrinsic_with_signature(
             {
                 return None;
             }
-            return Some(IntrinsicMetadata::direct_intercept(
-                MethodIntrinsicId::Missing,
-                "Marked with IntrinsicAttribute but not implemented",
-            ));
+            return Some(IntrinsicMetadata::direct(MethodIntrinsicId::Missing));
         }
     }
 
@@ -1515,56 +1417,5 @@ mod tests {
             missing.join("\n"),
             inventory.join("\n")
         );
-    }
-
-    #[test]
-    fn test_metadata_constructors() {
-        use crate::intrinsics::StaticIntrinsicHandler;
-
-        let registered_handler = crate::intrinsics::INTRINSIC_ENTRIES
-            .iter()
-            .find_map(|entry| match entry.handler {
-                StaticIntrinsicHandler::Method(handler)
-                    if handler != MethodIntrinsicId::Missing =>
-                {
-                    Some(handler)
-                }
-                _ => None,
-            })
-            .expect("generated table contains executable method handlers");
-        let missing_handler = MethodIntrinsicId::Missing;
-
-        let static_meta = IntrinsicMetadata::static_intrinsic(
-            registered_handler,
-            "VM implementation without a managed fallback",
-        );
-        let virtual_meta = IntrinsicMetadata::virtual_override(
-            missing_handler,
-            "Runtime-type handler is resolved separately",
-        );
-        let intercept_meta = IntrinsicMetadata::direct_intercept(
-            registered_handler,
-            "VM representation differs from the managed implementation",
-        );
-
-        assert_eq!(static_meta.kind, IntrinsicKind::Static);
-        assert_eq!(static_meta.handler, registered_handler);
-        assert_eq!(
-            static_meta.reason,
-            "VM implementation without a managed fallback"
-        );
-        assert_eq!(virtual_meta.kind, IntrinsicKind::VirtualOverride);
-        assert_eq!(virtual_meta.handler, missing_handler);
-        assert_eq!(
-            virtual_meta.reason,
-            "Runtime-type handler is resolved separately"
-        );
-        assert_eq!(intercept_meta.kind, IntrinsicKind::DirectIntercept);
-        assert_eq!(intercept_meta.handler, registered_handler);
-        assert_eq!(
-            intercept_meta.reason,
-            "VM representation differs from the managed implementation"
-        );
-        assert_ne!(static_meta.handler, virtual_meta.handler);
     }
 }

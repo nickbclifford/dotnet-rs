@@ -5,7 +5,7 @@
 //! `dotnet-types`, `dotnet-utils`) and not on any `dotnet-vm` internals.
 //!
 //! Higher-level traits (`StackOps`, `ResolutionOps`, `ReflectionOps`, `LoaderOps`,
-//! `StaticsOps`, `VmCallOps`, `VesInternals`, `VesOps`) remain in `dotnet-vm` because
+//! `VmStaticsOps`, `VmCallOps`, `VesInternals`, `VesOps`) remain in `dotnet-vm` because
 //! they reference internal VM types (`StackFrame`, `ResolutionContext`, `SharedGlobalState`, etc.).
 //!
 use dotnet_assemblies::AssemblyLoader;
@@ -609,12 +609,6 @@ pub trait VesInternals<'gc> {
     fn exception_mode(&self) -> &dotnet_vm_data::ExceptionState<'gc>;
     fn exception_mode_mut(&mut self) -> &mut dotnet_vm_data::ExceptionState<'gc>;
 
-    fn original_ip(&self) -> usize;
-    fn original_ip_mut(&mut self) -> &mut usize;
-
-    fn original_stack_height(&self) -> StackSlotIndex;
-    fn original_stack_height_mut(&mut self) -> &mut StackSlotIndex;
-
     fn current_intrinsic(&self) -> Option<MethodDescription>;
     fn set_current_intrinsic(&mut self, method: Option<MethodDescription>);
 
@@ -655,8 +649,6 @@ pub trait VesInternals<'gc> {
         destination: Option<(usize, usize)>,
     ) -> Option<dotnet_vm_data::UnwindState<'gc>>;
 }
-
-pub trait StaticsOps<'gc> {}
 
 crate::trait_alias! {
     // push_string has no default body on TypedStackOps, so a blanket impl
@@ -757,8 +749,7 @@ crate::trait_alias! {
         + RawMemoryOps<'gc>
         + ReflectionOps<'gc>
         + ResolutionOps<'gc>
-        + VesInternals<'gc>
-        + StaticsOps<'gc>;
+        + VesInternals<'gc>;
 }
 
 #[cfg(test)]

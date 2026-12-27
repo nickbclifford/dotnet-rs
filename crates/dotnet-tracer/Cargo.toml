@@ -8,7 +8,6 @@ default = ["multithreading"]
 multithreading = []
 
 [dependencies]
-dotnet-metrics = { workspace = true }
 dotnet-utils = { workspace = true, default-features = false }
 gc-arena = { workspace = true }
 crossbeam-channel = "0.5"

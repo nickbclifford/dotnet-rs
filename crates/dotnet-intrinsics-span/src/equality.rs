@@ -158,7 +158,7 @@ pub fn intrinsic_memory_extensions_sequence_equal<'gc, T: SpanIntrinsicHost<'gc>
         return StepResult::Continue;
     }
 
-    let layout = dotnet_vm_ops::vm_try!(ctx.span_type_layout(element_type.clone()));
+    let layout = dotnet_vm_ops::vm_try!(ctx.type_layout(element_type.clone()));
 
     let is_bitwise = match &*layout {
         LayoutManager::Scalar(s) => !matches!(
@@ -243,7 +243,7 @@ pub fn intrinsic_span_get_length<'gc, T: SpanIntrinsicHost<'gc>>(
         },
         StackValue::ManagedPtr(span_ptr) => {
             let span_concrete: ConcreteType = method.parent.into();
-            let span_layout = dotnet_vm_ops::vm_try!(ctx.span_type_layout(span_concrete));
+            let span_layout = dotnet_vm_ops::vm_try!(ctx.type_layout(span_concrete));
             let field_layout = match &*span_layout {
                 LayoutManager::Field(f) => f,
                 _ => {
@@ -281,8 +281,8 @@ pub fn intrinsic_span_get_item<'gc, T: SpanIntrinsicHost<'gc>>(
     let element_type = dotnet_vm_ops::vm_try!(method.cloned_own_type_arg(generics, 0));
 
     let span_concrete: ConcreteType = method.parent.into();
-    let span_layout = dotnet_vm_ops::vm_try!(ctx.span_type_layout(span_concrete));
-    let element_layout = dotnet_vm_ops::vm_try!(ctx.span_type_layout(element_type.clone()));
+    let span_layout = dotnet_vm_ops::vm_try!(ctx.type_layout(span_concrete));
+    let element_layout = dotnet_vm_ops::vm_try!(ctx.type_layout(element_type.clone()));
     let element_size = element_layout.size().as_usize();
     let element_desc = dotnet_vm_ops::vm_try!(ctx.loader().find_concrete_type(element_type));
 

@@ -2,7 +2,7 @@ use crate::{
     StepResult,
     instructions::objects::get_ptr_info,
     stack::ops::{
-        EvalStackOps, ExceptionOps, MemoryOps, RawMemoryOps, ThreadOps, TypedStackOps, VesBaseOps,
+        EvalStackOps, ExceptionOps, HeapOps, RawMemoryOps, ThreadOps, TypedStackOps, VesBaseOps,
     },
 };
 use dotnet_macros::dotnet_intrinsic;
@@ -118,7 +118,7 @@ pub fn intrinsic_gc_keep_alive<'gc, T: EvalStackOps<'gc> + TypedStackOps<'gc>>(
 
 /// System.GC::SuppressFinalize(object)
 #[dotnet_intrinsic("static void System.GC::SuppressFinalize(object)")]
-pub fn intrinsic_gc_suppress_finalize<'gc, T: TypedStackOps<'gc> + MemoryOps<'gc>>(
+pub fn intrinsic_gc_suppress_finalize<'gc, T: TypedStackOps<'gc> + HeapOps<'gc>>(
     ctx: &mut T,
     _method: MethodDescription,
     _generics: &GenericLookup,
@@ -132,7 +132,7 @@ pub fn intrinsic_gc_suppress_finalize<'gc, T: TypedStackOps<'gc> + MemoryOps<'gc
 
 /// System.GC::ReRegisterForFinalize(object)
 #[dotnet_intrinsic("static void System.GC::ReRegisterForFinalize(object)")]
-pub fn intrinsic_gc_reregister_for_finalize<'gc, T: TypedStackOps<'gc> + MemoryOps<'gc>>(
+pub fn intrinsic_gc_reregister_for_finalize<'gc, T: TypedStackOps<'gc> + HeapOps<'gc>>(
     ctx: &mut T,
     _method: MethodDescription,
     _generics: &GenericLookup,
@@ -188,7 +188,7 @@ pub fn intrinsic_gc_get_memory_info<'gc, T: TypedStackOps<'gc>>(
 #[dotnet_intrinsic("static T[] System.GC::AllocateUninitializedArray<T>(int, bool)")]
 pub fn intrinsic_gc_allocate_uninitialized_array<
     'gc,
-    T: TypedStackOps<'gc> + MemoryOps<'gc> + ExceptionOps<'gc>,
+    T: TypedStackOps<'gc> + HeapOps<'gc> + ExceptionOps<'gc>,
 >(
     ctx: &mut T,
     method: MethodDescription,
@@ -244,10 +244,7 @@ fn decode_gc_handle(handle: isize) -> Option<usize> {
 #[dotnet_intrinsic(
     "static IntPtr System.Runtime.InteropServices.GCHandle::InternalAlloc(object, System.Runtime.InteropServices.GCHandleType)"
 )]
-pub fn intrinsic_gchandle_internal_alloc<
-    'gc,
-    T: TypedStackOps<'gc> + MemoryOps<'gc> + VesBaseOps,
->(
+pub fn intrinsic_gchandle_internal_alloc<'gc, T: TypedStackOps<'gc> + HeapOps<'gc> + VesBaseOps>(
     ctx: &mut T,
     _method: MethodDescription,
     _generics: &GenericLookup,
@@ -292,10 +289,7 @@ pub fn intrinsic_gchandle_check_uninitialized<'gc, T: TypedStackOps<'gc> + Excep
 }
 
 #[dotnet_intrinsic("static void System.Runtime.InteropServices.GCHandle::InternalFree(IntPtr)")]
-pub fn intrinsic_gchandle_internal_free<
-    'gc,
-    T: TypedStackOps<'gc> + MemoryOps<'gc> + VesBaseOps,
->(
+pub fn intrinsic_gchandle_internal_free<'gc, T: TypedStackOps<'gc> + HeapOps<'gc> + VesBaseOps>(
     ctx: &mut T,
     _method: MethodDescription,
     _generics: &GenericLookup,
@@ -321,7 +315,7 @@ pub fn intrinsic_gchandle_internal_free<
 #[dotnet_intrinsic("static object System.Runtime.InteropServices.GCHandle::InternalGet(IntPtr)")]
 pub fn intrinsic_gchandle_internal_get<
     'gc,
-    T: EvalStackOps<'gc> + TypedStackOps<'gc> + MemoryOps<'gc>,
+    T: EvalStackOps<'gc> + TypedStackOps<'gc> + HeapOps<'gc>,
 >(
     ctx: &mut T,
     _method: MethodDescription,
@@ -339,7 +333,7 @@ pub fn intrinsic_gchandle_internal_get<
 #[dotnet_intrinsic(
     "static void System.Runtime.InteropServices.GCHandle::InternalSet(IntPtr, object)"
 )]
-pub fn intrinsic_gchandle_internal_set<'gc, T: TypedStackOps<'gc> + MemoryOps<'gc>>(
+pub fn intrinsic_gchandle_internal_set<'gc, T: TypedStackOps<'gc> + HeapOps<'gc>>(
     ctx: &mut T,
     _method: MethodDescription,
     _generics: &GenericLookup,
@@ -353,7 +347,7 @@ pub fn intrinsic_gchandle_internal_set<'gc, T: TypedStackOps<'gc> + MemoryOps<'g
 }
 
 #[dotnet_intrinsic("static IntPtr System.Runtime.DependentHandle::InternalAlloc(object, object)")]
-pub fn intrinsic_dependent_handle_internal_alloc<'gc, T: TypedStackOps<'gc> + MemoryOps<'gc>>(
+pub fn intrinsic_dependent_handle_internal_alloc<'gc, T: TypedStackOps<'gc> + HeapOps<'gc>>(
     ctx: &mut T,
     _method: MethodDescription,
     _generics: &GenericLookup,
@@ -368,10 +362,7 @@ pub fn intrinsic_dependent_handle_internal_alloc<'gc, T: TypedStackOps<'gc> + Me
 }
 
 #[dotnet_intrinsic("static object System.Runtime.DependentHandle::InternalGetTarget(IntPtr)")]
-pub fn intrinsic_dependent_handle_internal_get_target<
-    'gc,
-    T: TypedStackOps<'gc> + MemoryOps<'gc>,
->(
+pub fn intrinsic_dependent_handle_internal_get_target<'gc, T: TypedStackOps<'gc> + HeapOps<'gc>>(
     ctx: &mut T,
     _method: MethodDescription,
     _generics: &GenericLookup,
@@ -392,7 +383,7 @@ pub fn intrinsic_dependent_handle_internal_get_target<
 #[dotnet_intrinsic("static object System.Runtime.DependentHandle::InternalGetDependent(IntPtr)")]
 pub fn intrinsic_dependent_handle_internal_get_dependent<
     'gc,
-    T: TypedStackOps<'gc> + MemoryOps<'gc>,
+    T: TypedStackOps<'gc> + HeapOps<'gc>,
 >(
     ctx: &mut T,
     _method: MethodDescription,
@@ -415,7 +406,7 @@ pub fn intrinsic_dependent_handle_internal_get_dependent<
 )]
 pub fn intrinsic_dependent_handle_internal_get_target_and_dependent<
     'gc,
-    T: ExceptionOps<'gc> + RawMemoryOps<'gc> + TypedStackOps<'gc> + MemoryOps<'gc>,
+    T: ExceptionOps<'gc> + RawMemoryOps<'gc> + TypedStackOps<'gc> + HeapOps<'gc>,
 >(
     ctx: &mut T,
     _method: MethodDescription,
@@ -453,7 +444,7 @@ pub fn intrinsic_dependent_handle_internal_get_target_and_dependent<
 )]
 pub fn intrinsic_dependent_handle_internal_set_dependent<
     'gc,
-    T: TypedStackOps<'gc> + MemoryOps<'gc>,
+    T: TypedStackOps<'gc> + HeapOps<'gc>,
 >(
     ctx: &mut T,
     _method: MethodDescription,
@@ -471,7 +462,7 @@ pub fn intrinsic_dependent_handle_internal_set_dependent<
 #[dotnet_intrinsic("static void System.Runtime.DependentHandle::InternalSetTargetToNull(IntPtr)")]
 pub fn intrinsic_dependent_handle_internal_set_target_to_null<
     'gc,
-    T: TypedStackOps<'gc> + MemoryOps<'gc>,
+    T: TypedStackOps<'gc> + HeapOps<'gc>,
 >(
     ctx: &mut T,
     _method: MethodDescription,
@@ -486,7 +477,7 @@ pub fn intrinsic_dependent_handle_internal_set_target_to_null<
 }
 
 #[dotnet_intrinsic("static bool System.Runtime.DependentHandle::InternalFree(IntPtr)")]
-pub fn intrinsic_dependent_handle_internal_free<'gc, T: TypedStackOps<'gc> + MemoryOps<'gc>>(
+pub fn intrinsic_dependent_handle_internal_free<'gc, T: TypedStackOps<'gc> + HeapOps<'gc>>(
     ctx: &mut T,
     _method: MethodDescription,
     _generics: &GenericLookup,

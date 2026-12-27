@@ -33,7 +33,7 @@ pub fn intrinsic_span_ctor_from_pointer<'gc, T: SpanIntrinsicHost<'gc>>(
     let element_desc =
         dotnet_vm_ops::vm_try!(ctx.loader().find_concrete_type(element_type.clone()));
 
-    let element_layout = dotnet_vm_ops::vm_try!(ctx.span_type_layout(element_type.clone()));
+    let element_layout = dotnet_vm_ops::vm_try!(ctx.type_layout(element_type.clone()));
 
     // The no-references restriction only applies to the genuine `Span<T>(void*, int)`
     // overload, whose first parameter is a by-value pointer. Arity-based intrinsic dispatch
@@ -95,7 +95,7 @@ pub fn intrinsic_span_ctor_from_pointer<'gc, T: SpanIntrinsicHost<'gc>>(
     };
 
     let span_type = this_ptr.inner_type();
-    let layout = dotnet_vm_ops::vm_try!(ctx.span_type_layout(ConcreteType::from(span_type)));
+    let layout = dotnet_vm_ops::vm_try!(ctx.type_layout(ConcreteType::from(span_type)));
 
     let LayoutManager::Field(f) = &*layout else {
         return StepResult::not_implemented("Expected Field layout for Span");
@@ -172,7 +172,7 @@ pub fn intrinsic_span_ctor_from_array<'gc, T: SpanIntrinsicHost<'gc>>(
     };
 
     let span_type = this_ptr.inner_type();
-    let layout = dotnet_vm_ops::vm_try!(ctx.span_type_layout(ConcreteType::from(span_type)));
+    let layout = dotnet_vm_ops::vm_try!(ctx.type_layout(ConcreteType::from(span_type)));
     let LayoutManager::Field(f) = &*layout else {
         return StepResult::not_implemented("Expected Field layout for Span");
     };

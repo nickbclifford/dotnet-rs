@@ -46,11 +46,11 @@ fn async_probe_dispatch_modes() {
                             GenericLookup::default(),
                         );
                         match mode {
-                            "inline" => ctx.unified_dispatch(target, None, None),
+                            "inline" => ctx.unified_dispatch(target, None),
                             "vm-context" => {
                                 ctx.dispatch_method(method.clone(), GenericLookup::default())
                             }
-                            "tail" => ctx.unified_dispatch_tail(target, None, None),
+                            "tail" => ctx.unified_dispatch_tail(target, None),
                             _ => unreachable!("unexpected dispatch mode {mode}"),
                         }
                     })

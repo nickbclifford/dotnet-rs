@@ -6,7 +6,7 @@
 - Capture checkout: detached worktree `/tmp/dotnet-rs-trace-28a` at C; canonical profile commands run there. Evidence edits are made in the primary checkout `/home/nick/Desktop/dotnet-rs`.
 - Canonical default end_to_end Floor capture started 2026-11-18T05:56Z UTC. `RAYON_NUM_THREADS=4`, `RUSTFLAGS=-Cforce-frame-pointers=yes`, `CARGO_ENCODED_RUSTFLAGS` unset. The profile build uses `/home/nick/Desktop/dotnet-rs/target`; the recaptured dispatch timing pair and subsequent final timing pairs use `/home/nick/Desktop/dotnet-rs/target/28a-floor-time` to avoid rebuilding artifacts as `profile_perf.sh` appends its own frame-pointer flag. Arithmetic and the initial dispatch N=10 timing attempt used the original `/home/nick/Desktop/dotnet-rs/target`. Both roots use the same frozen source/profile and exported Rayon/Rust flags. Stat uses the exact profile executable from that case's Cargo JSON/`command.txt`. Raw data/logs and preserved full-debug profile/time binaries are under `target/perf-traces`.
 - Tooling-validation source: base `c12bbff5511ca30c8f109d1148e031d6ea685d4a` plus uncommitted target-selection script patch retained with the validation capture; not canonical C.
-- Preflight smoke base commit: `e3e35c2119d35752263f6fce5bbb2b1e806837ce` (production source unchanged; passing retry includes the user-callchain tooling patch retained as `capture-tool.patch` and described in [the unblock decision](../../../REVIEW.md#preflight-unblock-decision)).
+- Preflight smoke base commit: `e3e35c2119d35752263f6fce5bbb2b1e806837ce` (production source unchanged; passing retry includes the user-callchain tooling patch retained as `capture-tool.patch` and described in the unblock decision (plan 28a working review `REVIEW.md`, never merged to main)).
 - Date/time (ISO-8601 with offset): 2026-11-17T23:31:06-06:00 (passing script preflight); timing/stat completed at 23:33. Historical failed attempt: 2026-11-17T23:06:11-06:00.
 - Canonical end_to_end Floor — default capture interval: 2026-11-18T05:59:33Z through 07:06Z, at frozen C. All eight final profile/time/stat triplets completed warning-free; shorter Criterion runs were retained and recaptured with longer measurement time.
 - Canonical end_to_end GC/memory — default capture interval: 2026-11-18T07:18Z through 08:38Z UTC, at frozen C. All seven exact IDs were listed once and selected with `--bench ID --exact --test`; all final profile/time/stat triplets passed with warning-free quality, complete Criterion mean/95% CI and five successful fixed-work instruction repetitions. Profile executable `/home/nick/Desktop/dotnet-rs/target/profiling/deps/end_to_end-e660f1f95646e356` and paired timing executable `/home/nick/Desktop/dotnet-rs/target/28a-gc-default-time/profiling/deps/end_to_end-42e14205a8f4f8c8` with symbols, build IDs and SHA-256 are preserved under `target/perf-traces/end_to_end/default/group-20261118T071800Z/executables/`; build JSON/commands and idle checks are in that group and per-case directories.
@@ -22,7 +22,7 @@
 - Config labels: default=default MT; st=`--no-default-features`; counters=default + `--features bench-instrumentation`. `preflight-smoke` and diagnostic probes are not canonical coverage.
 - Unwind limits: workspace and dependencies are built with frame pointers, not the prebuilt Rust std or system libraries. A diagnostic user-callchain trace includes Rust callchains, but also single-frame libc/loader samples and `__clone3` followed by unknown frames; std and libc completeness is not established. Resolver names for stripped libc leaves cannot restore missing callers. The passing script capture contains resolved VM callchains, including `StackValue::compare` → `cgt` → `ExecutionEngine::step_normal` → `Executor::run_inner`; retained `inspected-frames.txt` also shows `__clone3` → unknown frames.
 - Instruction scope: user-only, setup-inclusive process; one fixed Criterion body iteration; 5 repetitions. This is not an isolated warm-loop instruction count and cannot establish tiny per-operation deltas.
-- Canonical commands and acceptance: [Protocol M](../../../REVIEW.md#protocol-m-used-verbatim-by-all-capture-steps), including explicit warning-free quality OK and nonempty raw data. Exact attempted smoke commands follow; preflight omits the unavailable `--bench-target` option only.
+- Canonical commands and acceptance: Protocol M (plan 28a working review `REVIEW.md`, never merged to main), including explicit warning-free quality OK and nonempty raw data. Exact attempted smoke commands follow; preflight omits the unavailable `--bench-target` option only.
 
 Historical artifact availability: a verification invocation of `scripts/check_build_script_regressions.sh`
 ran `cargo clean` in the primary checkout and removed the original `20261118T0503Z` preflight,
@@ -964,7 +964,7 @@ corresponding raw inline streams for all four requested groups: 25 enabled cases
 including `resource_cold_load` as **cold**, not part of the warm comparison. Each selected trace
 has nonempty `perf.data`, explicit warning-free quality OK, and a paired unprofiled Criterion
 mean/95% CI and five-repeat fixed-work stat. The four groups are enumerated in
-[the registry review](../../../REVIEW.md#F-CAP-001). `load_dominated` is **unavailable in both
+the registry review (plan 28a working review `REVIEW.md`, never merged to main). `load_dominated` is **unavailable in both
 warm configurations**, not a zero: it is not registered in this runner. Its separate default-MT
 cold-start attempts stalled under memory reclaim and do not supply either warm lane (see Issues
 and Cold track). No instrumentation, smoke, retries or other targets enter this comparison.
@@ -1750,7 +1750,7 @@ threshold changes were made.
 ### Passing preflight and verification
 
 The maintainer's unblock request authorizes the narrow user-callchain prerequisite in the
-[review decision](../../../REVIEW.md#preflight-unblock-decision). The real script path passes
+review decision (plan 28a working review `REVIEW.md`, never merged to main). The real script path passes
 without privilege or sysctl changes; target selection remains for the dedicated tooling step.
 The final capture and paired runs occurred after all checks and trace postprocessing completed.
 No cargo/rustc or runner/build activity was present before capture. Load averages still reflected

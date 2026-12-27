@@ -42,7 +42,6 @@ This repository is a Rust workspace: crates under `crates/` plus the `xtask/` au
 - `docs/` — architecture and subsystem design documentation
 - `scripts/` — CI and maintenance scripts (including doc drift checks)
 - `xtask/` — build/test automation helpers
-- `tests/` — out-of-workspace probe projects (`ef-probe`)
 - `.github/workflows/` — CI workflows (see [`docs/CI.md`](docs/CI.md))
 
 For a subsystem-level overview, see [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md). For contributor setup and validation commands, see [`CONTRIBUTING.md`](CONTRIBUTING.md).

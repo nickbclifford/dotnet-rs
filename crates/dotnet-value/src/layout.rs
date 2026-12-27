@@ -167,24 +167,6 @@ impl LayoutManager {
         }
     }
 
-    pub fn type_tag(&self) -> &'static str {
-        match &self {
-            LayoutManager::Field(_) => "struct",
-            LayoutManager::Array(_) => "arr",
-            LayoutManager::Scalar(s) => match s {
-                Scalar::ObjectRef => "obj",
-                Scalar::ManagedPtr => "ptr",
-                Scalar::Int8 | Scalar::UInt8 => "i8",
-                Scalar::Int16 | Scalar::UInt16 => "i16",
-                Scalar::Int32 => "i32",
-                Scalar::Int64 => "i64",
-                Scalar::NativeInt => "ptr",
-                Scalar::Float32 => "f32",
-                Scalar::Float64 => "f64",
-            },
-        }
-    }
-
     pub fn alignment(&self) -> usize {
         match self {
             LayoutManager::Field(f) => f.alignment,

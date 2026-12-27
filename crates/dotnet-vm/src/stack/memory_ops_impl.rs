@@ -1,7 +1,7 @@
 use crate::stack::context::VesContext;
-use dotnet_runtime_memory::ops::MemoryOps;
+use dotnet_runtime_memory::ops::HeapOps;
 
-impl<'a, 'gc> MemoryOps<'gc> for VesContext<'a, 'gc> {
+impl<'a, 'gc> HeapOps<'gc> for VesContext<'a, 'gc> {
     #[inline]
     fn heap(&self) -> &dotnet_runtime_memory::heap::HeapManager<'gc> {
         &self.local.heap
@@ -30,7 +30,7 @@ impl<'a, 'gc> MemoryOps<'gc> for VesContext<'a, 'gc> {
             return;
         }
         if let Some(handle) = object.0 {
-            use dotnet_runtime_memory::ops::BaseMemoryOps;
+            use dotnet_vm_ops::MemoryOps;
             if let Some(inner) = dotnet_value::ThreadSafeLock::borrow_mut(
                 handle,
                 &self.gc_with_token(&self.no_active_borrows_token()),

@@ -77,26 +77,6 @@ impl<'a, R: TypeResolver> TypeComparer<'a, R> {
         }
     }
 
-    pub fn type_slices_equal(
-        &self,
-        res1: &ResolutionS,
-        a: &[MethodType],
-        generics1: Option<&GenericLookup>,
-        res2: &ResolutionS,
-        b: &[MethodType],
-        generics2: Option<&GenericLookup>,
-    ) -> bool {
-        if a.len() != b.len() {
-            return false;
-        }
-        for (a, b) in a.iter().zip(b.iter()) {
-            if !self.types_equal(res1, a, generics1, res2, b, generics2) {
-                return false;
-            }
-        }
-        true
-    }
-
     /// Compares method signature types. Unresolved signature references are treated as
     /// nonmatches; concrete runtime equality uses [`Self::concrete_types_equal`] so resolution
     /// failures remain distinguishable from an ordinary mismatch.
@@ -472,26 +452,6 @@ impl<'a, R: TypeResolver> TypeComparer<'a, R> {
         }
     }
 
-    pub fn params_equal(
-        &self,
-        res1: &ResolutionS,
-        a: &[Parameter<MethodType>],
-        generics1: Option<&GenericLookup>,
-        res2: &ResolutionS,
-        b: &[Parameter<MethodType>],
-        generics2: Option<&GenericLookup>,
-    ) -> bool {
-        if a.len() != b.len() {
-            return false;
-        }
-        for (Parameter(_, a), Parameter(_, b)) in a.iter().zip(b.iter()) {
-            if !self.param_types_equal(res1, a, generics1, res2, b, generics2) {
-                return false;
-            }
-        }
-        true
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn signatures_match(
         &self,
@@ -714,23 +674,6 @@ impl<'a, R: TypeResolver> TypeComparer<'a, R> {
                 generics: generics2,
             },
             TypeComparisonPolicy::CONCRETE_EQUALS_BASE_TYPE,
-        )
-    }
-
-    pub fn concrete_equals_base_type(
-        &self,
-        concrete: &ConcreteType,
-        res2: &ResolutionS,
-        b: &BaseType<MethodType>,
-        generics2: Option<&GenericLookup>,
-    ) -> Result<bool, TypeResolutionError> {
-        self.normalized_base_types_equal(
-            concrete.resolution(),
-            concrete.get(),
-            ResolutionS::clone(res2),
-            b,
-            TypeComparisonPolicy::CONCRETE_EQUALS_BASE_TYPE,
-            |left, right| self.concrete_equals_method_type(left, res2, right, generics2),
         )
     }
 

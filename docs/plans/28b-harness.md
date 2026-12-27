@@ -1,6 +1,6 @@
 # Faster Protocol M captures
 
-Historical harness design and measurements. For current scheduling and acceptance use [Protocol M](../../REVIEW.md#protocol-m-used-verbatim-by-all-capture-steps). The exclusive-host qualification campaign below is retired.
+Historical harness design and measurements. For current scheduling and acceptance use Protocol M (plan 28a working review `REVIEW.md`, never merged to main). The exclusive-host qualification campaign below is retired.
 
 The descriptor-ownership investigation is complete and its candidate was reverted; see the [disposition](evidence/28b-remediation.md#row-1-disposition-2026-11-21). The design below records the earlier proposal, not outstanding work or current scheduling instructions. The experiment concerns Linux perf only.
 

@@ -23,7 +23,7 @@ The project is divided into several crates, each with a focused responsibility:
 - **dotnet-cli**: The entry point. It provides the command-line interface, test harness, and integration tests.
 - **dotnet-vm**: The core VM crate. It owns the execution engine, instruction handlers/dispatch generation, GC coordinator, threading/sync runtime, and VM-local intrinsic infrastructure.
 - **dotnet-vm-ops**: Foundational VES operation traits (`EvalStackOps`, `TypedStackOps`, `ExceptionOps`, `RawMemoryOps`, etc.). Runtime data types used by those traits are imported directly from `dotnet-vm-data`.
-- **dotnet-vm-data**: Shared runtime data model (`StepResult`, `MethodInfo`, `VmContinuation<'gc>`, method/frame state, stack and exception data structures).
+- **dotnet-vm-data**: Shared runtime data model (`StepResult`, `MethodInfo`, method/frame state, stack and exception data structures).
 - **dotnet-exceptions**: Exception handling logic extracted from `dotnet-vm`. Contains the `ExceptionHandlingSystem` with the two-pass search/unwind state machine. Depends on `dotnet-vm-ops` for base traits and on `dotnet-vm-data` for runtime data types.
 - **dotnet-pinvoke**: P/Invoke marshalling extracted from `dotnet-vm`. Uses `libffi` and `libloading` for native interop. Depends on `dotnet-vm-ops` for base traits and on `dotnet-vm-data` for runtime data types.
 - **dotnet-runtime-resolver**: Type/method/field resolution services and layout factory implementation, consumed from `dotnet-vm` via adapters.
@@ -38,6 +38,8 @@ The project is divided into several crates, each with a focused responsibility:
 - **dotnet-simd**: Shared SIMD byte-operation helpers with scalar fallback, used by intrinsic crates.
 - **dotnet-metrics**: Standalone crate for `RuntimeMetrics` with per-cache hit/miss tracking (`CacheKind`, `CacheEvent`, `CacheStats`, `CacheStat`), serializable via `serde`.
 - **dotnet-tracer**: Standalone crate for the `Tracer` subsystem. Provides guarded emit/span helpers, structured logging via the `tracing` crate with configurable output (`DOTNET_RS_TRACE`) and levels (`RUST_LOG` or `DOTNET_RS_TRACE_LEVEL`), optional JSON output (`DOTNET_RS_TRACE_FORMAT=json`), and an async flusher thread via `crossbeam-channel`.
+- **dotnet-profiler**: The VM-semantic sampling profiler: per-thread guest shadow stacks, a `SIGPROF` sampler, activity scopes, events and allocation sampling. Without the `profiler` feature every entry point is an empty inline function.
+- **dotnet-profiler-cli**: The `dnprof` binary, which symbolizes `dotnet-profiler` captures and exports Firefox Profiler and text views.
 - **dotnet-assemblies**: Handles loading and resolving .NET assemblies. It also includes a support library of C# stubs for core types.
 - **dotnet-value**: Defines the representation of all .NET values at runtime, including stack values, managed/unmanaged pointers, heap objects, and field storage layouts.
 - **dotnet-types**: Implements the .NET type system, including type descriptors, method/field info, generics, and type comparison logic.
@@ -51,21 +53,26 @@ The project is divided into several crates, each with a focused responsibility:
 Direct workspace dependencies of the main crates (`cargo metadata` is authoritative):
 
 ```
-dotnet-cli         → dotnet-vm, dotnet-assemblies, dotnet-types
-dotnet-benchmarks  → dotnet-vm, dotnet-assemblies, dotnet-types (+ dotnet-utils, dotnet-value for benches)
-dotnet-vm          → every crate below, plus dotnet-build-tools and dotnet-macros-core as build dependencies
-dotnet-exceptions  → dotnet-vm-ops, dotnet-vm-data, dotnet-value, dotnet-types, dotnet-utils
+dotnet-cli         → dotnet-vm, dotnet-assemblies, dotnet-types, dotnet-profiler
+dotnet-benchmarks  → dotnet-vm, dotnet-assemblies, dotnet-types, dotnet-profiler (+ dotnet-utils, dotnet-value for benches)
+dotnet-vm          → every crate below except dotnet-profiler-cli, plus dotnet-build-tools and dotnet-macros-core as build dependencies
+dotnet-exceptions  → dotnet-vm-ops, dotnet-vm-data, dotnet-value, dotnet-types, dotnet-profiler, dotnet-utils
 dotnet-pinvoke     → dotnet-vm-ops, dotnet-vm-data, dotnet-value, dotnet-types, dotnet-tracer, dotnet-utils
 dotnet-runtime-memory   → dotnet-vm-ops, dotnet-value, dotnet-types, dotnet-metrics, dotnet-utils
-dotnet-runtime-resolver → dotnet-assemblies, dotnet-value, dotnet-types, dotnet-utils
+dotnet-runtime-resolver → dotnet-assemblies, dotnet-value, dotnet-types, dotnet-profiler, dotnet-utils
 dotnet-intrinsics-*     → dotnet-vm-ops, dotnet-vm-data, dotnet-macros, dotnet-value, dotnet-types
-                          (reflection also uses dotnet-assemblies and dotnet-intrinsics-delegates;
+                          (all but delegates also use dotnet-utils; reflection also uses
+                           dotnet-assemblies, dotnet-intrinsics-delegates and dotnet-profiler;
                            span, string and unsafe use dotnet-simd)
-dotnet-vm-ops      → dotnet-vm-data, dotnet-assemblies, dotnet-macros, dotnet-tracer, dotnet-value, dotnet-types
-dotnet-vm-data     → dotnet-value, dotnet-types, dotnet-metrics, dotnet-utils
-dotnet-assemblies  → dotnet-value, dotnet-types, dotnet-utils (+ dotnet-build-tools at build time)
-dotnet-value       → dotnet-types, dotnet-metrics, dotnet-utils
+dotnet-vm-ops      → dotnet-vm-data, dotnet-assemblies, dotnet-macros, dotnet-tracer, dotnet-value, dotnet-types, dotnet-utils
+dotnet-vm-data     → dotnet-value, dotnet-types, dotnet-metrics, dotnet-profiler, dotnet-utils
+dotnet-assemblies  → dotnet-value, dotnet-types, dotnet-profiler, dotnet-utils (+ dotnet-build-tools at build time)
+dotnet-value       → dotnet-types, dotnet-metrics, dotnet-profiler, dotnet-utils
+dotnet-tracer      → dotnet-utils
+dotnet-metrics     → dotnet-profiler, dotnet-utils
+dotnet-types       → dotnet-utils
 dotnet-macros      → dotnet-macros-core
+dotnet-profiler-cli → dotnet-profiler
 ```
 
 ## Data Flow
@@ -96,7 +103,7 @@ Rust futures over `VmEffects` (`crates/dotnet-vm-ops/src/effects.rs`). A future 
 child with `try_call(NativeCall)` or `ensure_initialized`; the VM side
 (`crates/dotnet-vm/src/stack/native_effects.rs`) keeps the activation and its progress in the traced
 execution segment, runs a requested child as an ordinary frame, and resumes the future through
-`resume_native_effect`. Futures hold no `Gc` handles across a suspension; see
+`advance_native_effect`. Futures hold no `Gc` handles across a suspension; see
 [Cross-GC-Safe-Point Continuations](GC_AND_MEMORY_SAFETY.md#cross-gc-safe-point-continuations) and
 plans [08](plans/08-async-effects.md) and [13](plans/13-async-intrinsic-api.md).
 
@@ -200,7 +207,7 @@ are released with the frame. The allocation, limit and lifetime contract is in
 The VM supports multi-threading (feature-gated via `multithreading`). For detailed mechanics, see [Threading and Synchronization](THREADING_AND_SYNCHRONIZATION.md):
 
 - **Thread Manager**: Manages the lifecycle of managed threads and coordinates STW pauses.
-- **Workers and events**: `threading/pool.rs` and `threading/workers.rs` run managed `Thread` and ThreadPool work on executor workers; `threading/events.rs` implements wait handles; `threading/canonical.rs` is the canonical allocation service.
+- **Workers and events**: `threading/pool.rs` and `threading/workers.rs` run managed `Thread` and ThreadPool work on executor workers; `threading/wait_objects.rs` implements wait handles (events, mutexes and semaphores); `threading/canonical.rs` is the canonical allocation service.
 - **Safe Points**: Execution polls for a pending GC between instruction batches and inside long-running intrinsics; see [Safe Points](THREADING_AND_SYNCHRONIZATION.md#safe-points).
 - **Synchronization**: .NET `Monitor` (lock/unlock) is implemented using `SyncBlockManager`, providing thread-safe access to objects with monitor-style semantics. `sync/threaded.rs` and `sync/single_threaded.rs` hold the two implementations.
 
@@ -235,7 +242,8 @@ The embedded C# support assembly has three intentionally separate field/metadata
 2. **Stub attribute schema** is metadata used to map a support type to its BCL name. Its
    `[Stub(InPlaceOf = "...")]` named argument is validated as the exact `StubAttribute` schema
    and is not a storage slot.
-3. **Runtime storage slots** are the fixed set of 21 fields Rust reads or writes. Each has both
+3. **Runtime storage slots** are the fixed set of fields Rust reads or writes, one per row of
+   [`support_slots.def`](../crates/dotnet-assemblies/support_slots.def). Each has both
    `[RuntimeSlot(RuntimeSlotId.<SemanticId>)]` and `[UsedImplicitly]` annotations. The implication
    is one-way: every runtime slot must be marked `UsedImplicitly`, while an ordinary managed field
    need not be a runtime slot.
@@ -289,7 +297,7 @@ crate-local composite host traits: they depend on `dotnet-vm-ops`, never on
 Foundational traits that instruction handlers and intrinsics can target without depending on `dotnet-vm`:
 - `EvalStackOps`, `TypedStackOps`, `LocalOps`, `ArgumentOps`, `VariableOps`
 - `ExceptionOps`, `RawMemoryOps`, `ThreadOps`, `LoaderOps`
-- `MemoryOps`, `ResolutionOps`, `ReflectionOps`, `TypeLayoutOps`, `StaticsOps`
+- `MemoryOps`, `ResolutionOps`, `ReflectionOps`, `TypeLayoutOps`
 - `VesBaseOps`, `VesInternals`, `ExceptionContext`, `PInvokeContext`
 - `SpanBaseOps`, `ThreadingBaseOps`, `ReflectionBaseOps`, `UnsafeBaseOps` (base capability aliases extended by their corresponding intrinsic crates)
 
@@ -300,10 +308,9 @@ VM-specific extensions (all `Vm`-prefixed) that add resolver, shared state, and 
 - `VmResolutionOps` (extends `ResolutionOps` with `ResolutionContext`)
 - `VmReflectionOps` (extends `ReflectionOps` + `IntrinsicDispatchOps` + `ReflectionLookupOps`)
 - `VmLoaderOps` (extends `LoaderOps` with `VmResolverService` and `SharedGlobalState`)
-- `VmStaticsOps` (extends `StaticsOps` with `StaticStorageManager` access)
+- `VmStaticsOps` (`StaticStorageManager` access)
 - `VmCallOps` (VM-local frame construction and method dispatch)
-- `VmExceptionContext` / `VmPInvokeContext` (VM-side extensions of `ExceptionContext` / `PInvokeContext`)
-- `VesOps`: The unified trait combining `PInvokeContext + VmStackOps + VmRawMemoryOps + VmResolutionOps + VmReflectionOps + VmLoaderOps + VmStaticsOps + ThreadOps + VmCallOps` plus `NativeIntrinsicHost` (the native-effect entry from `dotnet-vm-ops`), `VmManagedPtrDecodeCacheOps`, `VmSimdIntrinsicHost` and the composite host traits defined by the `dotnet-intrinsics-*` crates. These crate-level composites (`IntrinsicStringHost`, `DelegateInvokeHost`, `ReflectionIntrinsicHost`, `SpanIntrinsicHost`, `ThreadingIntrinsicHost` and `UnsafeIntrinsicHost`) are the names bound directly in `VesOps`; the corresponding `*BaseOps` aliases remain in `dotnet-vm-ops`. `VesOps` is the primary generic bound for instruction handlers.
+- `VesOps`: The unified trait combining `PInvokeContext + VmStackOps + VmRawMemoryOps + VmResolutionOps + VmReflectionOps + EnumInfoCacheOps + VmLoaderOps + VmStaticsOps + ThreadOps + VmCallOps` plus `NativeIntrinsicHost` (the native-effect entry from `dotnet-vm-ops`), `VmManagedPtrDecodeCacheOps`, `VmSimdIntrinsicHost` and the composite host traits defined by the `dotnet-intrinsics-*` crates. These crate-level composites (`IntrinsicStringHost`, `DelegateInvokeHost`, `ReflectionIntrinsicHost`, `SpanIntrinsicHost`, `ThreadingIntrinsicHost` and `UnsafeIntrinsicHost`) are the names bound directly in `VesOps`; the corresponding `*BaseOps` aliases remain in `dotnet-vm-ops`. `VesOps` is the primary generic bound for instruction handlers.
 
 Intrinsic handlers read a callee's generic slots through `MethodDescription::own_method_arg`
 and `MethodDescription::own_type_arg`, which check the declaring metadata arity before consulting

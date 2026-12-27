@@ -15,7 +15,6 @@ use dotnet_value::{
     object::{HeapStorage, ObjectRef},
 };
 use dotnet_vm_data::StepResult;
-use dotnet_vm_ops::SupportSlotOps;
 use dotnet_vm_ops::ops::{LoaderOps, MemoryOps, TypedStackOps};
 use dotnetdll::prelude::{BaseType, MemberType};
 
@@ -378,134 +377,6 @@ pub(crate) fn populate_reflection_array<'gc, T: MemoryOps<'gc> + TypedStackOps<'
     StepResult::Continue
 }
 
-pub fn runtime_type_handle_intrinsic_call<'gc, T: ReflectionIntrinsicHost<'gc>>(
-    ctx: &mut T,
-    method: MethodDescription,
-    _generics: &GenericLookup,
-) -> StepResult {
-    let _gc = ctx.gc_with_token(&ctx.no_active_borrows_token());
-    let method_name = &*method.method().name;
-    let param_count = method.signature().parameters.len();
-
-    match (method_name, param_count) {
-        ("GetActivationInfo", 5) => {
-            let ctor_is_public = ctx.pop_managed_ptr();
-            let pfn_ctor = ctx.pop_managed_ptr();
-            let allocator_first_arg = ctx.pop_managed_ptr();
-            let pfn_allocator = ctx.pop_managed_ptr();
-
-            let rt_obj = match ctx.pop() {
-                StackValue::ValueType(rth_handle) => ctx
-                    .loader()
-                    .rth_value_field(&rth_handle.instance_storage, rth_handle.description)
-                    .expect("validated RuntimeTypeHandle support slot")
-                    .read(),
-                StackValue::ObjectRef(rt_obj) => rt_obj,
-                v => {
-                    let message = format!(
-                        "Invalid type on stack ({:?}); expected RuntimeTypeHandle or RuntimeType.",
-                        v
-                    );
-                    return ctx.throw_by_name_with_message("System.InvalidCastException", &message);
-                }
-            };
-
-            let rt = dotnet_vm_ops::vm_try!(crate::common::resolve_runtime_type(ctx, rt_obj));
-            let td = match &rt {
-                RuntimeType::Type(td) => *td,
-                RuntimeType::Generic(td, _) => *td,
-                _ => {
-                    return ctx.throw_by_name_with_message(
-                        "System.ArgumentException",
-                        "GetActivationInfo requires a RuntimeType that represents a type.",
-                    );
-                }
-            };
-
-            let val = StackValue::NativeInt(0);
-            let layout = LayoutManager::Scalar(Scalar::NativeInt);
-            // SAFETY: F2.DescriptorMatchesEcmaLayout; F10.RawMemoryAccessValid — `pfn_allocator` is the bound signature's first `IntPtr&` argument, so its target is one `nint`, exactly this `NativeInt` write.
-            unsafe {
-                dotnet_vm_ops::vm_try!(ctx.write_unaligned(
-                    pfn_allocator.origin().clone(),
-                    dotnet_vm_ops::vm_try!(pfn_allocator.byte_offset()),
-                    val,
-                    &layout,
-                ));
-            }
-
-            let val = StackValue::NativeInt(0);
-            // SAFETY: F2.DescriptorMatchesEcmaLayout; F10.RawMemoryAccessValid — `allocator_first_arg` is the bound signature's second `IntPtr&` argument, so its target is one `nint`, exactly this `NativeInt` write.
-            unsafe {
-                dotnet_vm_ops::vm_try!(ctx.write_unaligned(
-                    allocator_first_arg.origin().clone(),
-                    dotnet_vm_ops::vm_try!(allocator_first_arg.byte_offset()),
-                    val,
-                    &layout,
-                ));
-            }
-
-            let lookup = if let RuntimeType::Generic(_, type_generics) = &rt {
-                GenericLookup::new(
-                    type_generics
-                        .iter()
-                        .map(|t| t.to_concrete(ctx.loader().as_ref()))
-                        .collect(),
-                )
-            } else {
-                ctx.reflection_empty_generics()
-            };
-            let ctor_desc = crate::common::find_parameterless_ctor(&td, &lookup);
-
-            let Some(ctor_desc) = ctor_desc else {
-                let message = format!(
-                    "Could not find parameterless constructor for {}.",
-                    td.type_name()
-                );
-                return ctx.throw_by_name_with_message("System.MissingMethodException", &message);
-            };
-
-            let method_idx = crate::common::get_runtime_method_index(ctx, ctor_desc, lookup);
-
-            let method_val =
-                StackValue::NativeInt(dotnet_types::runtime::managed_method_pointer(method_idx));
-            let layout = LayoutManager::Scalar(Scalar::NativeInt);
-            // SAFETY: F2.DescriptorMatchesEcmaLayout; F10.RawMemoryAccessValid — `pfn_ctor` is the bound signature's third `IntPtr&` argument, so its target is one `nint`, exactly this `NativeInt` write.
-            unsafe {
-                dotnet_vm_ops::vm_try!(ctx.write_unaligned(
-                    pfn_ctor.origin().clone(),
-                    dotnet_vm_ops::vm_try!(pfn_ctor.byte_offset()),
-                    method_val,
-                    &layout,
-                ));
-            }
-
-            let public_val = StackValue::Int32(1);
-            let byte_layout = LayoutManager::Scalar(Scalar::Int8);
-            // SAFETY: F2.DescriptorMatchesEcmaLayout; F10.RawMemoryAccessValid — `ctor_is_public` is the bound signature's `bool&` argument, so its target is one byte, exactly this `Int8` write.
-            unsafe {
-                dotnet_vm_ops::vm_try!(ctx.write_unaligned(
-                    ctor_is_public.origin().clone(),
-                    dotnet_vm_ops::vm_try!(ctor_is_public.byte_offset()),
-                    public_val,
-                    &byte_layout,
-                ));
-            }
-
-            StepResult::Continue
-        }
-        _ => {
-            let message = format!(
-                "Unsupported System.RuntimeTypeHandle intrinsic call: {}.{} with {} parameter(s).",
-                method.parent.type_name(),
-                method_name,
-                param_count
-            );
-            ctx.throw_by_name_with_message("System.MissingMethodException", &message)
-        }
-    }
-}
-
 #[dotnet_intrinsic(
     "static System.RuntimeTypeHandle System.Runtime.CompilerServices.RuntimeHelpers::GetMethodTable(System.RuntimeTypeHandle)"
 )]
@@ -743,7 +614,7 @@ pub fn intrinsic_runtime_helpers_is_bitwise_equatable<'gc, T: ReflectionIntrinsi
     generics: &GenericLookup,
 ) -> StepResult {
     let target = dotnet_vm_ops::vm_try!(method.own_method_arg(generics, 0));
-    let layout = dotnet_vm_ops::vm_try!(ctx.reflection_type_layout(target.clone()));
+    let layout = dotnet_vm_ops::vm_try!(ctx.type_layout(target.clone()));
     let value = match &*layout {
         // Floating point is excluded as in CoreCLR: `-0.0 == 0.0` and `NaN.Equals(NaN)` both
         // hold while their bit patterns differ or need not match.
@@ -769,7 +640,7 @@ pub fn intrinsic_runtime_helpers_is_reference_or_contains_references<
     generics: &GenericLookup,
 ) -> StepResult {
     let target = dotnet_vm_ops::vm_try!(method.own_method_arg(generics, 0));
-    let layout = dotnet_vm_ops::vm_try!(ctx.reflection_type_layout(target.clone()));
+    let layout = dotnet_vm_ops::vm_try!(ctx.type_layout(target.clone()));
     let res = layout.is_or_contains_refs();
 
     ctx.push_i32(res as i32);

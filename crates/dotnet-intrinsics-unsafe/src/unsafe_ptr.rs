@@ -108,7 +108,7 @@ pub fn intrinsic_unsafe_add<'gc, T: UnsafeIntrinsicHost<'gc>>(
     generics: &GenericLookup,
 ) -> StepResult {
     let target = dotnet_vm_ops::vm_try!(method.own_method_arg(generics, 0));
-    let layout = dotnet_vm_ops::vm_try!(ctx.unsafe_type_layout(target.clone()));
+    let layout = dotnet_vm_ops::vm_try!(ctx.type_layout(target.clone()));
 
     let offset_val = ctx.pop();
     let offset = match offset_val {
@@ -168,7 +168,7 @@ pub fn intrinsic_unsafe_subtract<'gc, T: UnsafeIntrinsicHost<'gc>>(
     generics: &GenericLookup,
 ) -> StepResult {
     let target = dotnet_vm_ops::vm_try!(method.own_method_arg(generics, 0));
-    let layout = dotnet_vm_ops::vm_try!(ctx.unsafe_type_layout(target.clone()));
+    let layout = dotnet_vm_ops::vm_try!(ctx.type_layout(target.clone()));
 
     let offset_val = ctx.pop();
     let offset = match offset_val {
@@ -301,8 +301,8 @@ pub fn intrinsic_unsafe_as_generic<'gc, T: UnsafeIntrinsicHost<'gc>>(
     let src_type_gen = dotnet_vm_ops::vm_try!(method.cloned_own_method_arg(generics, 0));
     let dest_type_gen = dotnet_vm_ops::vm_try!(method.cloned_own_method_arg(generics, 1));
 
-    let src_layout = dotnet_vm_ops::vm_try!(ctx.unsafe_type_layout(src_type_gen));
-    let dest_layout = dotnet_vm_ops::vm_try!(ctx.unsafe_type_layout(dest_type_gen.clone()));
+    let src_layout = dotnet_vm_ops::vm_try!(ctx.type_layout(src_type_gen));
+    let dest_layout = dotnet_vm_ops::vm_try!(ctx.type_layout(dest_type_gen.clone()));
 
     // Safety Check: Casting ref TFrom to ref TTo
     // TTo must be compatible with TFrom's memory layout regarding References
@@ -358,8 +358,8 @@ pub fn intrinsic_unsafe_bitcast<'gc, T: UnsafeIntrinsicHost<'gc> + MemoryOps<'gc
     if src_type == dst_type && src_type.is_value_type(ctx.loader().as_ref()) {
         return StepResult::Continue;
     }
-    let src_layout = dotnet_vm_ops::vm_try!(ctx.unsafe_type_layout(src_type));
-    let dst_layout = dotnet_vm_ops::vm_try!(ctx.unsafe_type_layout(dst_type.clone()));
+    let src_layout = dotnet_vm_ops::vm_try!(ctx.type_layout(src_type));
+    let dst_layout = dotnet_vm_ops::vm_try!(ctx.type_layout(dst_type.clone()));
     let src_size = src_layout.size().as_usize();
     let dst_size = dst_layout.size().as_usize();
     if src_size != dst_size {
@@ -598,7 +598,7 @@ pub fn intrinsic_unsafe_as_ref_ptr<'gc, T: UnsafeIntrinsicHost<'gc>>(
     generics: &GenericLookup,
 ) -> StepResult {
     let target_type_gen = dotnet_vm_ops::vm_try!(method.cloned_own_method_arg(generics, 0));
-    let dest_layout = dotnet_vm_ops::vm_try!(ctx.unsafe_type_layout(target_type_gen.clone()));
+    let dest_layout = dotnet_vm_ops::vm_try!(ctx.type_layout(target_type_gen.clone()));
 
     let target_type = dotnet_vm_ops::vm_try!(ctx.loader().find_concrete_type(target_type_gen));
 
@@ -673,7 +673,7 @@ pub fn intrinsic_unsafe_size_of<'gc, T: UnsafeIntrinsicHost<'gc>>(
     generics: &GenericLookup,
 ) -> StepResult {
     let target = dotnet_vm_ops::vm_try!(method.own_method_arg(generics, 0));
-    let layout = dotnet_vm_ops::vm_try!(ctx.unsafe_type_layout(target.clone()));
+    let layout = dotnet_vm_ops::vm_try!(ctx.type_layout(target.clone()));
     ctx.push_i32(layout.size().as_usize() as i32);
     StepResult::Continue
 }
@@ -712,7 +712,7 @@ pub fn intrinsic_unsafe_read_unaligned<'gc, T: UnsafeIntrinsicHost<'gc>>(
     };
 
     let target = dotnet_vm_ops::vm_try!(method.own_method_arg(generics, 0));
-    let layout = dotnet_vm_ops::vm_try!(ctx.unsafe_type_layout(target.clone()));
+    let layout = dotnet_vm_ops::vm_try!(ctx.type_layout(target.clone()));
 
     let target_type = dotnet_vm_ops::vm_try!(ctx.loader().find_concrete_type(target.clone()));
 
@@ -753,7 +753,7 @@ pub fn intrinsic_unsafe_write_unaligned<'gc, T: UnsafeIntrinsicHost<'gc>>(
     generics: &GenericLookup,
 ) -> StepResult {
     let target = dotnet_vm_ops::vm_try!(method.own_method_arg(generics, 0));
-    let layout = dotnet_vm_ops::vm_try!(ctx.unsafe_type_layout(target.clone()));
+    let layout = dotnet_vm_ops::vm_try!(ctx.type_layout(target.clone()));
     let value = ctx.pop();
 
     let dest = ctx.pop();
@@ -834,7 +834,7 @@ fn intrinsic_unsafe_copy_typed<'gc, T: UnsafeIntrinsicHost<'gc>>(
     generics: &GenericLookup,
 ) -> StepResult {
     let target_type = dotnet_vm_ops::vm_try!(method.cloned_own_method_arg(generics, 0));
-    let layout = dotnet_vm_ops::vm_try!(ctx.unsafe_type_layout(target_type.clone()));
+    let layout = dotnet_vm_ops::vm_try!(ctx.type_layout(target_type.clone()));
     let resolved_type = dotnet_vm_ops::vm_try!(ctx.loader().find_concrete_type(target_type));
 
     let source = ctx.pop();

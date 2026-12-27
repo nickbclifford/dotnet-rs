@@ -10,7 +10,7 @@ field-specific continuation, while initialized accesses still complete without a
 
 ## Problem and scope
 
-The [async runtime review](../async-runtime-review.html) identifies overlapping continuation
+The async runtime review (`docs/async-runtime-review.html`, deleted after plans 29–35 completed; last present at commit `5ff1f750`) identifies overlapping continuation
 systems and the cost of adding async-specific backend methods. Plans
 [08](08-async-effects.md), [10](10-async-effects-hardening.md),
 [13](13-async-intrinsic-api.md) and [16](16-retire-legacy-continuations.md)

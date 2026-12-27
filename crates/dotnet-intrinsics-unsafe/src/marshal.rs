@@ -87,7 +87,7 @@ pub fn intrinsic_marshal_size_of<'gc, T: UnsafeIntrinsicHost<'gc>>(
         let type_obj = ctx.pop_obj();
         dotnet_vm_ops::vm_try!(ctx.unsafe_resolve_runtime_type(type_obj))
     };
-    let layout = dotnet_vm_ops::vm_try!(ctx.unsafe_type_layout(concrete_type));
+    let layout = dotnet_vm_ops::vm_try!(ctx.type_layout(concrete_type));
     ctx.push_i32(layout.size().as_usize() as i32);
     StepResult::Continue
 }
@@ -110,7 +110,7 @@ pub fn intrinsic_marshal_offset_of<'gc, T: UnsafeIntrinsicHost<'gc>>(
         let type_obj = ctx.pop_obj();
         dotnet_vm_ops::vm_try!(ctx.unsafe_resolve_runtime_type(type_obj))
     };
-    let layout = dotnet_vm_ops::vm_try!(ctx.unsafe_type_layout(concrete_type.clone()));
+    let layout = dotnet_vm_ops::vm_try!(ctx.type_layout(concrete_type.clone()));
 
     if let LayoutManager::Field(flm) = &*layout {
         return compute_offset_and_layout(ctx, flm, &field_name);

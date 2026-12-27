@@ -459,11 +459,6 @@ impl<'gc> ExecutionEngine<'gc> {
             }
         }
 
-        // Synchronize original IP and stack height for suspension/retry logic (e.g. Yield)
-        self.stack.execution.original_ip = ip;
-        self.stack.execution.original_stack_height =
-            self.stack.execution.evaluation_stack.top_of_stack();
-
         self.ring_buffer.push(ip, i);
 
         let _ = self

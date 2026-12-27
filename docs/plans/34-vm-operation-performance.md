@@ -13,7 +13,7 @@ mechanism evidence to justify a production experiment.
 
 ## Scope and prerequisites
 
-This is the optional last stage of the [async runtime review](../async-runtime-review.html).
+This is the optional last stage of the async runtime review (`docs/async-runtime-review.html`, deleted after plans 29–35 completed; last present at commit `5ff1f750`).
 Complete [29](29-vm-operation-foundation.md) (operation capabilities and lifecycle),
 [30](30-unified-invocation.md) (invocation and trampoline), [31](31-async-vm-workflows.md) (complete workflows),
 [32](32-engine-scheduling-boundary.md) (scheduler boundary) and [33](33-async-wait-notification.md)

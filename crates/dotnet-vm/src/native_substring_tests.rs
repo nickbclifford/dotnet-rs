@@ -636,7 +636,6 @@ fn timed_offer_len(
                     ctx.unified_dispatch(
                         UnifiedDispatchTarget::Resolved(method, GenericLookup::default()),
                         None,
-                        None,
                     )
                 });
                 (result, start.elapsed())
@@ -1212,11 +1211,9 @@ fn substring_dispatch_and_tail_calls_use_common_driver() {
                             "call" => ctx.unified_dispatch(
                                 UnifiedDispatchTarget::Resolved(method, GenericLookup::default()),
                                 None,
-                                None,
                             ),
                             "tail" => ctx.unified_dispatch_tail(
                                 UnifiedDispatchTarget::Resolved(method, GenericLookup::default()),
-                                None,
                                 None,
                             ),
                             _ => unreachable!(),
@@ -1448,7 +1445,6 @@ fn foreign_source_survives_coordinated_collections_between_chunks() {
                 ctx.push(StackValue::Int32(LENGTH as i32));
                 ctx.unified_dispatch(
                     UnifiedDispatchTarget::Resolved(method, GenericLookup::default()),
-                    None,
                     None,
                 )
             })
@@ -11321,7 +11317,6 @@ fn static_fields_complete_without_activation(recursive: bool) {
     use crate::stack::ops::{StaticFieldAction, StaticFieldKind, VmResolutionOps, VmStaticsOps};
     use crate::statics::StaticInitResult;
     use dotnet_types::members::FieldDescription;
-    use dotnet_vm_data::stack::InitializerClaim;
     use dotnet_vm_ops::VesInternals;
 
     let (mut executor, _) = boundary_executor_with_initializer(false, true);
@@ -11608,7 +11603,6 @@ fn exception_fields_are_optional_and_empty_message_stays_null() {
                         ctx.unified_dispatch(
                             UnifiedDispatchTarget::Resolved(method, GenericLookup::default()),
                             None,
-                            None,
                         )
                     } else {
                         ctx.throw_argument_out_of_range("index")
@@ -11691,7 +11685,6 @@ fn exception_fields_survive_collection_for_sync_and_native_dispatch() {
                         ctx.push(StackValue::Int32(0));
                         ctx.unified_dispatch(
                             UnifiedDispatchTarget::Resolved(method, GenericLookup::default()),
-                            None,
                             None,
                         )
                     } else {
@@ -11802,7 +11795,6 @@ fn substring_body_validates_invalid_ranges_and_null_receiver() {
                     let result = ctx.unified_dispatch(
                         UnifiedDispatchTarget::Resolved(method, GenericLookup::default()),
                         None,
-                        None,
                     );
                     let message = parameter
                         .unwrap_or("Object reference not set to an instance of an object.");
@@ -11847,7 +11839,6 @@ fn substring_body_rejects_non_string_receivers() {
                     ctx.push(StackValue::Int32(1));
                     let result = ctx.unified_dispatch(
                         UnifiedDispatchTarget::Resolved(method, GenericLookup::default()),
-                        None,
                         None,
                     );
                     assert_validation_exception(

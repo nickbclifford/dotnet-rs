@@ -13,7 +13,7 @@ outcomes and wait notification; plan 34 owns optional optimizations.
 
 ## Problem and scope
 
-The [async runtime review](../async-runtime-review.html) identifies a gap between async intrinsic
+The async runtime review (`docs/async-runtime-review.html`, deleted after plans 29–35 completed; last present at commit `5ff1f750`) identifies a gap between async intrinsic
 bodies and the VM workflows that surround them. A future sometimes waits for just one service,
 then the native driver's completion switch performs the rest of the instruction or redispatches
 it. `VesContext::initialize_type_then` and `await_canonical_then_retry` in

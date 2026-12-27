@@ -471,7 +471,7 @@ The aligned static-reference atomic path has a known provenance limitation under
 ### Resume families
 
 1. **Re-run/resume interpreter control flow in-place**
-   - Uses `VmContinuation<'gc>` on `ThreadContext<'gc>`.
+   - Uses `ThreadContext::handler_unwinds`.
    - Covers preserving nested handler-unwind queues; instruction retry is a `Yield` with the
      instruction's operands intact.
 2. **Retain native progress and call managed code**
@@ -485,20 +485,18 @@ The aligned static-reference atomic path has a known provenance limitation under
    - A condition wait is retained by its activation and replies are checked against the effect
      kind and generation. Monitor release epochs only make waiters eligible to probe again;
      acquisition occurs inside a fresh mutation. Finalizer waits release the mutation and arena lease
-     while sleeping in bounded intervals so GC stops are serviced. MT waits use the captured
+     and park on their wake subscriptions (finalizer work and completion), so GC stops are
+     serviced without a polling interval. MT waits use the captured
      enqueue generation; calls made while `processing_finalizer` is set return immediately.
      `Monitor` calls use the same condition driver.
 3. **Return-value post-processing after a managed call returns**
    - Reflection calls transform their own results in their native activation.
 
-### `VmContinuation<'gc>`
+### `ThreadContext::handler_unwinds`
 
-`VmContinuation<'gc>` is the unified, `Collect`-traced encoding of cross-safe-point interpreter
-continuation state:
-
-- `None` — no pending continuation state.
-- `HandlerUnwinds(Vec<SavedHandlerUnwind<'gc>>)` — saved unwind states for nested
-  `leave`/`finally` transitions that may span safe points.
+`handler_unwinds: Vec<SavedHandlerUnwind<'gc>>` is the `Collect`-traced interpreter state that
+survives safe points: the saved unwind states for nested `leave`/`finally` transitions, innermost
+last. It is empty during normal execution.
 
 ### `VesContext` continuation API
 
@@ -506,7 +504,7 @@ continuation state:
 
 - `push_handler_unwind(state)`, `resume_handler_unwind(..)` and
   `discard_handler_unwinds_from(frame_index)` (`stack/context_ops.rs`) — mutate
-  `VmContinuation::HandlerUnwinds` as unwind work is suspended, resumed or abandoned.
+  `handler_unwinds` as unwind work is suspended, resumed or abandoned.
 
 ### Finite native copies
 
@@ -552,7 +550,7 @@ Write-barrier TLS buffers are drained on panic unwind by `WriteBarrierPanicFlush
 The `HeapManager` tracks object lifetimes, registration, and finalization:
 - **Finalization**: Scans registered objects during `finalize_check` and queues unreachable ones with finalizers. In MT the shared queue is `Finalizers` (`crates/dotnet-vm/src/finalizers.rs`); see [Global finalizer completion](#global-finalizer-completion).
 - **GC handles**: VM-wide handle slots are `SharedGcHandles` (`dotnet-runtime-memory/src/handles.rs`); see [Shared GC handle roots](#shared-gc-handle-roots).
-- Coordinates with `dotnet-runtime-memory/src/ops.rs`, whose `MemoryOps` trait extends `BaseMemoryOps` with `heap()`, `gc_handles()`, `has_global_pending_finalizers()` and `set_finalizer_registered(..)`. The concrete allocation paths (`new_object`, `new_vector`, `box_value`) live on the `MemoryOps` trait in `dotnet-vm-ops/src/ops.rs`.
+- Coordinates with `dotnet-runtime-memory/src/ops.rs`, whose `HeapOps` trait extends `dotnet-vm-ops`' `MemoryOps` with `heap()`, `gc_handles()`, `has_global_pending_finalizers()` and `set_finalizer_registered(..)`. The concrete allocation paths (`new_object`, `new_vector`, `box_value`) live on the `MemoryOps` trait in `dotnet-vm-ops/src/ops.rs`.
 
 ## RawMemoryAccess (`dotnet-runtime-memory/src/access.rs`)
 
@@ -572,7 +570,7 @@ A critical abstraction providing memory safety over unsafe heap storage. The cor
 ## FieldStorage (`dotnet-value/src/storage.rs`)
 
 Provides atomic-capable raw byte storage for object fields:
-- Backed uniformly by `dotnet_utils::sync::RwLock<Vec<u8>>` in every build configuration. The synchronization boundary selects `parking_lot::RwLock` with `multithreading` and the `RefCell`-based compatibility lock otherwise.
+- Backed by `dotnet_utils::sync::RwLock<FieldBytes>` in every build configuration. `FieldBytes` is `Ordinary` (a plain `Vec<u8>`, built by `FieldStorage::new`) or `Aligned` (an over-allocated buffer with an offset that places the payload at the layout's alignment, built by `FieldStorage::new_aligned`). Static storage uses the aligned form; instance storage uses the ordinary one. The synchronization boundary selects `parking_lot::RwLock` with `multithreading` and the `RefCell`-based compatibility lock otherwise.
 - Supports synchronised/atomic field access (`get_field_atomic`, `set_field_atomic`) under various memory ordering models.
 - Provides `raw_data_ptr()` returning `*mut u8` for low-level or STW-GC tracing access.
 - Atomic field access does not define ordering against overlapping non-atomic, different-width
@@ -599,7 +597,7 @@ All types stored in the GC heap or referenced by the VES stack must implement `g
 
 ### `gc-arena`: Mutation Token and `'gc` Branding Guarantees
 
-**Source reference:** `gc-arena` v0.6.0, `Arena::mutate` and `Arena::mutate_root`.
+**Source reference:** `gc-arena`, `Arena::mutate` and `Arena::mutate_root`.
 
 `gc-arena` enforces memory safety through two complementary mechanisms that every contributor working near the GC boundary must understand:
 

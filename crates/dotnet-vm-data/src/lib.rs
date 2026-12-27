@@ -38,19 +38,6 @@ pub use stack::{
     SynchronizedEntryState,
 };
 
-/// A `Collect`-able unified encoding of cross-GC-safe-point VM resumption state.
-/// Stored as `ThreadContext::continuation` so interpreter retry and handler-unwind state
-/// survives between `mutate_root` calls without escaping `'gc`. Native effects retain their
-/// progress separately in the activation stack.
-#[derive(Collect)]
-#[collect(no_drop, gc_lifetime = 'gc)]
-pub enum VmContinuation<'gc> {
-    /// No pending cross-safe-point state; normal execution.
-    None,
-    /// Nested exception-handler unwind states suspended by control flow inside a handler.
-    HandlerUnwinds(Vec<SavedHandlerUnwind<'gc>>),
-}
-
 /// Per-frame execution state for a single active method invocation.
 ///
 /// This corresponds to the ECMA-335 I.12.3.2 method-state model. `ip` is the

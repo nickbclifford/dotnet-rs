@@ -10,7 +10,6 @@ use crate::{
         receiver_object_generics,
     },
 };
-use dotnet_runtime_memory::ops::BaseMemoryOps;
 use dotnet_types::{
     TypeDescription,
     error::TypeResolutionError,
@@ -23,6 +22,7 @@ use dotnet_value::{
     pointer::ManagedPtr,
 };
 use dotnet_vm_data::frame_homes::FrameHomes;
+use dotnet_vm_ops::MemoryOps;
 use dotnet_vm_ops::NULL_REF_MSG;
 use dotnetdll::prelude::{
     BaseType, CallingConvention, Instruction, Kind, MethodSource, TypeSource, UserType,
@@ -392,14 +392,14 @@ impl<'a, 'gc> VmCallOps<'gc> for VesContext<'a, 'gc> {
         &mut self,
         target: UnifiedDispatchTarget<'_>,
         this_type: Option<TypeDescription>,
-        ctx: Option<&ResolutionContext<'_>>,
     ) -> StepResult {
         self.unified_dispatch_common(
             target,
             this_type,
-            ctx,
             "unified_dispatch",
-            Self::dispatch_method_with_arguments_known,
+            |ctx, method, lookup, count| {
+                ctx.dispatch_method_with_arguments(method, lookup, Some(count))
+            },
         )
     }
 
@@ -408,12 +408,10 @@ impl<'a, 'gc> VmCallOps<'gc> for VesContext<'a, 'gc> {
         &mut self,
         target: UnifiedDispatchTarget<'_>,
         this_type: Option<TypeDescription>,
-        ctx: Option<&ResolutionContext<'_>>,
     ) -> StepResult {
         self.unified_dispatch_common(
             target,
             this_type,
-            ctx,
             "unified_dispatch_tail",
             |ctx, method, lookup, _| ctx.dispatch_method_tail(method, lookup),
         )
@@ -440,12 +438,8 @@ impl<'a, 'gc> VmCallOps<'gc> for VesContext<'a, 'gc> {
     }
 
     #[inline]
-    fn unified_dispatch_jmp(
-        &mut self,
-        source: &MethodSource,
-        ctx: Option<&ResolutionContext<'_>>,
-    ) -> StepResult {
-        let context = ctx.cloned().unwrap_or_else(|| self.current_context());
+    fn unified_dispatch_jmp(&mut self, source: &MethodSource) -> StepResult {
+        let context = self.current_context();
 
         tracing::debug!("unified_dispatch_jmp: source={:?}", source);
 
@@ -618,22 +612,6 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
         }
     }
 
-    fn dispatch_method_with_arguments_known(
-        &mut self,
-        method: MethodDescription,
-        lookup: GenericLookup,
-        argument_count: usize,
-    ) -> StepResult {
-        self.dispatch_method_with_arguments(method, lookup, Some(argument_count))
-    }
-
-    pub(crate) fn invocation_destination_for_count(
-        &self,
-        argument_count: usize,
-    ) -> Result<dotnet_vm_data::FrameReturnDestination, crate::error::VmError> {
-        self.caller_destination_for_count(argument_count)
-    }
-
     pub(crate) fn redirect_destination_for_count(
         &self,
         argument_count: usize,
@@ -648,10 +626,10 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
         }) {
             return Ok(dotnet_vm_data::FrameReturnDestination::Native(destination));
         }
-        self.caller_destination_for_count(argument_count)
+        self.invocation_destination_for_count(argument_count)
     }
 
-    fn caller_destination_for_count(
+    pub(crate) fn invocation_destination_for_count(
         &self,
         argument_count: usize,
     ) -> Result<dotnet_vm_data::FrameReturnDestination, crate::error::VmError> {
@@ -1229,11 +1207,10 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
         &mut self,
         target: UnifiedDispatchTarget<'_>,
         this_type: Option<TypeDescription>,
-        ctx: Option<&ResolutionContext<'_>>,
         dispatch_label: &str,
         dispatch_fn: fn(&mut Self, MethodDescription, GenericLookup, usize) -> StepResult,
     ) -> StepResult {
-        let context = ctx.cloned().unwrap_or_else(|| self.current_context());
+        let context = self.current_context();
 
         tracing::debug!(
             "{}: pre_resolved={}, this_type={:?}",

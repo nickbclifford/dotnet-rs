@@ -72,7 +72,7 @@ pub fn memmove_select<'gc, T: UnsafeIntrinsicHost<'gc>>(
         let Ok(target) = method.own_method_arg(generics, 0) else {
             return NativeSelection::Fallback;
         };
-        let Ok(layout) = ctx.unsafe_type_layout(target.clone()) else {
+        let Ok(layout) = ctx.type_layout(target.clone()) else {
             return NativeSelection::Fallback;
         };
         layout.size().as_usize()
@@ -149,7 +149,7 @@ pub fn intrinsic_buffer_memmove<'gc, T: UnsafeIntrinsicHost<'gc>>(
         len as usize
     } else {
         let target = dotnet_vm_ops::vm_try!(method.own_method_arg(generics, 0));
-        let layout = dotnet_vm_ops::vm_try!(ctx.unsafe_type_layout(target.clone()));
+        let layout = dotnet_vm_ops::vm_try!(ctx.type_layout(target.clone()));
         let Some(bytes) = layout.size().as_usize().checked_mul(len as usize) else {
             return ctx.throw_by_name_with_message(
                 "System.OverflowException",
@@ -248,7 +248,7 @@ pub fn fill_select<'gc, T: UnsafeIntrinsicHost<'gc>>(
     let Ok(target) = method.cloned_own_method_arg(generics, 0) else {
         return NativeSelection::Fallback;
     };
-    let Ok(layout) = ctx.unsafe_type_layout(target) else {
+    let Ok(layout) = ctx.type_layout(target) else {
         return NativeSelection::Fallback;
     };
     let byte_compatible = layout.size().as_usize() == 1
@@ -296,7 +296,7 @@ pub fn intrinsic_span_helpers_fill<'gc, T: UnsafeIntrinsicHost<'gc>>(
     };
 
     let target = dotnet_vm_ops::vm_try!(method.cloned_own_method_arg(generics, 0));
-    let layout = dotnet_vm_ops::vm_try!(ctx.unsafe_type_layout(target));
+    let layout = dotnet_vm_ops::vm_try!(ctx.type_layout(target));
     let elem_size = layout.size().as_usize();
 
     // Fast path for byte-compatible fills.

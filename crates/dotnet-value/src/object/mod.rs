@@ -42,11 +42,6 @@ pub fn register_object_ptr(ptr: usize) {
     OBJECT_REGISTRY.insert(ptr);
 }
 
-#[cfg(feature = "fuzzing")]
-pub fn is_valid_object_ptr(ptr: usize) -> bool {
-    OBJECT_REGISTRY.contains(&ptr)
-}
-
 // The compact Tag-5 codec reserves the top 16 address bits and requires a 64-bit pointer.
 #[cfg(all(feature = "multithreading", not(target_pointer_width = "64")))]
 compile_error!("the multithreaded ObjectRef compact codec requires 64-bit pointers");

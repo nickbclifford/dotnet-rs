@@ -6,7 +6,6 @@
 //! `DOTNET_RS_TRACE_LEVEL`. Set `DOTNET_RS_TRACE_METHODS` to a comma-separated list of
 //! method-name substrings to bound method entry/exit tracing to selected members.
 use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
-use dotnet_metrics::{CacheStats, RuntimeMetrics};
 use gc_arena::static_collect;
 use std::{
     env,
@@ -59,15 +58,6 @@ enum LogEntry {
     ThreadSafepoint(usize, dotnet_utils::ArenaId, String),
     #[cfg(feature = "multithreading")]
     StwStart(usize, usize),
-    DumpStack(Vec<String>, Vec<(usize, String)>),
-    DumpFrame(usize, String, usize, usize, usize, usize, usize),
-    DumpHeapObject(usize, String, String),
-    DumpHeapSnapshotStart(usize),
-    DumpHeapSnapshotEnd,
-    DumpStaticsSnapshot(String),
-    DumpFullStateHeader,
-    DumpGcStats(usize, usize, usize, usize, usize),
-    DumpRuntimeMetrics(u64, u64, u64, u64, Box<CacheStats>),
     DroppedByBackpressure(u64),
     Flush(u64, Sender<()>),
 }
@@ -330,96 +320,6 @@ impl Tracer {
                 LogEntry::StwStart(indent, active_threads) => {
                     info!(target: "thread", frame = indent, "{:indent$}⚙ STOP-THE-WORLD START ({} active threads)", "", active_threads, indent = indent * 2);
                 }
-                LogEntry::DumpStack(stack_contents, frame_markers) => {
-                    debug!("STACK SNAPSHOT");
-                    for (idx, content) in stack_contents.iter().enumerate().rev() {
-                        let markers: Vec<_> = frame_markers
-                            .iter()
-                            .filter(|(pos, _)| *pos == idx)
-                            .map(|(_, label)| label.as_str())
-                            .collect();
-                        for marker in markers {
-                            debug!("╟─ {} ", marker);
-                        }
-                        debug!("║ [{:4}] {}", idx, content);
-                    }
-                }
-                LogEntry::DumpFrame(
-                    frame_idx,
-                    method_name,
-                    ip,
-                    args_base,
-                    locals_base,
-                    stack_base,
-                    stack_height,
-                ) => {
-                    debug!("FRAME #{} - {}", frame_idx, method_name);
-                    debug!("║ IP:           {:04}", ip);
-                    debug!("║ Arguments:    base = {}", args_base);
-                    debug!("║ Locals:       base = {}", locals_base);
-                    debug!(
-                        "║ Stack:        base = {}, height = {}",
-                        stack_base, stack_height
-                    );
-                }
-                LogEntry::DumpHeapObject(ptr_addr, obj_type, details) => {
-                    debug!("OBJECT @ {:#x} ({})", ptr_addr, obj_type);
-                    if !details.is_empty() {
-                        debug!("║ Details: {}", details);
-                    }
-                }
-                LogEntry::DumpHeapSnapshotStart(object_count) => {
-                    debug!("=== HEAP SNAPSHOT START ({} objects) ===", object_count);
-                }
-                LogEntry::DumpHeapSnapshotEnd => {
-                    debug!("=== HEAP SNAPSHOT END ===");
-                }
-                LogEntry::DumpStaticsSnapshot(statics_debug) => {
-                    debug!("=== STATICS SNAPSHOT START ===");
-                    for line in statics_debug.lines() {
-                        debug!("║ {}", line);
-                    }
-                    debug!("=== STATICS SNAPSHOT END ===");
-                }
-                LogEntry::DumpFullStateHeader => {
-                    debug!(
-                        "╔══════════════════════════════════════════════════════════════════════════════╗"
-                    );
-                    debug!(
-                        "║ FULL RUNTIME STATE SNAPSHOT                                                  ║"
-                    );
-                    debug!(
-                        "╚══════════════════════════════════════════════════════════════════════════════╝"
-                    );
-                }
-                LogEntry::DumpGcStats(
-                    finalization_queue,
-                    pending_finalization,
-                    pinned_objects,
-                    gc_handles,
-                    all_objects,
-                ) => {
-                    debug!("║ GC Statistics:");
-                    debug!("║   Finalization Queue:   {:>12}", finalization_queue);
-                    debug!("║   Pending Finalizers:   {:>12}", pending_finalization);
-                    debug!("║   Pinned Objects:       {:>12}", pinned_objects);
-                    debug!("║   GC Handles:           {:>12}", gc_handles);
-                    debug!("║   Total Managed Objects:{:>12}", all_objects);
-                }
-                LogEntry::DumpRuntimeMetrics(
-                    gc_count,
-                    gc_total_us,
-                    lock_count,
-                    lock_total_us,
-                    stats,
-                ) => {
-                    debug!("║ Runtime Metrics:");
-                    debug!("║   GC Pause Count:       {:>12}", gc_count);
-                    debug!("║   GC Pause Total:       {:>12} μs", gc_total_us);
-                    debug!("║   Lock Wait Count:      {:>12}", lock_count);
-                    debug!("║   Lock Wait Total:      {:>12} μs", lock_total_us);
-                    debug!("{}", *stats);
-                }
                 LogEntry::DroppedByBackpressure(dropped) => {
                     warn!(
                         target: "tracer",
@@ -593,94 +493,6 @@ impl Tracer {
     pub fn trace_stw_start(&self, indent: usize, active_threads: usize) {
         self.send(LogEntry::StwStart(indent, active_threads));
     }
-
-    // Snapshots
-    pub fn dump_stack_state(&self, stack_contents: &[String], frame_markers: &[(usize, String)]) {
-        self.send(LogEntry::DumpStack(
-            stack_contents.to_vec(),
-            frame_markers.to_vec(),
-        ));
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn dump_frame_state(
-        &self,
-        frame_idx: usize,
-        method_name: &str,
-        ip: usize,
-        args_base: usize,
-        locals_base: usize,
-        stack_base: usize,
-        stack_height: usize,
-    ) {
-        self.send(LogEntry::DumpFrame(
-            frame_idx,
-            method_name.to_string(),
-            ip,
-            args_base,
-            locals_base,
-            stack_base,
-            stack_height,
-        ));
-    }
-
-    pub fn dump_heap_object(&self, ptr_addr: usize, obj_type: &str, details: &str) {
-        self.send(LogEntry::DumpHeapObject(
-            ptr_addr,
-            obj_type.to_string(),
-            details.to_string(),
-        ));
-    }
-
-    pub fn dump_heap_snapshot_start(&self, object_count: usize) {
-        self.send(LogEntry::DumpHeapSnapshotStart(object_count));
-    }
-
-    pub fn dump_heap_snapshot_end(&self) {
-        self.send(LogEntry::DumpHeapSnapshotEnd);
-    }
-
-    pub fn dump_statics_snapshot(&self, statics_debug: &str) {
-        self.send(LogEntry::DumpStaticsSnapshot(statics_debug.to_string()));
-    }
-
-    pub fn dump_full_state_header(&self) {
-        self.send(LogEntry::DumpFullStateHeader);
-    }
-
-    pub fn dump_gc_stats(
-        &self,
-        finalization_queue: usize,
-        pending_finalization: usize,
-        pinned_objects: usize,
-        gc_handles: usize,
-        all_objects: usize,
-    ) {
-        self.send(LogEntry::DumpGcStats(
-            finalization_queue,
-            pending_finalization,
-            pinned_objects,
-            gc_handles,
-            all_objects,
-        ));
-    }
-
-    pub fn dump_runtime_metrics(&self, metrics: &RuntimeMetrics, stats: CacheStats) {
-        use std::sync::atomic::Ordering;
-
-        let gc_pause_total = metrics.gc_pause_total_us.load(Ordering::Relaxed);
-        let gc_pause_count = metrics.gc_pause_count.load(Ordering::Relaxed);
-        let lock_count = metrics.lock_contention_count.load(Ordering::Relaxed);
-        let lock_total = metrics.lock_contention_total_us.load(Ordering::Relaxed);
-
-        self.send(LogEntry::DumpRuntimeMetrics(
-            gc_pause_count,
-            gc_pause_total,
-            lock_count,
-            lock_total,
-            Box::new(stats),
-        ));
-    }
 }
 
 impl Default for Tracer {
@@ -824,7 +636,6 @@ fn init_tracing() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dotnet_metrics::{CacheKind, CacheSize, CacheSizes};
     use std::time::Duration;
 
     #[test]
@@ -955,33 +766,6 @@ mod tests {
 
         assert!(res.is_none());
         assert!(!called.load(Ordering::Relaxed));
-    }
-
-    #[test]
-    fn runtime_metrics_dump_uses_supplied_cache_stats() {
-        let (sender, receiver) = bounded::<LogEntry>(1);
-        let tracer = Tracer {
-            sender: Some(sender),
-            dropped_by_backpressure: Arc::new(AtomicU64::new(0)),
-            method_filter: None,
-        };
-        let metrics = RuntimeMetrics::new();
-        let mut sizes = CacheSizes::default();
-        sizes.caches[CacheKind::Layout.as_index()] = CacheSize {
-            entries: 37,
-            pointer_bytes: 128,
-        };
-        let stats = metrics.cache_statistics(sizes);
-
-        tracer.dump_runtime_metrics(&metrics, stats);
-
-        let entry = receiver
-            .recv_timeout(Duration::from_millis(100))
-            .expect("runtime metrics dump should be emitted");
-        let LogEntry::DumpRuntimeMetrics(_, _, _, _, stats) = entry else {
-            panic!("runtime metrics dump emitted the wrong log entry");
-        };
-        assert_eq!(stats.layout.size, 37);
     }
 
     #[test]

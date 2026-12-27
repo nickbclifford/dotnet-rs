@@ -15,7 +15,7 @@ performance improvements to the resulting runtime.
 
 ## Problem and scope
 
-The [async runtime review](../async-runtime-review.html#07-redesign-the-scheduler-boundary-not-necessarily-the-threading-model)
+The async runtime review (`docs/async-runtime-review.html`, deleted after plans 29–35 completed; last present at commit `5ff1f750`)
 proposes combining notification and wait registration while leaving individual condition
 semantics with their owners. Today `PendingWait::sleep_action` and `NativeWaitSleep::wait`
 in `stack/native_effects.rs` select monitor and event epochs, deadline sleeps, blind

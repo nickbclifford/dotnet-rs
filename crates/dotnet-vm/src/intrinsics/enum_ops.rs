@@ -1,7 +1,7 @@
 use crate::{
     StepResult,
     stack::ops::{
-        CachedEnumFormat, EnumInfoCacheEntry, EnumInfoCacheOps, ExceptionOps, LoaderOps, MemoryOps,
+        CachedEnumFormat, EnumInfoCacheEntry, EnumInfoCacheOps, ExceptionOps, HeapOps, LoaderOps,
         RawMemoryOps, TypedStackOps, VesOps,
     },
 };
@@ -258,7 +258,7 @@ fn write_array_element<'gc, T: RawMemoryOps<'gc>>(
     }
 }
 
-fn create_values_array<'gc, T: MemoryOps<'gc> + RawMemoryOps<'gc>>(
+fn create_values_array<'gc, T: HeapOps<'gc> + RawMemoryOps<'gc>>(
     ctx: &mut T,
     storage: &ConcreteType,
     scalar: Scalar,
@@ -288,7 +288,7 @@ fn create_values_array<'gc, T: MemoryOps<'gc> + RawMemoryOps<'gc>>(
     Ok(array)
 }
 
-fn create_names_array<'gc, T: MemoryOps<'gc> + RawMemoryOps<'gc> + TypedStackOps<'gc>>(
+fn create_names_array<'gc, T: HeapOps<'gc> + RawMemoryOps<'gc> + TypedStackOps<'gc>>(
     ctx: &mut T,
     enum_type: &TypeDescription,
     names: &[String],
@@ -326,7 +326,7 @@ fn create_enum_info<'gc, T>(
     get_names: bool,
 ) -> Result<EnumInfoCacheEntry<'gc>, StepResult>
 where
-    T: LoaderOps + MemoryOps<'gc> + RawMemoryOps<'gc> + TypedStackOps<'gc>,
+    T: LoaderOps + HeapOps<'gc> + RawMemoryOps<'gc> + TypedStackOps<'gc>,
 {
     let (scalar, width, signed) = storage_layout;
     let mask = (1u128 << width) - 1;
@@ -474,7 +474,7 @@ pub(super) fn enum_get_enum_info<
     T: EnumInfoCacheOps<'gc>
         + ExceptionOps<'gc>
         + LoaderOps
-        + MemoryOps<'gc>
+        + HeapOps<'gc>
         + RawMemoryOps<'gc>
         + TypedStackOps<'gc>
         + ReflectionIntrinsicHost<'gc>,
@@ -645,7 +645,7 @@ pub(super) fn enum_internal_box_enum<
     'gc,
     T: ExceptionOps<'gc>
         + LoaderOps
-        + MemoryOps<'gc>
+        + HeapOps<'gc>
         + TypedStackOps<'gc>
         + ReflectionIntrinsicHost<'gc>,
 >(

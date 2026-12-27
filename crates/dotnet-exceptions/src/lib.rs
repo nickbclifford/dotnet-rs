@@ -494,13 +494,6 @@ impl ExceptionHandlingSystem {
                             ctx.evaluation_stack_mut().suspend_above(stack_base);
                             ctx.frame_stack_mut().suspend_above(frame_index);
 
-                            let (ip, height) = {
-                                let frame = &ctx.frame_stack().frames[frame_index];
-                                (frame.state.ip, frame.stack_height)
-                            };
-                            *ctx.original_ip_mut() = ip;
-                            *ctx.original_stack_height_mut() = height;
-
                             let frame = &mut ctx.frame_stack_mut().frames[frame_index];
                             frame.state.ip = *clause_offset;
                             frame.stack_height = StackSlotIndex::new(0);

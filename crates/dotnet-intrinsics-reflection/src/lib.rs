@@ -28,14 +28,13 @@
 use dotnet_types::{
     TypeDescription,
     error::TypeResolutionError,
-    generics::{ConcreteType, GenericLookup},
+    generics::GenericLookup,
     members::{FieldDescription, MethodDescription},
     resolution::ResolutionS,
     runtime::RuntimeType,
 };
 use dotnet_value::{
     StackValue,
-    layout::LayoutManager,
     object::{Object, ObjectRef},
 };
 use dotnet_vm_data::MethodInfo;
@@ -44,7 +43,6 @@ use dotnet_vm_ops::{
     ops::{ReflectionBaseOps, TypeLayoutOps},
 };
 use dotnetdll::prelude::{MethodType, UserType};
-use std::sync::Arc;
 
 pub mod attribute_data;
 pub mod common;
@@ -113,13 +111,6 @@ pub trait ResolutionContextHost<'gc>: TypeLayoutOps {
         method: MethodInfo<'static>,
         generic_inst: GenericLookup,
     ) -> Result<(), dotnet_types::error::VmError>;
-
-    fn reflection_type_layout(
-        &self,
-        t: ConcreteType,
-    ) -> Result<Arc<LayoutManager>, TypeResolutionError> {
-        self.type_layout(t)
-    }
 }
 
 pub trait ReflectionRegistryHost<'gc> {

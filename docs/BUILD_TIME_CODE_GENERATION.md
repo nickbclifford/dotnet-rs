@@ -25,7 +25,7 @@ These are emitted as three generated files (`instruction_dispatch.rs`, `intrinsi
 
 ### Source: `support_slots.def`
 
-`crates/dotnet-assemblies/support_slots.def` is the authoritative declarative contract for the 21 support fields whose storage Rust accesses. Each row supplies a stable numeric semantic ID, a `WellKnown` declaring owner, field name and staticness, the exact ECMA-335 signature, its Rust storage representation, one required typed primary accessor, and any explicitly allowed alternate or layout-only view. The parser in `dotnet-build-tools::support_slots` rejects malformed records and contract inconsistencies.
+`crates/dotnet-assemblies/support_slots.def` is the authoritative declarative contract for the support fields whose storage Rust accesses. Each row supplies a stable numeric semantic ID, a `WellKnown` declaring owner, field name and staticness, the exact ECMA-335 signature, its Rust storage representation, one required typed primary accessor, and any explicitly allowed alternate or layout-only view. The parser in `dotnet-build-tools::support_slots` rejects malformed records and contract inconsistencies.
 
 Numeric IDs are ABI values: new slots must receive a new ID and existing IDs must not be renumbered. The current schema requires a dense `1..N` sequence, so supporting a retired/reserved ID requires an explicit schema and generated-lookup migration before removing its row. The semantic name, rather than a string field-kind table or a type/field pair, is the identity carried by the generated `RuntimeSlotId` enum.
 
@@ -39,7 +39,7 @@ The assembly build script parses the definition and writes both products into `$
 
 This ordering deliberately also generates the Rust/C# contract artifacts in analysis skip mode. Skip mode writes or retains an empty `support.dll` stub only so Rust's `include_bytes!` compiles; it does not compile the C# support assembly and must not be treated as C# or loader-contract validation.
 
-At loader initialization, the support assembly's annotations are checked against the generated descriptors: the attribute constructor must use generated `RuntimeSlotId`, every ID must occur once at its prescribed owner/field, staticness and the full signature must match, and all 21 IDs must be present. The resulting registry binds an ID to the exact resolved declaring descriptor. Generated accessors consequently cannot select a same-named field from another assembly.
+At loader initialization, the support assembly's annotations are checked against the generated descriptors: the attribute constructor must use generated `RuntimeSlotId`, every ID must occur once at its prescribed owner/field, staticness and the full signature must match, and every ID in the definition must be present. The resulting registry binds an ID to the exact resolved declaring descriptor. Generated accessors consequently cannot select a same-named field from another assembly.
 
 The contract distinguishes storage access from two intentional exceptions. The three runtime-handle `nint` fields have generated `ObjectRef` accessors (and one width-checked `usize` view) so layout can trace their actual runtime references. Span and ReadOnlySpan have separate generated IDs and layout-only accessors because their byref fields are consumed for layout rather than ordinary storage access.
 
@@ -193,7 +193,7 @@ When searching, `IntrinsicRegistry` formats the appropriate key string into a st
 - `IntrinsicEntry` supports a `filter_name` for conditional intrinsic behavior. When parsing a `#[dotnet_intrinsic]` attribute, the build script automatically generates a filter function name based on the handler name and a hash of the signature.
 - This filter is stored in the `StaticIntrinsicEntry`. At runtime, `IntrinsicRegistry::get_metadata` invokes the filter function with the current `MethodDescription`. The handler is only selected if the filter returns `true` (or if no filter is present).
 - This allows multiple intrinsic handlers to register for the same string key (e.g., generic methods where the behavior depends on the generic type arguments), using the filter to disambiguate at resolution time.
-- `get_metadata()` provides an `IntrinsicMetadata` struct that includes the `IntrinsicKind` (`Static`, `VirtualOverride` or `DirectIntercept`), the underlying handler, and the filter function. This information helps the runtime determine if an intrinsic should bypass normal virtual dispatch.
+- `get_metadata()` provides an `IntrinsicMetadata` struct holding the selected handler and whether it runs through native entry. Overload filters are applied during the lookup and are not part of the result.
 
 ## Proc Macro Crates
 

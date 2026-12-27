@@ -144,14 +144,14 @@ pub struct InitializerClaim {
     armed: bool,
 }
 
-// SAFETY: F6.InitializerClaimLifetime — the claim retains only an atomic word, synchronization
+// INVARIANT: F6.InitializerClaimLifetime — the claim retains only an atomic word, synchronization
 // primitives, an owner ID and an armed bit. Its destructor only publishes failure and notifies.
-unsafe impl dotnet_vm_data::stack::InitializerClaim for InitializerClaim {
-    fn succeed(&mut self) {
+impl InitializerClaim {
+    pub fn succeed(&mut self) {
         self.initialization.finish(self.owner, true);
         self.armed = false;
     }
-    fn fail(&mut self) {
+    pub fn fail(&mut self) {
         self.initialization.finish(self.owner, false);
         self.armed = false;
     }
@@ -1113,7 +1113,6 @@ mod wait_graph_guard_tests {
 #[cfg(test)]
 mod initialization_tests {
     use super::*;
-    use dotnet_vm_data::stack::InitializerClaim as _;
 
     #[test]
     fn initialization_transition_table() {

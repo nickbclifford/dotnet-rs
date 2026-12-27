@@ -60,8 +60,7 @@ pub fn intrinsic_runtime_field_handle_from_int_ptr<'gc, T: ReflectionIntrinsicHo
         .rfh_value_field(&handle.instance_storage, handle_type)
         .expect("validated RuntimeFieldHandle support slot")
         .write(field_object);
-    let layout =
-        dotnet_vm_ops::vm_try!(ctx.reflection_type_layout(ConcreteType::from(handle_type)));
+    let layout = dotnet_vm_ops::vm_try!(ctx.type_layout(ConcreteType::from(handle_type)));
     // SAFETY: F2.DescriptorMatchesEcmaLayout; F10.RawMemoryAccessValid — `pointer` is the
     // by-reference `this` argument for RuntimeFieldHandle::.ctor, and the complete value is written
     // with the resolved layout of that exact support type.

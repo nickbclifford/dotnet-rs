@@ -8,7 +8,7 @@ use crate::{
 };
 use dotnet_assemblies::AssemblyLoader;
 use dotnet_macros::dotnet_intrinsic;
-use dotnet_runtime_memory::ops::MemoryOps;
+use dotnet_runtime_memory::ops::HeapOps;
 use dotnet_types::{
     TypeDescription,
     generics::{ConcreteType, GenericLookup},
@@ -24,7 +24,7 @@ use dotnet_vm_ops::NULL_REF_MSG;
 use dotnetdll::prelude::{BaseType, MethodType, TypeSource, UserType};
 
 #[dotnet_intrinsic("object System.Object::MemberwiseClone()")]
-pub fn object_memberwise_clone<'gc, T: TypedStackOps<'gc> + ExceptionOps<'gc> + MemoryOps<'gc>>(
+pub fn object_memberwise_clone<'gc, T: TypedStackOps<'gc> + ExceptionOps<'gc> + HeapOps<'gc>>(
     ctx: &mut T,
     _method: MethodDescription,
     _lookup: &GenericLookup,
@@ -61,7 +61,7 @@ pub fn runtime_helpers_try_get_hash_code<'gc, T: TypedStackOps<'gc>>(
 #[dotnet_intrinsic("string System.Object::ToString()")]
 pub(super) fn object_to_string<
     'gc,
-    T: EvalStackOps<'gc> + TypedStackOps<'gc> + MemoryOps<'gc> + ExceptionOps<'gc> + LoaderOps,
+    T: EvalStackOps<'gc> + TypedStackOps<'gc> + HeapOps<'gc> + ExceptionOps<'gc> + LoaderOps,
 >(
     ctx: &mut T,
     _method: MethodDescription,

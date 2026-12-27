@@ -675,7 +675,6 @@ name = "dotnet-tracer"
 version = "0.1.0"
 dependencies = [
  "crossbeam-channel",
- "dotnet-metrics",
  "dotnet-utils",
  "gc-arena",
  "tracing",

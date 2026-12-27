@@ -475,7 +475,7 @@ impl GlobalCaches {
         }
         let result =
             crate::intrinsics::classify_intrinsic(method, loader, Some(&self.intrinsic_registry));
-        self.intrinsic_cache.insert(method.clone(), result.clone());
+        self.intrinsic_cache.insert(method.clone(), result);
         result
     }
 

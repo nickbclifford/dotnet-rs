@@ -43,7 +43,8 @@ fn classify_delegate_dispatch<T: LoaderOps>(
     }
 }
 
-fn is_type_or_ancestor_named<T, F>(ctx: &T, td: TypeDescription, matches_name: F) -> bool
+/// Whether `td` or one of its ancestors has a canonical name accepted by `matches_name`.
+pub fn is_type_or_ancestor_named<T, F>(ctx: &T, td: TypeDescription, matches_name: F) -> bool
 where
     T: LoaderOps,
     F: Fn(&str) -> bool,
