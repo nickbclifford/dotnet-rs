@@ -580,7 +580,7 @@ Provides atomic-capable raw byte storage for object fields:
 ## Object Representation (`dotnet-value/src/object/`)
 
 Heap objects are represented via several layers of abstraction, split across `mod.rs`, `heap_storage.rs`, and `types.rs`:
-- **`HeapStorage`**: Enum holding distinct memory models: `Vec(Box<Vector>)`, `Obj(Box<Object>)`, `Str(CLRString)`, `Boxed(Box<Object>)` (the non-string variants are boxed).
+- **`HeapStorage`**: Enum holding distinct memory models: `Vec(Box<Vector>)`, `Obj(Box<Object>)`, `Str(CLRString)`, `Boxed(Box<Object>)`, `Opaque(Option<Box<OpaqueState>>)` (the non-string variants are boxed). `Opaque` is VM-owned state with no managed type of its own: a traced `Vec<StackValue>` plus a `'static` record the VM interprets, taken back once with `ObjectRef::take_opaque`. Runtime-async uses it to hold a detached method activation ([plan 40](plans/40-runtime-async.md)).
 - **`ObjectInner`**: Wraps `HeapStorage` and unconditionally carries `owner_id: ArenaId` in all build configurations. Under `cfg(any(feature = "memory-validation", debug_assertions))` (i.e. also in all debug builds) it embeds a `magic` number (`0x5AFE_0B1E_C700_0000`).
 - **`ObjectPtr`**: A transparent, Send/Sync wrapper over a raw pointer to a `ThreadSafeLock<ObjectInner>`. Used primarily for cross-arena references.
 - **`ObjectRef`**: A GC-managed handle wrapping the `ThreadSafeLock`. Implements `PointerLike` and `Collect`.

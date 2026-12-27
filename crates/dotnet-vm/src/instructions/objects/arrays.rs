@@ -333,6 +333,8 @@ enum StoredType {
         element: dotnet_types::generics::ConcreteType,
         rank: usize,
     },
+    /// VM state, which a type query sees as a plain object.
+    Opaque,
 }
 
 impl StoredType {
@@ -343,6 +345,7 @@ impl StoredType {
                 type_generics: object.generics.type_generics.clone(),
             },
             HeapStorage::Str(_) => Self::String,
+            HeapStorage::Opaque(_) => Self::Opaque,
             HeapStorage::Vec(v) => Self::Array {
                 element: v.element.clone(),
                 rank: v.dims.len(),
@@ -362,7 +365,7 @@ impl StoredType {
                 *description == object.description
                     && *type_generics == object.generics.type_generics
             }
-            (Self::String, HeapStorage::Str(_)) => true,
+            (Self::String, HeapStorage::Str(_)) | (Self::Opaque, HeapStorage::Opaque(_)) => true,
             (Self::Array { element, rank }, HeapStorage::Vec(v)) => {
                 *rank == v.dims.len() && *element == v.element
             }
@@ -401,7 +404,7 @@ impl StoreCheckMemo {
             HeapStorage::Obj(object) | HeapStorage::Boxed(object) => {
                 object.description.index.hash(&mut hasher);
             }
-            HeapStorage::Str(_) => {}
+            HeapStorage::Str(_) | HeapStorage::Opaque(_) => {}
             HeapStorage::Vec(v) => {
                 v.element.hash(&mut hasher);
                 v.dims.len().hash(&mut hasher);
@@ -642,7 +645,7 @@ pub fn ldlen<
     let len = match &inner.storage {
         HeapStorage::Vec(v) => v.layout.length as isize,
         HeapStorage::Str(s) => s.len() as isize,
-        HeapStorage::Obj(_) => {
+        HeapStorage::Obj(_) | HeapStorage::Opaque(_) => {
             return ctx.throw_by_name_with_message("System.InvalidCastException", INVALID_CAST_MSG);
         }
         HeapStorage::Boxed(_) => {

@@ -484,7 +484,7 @@ impl<'gc> ObjectRef<'gc> {
             #[cfg(feature = "bench-instrumentation")]
             dotnet_metrics::record_active_allocation_pressure(
                 match &value {
-                    HeapStorage::Obj(_) | HeapStorage::Boxed(_) => {
+                    HeapStorage::Obj(_) | HeapStorage::Boxed(_) | HeapStorage::Opaque(_) => {
                         dotnet_metrics::AllocationPressureSource::Object
                     }
                     HeapStorage::Vec(_) => dotnet_metrics::AllocationPressureSource::Vector,
@@ -702,6 +702,7 @@ impl<'gc> ObjectRef<'gc> {
                 HeapStorage::Obj(_) => "Obj",
                 HeapStorage::Str(_) => "Str",
                 HeapStorage::Boxed(_) => "Boxed",
+                HeapStorage::Opaque(_) => "Opaque",
             };
             // invariant: try_as_object callers must only use object references whose heap storage
             // kind has already been established; a different variant indicates VM heap corruption.
@@ -730,6 +731,7 @@ impl<'gc> ObjectRef<'gc> {
                 HeapStorage::Obj(_) => "Obj",
                 HeapStorage::Str(_) => "Str",
                 HeapStorage::Boxed(_) => "Boxed",
+                HeapStorage::Opaque(_) => "Opaque",
             };
             // invariant: try_as_object_mut callers must only use object references whose heap
             // storage kind has already been established; a different variant is a VM heap bug.
@@ -804,6 +806,7 @@ impl<'gc> ObjectRef<'gc> {
                 HeapStorage::Obj(_) => "Obj",
                 HeapStorage::Str(_) => "Str",
                 HeapStorage::Boxed(_) => "Boxed",
+                HeapStorage::Opaque(_) => "Opaque",
             };
             panic!(
                 "called ObjectRef::as_object on non-object heap reference: variant={}",
@@ -828,6 +831,7 @@ impl<'gc> ObjectRef<'gc> {
                 HeapStorage::Obj(_) => "Obj",
                 HeapStorage::Str(_) => "Str",
                 HeapStorage::Boxed(_) => "Boxed",
+                HeapStorage::Opaque(_) => "Opaque",
             };
             panic!(
                 "called ObjectRef::as_object_mut on non-object heap reference: variant={}",
@@ -929,6 +933,29 @@ impl<'gc> ObjectRef<'gc> {
         index
     }
 
+    /// Takes the VM state out of a [`HeapStorage::Opaque`] object, leaving it empty. `None` for
+    /// a null reference, any other kind of object, or state that was already taken.
+    pub fn take_opaque(&self, gc: GCHandle<'gc>) -> Option<Box<heap_storage::OpaqueState<'gc>>> {
+        let ObjectRef(Some(o)) = &self else {
+            return None;
+        };
+        #[cfg(feature = "multithreading")]
+        let mut inner = if ObjectPtr::from_handle(*o).owner_id() != get_current_thread_id() {
+            // SAFETY: F1.GcHandleRooted — the object is rooted and its owner is retained. This
+            // guarded write only removes GC children from the object, so the owner's backward
+            // barrier has nothing to record.
+            unsafe { o.borrow_mut_unbarriered(gc.mutation()) }
+        } else {
+            ThreadSafeLock::borrow_mut(*o, &gc)
+        };
+        #[cfg(not(feature = "multithreading"))]
+        let mut inner = ThreadSafeLock::borrow_mut(*o, &gc);
+        match &mut inner.storage {
+            HeapStorage::Opaque(state) => state.take(),
+            _ => None,
+        }
+    }
+
     /// Safely accesses the object's data as a byte slice.
     ///
     /// This method ensures that the object is locked for the duration of the access
@@ -954,6 +981,7 @@ impl<'gc> ObjectRef<'gc> {
                 f(bytes)
             }
             HeapStorage::Boxed(o) => o.instance_storage.with_data(f),
+            HeapStorage::Opaque(_) => f(&[]),
         }
     }
 
@@ -973,6 +1001,7 @@ impl<'gc> ObjectRef<'gc> {
             HeapStorage::Vec(v) => f(&mut v.storage),
             HeapStorage::Obj(o) => o.instance_storage.with_data_mut(f),
             HeapStorage::Boxed(o) => o.instance_storage.with_data_mut(f),
+            HeapStorage::Opaque(_) => f(&mut []),
             HeapStorage::Str(s) => {
                 // SAFETY: F10.RawMemoryAccessValid — `CLRString` stores UTF-16 `u16` code units. Casting to
                 // `*mut u8` is valid (`u8` alignment <= `u16` alignment), and
@@ -1001,6 +1030,7 @@ impl Debug for ObjectRef<'_> {
                     HeapStorage::Vec(v) => format!("{:?}[{}]", v.element, v.layout.length),
                     HeapStorage::Str(s) => format!("{:?}", s),
                     HeapStorage::Boxed(o) => format!("boxed {}", o.description.type_name()),
+                    HeapStorage::Opaque(_) => "VM state".to_owned(),
                 };
                 write!(f, "{} @ {:#?}", desc, Gc::as_ptr(gc))
             }

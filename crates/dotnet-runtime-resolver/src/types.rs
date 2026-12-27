@@ -238,6 +238,8 @@ where
             Vec(_) => self.loader.corlib_wkt(WellKnown::Array),
             Str(_) => self.loader.corlib_wkt(WellKnown::String),
             Boxed(o) => Ok(o.description),
+            // VM state has no type of its own; a type query sees a plain object.
+            Opaque(_) => self.loader.corlib_wkt(WellKnown::Object),
         }
     }
 

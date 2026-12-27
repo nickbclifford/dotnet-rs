@@ -196,3 +196,21 @@ appear in `catch`, `filter`, `finally` or `fault` handlers and may appear in `tr
 performance. It says nothing about the evaluation stack at a suspension, byref arguments, execution or
 synchronization context, overriding, delegates, reflection, or what calling a helper from a non-async
 method does.
+
+## Slice 2
+
+Program: async methods that complete without suspending, built `net11.0` with
+`runtime-async=on` (SDK 11.0.101) and run on 11.0.1. `dotnet` and `dotnet-rs` (default and
+`--no-default-features` builds) print the same 23 lines and exit 42. Cases: `Task<int>`, `Task`,
+`ValueTask<int>` and `ValueTask` bodies; awaits of completed tasks and value tasks; a throw before the
+first await (`Faulted InvalidOperationException: boom`, the call itself does not throw);
+`OperationCanceledException` with and without a token (`Canceled`); awaiting a faulted and a canceled
+task; `try`/`finally` around an await; a value-type `this`; `MethodInfo.Invoke` on a boxed struct; a
+generic type and a generic method; a byref local; recursion 200 deep; a delegate; and
+`MethodImplementationFlags` printing `Async`. The same source built without the feature (compiler
+state machines) also matches, differing only in that last line (`IL`), as it does under `dotnet`.
+
+Found on the way, unrelated to async: `Interlocked.Exchange<T>` on an enum `T` took the object-reference
+path ("expected ObjectRef or NativeInt, got Int32"), which made `CancellationTokenSource.Cancel()` fail
+on 10.0.16 and 11.0.1, and the 8- and 16-bit paths took their signedness from the enum type and so
+zero-extended a negative `sbyte`/`short` enum. Fixed with `threading/interlocked_enum_42.cs`.

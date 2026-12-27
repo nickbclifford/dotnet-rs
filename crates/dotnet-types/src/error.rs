@@ -171,11 +171,6 @@ pub enum ExecutionError {
     #[error("Not implemented: {0}")]
     NotImplemented(Box<str>),
 
-    /// A runtime-async method was invoked. Surfaces to managed code as
-    /// `PlatformNotSupportedException` until plan 40 slice 2 executes such methods.
-    #[error("Runtime-async methods are not supported: {0}")]
-    RuntimeAsyncNotSupported(Box<str>),
-
     #[error("Invalid CIL: {0}")]
     InvalidCil(Box<str>),
 

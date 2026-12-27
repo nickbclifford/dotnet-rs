@@ -1,6 +1,6 @@
 # Execute runtime-async methods
 
-**Status:** In progress; slice 1 done
+**Status:** In progress; slices 1 and 2 done
 **Outcome:** A method with `MethodImplAttributes.Async` (0x2000) runs correctly however it is reached, by
 suspending and resuming its interpreter frames; framework async methods on .NET 11 and user code built
 with `runtime-async=on` match `dotnet` in differential fixtures; and no CoreCLR continuation internals
@@ -60,32 +60,31 @@ the public types compiler state machines use, which already run correctly here a
 ### Managed side (support assembly)
 
 ```csharp
-// One per started async method. T is the body's result type; Task and ValueTask bodies use a unit type.
-sealed class AsyncActivation<T> : IAsyncStateMachine
+// One per started async method; AsyncActivation is the same over AsyncTaskMethodBuilder and ResumeVoid.
+sealed class AsyncActivation<T>(object frames) : IAsyncStateMachine
 {
-    AsyncTaskMethodBuilder<T> _builder;
-    object _frames;        // the detached frames while suspended; VM-owned, opaque to managed code
-    Awaiting _awaiting;    // what the body is waiting for; set by Suspend, taken by MoveNext
-    T _result;
+    public AsyncTaskMethodBuilder<T> Builder = AsyncTaskMethodBuilder<T>.Create();
+    // `frames` holds the detached frames while suspended; VM-owned, opaque to managed code.
 
     public void MoveNext()
     {
-        bool finished;
-        try { finished = RuntimeAsync.Resume(this, ref _result); }   // InternalCall
-        catch (Exception e) { _builder.SetException(e); return; }
-        if (finished) _builder.SetResult(_result);
-        else Take(ref _awaiting).Register(ref _builder, this);       // Await[Unsafe]OnCompleted
+        T result;
+        try { result = RuntimeAsync.Resume<T>(frames); }             // InternalCall
+        catch (Exception e) { Builder.SetException(e); return; }
+        Builder.SetResult(result);
     }
 }
-
-abstract class Awaiting { abstract void Register<T>(ref AsyncTaskMethodBuilder<T> b, AsyncActivation<T> a); }
-sealed class Awaiting<TAwaiter> : Awaiting where TAwaiter : ICriticalNotifyCompletion { TAwaiter _awaiter; ... }
 ```
 
-`RuntimeAsync.StartTask<T>(object frames)`, `StartTask`, `StartValueTask<T>` and `StartValueTask` create
-the activation, call `_builder.Start(ref activation)` (which saves and restores the execution and
+Slice 3 adds the suspended outcome: what the body is waiting for (an `Awaiting` object that knows its
+awaiter type and calls `Await[Unsafe]OnCompleted`), and a way for `MoveNext` to tell "returned" from
+"suspended".
+
+`RuntimeAsync.StartTaskOf<T>(object frames)`, `StartTask`, `StartValueTaskOf<T>` and `StartValueTask`
+create the activation, call `Builder.Start(ref activation)` (which saves and restores the execution and
 synchronization contexts around the first `MoveNext`, as CoreCLR's entry thunk does) and return
-`_builder.Task`, wrapped in a `ValueTask` for the two `ValueTask` shapes.
+`Builder.Task`, wrapped in a `ValueTask` for the two `ValueTask` shapes. The four have distinct names so
+the VM finds each by name; it caches them once per VM (`SharedGlobalState::async_start_methods`).
 
 `DotnetRs.AsyncHelpers` is written against public API only:
 
@@ -93,7 +92,7 @@ synchronization contexts around the first `MoveNext`, as CoreCLR's entry thunk d
 public static T Await<T>(Task<T> task)
 {
     var awaiter = task.GetAwaiter();
-    if (!awaiter.IsCompleted) RuntimeAsync.Suspend(new Awaiting<TaskAwaiter<T>>(awaiter));   // InternalCall
+    if (!awaiter.IsCompleted) RuntimeAsync.Suspend(new Awaiting<TaskAwaiter<T>>(awaiter));   // slice 3
     return awaiter.GetResult();
 }
 public static void UnsafeAwaitAwaiter<TAwaiter>(TAwaiter awaiter) where TAwaiter : ICriticalNotifyCompletion
@@ -113,21 +112,26 @@ Three operations, all total: they complete or throw a managed exception, and non
 `ValueTaskOf`), computed once from the flag and the signature under the specification's validity rules.
 A flagged method that is invalid (also `Synchronized`, vararg, byref return, wrong return type) keeps
 `None` when the specification says the flag has no effect and throws `InvalidProgramException` when it
-says the combination is invalid. When the invocation path installs a frame for a method with
-`Some(kind)`, it binds the arguments as usual, detaches that one frame at instruction 0, and calls the
-matching `RuntimeAsync.Start*` with the detached frames; the `Start*` result is delivered to the original
-return destination. This sits in `install_invocation_frame`, which both `call_frame_with_invocation`
-and `entrypoint_frame` go through, so `call`, `callvirt`, delegates, reflection `Invoke`, VM-initiated
-calls and segment entry points (an `async Main`, a thread start, a finalizer) all behave the same.
-`call_frame_with_invocation` alone would miss the entry points. A method that has
-not started is therefore a suspended activation at instruction 0, and there is one representation to
-resume.
+says the combination is invalid. `install_invocation_frame` takes a `FrameEntry` (`Call`, `EntryPoint`,
+`AsyncBody`). For `Call` and `EntryPoint` on a method with `Some(kind)` it does not build the body's
+frame: `start_async_invocation` (`crates/dotnet-vm/src/stack/runtime_async.rs`) moves the arguments off
+the evaluation stack into a new holder object, leaves the holder in their place and installs the
+matching `RuntimeAsync.Start*` frame with the original return destination. Both
+`call_frame_with_invocation` and `entrypoint_frame` go through `install_invocation_frame`, so `call`,
+`callvirt`, delegates, reflection `Invoke`, VM-initiated calls and segment entry points (an `async
+Main`, a thread start, a finalizer) all behave the same. A method that has not started is a suspended
+activation with no frame yet: the holder's record is `AsyncStart { method, generics }` and its values
+are the arguments. Capturing before the frame exists avoids building a frame only to tear it down;
+slice 3 adds the mid-body record beside it.
 
-**Resume** (`RuntimeAsync.Resume(activation, ref result) -> bool`). Takes the frames out of the
-activation, reinstalls them above the `MoveNext` frame, and continues the innermost one. The outermost
-reinstalled frame's return destination is this `Resume` call: when the body returns, its value (if any)
-is written through `result` and `Resume` returns `true`. An exception that leaves the body unwinds into
-`MoveNext`'s `catch` by the ordinary rules; no async-specific unwinding exists.
+**Resume** (`T RuntimeAsync.Resume<T>(object frames)`, `void ResumeVoid(object frames)`). Takes the
+state out of the holder, pushes the arguments back and installs the body's frame with
+`FrameEntry::AsyncBody`, whose return destination is the `Resume` call site. The body's `ret` therefore
+delivers its value as `Resume`'s own return value, through the ordinary `return_frame` path; the one
+difference from a sync method is that the body's return shape comes from
+`MethodInfo::body_returns_value()` (`T` or nothing) and not from the declared task type. An exception
+that leaves the body unwinds into `MoveNext`'s `catch` by the ordinary rules; no async-specific
+unwinding exists. Resuming a holder whose state was already taken is an internal error.
 
 **Suspend** (`RuntimeAsync.Suspend(awaiting)`). Finds the innermost `Resume` in the current execution
 segment, detaches every frame between it and the `Suspend` call (the body and the `AsyncHelpers` stub that
@@ -140,24 +144,26 @@ another thread as soon as `Register` is called, and by then the frames are alrea
 
 ### Activation state
 
-The activation is in one of three states, and the frames exist in only one of them:
+The detached state lives in a heap object of its own, `HeapStorage::Opaque(Option<Box<OpaqueState>>)`
+in `dotnet-value`:
 
 ```rust
-enum ActivationState<'gc> { Suspended(SuspendedFrames<'gc>), Running, Finished }
+pub struct OpaqueState<'gc> { pub values: Vec<StackValue<'gc>>, pub record: Arc<dyn Any + Send + Sync> }
 ```
 
-`Resume` on anything but `Suspended` is an internal error (the builder never calls `MoveNext`
-concurrently or after completion). `SuspendedFrames` owns, per frame: the method and generic context,
-the instruction index, the argument, local and evaluation-stack slots, the frame homes, and the
-protected-region bookkeeping that is not derivable from the instruction index.
+`values` is traced like any other object payload; `record` is VM-defined, holds no GC references and
+says how to read the values (`AsyncStart` today). `dotnet-value` cannot name `StackFrame`, which is why
+the record is erased. The `Option` is the lifecycle: `Some` while suspended, `None` once
+`ObjectRef::take_opaque` has handed the state to a `Resume`. Running and finished are not told apart
+because nothing asks. Type queries on a holder answer `System.Object`, it has no fields or bytes, and
+managed code only ever passes it back to `Resume`.
 
-`SuspendedFrames` must be reachable only through the activation object so that an await that never
-completes is collected with its task. A VM-side table rooted by the arena would keep every abandoned
-activation alive (frame → task → activation → table). `HeapStorage` has no variant for VM-owned payloads
-and `dotnet-value` cannot name `StackFrame`, so slice 2 starts by choosing the representation; the
-candidates are a new opaque traced `HeapStorage` variant, or keeping slots in ordinary managed arrays
-owned by the activation. Frames are resumed on whichever thread the builder schedules, so the payload has
-to be valid across arenas the way any shared object is.
+The state is reachable only through the activation object, so an await that never completes is
+collected with its task. A VM-side table rooted by the arena would keep every abandoned activation
+alive (frame → task → activation → table). Frames are resumed on whichever thread the builder
+schedules, so the holder is valid across arenas the way any shared object is; values taken out on
+another thread are re-branded with `StackValue::resurrect`, and `take_opaque` writes without the
+owner's barrier because it only removes children (`F1.GcHandleRooted`, `F11.OpaqueStateThreadSafe`).
 
 ### What survives a suspension
 
@@ -205,10 +211,7 @@ semantics; making the .NET 11 framework the default (README ".NET 11 class libra
    Option<AsyncReturn>` (`Task`, `TaskOf`, `ValueTask`, `ValueTaskOf`): `Some` for a flagged CIL
    body whose declared return type, before substitution, is one of CoreLib's four task types;
    `TypeResolutionError::InvalidAsyncMethod` (`InvalidProgramException`) for the flag combined with
-   `Synchronized` or a vararg signature; `None` otherwise. Until slice 2 lands,
-   `install_invocation_frame` refuses such a method with `ExecutionError::RuntimeAsyncNotSupported`,
-   which the driver turns into `PlatformNotSupportedException` naming the method; that replaces the
-   silent `T`-as-`Task` return. `MethodImplementationFlags` reports 0x2000 (checked against `dotnet`
+   `Synchronized` or a vararg signature; `None` otherwise. `MethodImplementationFlags` reports 0x2000 (checked against `dotnet`
    on a `runtime-async=on` build).
 
    Two findings for later slices:
@@ -222,11 +225,29 @@ semantics; making the .NET 11 framework the default (README ".NET 11 class libra
      outside CoreLib it fails the type load (`IDS_CLASSLOAD_BADFORMAT`, `methodtablebuilder.cpp`),
      where the spec says the flag has no effect. The VM follows the spec and runs the method as
      sync. The C# compiler cannot produce such a method (CS9330).
-2. **Detach and resume one frame.** `SuspendedFrames` and its heap representation, the three-state
-   activation, `Invoke` and `Resume`. Exit: async methods that never await anything incomplete match
-   `dotnet`, including a body that throws before its first await (task is faulted, the call does not
-   throw) and one that throws `OperationCanceledException` (task is canceled).
-3. **Suspend.** `RuntimeAsync.Suspend`, the `AsyncHelpers` replacement, zeroing and the
+2. **Start and resume one frame.** Done: the `Opaque` heap variant, `Invoke` and `Resume` as
+   described under Design, and `DotnetRs.AsyncHelpers` with its twelve public members. An await of
+   something already complete returns `GetResult()`; an await of anything else calls
+   `RuntimeAsync.Suspend()`, which until slice 3 throws `PlatformNotSupportedException` ("A
+   runtime-async method awaited an operation that had not completed."), so the task faults instead
+   of the VM failing. The stub was pulled forward from slice 3 because CoreLib's own `Await`
+   throws through continuation machinery that cannot run here. Async methods that never await
+   anything incomplete match `dotnet` 11.0.1 ([evidence](evidence/40-runtime-async.md#slice-2)),
+   including a throw before the first await (faulted task, the call does not throw) and
+   `OperationCanceledException` (canceled task).
+
+   Differences from the design this plan first described: `Resume` returns the body's value
+   directly and there are two activation classes, where the plan had one generic class and
+   `Resume(activation, ref result) -> bool`; the unstarted method is captured as its arguments, not
+   as a frame at instruction 0; and the lifecycle is the holder's `Option`, not a three-state enum
+   on the activation.
+
+   Tests: `runtime_async_tests.rs` runs a `Task<int>` body and a throwing `Task` body from
+   in-memory metadata against the installed framework; `object_tests::opaque_state_is_taken_once`
+   in `dotnet-value` covers the heap variant and runs under the `miri-value` job. Slice 3 owes the
+   Miri coverage for frames detached mid-body with homes.
+3. **Suspend.** `RuntimeAsync.Suspend`, the mid-body frame record, the CoreLib-internal `AsyncHelpers`
+   redirect, zeroing and the
    `InvalidProgramException` cases. Exit: programs A and B from the evidence match `dotnet` on 11.0.1
    in single-threaded and multithreaded builds.
 4. **Fixture lane.** `scripts/build_fixtures.sh` and the test harness gain a net11.0 `runtime-async=on`

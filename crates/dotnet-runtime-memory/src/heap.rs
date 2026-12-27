@@ -243,6 +243,7 @@ impl<'gc> HeapManager<'gc> {
                             HeapStorage::Vec(_) => "Vector".to_string(),
                             HeapStorage::Str(_) => "String".to_string(),
                             HeapStorage::Boxed(_) => "Boxed".to_string(),
+                            HeapStorage::Opaque(_) => "VM state".to_string(),
                         };
                         let addr = Gc::as_ptr(ptr).addr();
                         shared.trace_gc_resurrection(indent, &obj_type_name, addr);
@@ -293,12 +294,7 @@ impl<'gc> Default for HeapManager<'gc> {
 fn object_size(obj: ObjectRef<'_>) -> Option<usize> {
     let inner_gc = obj.0?;
     let inner = inner_gc.borrow();
-    Some(match &inner.storage {
-        HeapStorage::Obj(o) => o.size_bytes(),
-        HeapStorage::Vec(v) => v.size_bytes(),
-        HeapStorage::Str(s) => s.size_bytes(),
-        HeapStorage::Boxed(b) => b.size_bytes(),
-    })
+    Some(inner.storage.size_bytes())
 }
 
 #[cfg(not(feature = "heap-diagnostics"))]

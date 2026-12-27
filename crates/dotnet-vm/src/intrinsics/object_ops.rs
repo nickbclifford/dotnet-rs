@@ -153,7 +153,7 @@ pub(super) fn read_enum_bits(obj: &Object<'_>) -> Option<(TypeDescription, u128)
 fn object_from_heap_storage<'gc>(storage: &HeapStorage<'gc>) -> Option<Object<'gc>> {
     match storage {
         HeapStorage::Boxed(obj) | HeapStorage::Obj(obj) => Some((**obj).clone()),
-        HeapStorage::Str(_) | HeapStorage::Vec(_) => None,
+        HeapStorage::Str(_) | HeapStorage::Vec(_) | HeapStorage::Opaque(_) => None,
     }
 }
 
@@ -294,6 +294,7 @@ pub(crate) fn runtime_type_from_heap(
     object_ref.as_heap_storage(|storage| match storage {
         HeapStorage::Obj(o) => runtime_type_from_object(loader, o),
         HeapStorage::Str(_) => RuntimeType::String,
+        HeapStorage::Opaque(_) => RuntimeType::Object,
         HeapStorage::Vec(v) => {
             let element_rt =
                 runtime_type_from_concrete(loader, &v.element).unwrap_or(RuntimeType::Object);

@@ -46,6 +46,31 @@ vm_cold_panic!(fn panic_tail_call_requires_current_frame() => "tail call require
 // invariant: VM internal state is inconsistent; continuing would be unsafe.
 vm_cold_panic!(fn panic_jmp_requires_current_frame() => "jmp requires a current frame");
 
+/// How an invocation frame comes to be installed, which decides where its arguments are and
+/// what form they are in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FrameEntry {
+    /// A call from a managed frame, whose operands become the arguments. A boxed value-type
+    /// `this` is still in the caller's form.
+    Call,
+    /// A segment entry point. The VM pushed the arguments itself, in the form the method
+    /// expects, and no caller frame accounts for them.
+    EntryPoint,
+    /// The IL of a runtime-async method, run on behalf of `RuntimeAsync.Resume`. The arguments
+    /// were saved in the form the method expects and pushed back as the caller's operands.
+    AsyncBody,
+}
+
+impl FrameEntry {
+    fn consumes_caller_operands(self) -> bool {
+        matches!(self, Self::Call | Self::AsyncBody)
+    }
+
+    fn takes_caller_form_of_this(self) -> bool {
+        matches!(self, Self::Call)
+    }
+}
+
 const INVALID_CAST_MSG: &str = "Specified cast is not valid.";
 
 #[cfg(feature = "validation-all")]
@@ -375,7 +400,7 @@ impl<'a, 'gc> VmCallOps<'gc> for VesContext<'a, 'gc> {
             generic_inst,
             argument_base,
             dotnet_vm_data::FrameReturnDestination::SegmentRoot(segment),
-            false,
+            FrameEntry::EntryPoint,
         )
     }
 
@@ -385,6 +410,10 @@ impl<'a, 'gc> VmCallOps<'gc> for VesContext<'a, 'gc> {
 
     fn redirect_method(&mut self, method: MethodDescription, lookup: GenericLookup) -> StepResult {
         self.queue_redirect(method, lookup)
+    }
+
+    fn resume_async_frames(&mut self, frames: ObjectRef<'gc>) -> StepResult {
+        VesContext::resume_async_frames(self, frames)
     }
 
     #[inline]
@@ -458,16 +487,15 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
     /// `call_frame_with_invocation`, and segment entry points, through `entrypoint_frame`.
     /// Behaviour that must apply to both belongs here.
     ///
-    /// `consume_caller_arguments` is false only for an entry point, whose arguments the VM
-    /// pushed itself: there is no caller frame to take them from, and `this` is already in the
-    /// form the method expects.
-    fn install_invocation_frame(
+    /// Invoking a runtime-async method installs the frame of its `RuntimeAsync.Start*` method
+    /// instead; the method's own frame is installed with [`FrameEntry::AsyncBody`].
+    pub(super) fn install_invocation_frame(
         &mut self,
         method: MethodInfo<'static>,
         generic_inst: GenericLookup,
         argument_base: crate::StackSlotIndex,
         return_destination: dotnet_vm_data::FrameReturnDestination,
-        consume_caller_arguments: bool,
+        entry: FrameEntry,
     ) -> Result<(), crate::error::VmError> {
         let _gc = self.gc;
         if self.frame_stack.depth() >= dotnet_vm_data::stack::MAX_CALL_DEPTH {
@@ -476,11 +504,20 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
             }
             .into());
         }
-        if method.async_return.is_some() {
-            return Err(crate::error::ExecutionError::RuntimeAsyncNotSupported(
-                format!("{:?}", method.source).into(),
-            )
-            .into());
+        if entry.takes_caller_form_of_this() && method.signature.instance {
+            self.canonicalize_boxed_value_type_this(&method, argument_base)?;
+        }
+        if let (Some(kind), FrameEntry::Call | FrameEntry::EntryPoint) =
+            (method.async_return, entry)
+        {
+            return self.start_async_invocation(
+                method,
+                generic_inst,
+                kind,
+                argument_base,
+                return_destination,
+                entry,
+            );
         }
         let resolution_context = ResolutionContext {
             generics: &generic_inst,
@@ -520,33 +557,9 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
         let homes = allocate_frame_homes(self.frame_stack, &method)?;
         let stack_base = locals_base + pinned_locals.len();
 
-        if consume_caller_arguments && method.signature.instance {
-            let this_val = self.evaluation_stack.get_slot(argument_base);
-            if let StackValue::ObjectRef(obj) = this_val {
-                let td = method.source.parent;
-                if td.is_value_type(&self.current_context())? {
-                    let ptr = obj.as_heap_storage(|storage| match storage {
-                        // SAFETY: F1.GcHandleRooted — The active object borrow keeps the matched instance storage
-                        // stable while its base address is captured into an owner-backed ManagedPtr.
-                        HeapStorage::Boxed(o) | HeapStorage::Obj(o) => unsafe {
-                            o.instance_storage.raw_data_ptr()
-                        },
-                        _ => panic_expected_boxed_value_type_in_unbox_canonicalization(),
-                    });
-                    let managed_ptr = ManagedPtr::new(
-                        std::ptr::NonNull::new(ptr),
-                        td,
-                        Some(obj),
-                        false,
-                        Some(ByteOffset::new(0)),
-                    );
-                    self.evaluation_stack
-                        .set_slot_at(argument_base, StackValue::ManagedPtr(managed_ptr.into()));
-                }
-            }
-        }
-
-        if consume_caller_arguments && let Some(frame) = self.frame_stack.current_frame_opt_mut() {
+        if entry.consumes_caller_operands()
+            && let Some(frame) = self.frame_stack.current_frame_opt_mut()
+        {
             frame.stack_height = frame.stack_height.checked_sub(num_args).expect(
                 "call argument consumption exceeded current frame stack height: VM invariant violated",
             );
@@ -565,6 +578,38 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
         Ok(self.install_frame_homes(homes)?)
     }
 
+    /// A call on a boxed value type passes the box; the method expects a pointer to its data.
+    fn canonicalize_boxed_value_type_this(
+        &mut self,
+        method: &MethodInfo<'static>,
+        argument_base: crate::StackSlotIndex,
+    ) -> Result<(), crate::error::VmError> {
+        let this_val = self.evaluation_stack.get_slot(argument_base);
+        if let StackValue::ObjectRef(obj) = this_val {
+            let td = method.source.parent;
+            if td.is_value_type(&self.current_context())? {
+                let ptr = obj.as_heap_storage(|storage| match storage {
+                    // SAFETY: F1.GcHandleRooted — The active object borrow keeps the matched instance storage
+                    // stable while its base address is captured into an owner-backed ManagedPtr.
+                    HeapStorage::Boxed(o) | HeapStorage::Obj(o) => unsafe {
+                        o.instance_storage.raw_data_ptr()
+                    },
+                    _ => panic_expected_boxed_value_type_in_unbox_canonicalization(),
+                });
+                let managed_ptr = ManagedPtr::new(
+                    std::ptr::NonNull::new(ptr),
+                    td,
+                    Some(obj),
+                    false,
+                    Some(ByteOffset::new(0)),
+                );
+                self.evaluation_stack
+                    .set_slot_at(argument_base, StackValue::ManagedPtr(managed_ptr.into()));
+            }
+        }
+        Ok(())
+    }
+
     fn call_frame_with_invocation(
         &mut self,
         method: MethodInfo<'static>,
@@ -581,7 +626,7 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
             generic_inst,
             argument_base,
             invocation.destination,
-            true,
+            FrameEntry::Call,
         )?;
         if let Some(completion) = constructor_result {
             self.frame_stack.current_frame_mut().constructor_result = Some(completion);
@@ -860,7 +905,7 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
         }
     }
 
-    fn method_info_for_dispatch(
+    pub(super) fn method_info_for_dispatch(
         &self,
         method: MethodDescription,
         lookup: &GenericLookup,

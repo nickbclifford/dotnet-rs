@@ -1,16 +1,12 @@
-//! Classification of runtime-async methods (`MethodImplAttributes.Async`, 0x2000) and the
-//! failure raised when one is invoked. The C# compiler refuses the flag on a hand-attributed
+//! Classification of runtime-async methods (`MethodImplAttributes.Async`, 0x2000) and their
+//! invocation. The C# compiler refuses the flag on a hand-attributed
 //! method (CS9330), so the methods here are built as metadata.
 
-use crate::{
-    stack::ops::VmCallOps,
-    state::SharedGlobalState,
-    test_utils::{parameterless_i32_signature, test_gc_handle},
-};
+use crate::{state::SharedGlobalState, test_utils::parameterless_i32_signature};
 use dotnet_assemblies::AssemblyLoader;
 use dotnet_types::{
     TypeDescription,
-    error::{ExecutionError, TypeResolutionError, VmError},
+    error::{TypeResolutionError, VmError},
     generics::GenericLookup,
     members::MethodDescription,
 };
@@ -255,27 +251,186 @@ fn flag_is_invalid_with_synchronized_and_vararg() {
 }
 
 #[test]
-fn invoking_an_async_method_reports_it_by_name() {
+fn body_return_shape_follows_the_task_type() {
     let fixture = fixture();
-    let info = fixture.info("TaskOf").unwrap();
-    let mut executor = crate::Executor::new(fixture.shared.clone());
-    let error = executor
-        .with_arena(|arena| {
-            arena.mutate_root(|gc, engine| {
-                // SAFETY: F1.GcHandleRooted — the engine remains the live root for this mutation.
-                let gc = unsafe { test_gc_handle(gc, engine) };
-                engine
-                    .ves_context(gc)
-                    .entrypoint_frame(info, GenericLookup::default(), vec![])
-                    .unwrap_err()
-            })
-        })
-        .unwrap();
-    let VmError::Execution(ExecutionError::RuntimeAsyncNotSupported(method)) = &error else {
-        panic!("{error:?}");
+    for (name, returns_value) in [
+        ("Task", false),
+        ("TaskOf", true),
+        ("ValueTask", false),
+        ("ValueTaskOf", true),
+        // Not runtime-async: the IL returns what the signature says.
+        ("Unflagged", true),
+        ("Void", false),
+    ] {
+        assert_eq!(
+            fixture.info(name).unwrap().body_returns_value(),
+            returns_value,
+            "{name}"
+        );
+    }
+}
+
+/// Runs async methods against the installed framework and the support assembly:
+///
+/// ```text
+/// static async Task<int> Value(int x) => x + 1;
+/// static async Task Throws() => throw new Exception();
+/// static int Main() => Value(41).Result + (Throws().IsFaulted ? 1 : 0);
+/// ```
+#[test]
+fn async_methods_run_to_a_completed_or_faulted_task() {
+    use crate::{Executor, ExecutorResult};
+    use dotnetdll::resolved::{
+        members::{ExternalMethodReference, MethodReferenceParent},
+        signature::Parameter,
     };
-    assert!(method.contains("Target::TaskOf"), "{method}");
-    let (exception, message) = crate::dispatch::managed_exception_for(&error).unwrap();
-    assert_eq!(exception, "System.PlatformNotSupportedException");
-    assert!(message.contains("Target::TaskOf"), "{message}");
+
+    let loader = AssemblyLoader::new(
+        dotnet_assemblies::find_dotnet_app_path()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned(),
+    )
+    .unwrap();
+    let (mut resolution, system_runtime, type_index) =
+        make_test_assembly!("RuntimeAsyncRun.dll", "RuntimeAsyncRun", "Target");
+    let mut external = |namespace: &'static str, name: &'static str| -> UserType {
+        resolution
+            .push_type_reference(ExternalTypeReference::new(
+                Some(namespace.into()),
+                name,
+                ResolutionScope::Assembly(system_runtime),
+            ))
+            .into()
+    };
+    let task = external("System.Threading.Tasks", "Task");
+    let task_of = external("System.Threading.Tasks", "Task`1");
+    let exception = external("System", "Exception");
+    let int32 = || MethodType::Base(Box::new(BaseType::Int32));
+    let task_of_int = || {
+        class(TypeSource::Generic {
+            base: task_of,
+            parameters: vec![int32()],
+        })
+    };
+    let instance = |return_type| MethodSignature {
+        instance: true,
+        return_type,
+        ..parameterless_i32_signature()
+    };
+    let mut reference = |parent: MethodType, name: &'static str, signature| {
+        resolution.push_method_reference(ExternalMethodReference {
+            parent: MethodReferenceParent::Type(parent),
+            name: name.into(),
+            signature,
+            attributes: vec![],
+        })
+    };
+    let exception_ctor = reference(
+        class(TypeSource::User(exception)),
+        ".ctor",
+        instance(ReturnType(vec![], None)),
+    );
+    let get_result = reference(
+        task_of_int(),
+        "get_Result",
+        instance(value(MethodType::TypeGeneric(0))),
+    );
+    let get_is_faulted = reference(
+        class(TypeSource::User(task)),
+        "get_IsFaulted",
+        instance(value(MethodType::Base(Box::new(BaseType::Boolean)))),
+    );
+
+    let mut value_signature = parameterless_i32_signature();
+    value_signature.parameters = vec![Parameter(vec![], ParameterType::Value(int32()))];
+    value_signature.return_type = value(task_of_int());
+    let mut value_method = Method::new(
+        Accessibility::Public,
+        value_signature,
+        "Value",
+        Some(make_test_method!(
+            max_stack: 2,
+            instructions: vec![
+                Instruction::LoadArgument(0),
+                Instruction::LoadConstantInt32(1),
+                Instruction::Add,
+                Instruction::Return,
+            ]
+        )),
+    );
+    value_method.runtime_async = true;
+    let value_method = resolution.push_method(type_index, value_method);
+
+    let mut throws_signature = parameterless_i32_signature();
+    throws_signature.return_type = value(class(TypeSource::User(task)));
+    let mut throws_method = Method::new(
+        Accessibility::Public,
+        throws_signature,
+        "Throws",
+        Some(make_test_method!(
+            max_stack: 1,
+            instructions: vec![
+                Instruction::NewObject(UserMethod::Reference(exception_ctor)),
+                Instruction::Throw,
+            ]
+        )),
+    );
+    throws_method.runtime_async = true;
+    let throws_method = resolution.push_method(type_index, throws_method);
+
+    let call = |method| Instruction::Call {
+        tail_call: false,
+        param0: MethodSource::User(UserMethod::Definition(method)),
+    };
+    let call_virtual = |method| Instruction::CallVirtual {
+        skip_null_check: false,
+        param0: MethodSource::User(UserMethod::Reference(method)),
+    };
+    let main = resolution.push_method(
+        type_index,
+        Method::new(
+            Accessibility::Public,
+            parameterless_i32_signature(),
+            "Main",
+            Some(make_test_method!(
+                max_stack: 2,
+                instructions: vec![
+                    Instruction::LoadConstantInt32(41),
+                    call(value_method),
+                    call_virtual(get_result),
+                    call(throws_method),
+                    call_virtual(get_is_faulted),
+                    Instruction::Add,
+                    Instruction::Return,
+                ]
+            )),
+        ),
+    );
+
+    let resolution = loader.register_owned_assembly(resolution);
+    let target = TypeDescription::new(resolution, type_index);
+    let main = target
+        .definition()
+        .methods
+        .iter()
+        .position(|method| std::ptr::eq(method, &resolution.definition()[main]))
+        .unwrap();
+    let main = MethodDescription::new(
+        target,
+        GenericLookup::default(),
+        MethodMemberIndex::Method(main),
+    );
+    #[allow(
+        clippy::arc_with_non_send_sync,
+        reason = "the single-thread configuration keeps shared state on its Executor's thread"
+    )]
+    let shared = crate::sync::Arc::new(SharedGlobalState::new(crate::sync::Arc::new(loader)));
+    let mut executor = Executor::new(shared.clone());
+    executor.entrypoint(main).unwrap();
+    let result = executor.run_entrypoint();
+    executor.wait_for_foreground_workers();
+    shared.shutdown_workers();
+    assert!(matches!(result, ExecutorResult::Exited(43)), "{result:?}");
 }

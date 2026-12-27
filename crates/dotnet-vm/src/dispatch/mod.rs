@@ -633,7 +633,7 @@ pub(crate) enum DriverTransition {
 pub(crate) fn managed_exception_for(
     error: &crate::error::VmError,
 ) -> Option<(&'static str, String)> {
-    use crate::error::{ExecutionError, TypeResolutionError, VmError};
+    use crate::error::{TypeResolutionError, VmError};
     match error {
         VmError::TypeResolution(TypeResolutionError::SynchronizedValueType) => Some((
             "System.TypeLoadException",
@@ -642,10 +642,6 @@ pub(crate) fn managed_exception_for(
         VmError::TypeResolution(TypeResolutionError::InvalidAsyncMethod(detail)) => {
             Some(("System.InvalidProgramException", detail.to_string()))
         }
-        VmError::Execution(ExecutionError::RuntimeAsyncNotSupported(method)) => Some((
-            "System.PlatformNotSupportedException",
-            format!("Runtime-async methods are not supported: {method}"),
-        )),
         _ => None,
     }
 }

@@ -950,7 +950,7 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
                 Some(OwnerLayout::Field(Arc::clone(o.instance_storage.layout())))
             }
             HeapStorage::Vec(v) => Some(OwnerLayout::Array(v.layout.clone())),
-            HeapStorage::Str(_) => None,
+            HeapStorage::Str(_) | HeapStorage::Opaque(_) => None,
         })
     }
 

@@ -74,6 +74,7 @@ pub mod ops;
 mod raw_memory_ops_impl;
 mod reflection_ops_impl;
 mod resolution_ops_impl;
+pub(crate) mod runtime_async;
 mod stack_ops_impl;
 pub(crate) mod synchronized;
 
@@ -92,7 +93,9 @@ pub(crate) fn receiver_object_generics(receiver: ObjectRef<'_>) -> GenericLookup
     receiver.as_heap_storage(|storage| match storage {
         HeapStorage::Obj(instance) => instance.generics.clone(),
         HeapStorage::Boxed(instance) => instance.generics.clone(),
-        HeapStorage::Vec(_) | HeapStorage::Str(_) => GenericLookup::default(),
+        HeapStorage::Vec(_) | HeapStorage::Str(_) | HeapStorage::Opaque(_) => {
+            GenericLookup::default()
+        }
     })
 }
 

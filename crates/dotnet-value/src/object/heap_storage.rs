@@ -23,11 +23,53 @@
 //! must retain the owner and establish separate synchronization for accesses.
 
 use crate::{
+    StackValue,
     object::types::{Object, Vector},
     string::CLRString,
 };
 use gc_arena::{Collect, collect::Trace};
-use std::{collections::HashSet, ptr::NonNull};
+use std::{any::Any, collections::HashSet, fmt, ptr::NonNull, sync::Arc};
+
+/// State the VM keeps on the heap so that it is collected with the objects that refer to it.
+/// Managed code can hold a reference to the owning object and cannot look inside: the object
+/// has no type, fields or payload bytes.
+///
+/// `values` are traced like operands on the evaluation stack, so they may refer to objects of
+/// any arena. `record` is whatever the VM needs to interpret them and holds no GC references.
+#[derive(Clone, Collect)]
+#[collect(no_drop)]
+pub struct OpaqueState<'gc> {
+    pub values: Vec<StackValue<'gc>>,
+    #[collect(require_static)]
+    pub record: Arc<dyn Any + Send + Sync>,
+}
+
+// SAFETY: F11.OpaqueStateThreadSafe — the parts of a `StackValue` that are not `Send + Sync` on
+// their own are GC pointers to `ThreadSafeLock<ObjectInner>`, the pointee `ObjectPtr` is already
+// sent for, and raw addresses that grant no access. The state is reached only through the lock of
+// the object that owns it, and a thread that takes values out of it uses them inside its own
+// mutation, exactly as it uses a reference decoded from another object's field bytes.
+#[cfg(feature = "multithreading")]
+unsafe impl Send for OpaqueState<'_> {}
+
+// SAFETY: F11.OpaqueStateThreadSafe — as for `Send` above; shared access goes through the owning
+// object's `ThreadSafeLock`.
+#[cfg(feature = "multithreading")]
+unsafe impl Sync for OpaqueState<'_> {}
+
+impl fmt::Debug for OpaqueState<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OpaqueState")
+            .field("values", &self.values.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for OpaqueState<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.record, &other.record) && self.values == other.values
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum HeapStorage<'gc> {
@@ -35,6 +77,8 @@ pub enum HeapStorage<'gc> {
     Obj(Box<Object<'gc>>),
     Str(CLRString),
     Boxed(Box<Object<'gc>>),
+    /// VM-owned state, or `None` once the VM has taken it back.
+    Opaque(Option<Box<OpaqueState<'gc>>>),
 }
 
 // SAFETY: F5.TracesEveryGcRef — HeapStorage is an enum where each variant either implements Collect or
@@ -45,6 +89,7 @@ unsafe impl<'gc> Collect<'gc> for HeapStorage<'gc> {
             Self::Vec(v) => v.trace(cc),
             Self::Obj(o) => o.trace(cc),
             Self::Boxed(v) => v.trace(cc),
+            Self::Opaque(state) => state.trace(cc),
             Self::Str(_) => {}
         }
     }
@@ -59,6 +104,7 @@ impl<'gc> HeapStorage<'gc> {
             HeapStorage::Obj(o) => o.instance_storage.data_len(),
             HeapStorage::Str(s) => s.len() * 2,
             HeapStorage::Boxed(o) => o.instance_storage.data_len(),
+            HeapStorage::Opaque(_) => 0,
         }
     }
 
@@ -83,6 +129,7 @@ impl<'gc> HeapStorage<'gc> {
                 // SAFETY: F10.RawMemoryAccessValid — this function's `# Safety` contract (owner alive, no writer or reallocation while the pointer is used) is the field storage's `raw_data_ptr` contract.
                 unsafe { o.instance_storage.raw_data_ptr().cast_const() }
             }
+            HeapStorage::Opaque(_) => std::ptr::null(),
         }
     }
 
@@ -128,6 +175,7 @@ impl<'gc> HeapStorage<'gc> {
                 with_payload_window(s.raw_data_ptr(), s.len() * 2, offset, size, false, f)
             }
             HeapStorage::Boxed(o) => o.instance_storage.try_with_data_range(offset, size, f),
+            HeapStorage::Opaque(_) => (offset == 0 && size == 0).then(|| f(&[])),
         }
     }
 
@@ -153,6 +201,7 @@ impl<'gc> HeapStorage<'gc> {
                 with_payload_window(s.raw_data_ptr(), s.len() * 2, offset, max_size, true, f)
             }
             HeapStorage::Boxed(o) => o.instance_storage.with_data_up_to(offset, max_size, f),
+            HeapStorage::Opaque(_) => (offset == 0).then(|| f(&[])),
         }
     }
 
@@ -162,6 +211,9 @@ impl<'gc> HeapStorage<'gc> {
             HeapStorage::Obj(o) => o.size_bytes(),
             HeapStorage::Str(s) => s.size_bytes(),
             HeapStorage::Boxed(o) => o.size_bytes(),
+            HeapStorage::Opaque(state) => state.as_ref().map_or(0, |state| {
+                size_of::<OpaqueState<'_>>() + state.values.len() * size_of::<StackValue<'_>>()
+            }),
         }
     }
 
@@ -189,6 +241,7 @@ impl<'gc> HeapStorage<'gc> {
             HeapStorage::Obj(o) => object_name(o),
             HeapStorage::Str(_) => "System.String".to_owned(),
             HeapStorage::Boxed(o) => format!("{} (boxed)", object_name(o)),
+            HeapStorage::Opaque(_) => "(VM state)".to_owned(),
         }
     }
 
@@ -196,7 +249,7 @@ impl<'gc> HeapStorage<'gc> {
         match self {
             HeapStorage::Vec(v) => v.validate_resurrection_invariants(),
             HeapStorage::Obj(o) => o.validate_resurrection_invariants(),
-            HeapStorage::Str(_) => {}
+            HeapStorage::Str(_) | HeapStorage::Opaque(_) => {}
             HeapStorage::Boxed(o) => o.validate_resurrection_invariants(),
         }
     }
@@ -211,6 +264,11 @@ impl<'gc> HeapStorage<'gc> {
             HeapStorage::Vec(v) => v.resurrect(fc, visited, depth),
             HeapStorage::Obj(o) => o.resurrect(fc, visited, depth),
             HeapStorage::Boxed(o) => o.resurrect(fc, visited, depth),
+            HeapStorage::Opaque(state) => {
+                for value in state.iter().flat_map(|state| &state.values) {
+                    value.resurrect(fc, visited, depth);
+                }
+            }
             HeapStorage::Str(_) => {}
         }
     }
@@ -237,6 +295,7 @@ impl<'gc> HeapStorage<'gc> {
             },
             HeapStorage::Obj(o) => o.instance_storage.with_data(f),
             HeapStorage::Boxed(o) => o.instance_storage.with_data(f),
+            HeapStorage::Opaque(_) => f(&[]),
         }
     }
 
@@ -246,6 +305,7 @@ impl<'gc> HeapStorage<'gc> {
             HeapStorage::Str(_) => panic!("Cannot modify CLRString directly"),
             HeapStorage::Obj(o) => o.instance_storage.with_data_mut(f),
             HeapStorage::Boxed(o) => o.instance_storage.with_data_mut(f),
+            HeapStorage::Opaque(_) => f(&mut []),
         }
     }
 
@@ -270,6 +330,7 @@ impl<'gc> HeapStorage<'gc> {
             HeapStorage::Obj(o) => unsafe { o.instance_storage.raw_data_ptr() },
             // SAFETY: F10.RawMemoryAccessValid — this function's `# Safety` contract is the boxed field storage's `raw_data_ptr` contract.
             HeapStorage::Boxed(o) => unsafe { o.instance_storage.raw_data_ptr() },
+            HeapStorage::Opaque(_) => std::ptr::null_mut(),
         }
     }
 }

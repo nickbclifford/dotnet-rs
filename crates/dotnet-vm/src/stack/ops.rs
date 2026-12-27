@@ -434,6 +434,10 @@ pub trait VmCallOps<'gc>: CallArgumentBufferOps<'gc> {
     /// Forward the current invocation, retaining its original return destination.
     fn redirect_method(&mut self, method: MethodDescription, lookup: GenericLookup) -> StepResult;
 
+    /// Run the runtime-async invocation held by `frames` in place of the current call, which
+    /// receives what the method's IL returns.
+    fn resume_async_frames(&mut self, frames: ObjectRef<'gc>) -> StepResult;
+
     fn unified_dispatch(
         &mut self,
         target: UnifiedDispatchTarget<'_>,

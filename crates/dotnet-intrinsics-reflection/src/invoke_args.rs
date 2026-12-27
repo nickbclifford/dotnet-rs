@@ -154,7 +154,7 @@ fn heap_concrete<'gc, T: ReflectionIntrinsicHost<'gc>>(
             }))
         }
         // Strings carry no generics, so the heap description is the whole type.
-        HeapStorage::Str(_) => Some(None),
+        HeapStorage::Str(_) | HeapStorage::Opaque(_) => Some(None),
         HeapStorage::Vec(_) => None,
     }) else {
         return Ok(None);

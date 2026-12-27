@@ -874,7 +874,7 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
         StepResult::Continue
     }
 
-    fn clear_evaluation_stack_from(&mut self, start: crate::StackSlotIndex) {
+    pub(super) fn clear_evaluation_stack_from(&mut self, start: crate::StackSlotIndex) {
         for i in start.as_usize()..self.evaluation_stack.top_of_stack().as_usize() {
             self.evaluation_stack
                 .set_slot(crate::StackSlotIndex::new(i), StackValue::null());
@@ -905,7 +905,7 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
         // dispatch loop must have an active frame. An empty stack here indicates a bug in frame
         // lifecycle management, not a recoverable runtime condition.
         let active = self.frame_stack.current_frame();
-        let result_count = usize::from(active.state.info_handle.signature.return_type.1.is_some());
+        let result_count = usize::from(active.state.info_handle.body_returns_value());
         let expected_top = active
             .base
             .stack
@@ -931,8 +931,7 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
             self.local.heap.processing_finalizer.set(false);
         }
 
-        let signature = frame.state.info_handle.signature;
-        let mut return_value = if let ReturnType(_, Some(_)) = &signature.return_type {
+        let mut return_value = if frame.state.info_handle.body_returns_value() {
             let return_slot_index = (frame.base.stack + frame.stack_height)
                 .checked_sub(1)
                 .expect(

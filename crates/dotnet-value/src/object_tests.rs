@@ -342,6 +342,41 @@ mod tests {
         });
     }
 
+    /// VM state is handed out once, its values are the ones stored, and an object that never
+    /// held state has none to give.
+    #[test]
+    fn opaque_state_is_taken_once() {
+        use crate::{StackValue, object::OpaqueState};
+        with_test_gc_context(|gc_handle| {
+            let child = ObjectRef::new(
+                gc_handle,
+                HeapStorage::Str(crate::string::CLRString::from("held")),
+            );
+            let record: StdArc<dyn std::any::Any + Send + Sync> = StdArc::new(7_u32);
+            let holder = ObjectRef::new(
+                gc_handle,
+                HeapStorage::Opaque(Some(Box::new(OpaqueState {
+                    values: vec![StackValue::Int32(5), StackValue::ObjectRef(child)],
+                    record,
+                }))),
+            );
+            assert_eq!(holder.as_heap_storage(|storage| storage.payload_len()), 0);
+            holder.with_data(|data| assert!(data.is_empty()));
+
+            let state = holder.take_opaque(gc_handle).expect("state is present");
+            assert_eq!(
+                state.values,
+                [StackValue::Int32(5), StackValue::ObjectRef(child)]
+            );
+            assert_eq!(state.record.downcast_ref::<u32>(), Some(&7));
+            assert!(holder.take_opaque(gc_handle).is_none());
+            assert!(holder.as_heap_storage(|storage| matches!(storage, HeapStorage::Opaque(None))));
+
+            assert!(child.take_opaque(gc_handle).is_none());
+            assert!(ObjectRef(None).take_opaque(gc_handle).is_none());
+        });
+    }
+
     #[test]
     fn test_read_valid_object() {
         with_test_gc_context(|gc_handle| {

@@ -846,6 +846,10 @@ fn coerce_field_set_value_argument<'gc, T: ReflectionIntrinsicHost<'gc>>(
             expected: "boxed value type",
             actual: "string".into(),
         }),
+        HeapStorage::Opaque(_) => Err(dotnet_types::error::ExecutionError::TypeMismatch {
+            expected: "boxed value type",
+            actual: "VM state".into(),
+        }),
     });
 
     match boxed_value {
@@ -872,6 +876,10 @@ fn read_instance_field_bytes(
         HeapStorage::Str(_) => Err(dotnet_types::error::ExecutionError::TypeMismatch {
             expected: "object with fields",
             actual: "String".into(),
+        }),
+        HeapStorage::Opaque(_) => Err(dotnet_types::error::ExecutionError::TypeMismatch {
+            expected: "object with fields",
+            actual: "VM state".into(),
         }),
     })?
 }
@@ -903,6 +911,10 @@ fn write_instance_field_value<'gc>(
         HeapStorage::Str(_) => Err(dotnet_types::error::ExecutionError::TypeMismatch {
             expected: "object with fields",
             actual: "String".into(),
+        }),
+        HeapStorage::Opaque(_) => Err(dotnet_types::error::ExecutionError::TypeMismatch {
+            expected: "object with fields",
+            actual: "VM state".into(),
         }),
     })?
 }

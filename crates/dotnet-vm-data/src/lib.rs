@@ -116,6 +116,18 @@ pub struct MethodInfo<'a> {
     pub profile_id: dotnet_profiler::MethodId,
 }
 
+impl MethodInfo<'_> {
+    /// Whether the method's IL leaves a value on the stack at `ret`. A runtime-async method's
+    /// IL returns the task's result, or nothing, where its signature names the task type.
+    pub fn body_returns_value(&self) -> bool {
+        match self.async_return {
+            Some(AsyncReturn::Task | AsyncReturn::ValueTask) => false,
+            Some(AsyncReturn::TaskOf | AsyncReturn::ValueTaskOf) => true,
+            None => self.signature.return_type.1.is_some(),
+        }
+    }
+}
+
 // SAFETY: F5.TracesEveryGcRef — MethodInfo<'static> contains only 'static metadata borrows, ordinary
 // values, and Arc-owned metadata; it contains no GC handles that need tracing.
 unsafe impl<'gc> Collect<'gc> for MethodInfo<'static> {

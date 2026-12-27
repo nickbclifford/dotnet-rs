@@ -126,6 +126,7 @@ pub mod linq_expressions;
 pub mod metadata;
 pub mod numeric;
 pub mod object_ops;
+pub mod runtime_async;
 pub mod static_registry;
 
 include!(concat!(env!("OUT_DIR"), "/intrinsics_dispatch.rs"));

@@ -675,7 +675,7 @@ pub fn ldflda<'gc, T: VesOps<'gc>>(ctx: &mut T, param0: &FieldSource) -> StepRes
                 // SAFETY: F10.BorrowedStorageStable — The active object borrow keeps the matched vector allocation stable
                 // while its base address is captured into an owner-backed ManagedPtr.
                 HeapStorage::Vec(v) => unsafe { v.raw_data_ptr() },
-                HeapStorage::Str(_) => ptr::null_mut(),
+                HeapStorage::Str(_) | HeapStorage::Opaque(_) => ptr::null_mut(),
             };
 
             if !ptr.is_null() {
