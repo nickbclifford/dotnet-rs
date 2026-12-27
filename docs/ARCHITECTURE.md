@@ -164,9 +164,9 @@ the substitutions live in `crates/dotnet-vm/src/intrinsics/linq_expressions.rs`,
 Each thread's `EvaluationStack` (`crates/dotnet-vm-data/src/stack.rs`) keeps one
 `Vec<StackValue>` in its `stack` field. A frame's arguments, locals and evaluation-stack
 temporaries are consecutive slots in that `Vec`; the frame's `BasePointer` records the absolute
-slot index where each region starts. When frames are suspended (for example while an exception
-filter runs), `suspend_above` moves the slots above a point into `suspended_stack` and
-`restore_suspended` appends them back.
+slot index where each region starts. While an exception filter runs, the frames above the
+filter's frame and their slots are held in one `SuspendedFilter` record on the `FrameStack`:
+`FrameStack::suspend_for_filter` moves them out and `resume_from_filter` puts them back.
 
 A managed pointer is a `ManagedPtr` (`crates/dotnet-value/src/pointer/mod.rs`) with these fields:
 a cached raw address (`_value`), the `PointerOrigin` that owns the target, the target

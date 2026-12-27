@@ -334,12 +334,11 @@ impl<'gc> ExecutionEngine<'gc> {
         let owner = self.logical_monitor_owner();
         self.cleanup_native_execution();
         let frames = &mut self.stack.execution.frame_stack;
-        for frame in frames
-            .frames
-            .iter_mut()
-            .chain(&mut frames.suspended_frames)
-            .rev()
-        {
+        // Newest first: detached frames are above every frame still on the stack.
+        for frame in frames.suspended_frames_mut().rev() {
+            crate::stack::synchronized::release_frame_monitor(&self.stack.shared, owner, frame);
+        }
+        for frame in frames.frames.iter_mut().rev() {
             crate::stack::synchronized::release_frame_monitor(&self.stack.shared, owner, frame);
         }
     }

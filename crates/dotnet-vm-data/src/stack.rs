@@ -231,15 +231,13 @@ unsafe impl<'gc> Collect<'gc> for StackFrame<'gc> {
 
 pub struct EvaluationStack<'gc> {
     pub stack: Vec<StackValue<'gc>>,
-    pub suspended_stack: Vec<StackValue<'gc>>,
-    suspended_segments: Vec<(usize, usize)>,
 }
 
-// SAFETY: F5.TracesEveryGcRef — `EvaluationStack` traces all GC-managed fields (`stack` and `suspended_stack`).
+// SAFETY: F5.TracesEveryGcRef — `EvaluationStack` traces its only field, `stack`. Operands
+// detached while a filter runs are owned and traced by `FrameStack`'s `SuspendedFilter`s.
 unsafe impl<'gc> Collect<'gc> for EvaluationStack<'gc> {
     fn trace<Tr: Trace<'gc>>(&self, cc: &mut Tr) {
         self.stack.trace(cc);
-        self.suspended_stack.trace(cc);
     }
 }
 
@@ -251,11 +249,7 @@ impl<'gc> Default for EvaluationStack<'gc> {
 
 impl<'gc> EvaluationStack<'gc> {
     pub fn new() -> Self {
-        Self {
-            stack: vec![],
-            suspended_stack: vec![],
-            suspended_segments: vec![],
-        }
+        Self { stack: vec![] }
     }
 
     /// Ensures the active evaluation stack has capacity for `total_slots` entries.
@@ -437,69 +431,32 @@ impl<'gc> EvaluationStack<'gc> {
 
     pub fn clear(&mut self) {
         self.stack.clear();
-        self.suspended_stack.clear();
-        self.suspended_segments.clear();
+    }
+}
+
+/// Execution detached while an exception filter runs: the filter, and the frames and operands
+/// that were above the frame owning it. They stay live, and return when the filter ends.
+#[derive(Collect)]
+#[collect(no_drop)]
+pub struct SuspendedFilter<'gc> {
+    pub filter: crate::FilterState<'gc>,
+    frames: Vec<StackFrame<'gc>>,
+    operands: Vec<StackValue<'gc>>,
+}
+
+impl<'gc> SuspendedFilter<'gc> {
+    pub fn frames(&self) -> &[StackFrame<'gc>] {
+        &self.frames
     }
 
-    pub fn clear_suspended(&mut self) {
-        self.suspended_stack.clear();
-        self.suspended_segments.clear();
-    }
-
-    pub fn suspend_above(&mut self, index: StackSlotIndex) {
-        self.suspended_segments
-            .push((index.as_usize(), self.suspended_stack.len()));
-        self.suspended_stack
-            .extend(self.stack.drain(index.as_usize()..));
-    }
-
-    pub fn suspension_depth(&self) -> usize {
-        self.suspended_segments.len()
-    }
-
-    pub fn restore_suspended(&mut self) {
-        let (base, start) = self
-            .suspended_segments
-            .pop()
-            .expect("evaluation suspension underflow");
-        assert!(self.stack.len() >= base, "evaluation suspension base lost");
-        self.stack.truncate(base);
-        self.stack.extend(self.suspended_stack.drain(start..));
+    pub fn operands(&self) -> &[StackValue<'gc>] {
+        &self.operands
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn nested_suspension_restores_each_operand_segment() {
-        let mut stack = int_stack(&[10, 20, 30]);
-        stack.suspend_above(StackSlotIndex::new(1));
-        stack.push(StackValue::Int32(40));
-        stack.suspend_above(StackSlotIndex::new(1));
-        stack.push(StackValue::Int32(50));
-        assert_eq!(stack.suspension_depth(), 2);
-        stack.restore_suspended();
-        assert_eq!(as_i32_values(&stack.stack), vec![10, 40]);
-        stack.restore_suspended();
-        assert_eq!(as_i32_values(&stack.stack), vec![10, 20, 30]);
-        assert_eq!(stack.suspension_depth(), 0);
-    }
-
-    #[test]
-    fn empty_suspension_has_its_own_depth_and_discards_cleanly() {
-        let mut stack = int_stack(&[10]);
-        stack.suspend_above(StackSlotIndex::new(0));
-        stack.suspend_above(StackSlotIndex::new(0));
-        assert_eq!(stack.suspension_depth(), 2);
-        stack.restore_suspended();
-        assert!(stack.stack.is_empty());
-        assert_eq!(stack.suspended_stack.len(), 1);
-        stack.clear_suspended();
-        assert_eq!(stack.suspension_depth(), 0);
-        assert!(stack.suspended_stack.is_empty());
-    }
 
     fn owner_retention_transient_stack() -> (
         EvaluationStack<'static>,
@@ -707,10 +664,9 @@ pub const MAX_CALL_DEPTH: usize = 100_000;
 #[collect(no_drop)]
 pub struct FrameStack<'gc> {
     pub frames: Vec<StackFrame<'gc>>,
-    pub suspended_frames: Vec<StackFrame<'gc>>,
-    /// Enclosing filters retained while callees replace the current exception mode.
-    pub active_filters: Vec<crate::FilterState<'gc>>,
-    suspended_segments: Vec<(usize, usize)>,
+    /// One entry per filter that is running, outermost first. An enclosing filter's state is
+    /// retained here while its callees replace the current exception mode.
+    suspended: Vec<SuspendedFilter<'gc>>,
     pub pooled_frames: Vec<StackFrame<'gc>>,
     /// Identity of this execution segment, unchanged while frames are suspended and restored.
     segment: SegmentId,
@@ -724,9 +680,7 @@ impl Default for FrameStack<'_> {
     fn default() -> Self {
         Self {
             frames: Vec::new(),
-            suspended_frames: Vec::new(),
-            active_filters: Vec::new(),
-            suspended_segments: Vec::new(),
+            suspended: Vec::new(),
             pooled_frames: Vec::new(),
             segment: SegmentId::issue(),
             last_frame_id: 0,
@@ -815,7 +769,7 @@ impl<'gc> FrameStack<'gc> {
     pub fn frame_by_address_mut(&mut self, address: FrameAddress) -> Option<&mut StackFrame<'gc>> {
         self.frames
             .iter_mut()
-            .chain(self.suspended_frames.iter_mut())
+            .chain(self.suspended.iter_mut().flat_map(|s| s.frames.iter_mut()))
             .find(|frame| frame.segment == address.segment && frame.identity == address.frame)
     }
 
@@ -843,7 +797,7 @@ impl<'gc> FrameStack<'gc> {
         self.frames
             .iter()
             .rev()
-            .chain(self.suspended_frames.iter().rev())
+            .chain(self.suspended_frames().rev())
             .find_map(|frame| frame.homes.block_for(serial))
     }
 
@@ -851,7 +805,7 @@ impl<'gc> FrameStack<'gc> {
     pub fn is_byref_home(&self, serial: FrameHomeSerial, offset: usize) -> bool {
         self.frames
             .iter()
-            .chain(self.suspended_frames.iter())
+            .chain(self.suspended_frames())
             .any(|frame| frame.homes.is_byref_home(serial, offset))
     }
 
@@ -912,39 +866,76 @@ impl<'gc> FrameStack<'gc> {
 
     /// Managed frames this segment holds, including those suspended under a handler.
     pub fn depth(&self) -> usize {
-        self.frames.len() + self.suspended_frames.len()
+        // Runs on every call: one length per suspended filter, and there is almost never one.
+        self.frames.len() + self.suspended.iter().map(|s| s.frames.len()).sum::<usize>()
     }
 
     pub fn clear(&mut self) {
         self.frames.clear();
-        self.suspended_frames.clear();
-        self.active_filters.clear();
-        self.suspended_segments.clear();
+        self.suspended.clear();
         self.pooled_frames.clear();
     }
 
+    /// The running filters, outermost first.
+    pub fn suspended_filters(&self) -> &[SuspendedFilter<'gc>] {
+        &self.suspended
+    }
+
+    /// The innermost running filter.
+    pub fn active_filter(&self) -> Option<crate::FilterState<'gc>> {
+        self.suspended.last().map(|suspended| suspended.filter)
+    }
+
+    /// Frames detached by running filters, oldest first.
+    pub fn suspended_frames(&self) -> impl DoubleEndedIterator<Item = &StackFrame<'gc>> + Clone {
+        self.suspended.iter().flat_map(|s| s.frames.iter())
+    }
+
+    pub fn suspended_frames_mut(
+        &mut self,
+    ) -> impl DoubleEndedIterator<Item = &mut StackFrame<'gc>> {
+        self.suspended.iter_mut().flat_map(|s| s.frames.iter_mut())
+    }
+
+    /// Detach the frames above the one that owns `filter`, with the operands at and above that
+    /// frame's stack base, so the filter block runs on an empty operand stack as the top frame.
+    pub fn suspend_for_filter(
+        &mut self,
+        filter: crate::FilterState<'gc>,
+        operands: &mut EvaluationStack<'gc>,
+    ) {
+        let index = filter.handler.frame_index;
+        let base = self.frames[index].base.stack.as_usize();
+        self.suspended.push(SuspendedFilter {
+            filter,
+            frames: self.frames.drain(index + 1..).collect(),
+            operands: operands.stack.drain(base..).collect(),
+        });
+    }
+
+    /// Reattach what the innermost filter detached, discarding the operands the filter block
+    /// left behind. The filter's own frames must already be gone.
+    pub fn resume_from_filter(
+        &mut self,
+        operands: &mut EvaluationStack<'gc>,
+    ) -> crate::FilterState<'gc> {
+        let suspended = self.suspended.pop().expect("no filter is running");
+        let index = suspended.filter.handler.frame_index;
+        assert_eq!(
+            self.frames.len(),
+            index + 1,
+            "filter frames still active on resume"
+        );
+        let base = self.frames[index].base.stack.as_usize();
+        assert!(operands.stack.len() >= base, "filter operand base lost");
+        operands.stack.truncate(base);
+        operands.stack.extend(suspended.operands);
+        self.frames.extend(suspended.frames);
+        suspended.filter
+    }
+
+    /// Drop every running filter with its detached frames and operands.
     pub fn clear_suspended(&mut self) {
-        self.suspended_frames.clear();
-        self.active_filters.clear();
-        self.suspended_segments.clear();
-    }
-
-    pub fn suspend_above(&mut self, index: usize) {
-        self.suspended_segments
-            .push((index + 1, self.suspended_frames.len()));
-        self.suspended_frames.extend(self.frames.drain(index + 1..));
-    }
-
-    pub fn suspension_depth(&self) -> usize {
-        self.suspended_segments.len()
-    }
-
-    pub fn restore_suspended(&mut self) {
-        let (base, start) = self
-            .suspended_segments
-            .pop()
-            .expect("frame suspension underflow");
-        assert_eq!(self.frames.len(), base, "frame suspension base mismatch");
-        self.frames.extend(self.suspended_frames.drain(start..));
+        self.suspended.clear();
     }
 }

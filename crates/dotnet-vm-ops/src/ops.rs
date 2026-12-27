@@ -635,10 +635,11 @@ pub trait VesInternals<'gc> {
     /// Retire native calls whose call site is in the specified active frame.
     fn unwind_native_at(&mut self, caller: dotnet_vm_data::FrameAddress);
     fn unwind_frame(&mut self);
-    /// Suspend calls whose caller is in or above the frame running a filter.
-    fn suspend_native_above(&mut self, frame_index: usize);
-    /// Restore calls after the filter's managed frames have been restored.
-    fn restore_suspended_native(&mut self);
+    /// Detach the frames, operands and native calls above the frame that owns `filter`, so its
+    /// filter block runs as the top of the stack.
+    fn suspend_for_filter(&mut self, filter: dotnet_vm_data::FilterState<'gc>);
+    /// Reattach what the innermost running filter detached and return that filter.
+    fn resume_from_filter(&mut self) -> dotnet_vm_data::FilterState<'gc>;
 
     fn evaluation_stack_mut(&mut self) -> &mut dotnet_vm_data::EvaluationStack<'gc>;
     fn frame_stack(&self) -> &dotnet_vm_data::FrameStack<'gc>;

@@ -250,28 +250,14 @@ impl<'a, 'gc> ExceptionOps<'gc> for VesContext<'a, 'gc> {
             }
         };
 
-        if let ExceptionState::Filtering(state) = *self.exception_mode {
-            assert_eq!(self.frame_stack.suspension_depth(), state.suspension_depth);
-            assert_eq!(
-                self.evaluation_stack.suspension_depth(),
-                state.suspension_depth
-            );
-        }
-
         // Restore state of the frame where filter ran
         let frame = &mut self.frame_stack.frames[handler.frame_index];
         frame.state.ip = original_ip;
         frame.stack_height = original_stack_height.saturating_sub_idx(frame.base.stack);
         frame.exception_stack.pop();
 
-        // Restore suspended evaluation and frame stacks
-        self.frame_stack
-            .active_filters
-            .pop()
-            .expect("active filter missing");
-        self.evaluation_stack.restore_suspended();
-        self.frame_stack.restore_suspended();
-        self.restore_suspended_native();
+        let resumed = self.resume_from_filter();
+        assert_eq!(resumed.handler, handler, "endfilter resumed another filter");
 
         if result == 1 {
             // Result is 1: This handler is the one. Begin unwinding towards it.
@@ -294,7 +280,7 @@ impl<'a, 'gc> ExceptionOps<'gc> for VesContext<'a, 'gc> {
                     section_index: handler.section_index,
                     handler_index: handler.handler_index + 1,
                 },
-                nested_filter: self.frame_stack.active_filters.last().copied(),
+                nested_filter: self.frame_stack.active_filter(),
             });
         }
 

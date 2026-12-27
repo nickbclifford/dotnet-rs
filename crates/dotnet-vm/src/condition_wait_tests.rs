@@ -2996,7 +2996,7 @@ fn parked_tickets_reject_suspended_retired_and_reused_depth_registrations() {
             arena.mutate_root(|_, engine| {
                 let call_state = &mut engine.stack.execution.call_state;
                 let suspended = std::mem::take(&mut call_state.native);
-                call_state.suspended_native.push((depth, suspended));
+                call_state.suspended_native.push(suspended);
             })
         })
         .unwrap();
@@ -3014,7 +3014,7 @@ fn parked_tickets_reject_suspended_retired_and_reused_depth_registrations() {
         .with_arena(|arena| {
             arena.mutate_root(|_, engine| {
                 let call_state = &mut engine.stack.execution.call_state;
-                let (_, active) = call_state.suspended_native.pop().unwrap();
+                let active = call_state.suspended_native.pop().unwrap();
                 call_state.native = active;
                 engine.cleanup_native_execution();
             })

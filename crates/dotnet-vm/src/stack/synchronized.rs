@@ -197,7 +197,7 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
         self.frame_stack
             .frames
             .iter()
-            .chain(self.frame_stack.suspended_frames.iter())
+            .chain(self.frame_stack.suspended_frames())
             .find(|frame| frame.segment == address.segment && frame.identity == address.frame)
             .is_some_and(|frame| matches!(frame.sync_entry, SynchronizedEntryState::Entered(_)))
     }

@@ -8055,7 +8055,7 @@ fn initializer_child_cleanup_precedes_outer_filter(native_parent: bool) {
                 if native_parent {
                     let state = &engine.stack.execution.call_state;
                     assert!(
-                        state.suspended_native.iter().any(|(_, segment)| {
+                        state.suspended_native.iter().any(|segment| {
                             segment.iter().any(|work| {
                                 work.pending
                                     .as_ref()
@@ -10403,9 +10403,7 @@ fn abort_retires_suspended_native_frames() {
             arena.mutate(|_, engine| {
                 let execution = &engine.stack.execution;
                 assert!(execution.call_state.suspended_native.is_empty());
-                assert!(execution.frame_stack.suspended_frames.is_empty());
-                assert!(execution.frame_stack.active_filters.is_empty());
-                assert!(execution.evaluation_stack.suspended_stack.is_empty());
+                assert!(execution.frame_stack.suspended_filters().is_empty());
             })
         })
         .unwrap();
@@ -10523,7 +10521,15 @@ fn finalizer_exception_cannot_enter_interrupted_filter() {
                     ExceptionState::Filtering(_)
                 ));
                 assert_eq!(engine.stack.execution.call_state.suspended_native.len(), 1);
-                assert_eq!(engine.stack.execution.frame_stack.suspended_frames.len(), 1);
+                assert_eq!(
+                    engine
+                        .stack
+                        .execution
+                        .frame_stack
+                        .suspended_frames()
+                        .count(),
+                    1
+                );
                 assert!(!engine.stack.local.heap.processing_finalizer.get());
             })
         })

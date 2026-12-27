@@ -3035,7 +3035,7 @@ fn p31_localloc_blocks_released_on_return_and_pooling() {
         let homes = frame_stack
             .frames
             .iter()
-            .chain(frame_stack.suspended_frames.iter())
+            .chain(frame_stack.suspended_frames())
             .filter(|frame| !frame.homes.is_empty())
             .count();
         assert!(
@@ -3206,7 +3206,7 @@ fn p32_localloc_blocks_released_on_tail_call_replacement() {
         let homes = frame_stack
             .frames
             .iter()
-            .chain(frame_stack.suspended_frames.iter())
+            .chain(frame_stack.suspended_frames())
             .filter(|frame| !frame.homes.is_empty())
             .count();
         assert!(
@@ -3488,7 +3488,7 @@ fn frame_blocks_exception_lifecycle(filter_result: Option<i32>) {
         let homes = frame_stack
             .frames
             .iter()
-            .chain(frame_stack.suspended_frames.iter())
+            .chain(frame_stack.suspended_frames())
             .filter(|frame| !frame.homes.is_empty())
             .count();
         assert!(
@@ -3506,11 +3506,11 @@ fn frame_blocks_exception_lifecycle(filter_result: Option<i32>) {
             }
         }
         let blocks = dotnet_utils::raw_block::live_blocks() - homes;
-        max_suspended_frames = max_suspended_frames.max(frame_stack.suspended_frames.len());
+        max_suspended_frames = max_suspended_frames.max(frame_stack.suspended_frames().count());
         if filter_result.is_none() {
-            assert!(frame_stack.suspended_frames.is_empty());
+            assert_eq!(frame_stack.suspended_frames().count(), 0);
         }
-        for frame in &frame_stack.suspended_frames {
+        for frame in frame_stack.suspended_frames() {
             if let Some(slot) = frame.homes.local(1) {
                 let checked = dotnet_value::pointer::frame_home_window(
                     &HomeResolver(frame_stack),
@@ -3578,7 +3578,7 @@ fn frame_blocks_exception_lifecycle(filter_result: Option<i32>) {
         let active_allocations = frame_stack
             .frames
             .iter()
-            .chain(frame_stack.suspended_frames.iter())
+            .chain(frame_stack.suspended_frames())
             .map(|frame| frame.state.allocations.len())
             .sum::<usize>();
         assert_eq!(blocks, baseline + active_allocations);
@@ -3631,7 +3631,7 @@ fn frame_blocks_exception_lifecycle(filter_result: Option<i32>) {
 
         if caller_returned {
             Observe::Stop
-        } else if !frame_stack.suspended_frames.is_empty() && !collected_suspended {
+        } else if frame_stack.suspended_frames().next().is_some() && !collected_suspended {
             collected_suspended = true;
             Observe::Collect
         } else {
@@ -3736,7 +3736,7 @@ fn p34_localloc_blocks_released_on_executor_teardown() {
         let homes = frame_stack
             .frames
             .iter()
-            .chain(frame_stack.suspended_frames.iter())
+            .chain(frame_stack.suspended_frames())
             .filter(|frame| !frame.homes.is_empty())
             .count();
         assert!(

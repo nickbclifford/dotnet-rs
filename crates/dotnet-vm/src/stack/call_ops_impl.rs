@@ -454,6 +454,13 @@ impl<'a, 'gc> VmCallOps<'gc> for VesContext<'a, 'gc> {
 }
 
 impl<'a, 'gc> VesContext<'a, 'gc> {
+    /// Installs the frame of every managed invocation: calls, through
+    /// `call_frame_with_invocation`, and segment entry points, through `entrypoint_frame`.
+    /// Behaviour that must apply to both belongs here.
+    ///
+    /// `consume_caller_arguments` is false only for an entry point, whose arguments the VM
+    /// pushed itself: there is no caller frame to take them from, and `this` is already in the
+    /// form the method expects.
     fn install_invocation_frame(
         &mut self,
         method: MethodInfo<'static>,

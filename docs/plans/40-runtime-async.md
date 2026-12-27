@@ -116,8 +116,10 @@ A flagged method that is invalid (also `Synchronized`, vararg, byref return, wro
 says the combination is invalid. When the invocation path installs a frame for a method with
 `Some(kind)`, it binds the arguments as usual, detaches that one frame at instruction 0, and calls the
 matching `RuntimeAsync.Start*` with the detached frames; the `Start*` result is delivered to the original
-return destination. This sits in the common invocation path (`call_frame_with_invocation`), so `call`,
-`callvirt`, delegates, reflection `Invoke` and VM-initiated calls all behave the same. A method that has
+return destination. This sits in `install_invocation_frame`, which both `call_frame_with_invocation`
+and `entrypoint_frame` go through, so `call`, `callvirt`, delegates, reflection `Invoke`, VM-initiated
+calls and segment entry points (an `async Main`, a thread start, a finalizer) all behave the same.
+`call_frame_with_invocation` alone would miss the entry points. A method that has
 not started is therefore a suspended activation at instruction 0, and there is one representation to
 resume.
 

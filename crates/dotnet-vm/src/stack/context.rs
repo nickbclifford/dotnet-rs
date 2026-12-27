@@ -186,7 +186,10 @@ impl CallInvocation {
 pub struct CallState<'gc> {
     pub arguments: Vec<StackValue<'gc>>,
     pub(crate) native: Vec<NativeActivation<'gc>>,
-    pub(crate) suspended_native: Vec<(usize, Vec<NativeActivation<'gc>>)>,
+    /// Native calls detached by each running filter; parallel to
+    /// `FrameStack::suspended_filters`, and only changed together with it by
+    /// `suspend_for_filter` and `resume_from_filter`.
+    pub(crate) suspended_native: Vec<Vec<NativeActivation<'gc>>>,
     pub(crate) pending_invocation: Option<PendingInvocation<'gc>>,
     /// The selected synchronous invocation and its sole traced operand ownership across a yield.
     pub(crate) pending_sync_invocation: Option<PendingSyncInvocation<'gc>>,
@@ -263,7 +266,7 @@ impl<'gc> CallState<'gc> {
         for work in self.native.iter_mut().chain(
             self.suspended_native
                 .iter_mut()
-                .flat_map(|(_, segment)| segment.iter_mut()),
+                .flat_map(|segment| segment.iter_mut()),
         ) {
             use super::native_effects::PendingWait;
             if matches!(work.wait, Some(PendingWait::Initializer(..))) {
@@ -338,13 +341,12 @@ impl<'gc> CallState<'gc> {
             retired.push(work);
         }
         if had_suspended {
-            for frame in frames.suspended_frames.iter_mut().rev() {
+            for frame in frames.suspended_frames_mut().rev() {
                 super::synchronized::release_frame_monitor(shared, owner, frame);
             }
             frames.clear_suspended();
-            stack.clear_suspended();
         }
-        retired.extend(suspended.into_iter().flat_map(|(_, segment)| segment));
+        retired.extend(suspended.into_iter().flatten());
         // A filter can suspend a child while an older activation remains active below it.
         retired.sort_unstable_by_key(|work| std::cmp::Reverse(work.id.0));
         for work in retired {
@@ -832,7 +834,7 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
 
         let return_destination = self.frame_stack.current_frame().return_destination;
         let result = self.return_frame();
-        if let Some(filter) = self.frame_stack.active_filters.last().copied()
+        if let Some(filter) = self.frame_stack.active_filter()
             && self.frame_stack.len() == filter.handler.frame_index + 1
             && matches!(*self.exception_mode, ExceptionState::None)
         {

@@ -1061,7 +1061,8 @@ impl<'a, 'gc> VesInternals<'gc> for VesContext<'a, 'gc> {
         self.unwind_native_at(caller);
     }
 
-    fn suspend_native_above(&mut self, frame_index: usize) {
+    fn suspend_for_filter(&mut self, filter: dotnet_vm_data::FilterState<'gc>) {
+        let frame_index = filter.handler.frame_index;
         let first = self
             .call_state
             .native
@@ -1069,13 +1070,15 @@ impl<'a, 'gc> VesInternals<'gc> for VesContext<'a, 'gc> {
             .position(|work| work.caller_depth > frame_index)
             .unwrap_or(self.call_state.native.len());
         let segment = self.call_state.native.split_off(first);
-        self.call_state
-            .suspended_native
-            .push((frame_index + 1, segment));
+        self.call_state.suspended_native.push(segment);
+        self.frame_stack
+            .suspend_for_filter(filter, self.evaluation_stack);
     }
 
-    fn restore_suspended_native(&mut self) {
-        let (base, segment) = self
+    fn resume_from_filter(&mut self) -> dotnet_vm_data::FilterState<'gc> {
+        let filter = self.frame_stack.resume_from_filter(self.evaluation_stack);
+        let base = filter.handler.frame_index + 1;
+        let segment = self
             .call_state
             .suspended_native
             .pop()
@@ -1088,6 +1091,7 @@ impl<'a, 'gc> VesInternals<'gc> for VesContext<'a, 'gc> {
             "filter native call still active on restore"
         );
         self.call_state.native.extend(segment);
+        filter
     }
 
     #[inline]

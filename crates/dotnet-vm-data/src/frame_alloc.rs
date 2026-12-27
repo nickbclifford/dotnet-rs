@@ -396,6 +396,31 @@ mod tests {
         let baseline = live_blocks();
         let baseline_bytes = bytes();
         let mut frames = FrameStack::new();
+        // A filter owned by frame 0, whose operand window starts at slot 1.
+        let filter = crate::FilterState {
+            exception: dotnet_value::object::ObjectRef(None),
+            handler: crate::HandlerAddress {
+                frame_index: 0,
+                section_index: 0,
+                handler_index: 0,
+            },
+            original_ip: 0,
+            original_stack_height: dotnet_utils::StackSlotIndex::new(0),
+        };
+        let mut operands = crate::EvaluationStack::new();
+        let ints = |operands: &crate::EvaluationStack<'_>| -> Vec<i32> {
+            operands
+                .stack
+                .iter()
+                .map(|value| match value {
+                    dotnet_value::StackValue::Int32(value) => *value,
+                    _ => panic!("test operands are Int32"),
+                })
+                .collect()
+        };
+        for value in [10, 20, 30] {
+            operands.push(dotnet_value::StackValue::Int32(value));
+        }
         for _ in 0..2 {
             frames.push_frame(
                 BasePointer::default(),
@@ -404,6 +429,7 @@ mod tests {
                 Default::default(),
             );
         }
+        frames.frames[0].base.stack = dotnet_utils::StackSlotIndex::new(1);
         let serial = frames.issue_home_serial();
         let layout = crate::frame_homes::FrameHomeLayout::new(
             dotnet_value::layout::FieldLayoutManager {
@@ -430,10 +456,19 @@ mod tests {
         // SAFETY: F10.RawMemoryAccessValid — the frame owns this live one-byte block.
         unsafe { pointer.as_ptr().write(0x5a) };
 
-        frames.suspend_above(0);
+        frames.suspend_for_filter(filter, &mut operands);
         assert_eq!(frames.frames.len(), 1);
-        assert_eq!(frames.suspended_frames.len(), 1);
-        assert_eq!(frames.suspended_frames[0].state.allocations.len(), 1);
+        assert_eq!(frames.suspended_frames().count(), 1);
+        assert_eq!(
+            frames.suspended_filters()[0].frames()[0]
+                .state
+                .allocations
+                .len(),
+            1
+        );
+        assert_eq!(ints(&operands), [10]);
+        assert_eq!(frames.active_filter(), Some(filter));
+        operands.push(dotnet_value::StackValue::Int32(40));
         assert_eq!(live_blocks(), baseline + 3);
         assert_eq!(frames.home_block(serial), Some(home));
         assert_eq!(frames.home_block(temporary_serial), Some((temporary, 16)));
@@ -447,18 +482,22 @@ mod tests {
         let inner_pointer = frames.frames[1].state.allocations.allocate(1).unwrap();
         // SAFETY: F10.RawMemoryAccessValid — this active frame owns the live byte.
         unsafe { inner_pointer.as_ptr().write(0x7b) };
-        frames.suspend_above(0);
-        assert_eq!(frames.suspended_frames.len(), 2);
-        assert_eq!(frames.suspension_depth(), 2);
+        frames.suspend_for_filter(filter, &mut operands);
+        assert_eq!(frames.suspended_frames().count(), 2);
+        operands.push(dotnet_value::StackValue::Int32(50));
+        assert_eq!(frames.suspended_filters().len(), 2);
         assert_eq!(frames.home_block(serial), Some(home));
-        frames.restore_suspended();
+        assert_eq!(frames.resume_from_filter(&mut operands), filter);
         // SAFETY: F10.RawMemoryAccessValid — the restored inner frame owns the byte.
         assert_eq!(unsafe { inner_pointer.as_ptr().read() }, 0x7b);
+        assert_eq!(ints(&operands), [10, 40]);
         frames.pop();
-        assert_eq!(frames.suspension_depth(), 1);
+        assert_eq!(frames.suspended_filters().len(), 1);
         assert_eq!(frames.home_block(serial), Some(home));
-        frames.restore_suspended();
-        assert!(frames.suspended_frames.is_empty());
+        assert_eq!(frames.resume_from_filter(&mut operands), filter);
+        assert_eq!(frames.suspended_frames().count(), 0);
+        assert_eq!(frames.active_filter(), None);
+        assert_eq!(ints(&operands), [10, 20, 30]);
         assert_eq!(frames.frames.len(), 2);
         assert_eq!(frames.frames[1].state.allocations.len(), 1);
         // SAFETY: F10.RawMemoryAccessValid — the restored frame still owns the
@@ -467,7 +506,7 @@ mod tests {
         assert_eq!(live_blocks(), baseline + 4);
         assert_eq!(frames.home_block(serial), Some(home));
         assert_eq!(frames.home_block(temporary_serial), Some((temporary, 16)));
-        frames.suspend_above(0);
+        frames.suspend_for_filter(filter, &mut operands);
         frames.push_frame(
             BasePointer::default(),
             method,
@@ -475,10 +514,10 @@ mod tests {
             Default::default(),
         );
         frames.frames[1].state.allocations.allocate(8).unwrap();
-        frames.suspend_above(0);
-        assert_eq!(frames.suspension_depth(), 2);
+        frames.suspend_for_filter(filter, &mut operands);
+        assert_eq!(frames.suspended_filters().len(), 2);
         frames.clear_suspended();
-        assert_eq!(frames.suspension_depth(), 0);
+        assert_eq!(frames.suspended_filters().len(), 0);
         assert!(frames.home_block(serial).is_none());
         assert!(frames.home_block(temporary_serial).is_none());
         frames.clear();

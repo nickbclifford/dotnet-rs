@@ -35,7 +35,7 @@ pub use exceptions::{
 pub use stack::{
     BasePointer, EvaluationStack, FrameAddress, FrameId, FrameInstallation, FrameReturnDestination,
     FrameStack, NativeId, NativeReturnDestination, PinnedLocals, SegmentId, StackFrame,
-    SynchronizedEntryState,
+    SuspendedFilter, SynchronizedEntryState,
 };
 
 /// Per-frame execution state for a single active method invocation.

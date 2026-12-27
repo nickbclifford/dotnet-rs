@@ -319,20 +319,9 @@ impl ExceptionHandlingSystem {
             });
         }
 
-        // Preempt any existing exception handling state (nested exceptions).
-        // If we are already in the middle of a search or filter, we MUST NOT clear the suspended state,
-        // as it contains the state of the outer exception we need to resume later.
-        if ctx.frame_stack().active_filters.is_empty()
-            && matches!(
-                *ctx.exception_mode(),
-                ExceptionState::None | ExceptionState::Throwing(_, _)
-            )
-        {
-            ctx.evaluation_stack_mut().clear_suspended();
-            ctx.frame_stack_mut().clear_suspended();
-        }
-
-        let nested_filter = ctx.frame_stack().active_filters.last().copied();
+        // A filter that is running stays suspended in the frame stack: if this exception is not
+        // handled inside it, the search it interrupted resumes.
+        let nested_filter = ctx.frame_stack().active_filter();
 
         *ctx.exception_mode_mut() = ExceptionState::Searching(SearchState {
             exception,
@@ -476,23 +465,14 @@ impl ExceptionHandlingSystem {
                             let original_stack_height =
                                 filter_frame.base.stack + filter_frame.stack_height;
 
-                            *ctx.exception_mode_mut() = ExceptionState::Filtering(FilterState {
-                                suspension_depth: ctx.frame_stack().suspension_depth() + 1,
+                            let filter = FilterState {
                                 exception,
                                 handler: handler_addr,
                                 original_ip,
                                 original_stack_height,
-                            });
-
-                            if let ExceptionState::Filtering(state) = *ctx.exception_mode() {
-                                ctx.frame_stack_mut().active_filters.push(state);
-                            }
-
-                            // To run the filter, we must suspend the frames and stack above it.
-                            let stack_base = ctx.frame_stack().frames[frame_index].base.stack;
-                            ctx.suspend_native_above(frame_index);
-                            ctx.evaluation_stack_mut().suspend_above(stack_base);
-                            ctx.frame_stack_mut().suspend_above(frame_index);
+                            };
+                            *ctx.exception_mode_mut() = ExceptionState::Filtering(filter);
+                            ctx.suspend_for_filter(filter);
 
                             let frame = &mut ctx.frame_stack_mut().frames[frame_index];
                             frame.state.ip = *clause_offset;
@@ -584,20 +564,8 @@ impl ExceptionHandlingSystem {
         gc: GCHandle<'gc>,
         nested: FilterState<'gc>,
     ) -> StepResult {
-        // Resume original search
-        // Restore suspended evaluation and frame stacks
-        assert_eq!(
-            ctx.frame_stack().suspension_depth(),
-            nested.suspension_depth
-        );
-        assert_eq!(
-            ctx.evaluation_stack_mut().suspension_depth(),
-            nested.suspension_depth
-        );
-        assert_eq!(ctx.frame_stack_mut().active_filters.pop(), Some(nested));
-        ctx.evaluation_stack_mut().restore_suspended();
-        ctx.frame_stack_mut().restore_suspended();
-        ctx.restore_suspended_native();
+        // Resume the search the nested exception interrupted.
+        assert_eq!(ctx.resume_from_filter(), nested);
 
         // Restore state of the frame where filter ran
         let frame = &mut ctx.frame_stack_mut().frames[nested.handler.frame_index];
@@ -615,7 +583,7 @@ impl ExceptionHandlingSystem {
                 section_index: nested.handler.section_index,
                 handler_index: nested.handler.handler_index + 1,
             },
-            nested_filter: ctx.frame_stack().active_filters.last().copied(),
+            nested_filter: ctx.frame_stack().active_filter(),
         });
 
         self.handle_exception(ctx, gc)
