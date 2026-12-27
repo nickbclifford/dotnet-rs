@@ -228,12 +228,22 @@ pub fn run_cli() -> ExitCode {
             eprintln!("{}", exc);
             exit_fast(1);
         }
+        // The CLR reports stack exhaustion with this line and aborts; a shell sees 128 + SIGABRT.
+        ExecutorResult::Error(vm::error::VmError::Execution(
+            vm::error::ExecutionError::StackOverflow { .. },
+        )) => {
+            eprintln!("Stack overflow.");
+            exit_fast(STACK_OVERFLOW_EXIT_CODE);
+        }
         ExecutorResult::Error(e) => {
             eprintln!("Internal VM error: {}", e);
             exit_fast(1);
         }
     }
 }
+
+/// Exit status of a process the CLR aborted for stack overflow, as a shell reports it.
+const STACK_OVERFLOW_EXIT_CODE: i32 = 134;
 
 /// Flush stdio and exit without running destructors.
 ///

@@ -112,7 +112,7 @@ pub trait ResolutionContextHost<'gc>: TypeLayoutOps {
         instance: Object<'gc>,
         method: MethodInfo<'static>,
         generic_inst: GenericLookup,
-    ) -> Result<(), TypeResolutionError>;
+    ) -> Result<(), dotnet_types::error::VmError>;
 
     fn reflection_type_layout(
         &self,

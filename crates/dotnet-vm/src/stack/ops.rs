@@ -404,13 +404,13 @@ pub trait VmCallOps<'gc>: CallArgumentBufferOps<'gc> {
         instance: ObjectInstance<'gc>,
         method: MethodInfo<'static>,
         generic_inst: GenericLookup,
-    ) -> Result<(), TypeResolutionError>;
+    ) -> Result<(), crate::error::VmError>;
 
     fn call_frame(
         &mut self,
         method: MethodInfo<'static>,
         generic_inst: GenericLookup,
-    ) -> Result<(), TypeResolutionError>;
+    ) -> Result<(), crate::error::VmError>;
 
     fn invocation_destination_for_count(
         &self,
@@ -427,7 +427,7 @@ pub trait VmCallOps<'gc>: CallArgumentBufferOps<'gc> {
         method: MethodInfo<'static>,
         generic_inst: GenericLookup,
         args: Vec<StackValue<'gc>>,
-    ) -> Result<(), TypeResolutionError>;
+    ) -> Result<(), crate::error::VmError>;
 
     fn dispatch_method(&mut self, method: MethodDescription, lookup: GenericLookup) -> StepResult;
 

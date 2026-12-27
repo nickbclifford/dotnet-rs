@@ -705,6 +705,14 @@ mod tests {
     }
 }
 
+/// Deepest managed call chain one execution segment may hold.
+///
+/// The CLR bounds recursion by the thread's native stack (8 MiB for the main thread on Linux,
+/// which is a few hundred thousand small frames) and terminates the process when it runs out.
+/// Frames here live on the heap, so without a limit runaway recursion grows until the host's
+/// memory is exhausted.
+pub const MAX_CALL_DEPTH: usize = 100_000;
+
 #[derive(Collect)]
 #[collect(no_drop)]
 pub struct FrameStack<'gc> {
@@ -910,6 +918,11 @@ impl<'gc> FrameStack<'gc> {
 
     pub fn len(&self) -> usize {
         self.frames.len()
+    }
+
+    /// Managed frames this segment holds, including those suspended under a handler.
+    pub fn depth(&self) -> usize {
+        self.frames.len() + self.suspended_frames.len()
     }
 
     pub fn clear(&mut self) {

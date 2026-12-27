@@ -291,7 +291,7 @@ impl<'a, 'gc> VmCallOps<'gc> for VesContext<'a, 'gc> {
         instance: ObjectInstance<'gc>,
         method: MethodInfo<'static>,
         generic_inst: GenericLookup,
-    ) -> Result<(), TypeResolutionError> {
+    ) -> Result<(), crate::error::VmError> {
         let gc = self.gc;
         let desc = instance.description;
 
@@ -330,7 +330,7 @@ impl<'a, 'gc> VmCallOps<'gc> for VesContext<'a, 'gc> {
         &mut self,
         method: MethodInfo<'static>,
         generic_inst: GenericLookup,
-    ) -> Result<(), TypeResolutionError> {
+    ) -> Result<(), crate::error::VmError> {
         let num_args = method.signature.instance as usize + method.signature.parameters.len();
         let destination = self
             .invocation_destination_for_count(num_args)
@@ -364,7 +364,7 @@ impl<'a, 'gc> VmCallOps<'gc> for VesContext<'a, 'gc> {
         method: MethodInfo<'static>,
         generic_inst: GenericLookup,
         args: Vec<StackValue<'gc>>,
-    ) -> Result<(), TypeResolutionError> {
+    ) -> Result<(), crate::error::VmError> {
         let argument_base = self.evaluation_stack.top_of_stack();
         for arg in args {
             self.push(arg);
@@ -467,8 +467,14 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
         argument_base: crate::StackSlotIndex,
         return_destination: dotnet_vm_data::FrameReturnDestination,
         consume_caller_arguments: bool,
-    ) -> Result<(), TypeResolutionError> {
+    ) -> Result<(), crate::error::VmError> {
         let _gc = self.gc;
+        if self.frame_stack.depth() >= dotnet_vm_data::stack::MAX_CALL_DEPTH {
+            return Err(crate::error::ExecutionError::StackOverflow {
+                limit: dotnet_vm_data::stack::MAX_CALL_DEPTH,
+            }
+            .into());
+        }
         let resolution_context = ResolutionContext {
             generics: &generic_inst,
             state: self.shared.resolution_shared(),
@@ -485,14 +491,14 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
                     Err(TypeResolutionError::SynchronizedValueType)
                 )
             {
-                return Err(TypeResolutionError::SynchronizedValueType);
+                return Err(TypeResolutionError::SynchronizedValueType.into());
             }
         }
         self.trace_method_entry_for_call_frame(&method);
 
         let num_args = method.signature.instance as usize + method.signature.parameters.len();
         if self.evaluation_stack.top_of_stack().as_usize() < argument_base.as_usize() + num_args {
-            return Err(TypeResolutionError::InvalidHandle);
+            return Err(TypeResolutionError::InvalidHandle.into());
         }
         let locals_base = self.evaluation_stack.top_of_stack();
         self.evaluation_stack
@@ -549,7 +555,7 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
             pinned_locals,
             Some(return_destination),
         );
-        self.install_frame_homes(homes)
+        Ok(self.install_frame_homes(homes)?)
     }
 
     fn call_frame_with_invocation(
@@ -558,7 +564,7 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
         generic_inst: GenericLookup,
         invocation: super::context::CallInvocation,
         constructor_result: Option<dotnet_vm_data::stack::FrameConstruction<'gc>>,
-    ) -> Result<(), TypeResolutionError> {
+    ) -> Result<(), crate::error::VmError> {
         let num_args = method.signature.instance as usize + method.signature.parameters.len();
         let Some(argument_base) = self.evaluation_stack.top_of_stack().checked_sub(num_args) else {
             panic_not_enough_values_for_call(&method, num_args);

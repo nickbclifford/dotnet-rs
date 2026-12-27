@@ -424,6 +424,28 @@ fn hello_world() {
     assert_eq!(stdout.trim(), "Hello, World!");
 }
 
+/// Runaway recursion ends the process the way the CLR does: one diagnostic line, the abort exit
+/// status, and no managed handler run on the way out.
+#[test]
+#[cfg(not(feature = "fuzzing"))]
+fn stack_overflow_terminates_without_running_handlers() {
+    let harness = TestHarness::get();
+    let dll_path = harness
+        .build(Path::new("tests/debug_fixtures/stack_overflow.cs"))
+        .expect("stack overflow fixture must build");
+    let output = crate::integration_tests_impl::diff_harness::fixture_output(
+        &mut harness.cli_command(&dll_path),
+        "VM",
+    );
+
+    assert_eq!(output.status.code(), Some(134));
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "before");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr).trim(),
+        "Stack overflow."
+    );
+}
+
 #[test]
 #[cfg(all(feature = "multithreading", not(feature = "fuzzing")))]
 fn managed_thread_lifecycle() {

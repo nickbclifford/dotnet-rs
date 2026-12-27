@@ -245,7 +245,6 @@ impl<'gc> ExecutionEngine<'gc> {
                 Ok(FinalizerAdmission::Installed)
             }
             Err(error) => {
-                let error: crate::error::VmError = error.into();
                 let _ = self.finish_finalizer_segment(StepResult::Error(error.clone()));
                 Err(error)
             }

@@ -178,6 +178,11 @@ pub enum ExecutionError {
 
     #[error("Execution aborted: {0}")]
     Aborted(Box<str>),
+
+    /// A managed call would have exceeded the per-segment frame limit. Fatal, as in the CLR:
+    /// no managed handler observes it.
+    #[error("Stack overflow: managed call depth exceeded {limit} frames")]
+    StackOverflow { limit: usize },
 }
 
 #[cfg(feature = "fuzzing")]

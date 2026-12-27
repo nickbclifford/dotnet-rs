@@ -291,7 +291,7 @@ impl<'a, 'gc> dotnet_intrinsics_reflection::ResolutionContextHost<'gc> for VesCo
         instance: Object<'gc>,
         method: MethodInfo<'static>,
         generic_inst: GenericLookup,
-    ) -> Result<(), TypeResolutionError> {
+    ) -> Result<(), crate::error::VmError> {
         self.constructor_frame(instance, method, generic_inst)
     }
 }
