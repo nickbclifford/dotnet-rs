@@ -588,6 +588,19 @@ impl AssemblyLoader {
         )
     }
 
+    /// The CoreLib definition a support stub stands in for, or `None` when `desc` is not a stub.
+    ///
+    /// A stub declares only the members the VM reimplements; the rest of the type's surface is
+    /// still CoreLib's, so member lookups that miss on the stub continue on this type.
+    pub fn stubbed_corelib_type(&self, desc: TypeDescription) -> Option<TypeDescription> {
+        // Callers ask on call paths, and almost never about a stub: decide that without
+        // formatting the type's name.
+        let (canonical, _) = self.stubs.iter().find(|(_, stub)| **stub == desc)?;
+        let corelib = self.get_assembly("System.Private.CoreLib").ok()?;
+        self.try_find_in_assembly(corelib, canonical)
+            .filter(|original| *original != desc)
+    }
+
     pub fn locate_method(
         &self,
         resolution: ResolutionS,

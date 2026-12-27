@@ -381,18 +381,27 @@ fn dispatch_constrained_virtual<'gc, T: VesOps<'gc>>(
             .clone()
             .is_value_type(&ctx.current_context())
     ) {
-        // Value type: check for direct override first
-        if let Some(overriding_method) =
-            dotnet_vm_ops::vm_try!(ctx.loader().find_method_in_type_internal(
-                constraint_type,
+        // Value type: check for direct override first. A support stub declares only part of
+        // its type, so an override it lacks may still exist on the CoreLib definition it
+        // replaces (`Span<T>.GetHashCode`, which throws; boxing a span instead is invalid).
+        let find_override = |declaring: TypeDescription| {
+            ctx.loader().find_method_in_type_internal(
+                declaring,
                 &base_method.method().name,
                 base_method.signature(),
                 base_method.resolution(),
                 Some(&lookup),
                 Some(&constraint_lookup),
                 false,
-            ))
+            )
+        };
+        let mut overriding_method = dotnet_vm_ops::vm_try!(find_override(constraint_type));
+        if overriding_method.is_none()
+            && let Some(original) = ctx.loader().stubbed_corelib_type(constraint_type)
         {
+            overriding_method = dotnet_vm_ops::vm_try!(find_override(original));
+        }
+        if let Some(overriding_method) = overriding_method {
             // Value type has its own implementation: run it under the constraint
             // type's instantiation.
             (Ok(overriding_method), constraint_lookup.clone())
