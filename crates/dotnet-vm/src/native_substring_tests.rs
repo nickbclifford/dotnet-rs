@@ -562,7 +562,7 @@ fn direct_frame_return_rejects_a_recycled_caller_identity() {
                     None,
                 );
                 let recycled = execution.frame_stack.pop().unwrap();
-                execution.frame_stack.recycle_frame(recycled);
+                drop(recycled);
                 let destination = dotnet_vm_data::FrameReturnDestination::Caller {
                     address: dotnet_vm_data::FrameAddress {
                         segment,
@@ -3009,7 +3009,7 @@ fn native_activation_rejects_each_changed_caller_component() {
                                 None,
                             );
                             let recycled = frames.pop().unwrap();
-                            frames.recycle_frame(recycled);
+                            drop(recycled);
                             assert_ne!(replacement, old_identity);
                             assert_eq!(frames.len(), old_depth);
                             frames.current_frame_mut().identity = replacement;
@@ -6445,7 +6445,7 @@ fn native_activation_rejects_reply_from_wrong_root_set() {
                     panic!("expected native operation destination");
                 };
                 execution.evaluation_stack.truncate(child.base.arguments);
-                execution.frame_stack.recycle_frame(child);
+                drop(child);
                 let work = execution.call_state.native.last_mut().unwrap();
                 work.owner
                     .control
@@ -7964,7 +7964,7 @@ fn native_initializer_host_error_publishes_failure() {
             arena.mutate_root(|_, engine| {
                 let frames = &mut engine.stack.execution.frame_stack;
                 let child = frames.pop().unwrap();
-                frames.recycle_frame(child);
+                drop(child);
                 frames.current_frame_mut().state.ip += 1;
             })
         })
@@ -8991,7 +8991,7 @@ fn native_capture_destination_does_not_match_a_stale_same_depth_frame() {
                     None,
                 );
                 let recycled = execution.frame_stack.pop().unwrap();
-                execution.frame_stack.recycle_frame(recycled);
+                drop(recycled);
                 assert_ne!(replacement, caller.frame);
                 assert_eq!(execution.frame_stack.len(), depth);
 

@@ -1413,18 +1413,12 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
         }
 
         // ECMA-335: cannot be used to transfer control out of try/filter/catch/finally blocks.
-        for sec in frame.state.info_handle.exceptions.iter() {
-            if sec.instructions.contains(&ip) {
-                return false;
-            }
-            for handler in &sec.handlers {
-                if handler.instructions.contains(&ip) {
-                    return false;
-                }
-            }
-        }
-
-        true
+        !frame
+            .state
+            .info_handle
+            .exceptions
+            .iter()
+            .any(|section| section.contains(ip))
     }
 
     fn dispatch_method_tail(
@@ -1473,7 +1467,7 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
         let mut args = std::mem::take(&mut self.call_state.arguments);
 
         // Pop/discard the current frame and clear its stack slots.
-        if !self.pop_and_recycle_frame_with_trace() {
+        if !self.pop_frame_with_trace() {
             panic_tail_call_requires_current_frame();
         }
 
@@ -1529,23 +1523,18 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
             // ECMA-335: cannot be used to transfer control out of
             // try/filter/catch/fault/finally blocks.
             let ip = frame.state.ip;
-            for sec in frame.state.info_handle.exceptions.iter() {
-                if sec.instructions.contains(&ip) {
-                    return StepResult::Error(crate::error::VmError::Execution(
-                        crate::error::ExecutionError::Aborted(
-                            "jmp out of try/catch/finally block".into(),
-                        ),
-                    ));
-                }
-                for handler in &sec.handlers {
-                    if handler.instructions.contains(&ip) {
-                        return StepResult::Error(crate::error::VmError::Execution(
-                            crate::error::ExecutionError::Aborted(
-                                "jmp out of exception handler".into(),
-                            ),
-                        ));
-                    }
-                }
+            if frame
+                .state
+                .info_handle
+                .exceptions
+                .iter()
+                .any(|section| section.contains(ip))
+            {
+                return StepResult::Error(crate::error::VmError::Execution(
+                    crate::error::ExecutionError::Aborted(
+                        "jmp out of a try block or exception handler".into(),
+                    ),
+                ));
             }
 
             // Signature matching check
@@ -1597,7 +1586,7 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
         // Discard the current frame and its locals/eval stack
         let old_top = self.evaluation_stack.top_of_stack();
 
-        if !self.pop_and_recycle_frame_with_trace() {
+        if !self.pop_frame_with_trace() {
             panic_jmp_requires_current_frame();
         }
 

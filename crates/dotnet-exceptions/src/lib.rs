@@ -498,7 +498,7 @@ impl ExceptionHandlingSystem {
             // resume the original exception search.
             *ctx.exception_mode_mut() = ExceptionState::Unwinding(UnwindState {
                 exception: Some(exception),
-                target: UnwindTarget::Instruction(usize::MAX),
+                target: UnwindTarget::FrameExit,
                 cursor: HandlerAddress {
                     frame_index: ctx.frame_stack().len() - 1,
                     section_index: 0,
@@ -542,19 +542,14 @@ impl ExceptionHandlingSystem {
             }
             // When unwinding due to 'leave', we check if the target is outside the try block.
             UnwindTarget::Instruction(target_ip) => {
-                let mut in_handler = false;
-                for handler in &section.handlers {
-                    if handler.instructions.contains(&ip) {
-                        in_handler = true;
-
-                        if handler.instructions.contains(&target_ip) {
-                            return false;
-                        }
-                    }
+                let handler = section.handler_containing(ip);
+                if handler.is_some_and(|handler| handler.instructions.contains(&target_ip)) {
+                    return false;
                 }
-
-                (in_try || in_handler) && !section.instructions.contains(&target_ip)
+                (in_try || handler.is_some()) && !section.instructions.contains(&target_ip)
             }
+            // Leaving the frame exits every region the instruction pointer is in.
+            UnwindTarget::FrameExit => section.contains(ip),
         }
     }
 
@@ -612,7 +607,7 @@ impl ExceptionHandlingSystem {
                 };
                 index + 1
             }
-            UnwindTarget::Instruction(_) => {
+            UnwindTarget::Instruction(_) | UnwindTarget::FrameExit => {
                 if let Some(nested) = nested_filter {
                     nested.handler.frame_index
                 } else {
@@ -767,14 +762,14 @@ impl ExceptionHandlingSystem {
         }
 
         // We have successfully unwound to the target!
-        if let UnwindTarget::Instruction(usize::MAX) = target
+        if target == UnwindTarget::FrameExit
             && let Some(nested) = nested_filter
         {
             return self.complete_nested_filter_unwind(ctx, gc, nested);
         }
 
         let destination = match target {
-            UnwindTarget::Instruction(ip) if ip != usize::MAX => Some((target_frame, ip)),
+            UnwindTarget::Instruction(ip) => Some((target_frame, ip)),
             UnwindTarget::Handler(h) => Some((
                 h.frame_index,
                 ctx.frame_stack().frames[h.frame_index]
@@ -831,11 +826,8 @@ impl ExceptionHandlingSystem {
                 ctx.evaluation_stack_mut().clear();
                 StepResult::MethodThrew(managed_exc)
             }
+            UnwindTarget::FrameExit => StepResult::Return,
             UnwindTarget::Instruction(target_ip) => {
-                if target_ip == usize::MAX {
-                    return StepResult::Return;
-                }
-
                 let frame = &mut ctx.frame_stack_mut().frames[target_frame];
                 frame.state.ip = target_ip;
                 frame.stack_height = StackSlotIndex::new(0);

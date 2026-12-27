@@ -325,9 +325,6 @@ pub struct RuntimeMetricsSnapshot {
 #[cfg(feature = "bench-instrumentation")]
 #[derive(Debug, Clone, Serialize)]
 pub struct BenchInstrumentationSnapshot {
-    pub frame_pool_hit_count: u64,
-    pub frame_pool_miss_count: u64,
-    pub frame_pool_recycle_count: u64,
     pub gc_pause_samples: u64,
     pub gc_pause_p50_us: u64,
     pub gc_pause_p95_us: u64,
@@ -393,12 +390,6 @@ pub struct RuntimeMetrics {
     arena_gc_pressure_by_arena: Mutex<BTreeMap<String, ArenaGcPressureSnapshot>>,
     /// Cache hit/miss counters indexed by [`CacheKind`].
     cache_counters: [CacheCounters; CacheKind::COUNT],
-    #[cfg(feature = "bench-instrumentation")]
-    frame_pool_hit_count: AtomicU64,
-    #[cfg(feature = "bench-instrumentation")]
-    frame_pool_miss_count: AtomicU64,
-    #[cfg(feature = "bench-instrumentation")]
-    frame_pool_recycle_count: AtomicU64,
     gc_pause_samples_us: Mutex<Vec<u64>>,
     #[cfg(feature = "bench-instrumentation")]
     gc_fixed_point_cycle_count: AtomicU64,
@@ -514,37 +505,6 @@ impl RuntimeMetrics {
             counters.misses.load(Ordering::Relaxed),
         )
     }
-
-    #[cfg(feature = "bench-instrumentation")]
-    #[inline]
-    pub fn record_frame_pool_hit(&self) {
-        self.frame_pool_hit_count.fetch_add(1, Ordering::Relaxed);
-    }
-
-    #[cfg(not(feature = "bench-instrumentation"))]
-    #[inline]
-    pub fn record_frame_pool_hit(&self) {}
-
-    #[cfg(feature = "bench-instrumentation")]
-    #[inline]
-    pub fn record_frame_pool_miss(&self) {
-        self.frame_pool_miss_count.fetch_add(1, Ordering::Relaxed);
-    }
-
-    #[cfg(not(feature = "bench-instrumentation"))]
-    #[inline]
-    pub fn record_frame_pool_miss(&self) {}
-
-    #[cfg(feature = "bench-instrumentation")]
-    #[inline]
-    pub fn record_frame_pool_recycle(&self) {
-        self.frame_pool_recycle_count
-            .fetch_add(1, Ordering::Relaxed);
-    }
-
-    #[cfg(not(feature = "bench-instrumentation"))]
-    #[inline]
-    pub fn record_frame_pool_recycle(&self) {}
 
     #[cfg(feature = "bench-instrumentation")]
     #[inline]
@@ -892,9 +852,6 @@ impl RuntimeMetrics {
         let cache_memory_bytes_total = cache_memory_bytes_by_cache.values().copied().sum();
 
         BenchInstrumentationSnapshot {
-            frame_pool_hit_count: self.frame_pool_hit_count.load(Ordering::Relaxed),
-            frame_pool_miss_count: self.frame_pool_miss_count.load(Ordering::Relaxed),
-            frame_pool_recycle_count: self.frame_pool_recycle_count.load(Ordering::Relaxed),
             gc_pause_samples,
             gc_pause_p50_us,
             gc_pause_p95_us,
@@ -1055,21 +1012,6 @@ impl Drop for ActiveRuntimeMetricsGuard {
             state.borrow_mut().leave(self.scope_id);
         });
     }
-}
-
-#[cfg(feature = "bench-instrumentation")]
-pub fn record_active_frame_pool_hit() {
-    with_active_runtime_metrics(|metrics| metrics.record_frame_pool_hit());
-}
-
-#[cfg(feature = "bench-instrumentation")]
-pub fn record_active_frame_pool_miss() {
-    with_active_runtime_metrics(|metrics| metrics.record_frame_pool_miss());
-}
-
-#[cfg(feature = "bench-instrumentation")]
-pub fn record_active_frame_pool_recycle() {
-    with_active_runtime_metrics(|metrics| metrics.record_frame_pool_recycle());
 }
 
 #[cfg(feature = "bench-instrumentation")]
@@ -1335,26 +1277,26 @@ mod tests {
 
         {
             let _outer_scope = ActiveRuntimeMetricsGuard::enter(&outer_metrics);
-            record_active_frame_pool_hit();
+            record_active_gc_fixed_point_cycle(1);
             {
                 let _inner_scope = ActiveRuntimeMetricsGuard::enter(&inner_metrics);
-                record_active_frame_pool_hit();
+                record_active_gc_fixed_point_cycle(1);
             }
-            record_active_frame_pool_hit();
+            record_active_gc_fixed_point_cycle(1);
         }
         assert!(ACTIVE_RUNTIME_METRICS.with(|state| state.borrow().current_metrics().is_none()));
-        record_active_frame_pool_hit();
+        record_active_gc_fixed_point_cycle(1);
 
         assert_eq!(
             outer_metrics
                 .bench_snapshot(empty_cache_sizes())
-                .frame_pool_hit_count,
+                .gc_fixed_point_cycle_count,
             2
         );
         assert_eq!(
             inner_metrics
                 .bench_snapshot(empty_cache_sizes())
-                .frame_pool_hit_count,
+                .gc_fixed_point_cycle_count,
             1
         );
     }
@@ -1378,11 +1320,11 @@ mod tests {
             ACTIVE_RUNTIME_METRICS.with(|state| { state.borrow().current_metrics().is_none() })
         );
 
-        record_active_frame_pool_hit();
+        record_active_gc_fixed_point_cycle(1);
         assert_eq!(
             inner_metrics
                 .bench_snapshot(empty_cache_sizes())
-                .frame_pool_hit_count,
+                .gc_fixed_point_cycle_count,
             0
         );
     }
@@ -1396,11 +1338,11 @@ mod tests {
         let observer = Arc::clone(&metrics);
         std::mem::forget(ActiveRuntimeMetricsGuard::enter(&metrics));
         drop(metrics);
-        record_active_frame_pool_hit();
+        record_active_gc_fixed_point_cycle(1);
         assert_eq!(
             observer
                 .bench_snapshot(empty_cache_sizes())
-                .frame_pool_hit_count,
+                .gc_fixed_point_cycle_count,
             1
         );
         // The leaked scope is still registered on this test thread; clear it.

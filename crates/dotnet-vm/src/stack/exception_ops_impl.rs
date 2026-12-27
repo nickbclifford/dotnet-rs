@@ -296,7 +296,7 @@ impl<'a, 'gc> ExceptionOps<'gc> for VesContext<'a, 'gc> {
             self.discard_handler_unwinds_from(frame_index);
             *self.exception_mode = ExceptionState::Unwinding(UnwindState {
                 exception: state.exception,
-                target: UnwindTarget::Instruction(usize::MAX),
+                target: UnwindTarget::FrameExit,
                 cursor: state.cursor,
                 nested_filter: state.nested_filter,
             });
@@ -320,7 +320,7 @@ impl<'a, 'gc> ExceptionOps<'gc> for VesContext<'a, 'gc> {
         if has_finally_blocks {
             *self.exception_mode = ExceptionState::Unwinding(UnwindState {
                 exception: None,
-                target: UnwindTarget::Instruction(usize::MAX),
+                target: UnwindTarget::FrameExit,
                 cursor: HandlerAddress {
                     frame_index,
                     section_index: 0,

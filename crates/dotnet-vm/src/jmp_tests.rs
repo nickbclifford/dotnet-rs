@@ -452,7 +452,7 @@ mod tests {
             StepResult::Error(crate::error::VmError::Execution(
                 crate::error::ExecutionError::Aborted(msg),
             )) => {
-                assert!(msg.contains("jmp out of try/catch/finally block"));
+                assert!(msg.contains("jmp out of a try block or exception handler"));
             }
             _ => panic!(
                 "Expected invalid control transfer error, got {:?}",

@@ -42,8 +42,6 @@ pub struct BasePointer {
 
 pub const STACKFRAME_EXCEPTION_INLINE_CAPACITY: usize = 2;
 pub const STACKFRAME_PINNED_LOCALS_INLINE_CAPACITY: usize = 8;
-pub const STACKFRAME_POOL_LIMIT: usize = 64;
-
 pub type ExceptionStack<'gc> = SmallVec<[ObjectRef<'gc>; STACKFRAME_EXCEPTION_INLINE_CAPACITY]>;
 pub type PinnedLocals = SmallVec<[bool; STACKFRAME_PINNED_LOCALS_INLINE_CAPACITY]>;
 
@@ -174,43 +172,6 @@ impl<'gc> StackFrame<'gc> {
             constructor_result: None,
             sync_entry: SynchronizedEntryState::NotEntered,
         }
-    }
-
-    pub fn reset_for_call(
-        &mut self,
-        base_pointer: BasePointer,
-        method: MethodInfo<'static>,
-        generic_inst: GenericLookup,
-        pinned_locals: PinnedLocals,
-        installation: FrameInstallation,
-    ) {
-        self.identity = installation.identity;
-        self.segment = installation.segment;
-        self.return_destination = installation.return_destination;
-        self.stack_height = StackSlotIndex::new(0);
-        self.base = base_pointer;
-        self.source_resolution = method.source.resolution();
-        self.state = MethodState::new(method);
-        self.generic_inst = generic_inst;
-        self.exception_stack.clear();
-        self.pinned_locals = pinned_locals;
-        self.is_finalizer = false;
-        self.constructor_result = None;
-        self.sync_entry = SynchronizedEntryState::NotEntered;
-        self.homes.release();
-    }
-
-    pub fn prepare_for_pool(&mut self) {
-        self.state.allocations.release_all();
-        self.homes.release();
-        self.stack_height = StackSlotIndex::new(0);
-        self.base = BasePointer::default();
-        self.exception_stack.clear();
-        self.pinned_locals.clear();
-        self.is_finalizer = false;
-        self.return_destination = None;
-        self.constructor_result = None;
-        self.sync_entry = SynchronizedEntryState::NotEntered;
     }
 }
 
@@ -667,7 +628,6 @@ pub struct FrameStack<'gc> {
     /// One entry per filter that is running, outermost first. An enclosing filter's state is
     /// retained here while its callees replace the current exception mode.
     suspended: Vec<SuspendedFilter<'gc>>,
-    pub pooled_frames: Vec<StackFrame<'gc>>,
     /// Identity of this execution segment, unchanged while frames are suspended and restored.
     segment: SegmentId,
     /// Last frame number issued in this segment; zero before the first.
@@ -681,7 +641,6 @@ impl Default for FrameStack<'_> {
         Self {
             frames: Vec::new(),
             suspended: Vec::new(),
-            pooled_frames: Vec::new(),
             segment: SegmentId::issue(),
             last_frame_id: 0,
             last_home_serial: 0,
@@ -734,31 +693,14 @@ impl<'gc> FrameStack<'gc> {
             segment: self.segment,
             return_destination,
         };
-        if let Some(mut frame) = self.pooled_frames.pop() {
-            frame.reset_for_call(
-                base_pointer,
-                method,
-                generic_inst,
-                pinned_locals,
-                installation,
-            );
-            self.frames.push(frame);
-            #[cfg(feature = "bench-instrumentation")]
-            dotnet_metrics::record_active_frame_pool_hit();
-            identity
-        } else {
-            let frame = StackFrame::new(
-                base_pointer,
-                method,
-                generic_inst,
-                pinned_locals,
-                installation,
-            );
-            self.frames.push(frame);
-            #[cfg(feature = "bench-instrumentation")]
-            dotnet_metrics::record_active_frame_pool_miss();
-            identity
-        }
+        self.frames.push(StackFrame::new(
+            base_pointer,
+            method,
+            generic_inst,
+            pinned_locals,
+            installation,
+        ));
+        identity
     }
 
     pub fn segment_id(&self) -> SegmentId {
@@ -792,7 +734,7 @@ impl<'gc> FrameStack<'gc> {
 
     /// The base and length of the home block of the live frame with `serial`. Searches from
     /// the current frame down, so a byref into the current or a nearby caller frame resolves
-    /// in a few steps. Filter-suspended frames remain live; pooled frames do not.
+    /// in a few steps. Filter-suspended frames remain live.
     pub fn home_block(&self, serial: FrameHomeSerial) -> Option<(NonNull<u8>, usize)> {
         self.frames
             .iter()
@@ -807,15 +749,6 @@ impl<'gc> FrameStack<'gc> {
             .iter()
             .chain(self.suspended_frames())
             .any(|frame| frame.homes.is_byref_home(serial, offset))
-    }
-
-    pub fn recycle_frame(&mut self, mut frame: StackFrame<'gc>) {
-        frame.prepare_for_pool();
-        if self.pooled_frames.len() < STACKFRAME_POOL_LIMIT {
-            self.pooled_frames.push(frame);
-            #[cfg(feature = "bench-instrumentation")]
-            dotnet_metrics::record_active_frame_pool_recycle();
-        }
     }
 
     pub fn current_frame(&self) -> &StackFrame<'gc> {
@@ -873,7 +806,6 @@ impl<'gc> FrameStack<'gc> {
     pub fn clear(&mut self) {
         self.frames.clear();
         self.suspended.clear();
-        self.pooled_frames.clear();
     }
 
     /// The running filters, outermost first.

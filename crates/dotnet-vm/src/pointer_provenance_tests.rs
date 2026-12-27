@@ -3038,12 +3038,6 @@ fn p31_localloc_blocks_released_on_return_and_pooling() {
             .chain(frame_stack.suspended_frames())
             .filter(|frame| !frame.homes.is_empty())
             .count();
-        assert!(
-            frame_stack
-                .pooled_frames
-                .iter()
-                .all(|frame| frame.homes.is_empty())
-        );
         for frame in &frame_stack.frames {
             if !frame.state.allocations.is_empty() {
                 assert!(
@@ -3080,13 +3074,6 @@ fn p31_localloc_blocks_released_on_return_and_pooling() {
             assert!(callee_allocated, "callee returned before its localloc");
             assert_eq!(blocks, baseline + 1);
             assert_eq!(frame_stack.frames[0].state.allocations.len(), 1);
-            assert!(
-                frame_stack
-                    .pooled_frames
-                    .iter()
-                    .all(|frame| frame.state.allocations.is_empty()),
-                "returned callee's pooled frame retained localloc blocks"
-            );
             callee_returned = true;
         }
 
@@ -3094,14 +3081,6 @@ fn p31_localloc_blocks_released_on_return_and_pooling() {
             assert!(callee_returned, "caller returned before callee");
             assert_eq!(blocks, baseline);
             assert!(matches!(step_result, StepResult::Return));
-            assert!(frame_stack.pooled_frames.len() >= 2);
-            assert!(
-                frame_stack
-                    .pooled_frames
-                    .iter()
-                    .all(|frame| frame.state.allocations.is_empty()),
-                "returned pooled frames retained localloc blocks"
-            );
             caller_returned = true;
         }
 
@@ -3209,12 +3188,6 @@ fn p32_localloc_blocks_released_on_tail_call_replacement() {
             .chain(frame_stack.suspended_frames())
             .filter(|frame| !frame.homes.is_empty())
             .count();
-        assert!(
-            frame_stack
-                .pooled_frames
-                .iter()
-                .all(|frame| frame.homes.is_empty())
-        );
         for frame in &frame_stack.frames {
             if !frame.state.allocations.is_empty() {
                 assert!(
@@ -3244,13 +3217,6 @@ fn p32_localloc_blocks_released_on_tail_call_replacement() {
             } else if !tail_replaced {
                 if allocations == 0 {
                     assert_eq!(blocks, baseline, "caller block survived tail replacement");
-                    assert!(
-                        frame_stack
-                            .pooled_frames
-                            .iter()
-                            .all(|frame| frame.state.allocations.is_empty()),
-                        "replaced caller's pooled frame retained localloc blocks"
-                    );
                     tail_replaced = true;
                 } else {
                     assert_eq!(allocations, 1);
@@ -3491,12 +3457,6 @@ fn frame_blocks_exception_lifecycle(filter_result: Option<i32>) {
             .chain(frame_stack.suspended_frames())
             .filter(|frame| !frame.homes.is_empty())
             .count();
-        assert!(
-            frame_stack
-                .pooled_frames
-                .iter()
-                .all(|frame| frame.homes.is_empty())
-        );
         for frame in &frame_stack.frames {
             if !frame.state.allocations.is_empty() {
                 assert!(
@@ -3609,13 +3569,6 @@ fn frame_blocks_exception_lifecycle(filter_result: Option<i32>) {
             assert!(thrower_allocated, "handler began before thrower localloc");
             assert_eq!(blocks, baseline + 1, "unwound blocks survived into catch");
             assert_eq!(frame_stack.frames[0].state.allocations.len(), 1);
-            assert!(
-                frame_stack
-                    .pooled_frames
-                    .iter()
-                    .all(|frame| frame.state.allocations.is_empty()),
-                "unwound pooled frames retained localloc blocks"
-            );
             handler_started = true;
         }
 
@@ -3739,12 +3692,6 @@ fn p34_localloc_blocks_released_on_executor_teardown() {
             .chain(frame_stack.suspended_frames())
             .filter(|frame| !frame.homes.is_empty())
             .count();
-        assert!(
-            frame_stack
-                .pooled_frames
-                .iter()
-                .all(|frame| frame.homes.is_empty())
-        );
         for frame in &frame_stack.frames {
             if !frame.state.allocations.is_empty() {
                 assert!(
@@ -3866,7 +3813,6 @@ fn p40_jmp_forwards_modified_home_argument() {
                         let old = source_serial.expect("jumper must run before target");
                         assert!(frames.home_block(old).is_none());
                         assert_ne!(frame.homes.argument(0).unwrap().serial, old);
-                        assert!(frames.pooled_frames.iter().all(|f| f.homes.is_empty()));
                         saw_target = true;
                     }
                     _ => {}

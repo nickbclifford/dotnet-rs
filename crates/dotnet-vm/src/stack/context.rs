@@ -329,7 +329,7 @@ impl<'gc> CallState<'gc> {
                     let mut frame = frames.pop().expect("native child frame");
                     super::synchronized::release_frame_monitor(shared, owner, &mut frame);
                     stack.truncate(frame.base.arguments);
-                    frames.recycle_frame(frame);
+                    drop(frame);
                 }
                 stack.truncate(work.stack_height);
                 let frame = frames.current_frame_mut();
@@ -709,14 +709,14 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
     }
 
     #[inline]
-    pub(crate) fn pop_and_recycle_frame_with_trace(&mut self) -> bool {
+    pub(crate) fn pop_frame_with_trace(&mut self) -> bool {
         let Some(mut frame) = self.frame_stack.pop() else {
             return false;
         };
 
         self.trace_method_exit_for_frame(&frame);
         self.release_synchronized_lock(&mut frame);
-        self.frame_stack.recycle_frame(frame);
+        drop(frame);
         true
     }
 
@@ -957,7 +957,7 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
                 FrameConstruction::Value(home) => match self.extract_constructor_home(*home) {
                     Ok(value) => value,
                     Err(error) => {
-                        self.frame_stack.recycle_frame(frame);
+                        drop(frame);
                         return StepResult::Error(error.into());
                     }
                 },
@@ -966,7 +966,7 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
         }
 
         if let Some(destination) = native_destination {
-            self.frame_stack.recycle_frame(frame);
+            drop(frame);
             return match self.deliver_native_return(destination, return_value) {
                 Ok(()) => StepResult::Continue,
                 Err(error) => StepResult::Error(error),
@@ -1004,7 +1004,7 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
                 dotnet_vm_data::FrameReturnDestination::Native(_) => true,
             };
             if !valid {
-                self.frame_stack.recycle_frame(frame);
+                drop(frame);
                 return StepResult::internal_error("stale managed frame return destination");
             }
         }
@@ -1015,7 +1015,7 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
             self.push(return_value);
         }
 
-        self.frame_stack.recycle_frame(frame);
+        drop(frame);
         StepResult::Continue
     }
 
@@ -1082,7 +1082,7 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
             self.local.heap.processing_finalizer.set(false);
         }
         self.clear_evaluation_stack_from(frame.base.arguments);
-        self.frame_stack.recycle_frame(frame);
+        drop(frame);
     }
 
     #[inline]

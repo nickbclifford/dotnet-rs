@@ -71,6 +71,9 @@ pub enum UnwindTarget {
     Handler(HandlerAddress),
     /// Unwinding because of a `leave` instruction to a specific IP.
     Instruction(usize),
+    /// Unwinding out of the frame: a `ret` from inside protected regions, or the frames of a
+    /// filter that threw. Runs the enclosing `finally` and `fault` handlers, then returns.
+    FrameExit,
     /// Unwind child frames before returning the exception to a native caller.
     Native {
         caller: crate::FrameAddress,
@@ -137,6 +140,21 @@ pub struct ProtectedSection {
     pub instructions: Range<usize>,
     /// The exception handlers associated with this protected block.
     pub handlers: Vec<Handler>,
+}
+
+impl ProtectedSection {
+    /// The handler of this section whose block contains `ip`. Handler blocks of one section
+    /// do not overlap, so there is at most one.
+    pub fn handler_containing(&self, ip: usize) -> Option<&Handler> {
+        self.handlers
+            .iter()
+            .find(|handler| handler.instructions.contains(&ip))
+    }
+
+    /// Whether `ip` is in this section's `try` block or in one of its handler blocks.
+    pub fn contains(&self, ip: usize) -> bool {
+        self.instructions.contains(&ip) || self.handler_containing(ip).is_some()
+    }
 }
 
 impl Debug for ProtectedSection {

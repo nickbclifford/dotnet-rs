@@ -453,7 +453,7 @@ fn finalizer_wait_executor(test_self_wait: bool, cctor: bool) {
                     if cctor {
                         let frames = &mut engine.stack.execution.frame_stack;
                         let initializer = frames.pop().unwrap();
-                        frames.recycle_frame(initializer);
+                        drop(initializer);
                     }
                     // Additional work queued while the caller is parked must also finish.
                     engine

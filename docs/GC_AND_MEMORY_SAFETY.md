@@ -106,11 +106,11 @@ Allocation lifetime follows frame ownership rather than the lifetime of a caller
 
 - A caller's blocks stay live while nested callee frames execute. Suspending and restoring frames
   moves the owning frames and does not release their blocks.
-- Normal return and exception unwind retire frames through the frame-recycling path, which releases
-  their blocks before a frame can be reused. Tail-call and `jmp` replacement use that same recycling
-  path, so the replaced frame's blocks end with it.
-- Clearing the frame stack or destroying its arena releases blocks still owned by active,
-  suspended, or pooled frames through normal Rust destruction. MT teardown can instead retain
+- Normal return and exception unwind pop the frame and drop it, which releases its blocks.
+  Tail-call and `jmp` replacement drop the replaced frame the same way, so its blocks end with
+  it. Frames are not pooled: each call constructs a new `StackFrame`.
+- Clearing the frame stack or destroying its arena releases blocks still owned by active
+  or suspended frames through normal Rust destruction. MT teardown can instead retain
   the arena and its frames when draining is incomplete.
 
 Limits of this contract:
@@ -169,7 +169,7 @@ the variable is reassigned.
   searches the caller parked during finalizer execution. The accessed range must lie inside the
   block. Suspended homes stay allocated and traced across collection and
   restoration. Return, unwind, tail-call replacement, `jmp`, suspension discard and teardown
-  release homes; pooled frames retain no home block.
+  release homes.
   A byref whose frame has returned fails with `MemoryAccessError::InvalidOrigin`, which the
   instruction handlers report as a host error; an out-of-range access fails with
   `MemoryAccessError::BoundsCheck` and raises `System.AccessViolationException` like other
