@@ -18,6 +18,10 @@ use dotnet_vm_ops::ops::RawMemoryOps;
 /// System.Threading.Interlocked::CompareExchange(ref T, T, T)
 /// Atomically compares two values for equality and, if they are equal,
 /// replaces one of the values.
+#[dotnet_intrinsic("static byte System.Threading.Interlocked::CompareExchange(byte&, byte, byte)")]
+#[dotnet_intrinsic(
+    "static ushort System.Threading.Interlocked::CompareExchange(ushort&, ushort, ushort)"
+)]
 #[dotnet_intrinsic("static int System.Threading.Interlocked::CompareExchange(int&, int, int)")]
 #[dotnet_intrinsic("static long System.Threading.Interlocked::CompareExchange(long&, long, long)")]
 #[dotnet_intrinsic(
@@ -241,6 +245,8 @@ pub fn intrinsic_interlocked_compare_exchange<'gc, T: ThreadingIntrinsicHost<'gc
     StepResult::Continue
 }
 
+#[dotnet_intrinsic("static byte System.Threading.Interlocked::Exchange(byte&, byte)")]
+#[dotnet_intrinsic("static ushort System.Threading.Interlocked::Exchange(ushort&, ushort)")]
 #[dotnet_intrinsic("static int System.Threading.Interlocked::Exchange(int&, int)")]
 #[dotnet_intrinsic("static long System.Threading.Interlocked::Exchange(long&, long)")]
 #[dotnet_intrinsic("static IntPtr System.Threading.Interlocked::Exchange(IntPtr&, IntPtr)")]

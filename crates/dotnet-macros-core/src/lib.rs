@@ -108,7 +108,30 @@ pub struct ParsedSignature {
     pub return_type: String,
     pub class_name: String,
     pub method_name: String,
+    /// The number of generic parameters written on the method (`Name<T, U>` is 2), or zero
+    /// when the registration wrote none.
+    pub method_generic_arity: usize,
     pub parameters: Vec<String>,
+}
+
+impl ParsedSignature {
+    /// The canonical spelling that names this registration's generated filter and dispatch
+    /// variant. The macro and the VM build script both hash it, so it is defined once here.
+    /// The generic arity is part of it, so overloads that differ only in arity stay distinct.
+    pub fn normalized(&self) -> String {
+        let generics = match self.method_generic_arity {
+            0 => String::new(),
+            arity => format!("`{arity}"),
+        };
+        format!(
+            "{} {}::{}{}({})",
+            self.return_type,
+            self.class_name,
+            self.method_name,
+            generics,
+            self.parameters.join(", ")
+        )
+    }
 }
 
 impl Parse for ParsedSignature {
@@ -129,8 +152,7 @@ impl Parse for ParsedSignature {
             input.parse::<Ident>()?.to_string()
         };
 
-        // Consume method generics if any (e.g. CreateTruncating<T>)
-        let _ = parse_generic_args_count(input)?;
+        let method_generic_arity = parse_generic_args_count(input)?;
 
         let content;
         syn::parenthesized!(content in input);
@@ -145,6 +167,7 @@ impl Parse for ParsedSignature {
             return_type,
             class_name,
             method_name,
+            method_generic_arity,
             parameters: params_punctuated.into_iter().collect(),
         })
     }

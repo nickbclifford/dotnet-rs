@@ -205,11 +205,7 @@ fn process_intrinsic_fn(
             if !parsed.is_static {
                 arity += 1;
             }
-            let params_str = parsed.parameters.join(", ");
-            let normalized_sig = format!(
-                "{} {}::{}({})",
-                parsed.return_type, parsed.class_name, parsed.method_name, params_str
-            );
+            let normalized_sig = parsed.normalized();
             let sig_hash = hash_value_u64(&normalized_sig);
             let filter_name = format!("{}_filter_{:x}", func_name, sig_hash);
 

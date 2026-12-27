@@ -55,13 +55,7 @@ fn generate_intrinsic_filter_fn(
     func_name: &syn::Ident,
     parsed: &ParsedSignature,
 ) -> proc_macro2::TokenStream {
-    // Reconstruct normalized signature string
-    // Format: "ReturnType ClassName::MethodName(Param1, Param2)"
-    let params_str = parsed.parameters.join(", ");
-    let normalized_sig = format!(
-        "{} {}::{}({})",
-        parsed.return_type, parsed.class_name, parsed.method_name, params_str
-    );
+    let normalized_sig = parsed.normalized();
 
     // Calculate hash for unique filter name
     let mut hasher = DefaultHasher::new();
@@ -96,6 +90,21 @@ fn generate_intrinsic_filter_fn(
                     }
                 }
             }
+        } else if let Some(base_type) = p.strip_suffix('&').and_then(match_primitive) {
+            // A by-reference primitive (`ref char`, `byte&`). Without this check an overload
+            // on `ref char` also claims its `ref byte` and `ref T` siblings, which share its key.
+            quote! {
+                {
+                    use dotnetdll::prelude::*;
+                    let Some(param) = method.signature().parameters.get(#i) else { return false; };
+                    match &param.1 {
+                        ParameterType::Ref(MethodType::Base(b)) => {
+                            if !matches!(b.as_ref(), #base_type) { return false; }
+                        }
+                        _ => return false,
+                    }
+                }
+            }
         } else {
             // Validation boundary: non-primitive signature shapes intentionally
             // do not emit macro-level checks. Intrinsic handlers/runtime helpers
@@ -109,8 +118,19 @@ fn generate_intrinsic_filter_fn(
         func_name.span(),
     );
 
+    // A registration that writes method generics (`Name<T>`) claims only methods of that generic
+    // arity. The registry key holds the parameter count alone, so without this a handler for
+    // `Find<T>(T&, T, int)` also receives `Find<TValue, TNegator>(TValue&, TValue, int)`.
+    let generic_arity_check = match parsed.method_generic_arity {
+        0 => quote! {},
+        arity => quote! {
+            if method.method().generic_parameters.len() != #arity { return false; }
+        },
+    };
+
     quote! {
         pub fn #filter_name(method: &dotnet_types::members::MethodDescription) -> bool {
+            #generic_arity_check
             #(#param_checks)*
             true
         }
