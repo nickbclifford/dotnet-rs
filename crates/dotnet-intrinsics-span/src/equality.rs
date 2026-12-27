@@ -58,7 +58,7 @@ fn heap_read_error(pointer: &ManagedPtr<'_>, size: usize) -> StepResult {
 /// Runs the read-only `f` over `size` bytes at `pointer`. A frame-home pointer is read only after
 /// `resolver` finds its live frame and checks the range against the frame's home block; other
 /// origins use the exact heap read.
-fn with_chunk_data<'gc, R: ManagedPtrResolver<'gc> + ?Sized, T>(
+pub(crate) fn with_chunk_data<'gc, R: ManagedPtrResolver<'gc> + ?Sized, T>(
     resolver: &R,
     pointer: &ManagedPtr<'gc>,
     size: usize,

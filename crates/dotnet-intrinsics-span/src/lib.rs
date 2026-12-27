@@ -47,6 +47,7 @@ pub mod conversions;
 pub mod ctor;
 pub mod equality;
 pub mod helpers;
+pub mod search;
 
 pub trait LayoutQueryHost: TypeLayoutOps {
     #[inline]
