@@ -1577,6 +1577,7 @@ mod tests {
             synchronized: false,
             no_inlining: false,
             no_optimization: false,
+            runtime_async: false,
         };
 
         // TypeDefinition "MyClass": property "Value" with a getter, but methods is EMPTY.
