@@ -745,7 +745,11 @@ pub fn intrinsic_runtime_helpers_is_bitwise_equatable<'gc, T: ReflectionIntrinsi
     let target = dotnet_vm_ops::vm_try!(method.own_method_arg(generics, 0));
     let layout = dotnet_vm_ops::vm_try!(ctx.reflection_type_layout(target.clone()));
     let value = match &*layout {
-        LayoutManager::Scalar(Scalar::ObjectRef) => false,
+        // Floating point is excluded as in CoreCLR: `-0.0 == 0.0` and `NaN.Equals(NaN)` both
+        // hold while their bit patterns differ or need not match.
+        LayoutManager::Scalar(
+            Scalar::ObjectRef | Scalar::ManagedPtr | Scalar::Float32 | Scalar::Float64,
+        ) => false,
         LayoutManager::Scalar(_) => true,
         _ => false,
     };
