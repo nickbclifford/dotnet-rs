@@ -67,6 +67,18 @@ static_assertions::assert_not_impl_any!(MethodState: Clone);
 
 static_collect!(MethodState);
 
+/// The declared return type of a runtime-async method (`MethodImplAttributes.Async`, 0x2000).
+///
+/// The method's IL returns nothing (`Task`, `ValueTask`) or the bare `T` (`TaskOf`,
+/// `ValueTaskOf`); the runtime produces the task-shaped value the signature declares.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AsyncReturn {
+    Task,
+    TaskOf,
+    ValueTask,
+    ValueTaskOf,
+}
+
 /// Fully parsed, cache-ready view of a resolved managed method.
 ///
 /// `MethodInfo` bundles the decoded method signature, locals, exception metadata,
@@ -93,6 +105,9 @@ pub struct MethodInfo<'a> {
     /// instruction stream starts with a reserved `break` slot at index 0 where the VM acquires
     /// the method's monitor; the body's own instructions start at index 1.
     pub synchronized: bool,
+    /// `Some` when the method is a runtime-async method: a CIL method definition that carries
+    /// `MethodImplAttributes.Async` and declares one of the four task return types.
+    pub async_return: Option<AsyncReturn>,
     /// Home block layout for the locals and arguments this method addresses with `ldloca`
     /// and `ldarga`, if any.
     pub homes: Option<Arc<frame_homes::FrameHomeLayout>>,

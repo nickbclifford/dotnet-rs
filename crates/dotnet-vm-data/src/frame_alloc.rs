@@ -390,6 +390,7 @@ mod tests {
             ),
             is_cctor: false,
             synchronized: false,
+            async_return: None,
             homes: None,
             profile_id: dotnet_profiler::MethodId::UNKNOWN,
         };

@@ -476,6 +476,12 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
             }
             .into());
         }
+        if method.async_return.is_some() {
+            return Err(crate::error::ExecutionError::RuntimeAsyncNotSupported(
+                format!("{:?}", method.source).into(),
+            )
+            .into());
+        }
         let resolution_context = ResolutionContext {
             generics: &generic_inst,
             state: self.shared.resolution_shared(),

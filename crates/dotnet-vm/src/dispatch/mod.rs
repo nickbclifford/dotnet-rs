@@ -628,6 +628,28 @@ pub(crate) enum DriverTransition {
     Parked(crate::stack::native_effects::ParkTicket),
 }
 
+/// The managed exception a VM error stands for, when the error reports a condition of the guest
+/// program and not a VM defect.
+pub(crate) fn managed_exception_for(
+    error: &crate::error::VmError,
+) -> Option<(&'static str, String)> {
+    use crate::error::{ExecutionError, TypeResolutionError, VmError};
+    match error {
+        VmError::TypeResolution(TypeResolutionError::SynchronizedValueType) => Some((
+            "System.TypeLoadException",
+            "Synchronized Method in Value Type.".to_owned(),
+        )),
+        VmError::TypeResolution(TypeResolutionError::InvalidAsyncMethod(detail)) => {
+            Some(("System.InvalidProgramException", detail.to_string()))
+        }
+        VmError::Execution(ExecutionError::RuntimeAsyncNotSupported(method)) => Some((
+            "System.PlatformNotSupportedException",
+            format!("Runtime-async methods are not supported: {method}"),
+        )),
+        _ => None,
+    }
+}
+
 pub(crate) trait DriverHost<'gc> {
     fn call_state(&mut self) -> &mut CallState<'gc>;
     fn driver_stop_reason(&self) -> Option<DriverStop>;
@@ -785,18 +807,14 @@ impl<'gc> DriverHost<'gc> for ExecutionEngine<'gc> {
     }
 
     fn driver_normalize_result(&mut self, gc: GCHandle<'gc>, result: StepResult) -> StepResult {
-        if matches!(
-            result,
-            StepResult::Error(crate::error::VmError::TypeResolution(
-                crate::error::TypeResolutionError::SynchronizedValueType
-            ))
-        ) {
-            self.ves_context(gc).throw_by_name_with_message(
-                "System.TypeLoadException",
-                "Synchronized Method in Value Type.",
-            )
-        } else {
-            result
+        match &result {
+            StepResult::Error(error) => match managed_exception_for(error) {
+                Some((exception, message)) => self
+                    .ves_context(gc)
+                    .throw_by_name_with_message(exception, &message),
+                None => result,
+            },
+            _ => result,
         }
     }
 
@@ -876,18 +894,12 @@ impl<'gc> DriverHost<'gc> for crate::stack::VesContext<'_, 'gc> {
     }
 
     fn driver_normalize_result(&mut self, _gc: GCHandle<'gc>, result: StepResult) -> StepResult {
-        if matches!(
-            result,
-            StepResult::Error(crate::error::VmError::TypeResolution(
-                crate::error::TypeResolutionError::SynchronizedValueType
-            ))
-        ) {
-            self.throw_by_name_with_message(
-                "System.TypeLoadException",
-                "Synchronized Method in Value Type.",
-            )
-        } else {
-            result
+        match &result {
+            StepResult::Error(error) => match managed_exception_for(error) {
+                Some((exception, message)) => self.throw_by_name_with_message(exception, &message),
+                None => result,
+            },
+            _ => result,
         }
     }
 

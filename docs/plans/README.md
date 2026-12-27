@@ -10,7 +10,7 @@ Newest first. Each plan's own `Status:` line is the only record of its status.
 
 | ID | Plan | Note |
 |---|---|---|
-| 40 | [Execute runtime-async methods](40-runtime-async.md) | Not started; suspend and resume interpreter frames for impl flag 0x2000, with `AsyncHelpers` replaced at its public surface; [observations](evidence/40-runtime-async.md) |
+| 40 | [Execute runtime-async methods](40-runtime-async.md) | In progress, slice 1 of 5 done; suspend and resume interpreter frames for impl flag 0x2000, with `AsyncHelpers` replaced at its public surface; [observations](evidence/40-runtime-async.md) |
 | 39 | [Reflection objects shaped like the runtimes' own](39-reflection-object-model.md) | Complete; reflection overrides, events, attributes, method bodies and string members |
 | 38 | [Check the intrinsic registry against the class library](38-intrinsic-registry-boundary.md) | Complete; boundary audits, .NET 11 metadata in CI, and Enum formatting/parsing seam with an accepted direct `ToString()` handler; from the [boundary survey](evidence/bcl-boundary-survey.md) |
 | 37 | [Compact benchmark and profiling artifacts](37-compact-artifacts.md) | Complete; streamed and compressed perf post-processing, run directories packed by rule with an integrity manifest; build-tree options left to the maintainer |

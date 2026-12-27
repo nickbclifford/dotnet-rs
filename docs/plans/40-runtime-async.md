@@ -1,6 +1,6 @@
 # Execute runtime-async methods
 
-**Status:** Not started
+**Status:** In progress; slice 1 done
 **Outcome:** A method with `MethodImplAttributes.Async` (0x2000) runs correctly however it is reached, by
 suspending and resuming its interpreter frames; framework async methods on .NET 11 and user code built
 with `runtime-async=on` match `dotnet` in differential fixtures; and no CoreCLR continuation internals
@@ -200,12 +200,28 @@ semantics; making the .NET 11 framework the default (README ".NET 11 class libra
 
 ## Slices
 
-1. **Flag and failure mode.** dotnetdll reads and writes the 0x2000 flag as `Method::runtime_async`
-   (done: 0.5.2 is the workspace dependency). Remaining:
-   add `MethodInfo::async_return`. Until slice 2 lands, invoking such a method throws
-   `PlatformNotSupportedException` naming the method, which replaces the silent `T`-as-`Task` return.
-   `MethodImplementationFlags` reports the flag. Confirm that an `InPlaceOf` stub redirects references
-   made from inside CoreLib (the wait-handle stubs suggest so; `AsyncHelpers` depends on it).
+1. **Flag and failure mode.** Done. dotnetdll 0.5.2 decodes the flag as `Method::runtime_async`.
+   `build_method_info` classifies a method once into `MethodInfo::async_return:
+   Option<AsyncReturn>` (`Task`, `TaskOf`, `ValueTask`, `ValueTaskOf`): `Some` for a flagged CIL
+   body whose declared return type, before substitution, is one of CoreLib's four task types;
+   `TypeResolutionError::InvalidAsyncMethod` (`InvalidProgramException`) for the flag combined with
+   `Synchronized` or a vararg signature; `None` otherwise. Until slice 2 lands,
+   `install_invocation_frame` refuses such a method with `ExecutionError::RuntimeAsyncNotSupported`,
+   which the driver turns into `PlatformNotSupportedException` naming the method; that replaces the
+   silent `T`-as-`Task` return. `MethodImplementationFlags` reports 0x2000 (checked against `dotnet`
+   on a `runtime-async=on` build).
+
+   Two findings for later slices:
+   - An `InPlaceOf` stub does not redirect references made from inside CoreLib. `locate_type` leaves a
+     TypeDef token on CoreLib's own definition, and `locate_method` redirects a MethodDef call to the
+     stub for `System.Array.Copy` and `System.RuntimeType` only
+     (`crates/dotnet-assemblies/src/resolution.rs`). CoreLib 11's 127 `Await` call sites are MethodDef
+     calls, so slice 3 has to add `System.Runtime.CompilerServices.AsyncHelpers` to that redirect;
+     TypeRef calls from other assemblies and from user code already reach the stub.
+   - CoreCLR is stricter than the draft spec about a flagged method that does not return a task type:
+     outside CoreLib it fails the type load (`IDS_CLASSLOAD_BADFORMAT`, `methodtablebuilder.cpp`),
+     where the spec says the flag has no effect. The VM follows the spec and runs the method as
+     sync. The C# compiler cannot produce such a method (CS9330).
 2. **Detach and resume one frame.** `SuspendedFrames` and its heap representation, the three-state
    activation, `Invoke` and `Resume`. Exit: async methods that never await anything incomplete match
    `dotnet`, including a body that throws before its first await (task is faulted, the call does not

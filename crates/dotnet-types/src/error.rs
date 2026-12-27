@@ -24,6 +24,10 @@ pub enum TypeResolutionError {
     InvalidLayout(Box<str>),
     #[error("Synchronized Method in Value Type.")]
     SynchronizedValueType,
+    /// A method carries `MethodImplAttributes.Async` in a combination the runtime-async
+    /// specification calls invalid. Surfaces to managed code as `InvalidProgramException`.
+    #[error("Invalid async method: {0}")]
+    InvalidAsyncMethod(Box<str>),
     #[error("Generic index {index} out of bounds (length {length})")]
     GenericIndexOutOfBounds { index: usize, length: usize },
     #[error("Generic constraint violation: {0}")]
@@ -166,6 +170,11 @@ pub enum ExecutionError {
 
     #[error("Not implemented: {0}")]
     NotImplemented(Box<str>),
+
+    /// A runtime-async method was invoked. Surfaces to managed code as
+    /// `PlatformNotSupportedException` until plan 40 slice 2 executes such methods.
+    #[error("Runtime-async methods are not supported: {0}")]
+    RuntimeAsyncNotSupported(Box<str>),
 
     #[error("Invalid CIL: {0}")]
     InvalidCil(Box<str>),

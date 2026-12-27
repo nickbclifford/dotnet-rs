@@ -1073,6 +1073,9 @@ fn method_implementation_flags(method: &MethodDescription) -> i32 {
     if method_def.internal_call {
         flags |= 0x1000;
     }
+    if method_def.runtime_async {
+        flags |= 0x2000;
+    }
     flags
 }
 
