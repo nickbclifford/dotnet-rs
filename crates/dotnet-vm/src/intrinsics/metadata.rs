@@ -152,6 +152,17 @@ fn classify_intrinsic_with_signature(
         return Some(metadata);
     }
 
+    // 1b. Hardware instruction-set probes are answered by rule, not by per-type registration.
+    if let Some(registry) = registry
+        && is_hardware_instruction_set_probe(method, signature)
+        && let Some(handler) = registry.hardware_instruction_set_probe()
+    {
+        return Some(IntrinsicMetadata::static_intrinsic(
+            handler,
+            "Hardware instruction-set probe",
+        ));
+    }
+
     // 2. Check internal_call flag - fall back to generic static if registry didn't have it
     if method.method().internal_call {
         // We still check registry.get(&method) in case it's registered without full metadata
@@ -167,15 +178,8 @@ fn classify_intrinsic_with_signature(
     }
 
     // 3. Check for IntrinsicAttribute
-    let method_attrs = method
-        .resolution()
-        .definition()
-        .method_attributes(method.method_index())
-        .unwrap_or_default();
-    for a in method_attrs {
-        if let Ok(ctor) = loader.locate_attribute(method.resolution(), &a)
-            && ctor.parent.type_name() == INTRINSIC_ATTR
-        {
+    {
+        if let Some(marking) = intrinsic_marking(method, loader) {
             // If we're here, it means the intrinsic was NOT found in the registry (step 1).
             //
             // ECMA-335 does not know this attribute: it only permits a JIT to expand the call. Most
@@ -188,7 +192,8 @@ fn classify_intrinsic_with_signature(
             // shapes and bodiless concrete declarations stay missing; managed fallbacks, including
             // conditional validation throws, continue to run.
             if let Some(body) = method.body()
-                && (type_virtual_throw_fallback(method, body) || !body_is_placeholder(method, body))
+                && (type_virtual_throw_fallback(method, body)
+                    || !body_is_placeholder(method, body, marking))
             {
                 return None;
             }
@@ -200,6 +205,82 @@ fn classify_intrinsic_with_signature(
     }
 
     None
+}
+
+/// Namespaces whose types each model one hardware instruction set.
+const HARDWARE_INSTRUCTION_SET_NAMESPACES: [&str; 3] = [
+    "System.Runtime.Intrinsics.X86.",
+    "System.Runtime.Intrinsics.Arm.",
+    "System.Runtime.Intrinsics.Wasm.",
+];
+
+/// Whether `type_name`, the full name of a top-level type, is in one of those namespaces.
+fn is_hardware_instruction_set_type(type_name: &str) -> bool {
+    HARDWARE_INSTRUCTION_SET_NAMESPACES
+        .iter()
+        .any(|namespace| type_name.starts_with(namespace))
+}
+
+/// The full name of the top-level type that `ty` is, or is nested in at any depth
+/// (`Avx10v1/V512/X64` gives `System.Runtime.Intrinsics.X86.Avx10v1`).
+fn outermost_type_name(ty: &dotnet_types::TypeDescription) -> String {
+    let resolution = ty.resolution.definition();
+    let mut definition = ty.definition();
+    while let Some(encloser) = definition.encloser {
+        definition = &resolution[encloser];
+    }
+    definition.type_name()
+}
+
+/// Whether `method` is the static `IsSupported` getter of a hardware instruction-set type.
+fn is_hardware_instruction_set_probe(
+    method: &MethodDescription,
+    signature: &dotnetdll::prelude::ManagedMethod<dotnetdll::prelude::MethodType>,
+) -> bool {
+    &*method.method().name == "get_IsSupported"
+        && !signature.instance
+        && signature.parameters.is_empty()
+        && is_hardware_instruction_set_type(&outermost_type_name(&method.parent))
+}
+
+/// Where a method's `[Intrinsic]` marking comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IntrinsicMarking {
+    /// On the method itself: a JIT must expand it, so a body that only throws is a placeholder.
+    Method,
+    /// On the declaring type alone. CoreLib marks whole types (`Span<T>`, `Vector128`, every
+    /// `X86` class), most of whose members are ordinary code, so a throwing body such as
+    /// `Span<T>.Equals(object)` is the real behaviour and only a self-call is a placeholder.
+    DeclaringType,
+}
+
+fn intrinsic_marking(
+    method: &MethodDescription,
+    loader: &AssemblyLoader,
+) -> Option<IntrinsicMarking> {
+    let definition = method.resolution().definition();
+    let is_intrinsic = |attributes: Vec<dotnetdll::prelude::Attribute<'_>>| {
+        attributes.iter().any(|attribute| {
+            loader
+                .locate_attribute(method.resolution(), attribute)
+                .is_ok_and(|ctor| ctor.parent.type_name() == INTRINSIC_ATTR)
+        })
+    };
+    if is_intrinsic(
+        definition
+            .method_attributes(method.method_index())
+            .unwrap_or_default(),
+    ) {
+        Some(IntrinsicMarking::Method)
+    } else if is_intrinsic(
+        definition
+            .type_attributes(method.parent.index)
+            .unwrap_or_default(),
+    ) {
+        Some(IntrinsicMarking::DeclaringType)
+    } else {
+        None
+    }
 }
 
 /// Cheap conservative check for the two sources of intrinsic metadata on a bodied `.cctor`.
@@ -254,6 +335,7 @@ fn type_virtual_throw_fallback(
 fn body_is_placeholder(
     method: &MethodDescription,
     body: &dotnetdll::prelude::body::Method,
+    marking: IntrinsicMarking,
 ) -> bool {
     use dotnetdll::prelude::{Instruction, MethodSource, UserMethod};
 
@@ -267,7 +349,7 @@ fn body_is_placeholder(
             };
             matches!(user, UserMethod::Definition(d) if *d == method.method_index())
         }
-        Instruction::Throw | Instruction::Rethrow => true,
+        Instruction::Throw | Instruction::Rethrow => marking == IntrinsicMarking::Method,
         _ => false,
     };
     all_paths_end_at_placeholder(body, is_placeholder_exit)
@@ -691,7 +773,11 @@ mod tests {
             .find(|method| method.method().name == "IsAssignableFrom")
             .unwrap();
         let body = assignable.body().unwrap();
-        assert!(!body_is_placeholder(&assignable, body));
+        assert!(!body_is_placeholder(
+            &assignable,
+            body,
+            IntrinsicMarking::Method
+        ));
     }
 
     #[test]
@@ -869,32 +955,9 @@ mod tests {
 
         // These are deliberately exact signature identities. A gap records why the managed body is
         // not executable and must never turn into a broad type/name exception.
-        const KNOWN_GAPS: &[(&str, &str, &str, &str)] = &[
-            (
-                "System.Runtime.Intrinsics.X86.AvxVnni/V512",
-                "MultiplyWideningAndAdd",
-                "static valuetype System.Runtime.Intrinsics.Vector512`1<int> (valuetype System.Runtime.Intrinsics.Vector512`1<int>, valuetype System.Runtime.Intrinsics.Vector512`1<short>, valuetype System.Runtime.Intrinsics.Vector512`1<short>)",
-                "AVX-VNNI V512 JIT-only ISA intrinsic; vector ISA execution is outside the VM intrinsic boundary.",
-            ),
-            (
-                "System.Runtime.Intrinsics.X86.AvxVnni/V512",
-                "MultiplyWideningAndAdd",
-                "static valuetype System.Runtime.Intrinsics.Vector512`1<int> (valuetype System.Runtime.Intrinsics.Vector512`1<int>, valuetype System.Runtime.Intrinsics.Vector512`1<byte>, valuetype System.Runtime.Intrinsics.Vector512`1<sbyte>)",
-                "AVX-VNNI V512 JIT-only ISA intrinsic; vector ISA execution is outside the VM intrinsic boundary.",
-            ),
-            (
-                "System.Runtime.Intrinsics.X86.AvxVnni/V512",
-                "MultiplyWideningAndAddSaturate",
-                "static valuetype System.Runtime.Intrinsics.Vector512`1<int> (valuetype System.Runtime.Intrinsics.Vector512`1<int>, valuetype System.Runtime.Intrinsics.Vector512`1<short>, valuetype System.Runtime.Intrinsics.Vector512`1<short>)",
-                "AVX-VNNI V512 JIT-only ISA intrinsic; vector ISA execution is outside the VM intrinsic boundary.",
-            ),
-            (
-                "System.Runtime.Intrinsics.X86.AvxVnni/V512",
-                "MultiplyWideningAndAddSaturate",
-                "static valuetype System.Runtime.Intrinsics.Vector512`1<int> (valuetype System.Runtime.Intrinsics.Vector512`1<int>, valuetype System.Runtime.Intrinsics.Vector512`1<byte>, valuetype System.Runtime.Intrinsics.Vector512`1<sbyte>)",
-                "AVX-VNNI V512 JIT-only ISA intrinsic; vector ISA execution is outside the VM intrinsic boundary.",
-            ),
-        ];
+        // Empty since instruction-set members are excluded by rule below; the table stays so
+        // a future gap is recorded with a reason, not by loosening the check.
+        const KNOWN_GAPS: &[(&str, &str, &str, &str)] = &[];
 
         let registry = IntrinsicRegistry::initialize();
         let mut all_candidates = Vec::new();
@@ -925,24 +988,20 @@ mod tests {
                     {
                         continue;
                     }
-                    let intrinsic = method
-                        .resolution()
-                        .definition()
-                        .method_attributes(method.method_index())
-                        .unwrap_or_default()
-                        .iter()
-                        .any(|attribute| {
-                            loader
-                                .locate_attribute(method.resolution(), attribute)
-                                .is_ok_and(|ctor| ctor.parent.type_name() == INTRINSIC_ATTR)
-                        });
-                    if !intrinsic {
+                    let Some(marking) = intrinsic_marking(&method, loader) else {
+                        continue;
+                    };
+                    // Members of an instruction-set type are reachable only behind its probe,
+                    // which answers `false`, so the probe is the one member that needs a handler.
+                    if is_hardware_instruction_set_type(&outermost_type_name(&method.parent))
+                        && !is_hardware_instruction_set_probe(&method, method.signature())
+                    {
                         continue;
                     }
                     let non_runnable = match method.body() {
                         None => true,
                         Some(body) => {
-                            body_is_placeholder(&method, body)
+                            body_is_placeholder(&method, body, marking)
                                 && !type_virtual_throw_fallback(&method, body)
                         }
                     };
@@ -1036,12 +1095,6 @@ mod tests {
         // marker disambiguates the ThreadLocalNode overload, whose generated filter can only check
         // its primitive `int` argument.
         const MAJOR_SPECIFIC_ENTRIES: &[(&str, &str, Major, Option<&str>)] = &[
-            (
-                "M:System.Runtime.Intrinsics.X86.AvxVnni+V512::get_IsSupported#0:S",
-                "method:System_Runtime_Intrinsics_X86_AvxVnni_V512_get_IsSupported_b8b6560eb5d3d62c",
-                Major::Net11,
-                None,
-            ),
             (
                 "M:System.MulticastDelegate::Equals#2:I",
                 "method:System_MulticastDelegate_Equals_2ef58a12f5e82745",

@@ -230,6 +230,17 @@ impl IntrinsicRegistry {
         self.get_metadata(method, loader).map(|m| m.handler)
     }
 
+    /// The handler that answers every hardware instruction-set probe.
+    pub(crate) fn hardware_instruction_set_probe(&self) -> Option<IntrinsicMethodId> {
+        let range = INTRINSIC_LOOKUP.get(cpu_intrinsics::PROBE_REGISTRATION_KEY)?;
+        INTRINSIC_ENTRIES[range.start..range.start + range.len]
+            .iter()
+            .find_map(|entry| match entry.handler {
+                StaticIntrinsicHandler::Method(handler) => Some(handler),
+                StaticIntrinsicHandler::Field(_) => None,
+            })
+    }
+
     /// Looks up a generated intrinsic field ID for the given field.
     pub fn get_field(
         &self,

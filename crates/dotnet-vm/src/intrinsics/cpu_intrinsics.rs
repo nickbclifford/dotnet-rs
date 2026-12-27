@@ -1,199 +1,22 @@
-//! CPU-specific intrinsics (SIMD, SSE, AVX, etc.)
+//! Hardware instruction-set probes.
 //!
-//! These intrinsics expose hardware-specific features. Since dotnet-rs is a
-//! software VM, we return `false` for all `IsSupported` queries to indicate
-//! that hardware intrinsics are not available.
+//! CoreLib guards every use of `System.Runtime.Intrinsics.X86`, `.Arm` and `.Wasm` behind the
+//! type's static `IsSupported` property. The IL body of each getter only calls itself, because a
+//! JIT is expected to replace it with a constant, so running one recurses without bound. This VM
+//! implements none of those instruction sets, and every probe answers `false`: the classifier
+//! routes all of them to [`intrinsic_hardware_instruction_set_is_supported`] by rule (see
+//! `metadata::is_hardware_instruction_set_probe`), so a type added by a later CoreLib is covered
+//! without a registration of its own.
 use crate::{StepResult, stack::ops::TypedStackOps};
 use dotnet_macros::dotnet_intrinsic;
 use dotnet_types::{generics::GenericLookup, members::MethodDescription};
 
-// X86 Intrinsics - all IsSupported return false
+/// The registration whose handler serves every instruction-set probe.
+pub(crate) const PROBE_REGISTRATION_KEY: &str =
+    "M:System.Runtime.Intrinsics.X86.X86Base::get_IsSupported#0:S";
 
 #[dotnet_intrinsic("static bool System.Runtime.Intrinsics.X86.X86Base::get_IsSupported()")]
-pub fn intrinsic_x86base_is_supported<'gc, T: TypedStackOps<'gc>>(
-    ctx: &mut T,
-    _method: MethodDescription,
-    _generics: &GenericLookup,
-) -> StepResult {
-    ctx.push_i32(0);
-    StepResult::Continue
-}
-
-#[dotnet_intrinsic("static bool System.Runtime.Intrinsics.X86.X86Base/X64::get_IsSupported()")]
-pub fn intrinsic_x86base_x64_is_supported<'gc, T: TypedStackOps<'gc>>(
-    ctx: &mut T,
-    _method: MethodDescription,
-    _generics: &GenericLookup,
-) -> StepResult {
-    ctx.push_i32(0);
-    StepResult::Continue
-}
-
-#[dotnet_intrinsic("static bool System.Runtime.Intrinsics.X86.Lzcnt::get_IsSupported()")]
-pub fn intrinsic_lzcnt_is_supported<'gc, T: TypedStackOps<'gc>>(
-    ctx: &mut T,
-    _method: MethodDescription,
-    _generics: &GenericLookup,
-) -> StepResult {
-    ctx.push_i32(0);
-    StepResult::Continue
-}
-
-#[dotnet_intrinsic("static bool System.Runtime.Intrinsics.X86.Lzcnt/X64::get_IsSupported()")]
-pub fn intrinsic_lzcnt_x64_is_supported<'gc, T: TypedStackOps<'gc>>(
-    ctx: &mut T,
-    _method: MethodDescription,
-    _generics: &GenericLookup,
-) -> StepResult {
-    ctx.push_i32(0);
-    StepResult::Continue
-}
-
-#[dotnet_intrinsic("static bool System.Runtime.Intrinsics.X86.Sse::get_IsSupported()")]
-pub fn intrinsic_sse_is_supported<'gc, T: TypedStackOps<'gc>>(
-    ctx: &mut T,
-    _method: MethodDescription,
-    _generics: &GenericLookup,
-) -> StepResult {
-    ctx.push_i32(0);
-    StepResult::Continue
-}
-
-#[dotnet_intrinsic("static bool System.Runtime.Intrinsics.X86.Sse2::get_IsSupported()")]
-pub fn intrinsic_sse2_is_supported<'gc, T: TypedStackOps<'gc>>(
-    ctx: &mut T,
-    _method: MethodDescription,
-    _generics: &GenericLookup,
-) -> StepResult {
-    ctx.push_i32(0);
-    StepResult::Continue
-}
-
-#[dotnet_intrinsic("static bool System.Runtime.Intrinsics.X86.Sse2/X64::get_IsSupported()")]
-pub fn intrinsic_sse2_x64_is_supported<'gc, T: TypedStackOps<'gc>>(
-    ctx: &mut T,
-    _method: MethodDescription,
-    _generics: &GenericLookup,
-) -> StepResult {
-    ctx.push_i32(0);
-    StepResult::Continue
-}
-
-#[dotnet_intrinsic("static bool System.Runtime.Intrinsics.X86.Sse3::get_IsSupported()")]
-pub fn intrinsic_sse3_is_supported<'gc, T: TypedStackOps<'gc>>(
-    ctx: &mut T,
-    _method: MethodDescription,
-    _generics: &GenericLookup,
-) -> StepResult {
-    ctx.push_i32(0);
-    StepResult::Continue
-}
-
-#[dotnet_intrinsic("static bool System.Runtime.Intrinsics.X86.Ssse3::get_IsSupported()")]
-pub fn intrinsic_ssse3_is_supported<'gc, T: TypedStackOps<'gc>>(
-    ctx: &mut T,
-    _method: MethodDescription,
-    _generics: &GenericLookup,
-) -> StepResult {
-    ctx.push_i32(0);
-    StepResult::Continue
-}
-
-#[dotnet_intrinsic("static bool System.Runtime.Intrinsics.X86.Sse41::get_IsSupported()")]
-pub fn intrinsic_sse41_is_supported<'gc, T: TypedStackOps<'gc>>(
-    ctx: &mut T,
-    _method: MethodDescription,
-    _generics: &GenericLookup,
-) -> StepResult {
-    ctx.push_i32(0);
-    StepResult::Continue
-}
-
-#[dotnet_intrinsic("static bool System.Runtime.Intrinsics.X86.Sse42::get_IsSupported()")]
-pub fn intrinsic_sse42_is_supported<'gc, T: TypedStackOps<'gc>>(
-    ctx: &mut T,
-    _method: MethodDescription,
-    _generics: &GenericLookup,
-) -> StepResult {
-    ctx.push_i32(0);
-    StepResult::Continue
-}
-
-#[dotnet_intrinsic("static bool System.Runtime.Intrinsics.X86.Avx::get_IsSupported()")]
-pub fn intrinsic_avx_is_supported<'gc, T: TypedStackOps<'gc>>(
-    ctx: &mut T,
-    _method: MethodDescription,
-    _generics: &GenericLookup,
-) -> StepResult {
-    ctx.push_i32(0);
-    StepResult::Continue
-}
-
-#[dotnet_intrinsic("static bool System.Runtime.Intrinsics.X86.Avx2::get_IsSupported()")]
-#[dotnet_intrinsic("static bool System.Runtime.Intrinsics.X86.AvxVnni/V512::get_IsSupported()")]
-pub fn intrinsic_avx2_is_supported<'gc, T: TypedStackOps<'gc>>(
-    ctx: &mut T,
-    _method: MethodDescription,
-    _generics: &GenericLookup,
-) -> StepResult {
-    ctx.push_i32(0);
-    StepResult::Continue
-}
-
-#[dotnet_intrinsic("static bool System.Runtime.Intrinsics.X86.Bmi1::get_IsSupported()")]
-pub fn intrinsic_bmi1_is_supported<'gc, T: TypedStackOps<'gc>>(
-    ctx: &mut T,
-    _method: MethodDescription,
-    _generics: &GenericLookup,
-) -> StepResult {
-    ctx.push_i32(0);
-    StepResult::Continue
-}
-
-#[dotnet_intrinsic("static bool System.Runtime.Intrinsics.X86.Bmi2::get_IsSupported()")]
-pub fn intrinsic_bmi2_is_supported<'gc, T: TypedStackOps<'gc>>(
-    ctx: &mut T,
-    _method: MethodDescription,
-    _generics: &GenericLookup,
-) -> StepResult {
-    ctx.push_i32(0);
-    StepResult::Continue
-}
-
-#[dotnet_intrinsic("static bool System.Runtime.Intrinsics.X86.Pclmulqdq::get_IsSupported()")]
-pub fn intrinsic_pclmulqdq_is_supported<'gc, T: TypedStackOps<'gc>>(
-    ctx: &mut T,
-    _method: MethodDescription,
-    _generics: &GenericLookup,
-) -> StepResult {
-    ctx.push_i32(0);
-    StepResult::Continue
-}
-
-#[dotnet_intrinsic("static bool System.Runtime.Intrinsics.X86.Popcnt::get_IsSupported()")]
-pub fn intrinsic_popcnt_is_supported<'gc, T: TypedStackOps<'gc>>(
-    ctx: &mut T,
-    _method: MethodDescription,
-    _generics: &GenericLookup,
-) -> StepResult {
-    ctx.push_i32(0);
-    StepResult::Continue
-}
-
-#[dotnet_intrinsic("static bool System.Runtime.Intrinsics.X86.Aes::get_IsSupported()")]
-pub fn intrinsic_aes_is_supported<'gc, T: TypedStackOps<'gc>>(
-    ctx: &mut T,
-    _method: MethodDescription,
-    _generics: &GenericLookup,
-) -> StepResult {
-    ctx.push_i32(0);
-    StepResult::Continue
-}
-
-// ARM intrinsics
-
-#[dotnet_intrinsic("static bool System.Runtime.Intrinsics.Arm.AdvSimd::get_IsSupported()")]
-pub fn intrinsic_advsimd_is_supported<'gc, T: TypedStackOps<'gc>>(
+pub fn intrinsic_hardware_instruction_set_is_supported<'gc, T: TypedStackOps<'gc>>(
     ctx: &mut T,
     _method: MethodDescription,
     _generics: &GenericLookup,
