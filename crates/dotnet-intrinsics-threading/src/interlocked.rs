@@ -1,7 +1,8 @@
 use crate::{
     ThreadingIntrinsicHost,
     atomic_dispatch::{
-        InterlockedAtomicTypeDispatch, interlocked_atomic_dispatch, resolve_atomic_ref_target_type,
+        InterlockedAtomicTypeDispatch, interlocked_dispatch_for_target,
+        resolve_atomic_ref_target_type,
     },
 };
 use dotnet_macros::dotnet_intrinsic;
@@ -45,23 +46,10 @@ pub fn intrinsic_interlocked_compare_exchange<'gc, T: ThreadingIntrinsicHost<'gc
         generics,
         "intrinsic_interlocked_compare_exchange",
     ));
-    let dispatch = match target_type.get() {
-        dotnetdll::prelude::BaseType::Type { .. } => {
-            let resolved =
-                dotnet_vm_ops::vm_try!(ctx.loader().find_concrete_type(target_type.clone()));
-            match resolved.is_enum() {
-                Some(dotnetdll::prelude::MemberType::Base(underlying)) => {
-                    interlocked_atomic_dispatch(&**underlying)
-                }
-                _ => interlocked_atomic_dispatch(target_type.get()),
-            }
-        }
-        base_type => interlocked_atomic_dispatch(base_type),
-    };
+    let dispatch = dotnet_vm_ops::vm_try!(interlocked_dispatch_for_target(ctx, &target_type));
 
     match dispatch {
-        InterlockedAtomicTypeDispatch::Byte => {
-            let is_signed = matches!(target_type.get(), dotnetdll::prelude::BaseType::Int8);
+        InterlockedAtomicTypeDispatch::Byte { signed: is_signed } => {
             let comparand = ctx.pop_i32() as u8;
             let value = ctx.pop_i32() as u8;
             let (target_origin, target_offset) = dotnet_vm_ops::vm_try!(ctx.pop_byref_location());
@@ -92,8 +80,7 @@ pub fn intrinsic_interlocked_compare_exchange<'gc, T: ThreadingIntrinsicHost<'gc
                 ctx.push_i32(prev as i32);
             }
         }
-        InterlockedAtomicTypeDispatch::Int16 => {
-            let is_signed = matches!(target_type.get(), dotnetdll::prelude::BaseType::Int16);
+        InterlockedAtomicTypeDispatch::Int16 { signed: is_signed } => {
             let comparand = ctx.pop_i32() as u16;
             let value = ctx.pop_i32() as u16;
             let (target_origin, target_offset) = dotnet_vm_ops::vm_try!(ctx.pop_byref_location());
@@ -267,9 +254,8 @@ pub fn intrinsic_interlocked_exchange<'gc, T: ThreadingIntrinsicHost<'gc>>(
         "intrinsic_interlocked_exchange",
     ));
 
-    match interlocked_atomic_dispatch(target_type.get()) {
-        InterlockedAtomicTypeDispatch::Byte => {
-            let is_signed = matches!(target_type.get(), dotnetdll::prelude::BaseType::Int8);
+    match dotnet_vm_ops::vm_try!(interlocked_dispatch_for_target(ctx, &target_type)) {
+        InterlockedAtomicTypeDispatch::Byte { signed: is_signed } => {
             let value = ctx.pop_i32() as u8;
             let (target_origin, target_offset) = dotnet_vm_ops::vm_try!(ctx.pop_byref_location());
 
@@ -295,8 +281,7 @@ pub fn intrinsic_interlocked_exchange<'gc, T: ThreadingIntrinsicHost<'gc>>(
                 ctx.push_i32(prev as i32);
             }
         }
-        InterlockedAtomicTypeDispatch::Int16 => {
-            let is_signed = matches!(target_type.get(), dotnetdll::prelude::BaseType::Int16);
+        InterlockedAtomicTypeDispatch::Int16 { signed: is_signed } => {
             let value = ctx.pop_i32() as u16;
             let (target_origin, target_offset) = dotnet_vm_ops::vm_try!(ctx.pop_byref_location());
 
@@ -447,8 +432,9 @@ pub fn intrinsic_interlocked_exchange_add<'gc, T: ThreadingIntrinsicHost<'gc>>(
         "intrinsic_interlocked_exchange_add",
     ));
 
-    match interlocked_atomic_dispatch(target_type.get()) {
-        InterlockedAtomicTypeDispatch::Byte | InterlockedAtomicTypeDispatch::Int16 => {
+    match dotnet_vm_ops::vm_try!(interlocked_dispatch_for_target(ctx, &target_type)) {
+        InterlockedAtomicTypeDispatch::Byte { .. }
+        | InterlockedAtomicTypeDispatch::Int16 { .. } => {
             return StepResult::not_implemented(
                 "Interlocked.ExchangeAdd/Add is only supported for int and long.",
             );
