@@ -407,6 +407,9 @@ mod tests {
     use super::*;
 
     #[cfg(not(miri))]
+    mod native_reachability;
+
+    #[cfg(not(miri))]
     #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
     enum Major {
         Net10,
@@ -906,6 +909,47 @@ mod tests {
         declared_methods
     }
 
+    #[cfg(not(miri))]
+    fn effectively_public(
+        resolution: &dotnet_types::resolution::ResolutionS,
+        index: dotnetdll::prelude::TypeIndex,
+    ) -> bool {
+        let definition = &resolution.definition()[index];
+        match definition.flags.accessibility {
+            dotnetdll::resolved::types::Accessibility::Public => definition.encloser.is_none(),
+            dotnetdll::resolved::types::Accessibility::Nested(
+                dotnetdll::prelude::Accessibility::Public,
+            ) => definition
+                .encloser
+                .is_some_and(|outer| effectively_public(resolution, outer)),
+            _ => false,
+        }
+    }
+
+    // C# extension blocks emit a signature-only grouping type. The executable API is
+    // emitted separately on the enclosing static class and is audited there.
+    #[cfg(not(miri))]
+    fn is_extension_group(parent: &dotnet_types::TypeDescription, loader: &AssemblyLoader) -> bool {
+        let ty = parent.definition();
+        if !ty.flags.special_name || ty.encloser.is_none() || !ty.name.starts_with("<G>$") {
+            return false;
+        }
+        parent
+            .resolution
+            .definition()
+            .type_attributes(parent.index)
+            .is_ok_and(|attrs| {
+                attrs.iter().any(|attr| {
+                    loader
+                        .locate_attribute(parent.resolution, attr)
+                        .is_ok_and(|ctor| {
+                            ctor.parent.type_name()
+                                == "System.Runtime.CompilerServices.ExtensionAttribute"
+                        })
+                })
+            })
+    }
+
     #[test]
     #[cfg(not(miri))]
     fn non_runnable_public_intrinsics_are_handled() {
@@ -913,45 +957,7 @@ mod tests {
         use dotnetdll::prelude::{
             Accessibility as MemberAccess, MemberAccessibility, ResolvedDebug,
         };
-        use dotnetdll::resolved::types::Accessibility as TypeAccess;
         use std::collections::BTreeMap;
-
-        fn effectively_public(
-            resolution: &dotnet_types::resolution::ResolutionS,
-            index: dotnetdll::prelude::TypeIndex,
-        ) -> bool {
-            let definition = &resolution.definition()[index];
-            match definition.flags.accessibility {
-                TypeAccess::Public => definition.encloser.is_none(),
-                TypeAccess::Nested(MemberAccess::Public) => definition
-                    .encloser
-                    .is_some_and(|outer| effectively_public(resolution, outer)),
-                _ => false,
-            }
-        }
-
-        // C# extension blocks emit a signature-only grouping type. The executable API is
-        // emitted separately on the enclosing static class and is audited there.
-        fn is_extension_group(parent: &TypeDescription, loader: &AssemblyLoader) -> bool {
-            let ty = parent.definition();
-            if !ty.flags.special_name || ty.encloser.is_none() || !ty.name.starts_with("<G>$") {
-                return false;
-            }
-            parent
-                .resolution
-                .definition()
-                .type_attributes(parent.index)
-                .is_ok_and(|attrs| {
-                    attrs.iter().any(|attr| {
-                        loader
-                            .locate_attribute(parent.resolution, attr)
-                            .is_ok_and(|ctor| {
-                                ctor.parent.type_name()
-                                    == "System.Runtime.CompilerServices.ExtensionAttribute"
-                            })
-                    })
-                })
-        }
 
         // These are deliberately exact signature identities. A gap records why the managed body is
         // not executable and must never turn into a broad type/name exception.
