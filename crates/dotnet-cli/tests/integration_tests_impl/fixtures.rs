@@ -440,10 +440,9 @@ fn stack_overflow_terminates_without_running_handlers() {
 
     assert_eq!(output.status.code(), Some(134));
     assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "before");
-    assert_eq!(
-        String::from_utf8_lossy(&output.stderr).trim(),
-        "Stack overflow."
-    );
+    // Diagnostic builds also trace collections on stderr; the overflow line is the last one.
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(stderr.lines().last(), Some("Stack overflow."), "{stderr}");
 }
 
 #[test]
