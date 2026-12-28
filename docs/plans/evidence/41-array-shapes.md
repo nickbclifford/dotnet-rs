@@ -179,6 +179,98 @@ load average 1.0 to 1.6. Medians in milliseconds.
 Twelve more `end_to_end` programs, 9 runs each, moved between -2.6% and +0.5%. They were run as
 whole processes, not through Criterion.
 
+## After slice 2, 2026-12-28
+
+Same probe and `dotnet`, on the slice 2 branch from `main` at `d7000acc`. `d7000acc` itself gave the
+slice 1 table above. 28 of 40 cases match; the 15 new ones are `Set`, `Get`, `InitGet`, `Addr`,
+`RefElem`, `StructElem`, `OOB`, `OOB2`, `Foreach`, `Rank3`, `Jagged`, `Generic`, `Span`, `Bool` and
+`Double`. The other 12 have the same VM result as before, and no case that matched before differs now.
+
+```text
+OK   New 2 6 3 2 0 6
+OK   Set ok
+OK   Get 0
+OK   Init 6
+OK   InitGet 5
+OK   Addr 6
+OK   RefElem xTrue
+OK   StructElem (4, 4)
+OK   OOB IndexOutOfRangeException
+OK   OOB2 IndexOutOfRangeException
+OK   NegLen OverflowException
+OK   Foreach 1234
+OK   Rank3 9 24
+OK   TypeName System.Int32[,] 2 System.Int32 True
+OK   IsCheck True False True True False
+OK   CastFail InvalidCastException
+OK   Covariant True
+OK   Jagged 4
+DIFF clr: GetValue 6 2
+     vm:  GetValue IndexOutOfRangeException
+DIFF clr: SetValue 8
+     vm:  SetValue IndexOutOfRangeException
+DIFF clr: GetValue1 ArgumentException
+     vm:  GetValue1 0
+OK   Clear 0
+OK   ClearRange 1,0,0,4
+OK   Copy 1,2,3,4
+DIFF clr: CopyTo1D RankException
+     vm:  CopyTo1D 1,2,3,4
+OK   Clone 2 2 System.Int32[,]
+DIFF clr: IndexOf RankException
+     vm:  IndexOf 0
+OK   Enumerator 2
+DIFF clr: Create2 2 6 System.Int32[,]
+     vm:  Internal VM error: Method execution failed: Not implemented: System.RuntimeType.m_handle is not modeled by support stub DotnetRs.RuntimeType (accessed from System.RuntimeType.GetUnderlyingNativeHandle); implement that meth
+DIFF clr: CreateBounds 5 1 4 System.Int32[,]
+     vm:  Internal VM error: Method execution failed: Not implemented: System.RuntimeType.m_handle is not modeled by support stub DotnetRs.RuntimeType (accessed from System.RuntimeType.GetUnderlyingNativeHandle); implement that meth
+DIFF clr: CreateBounds1 5 4 System.Int32[*] False
+     vm:  Internal VM error: Method execution failed: Not implemented: System.RuntimeType.m_handle is not modeled by support stub DotnetRs.RuntimeType (accessed from System.RuntimeType.GetUnderlyingNativeHandle); implement that meth
+OK   MakeArrayType System.Int32[,] System.Int32[*] System.Int32[] False
+DIFF clr: CreateFromArrayType 6 System.Int32[,]
+     vm:  Internal VM error: Method execution failed: Not implemented: System.RuntimeType.m_handle is not modeled by support stub DotnetRs.RuntimeType (accessed from System.RuntimeType.GetUnderlyingNativeHandle); implement that meth
+DIFF clr: Static 16
+     vm:  Internal VM error: Method execution failed: Not implemented: no body in executing method: System.Array.GetCorElementTypeOfElementType
+DIFF clr: Equals True
+     vm:  Equals NotImplementedException
+OK   Generic System.String[,]
+DIFF clr: Ctor2 2 Get|Set|Address
+     vm:  Ctor2 0 
+OK   Span 4
+OK   Bool True False
+OK   Double 3
+```
+
+### Instructions
+
+User-mode instructions of the whole process (`perf stat -e instructions:u`), release builds, medians
+in billions. "Before" is `d7000acc`.
+
+| Program | Runs each | Before | After |
+|---|---:|---:|---:|
+| 100,000 iterations of a static, an instance, a virtual and a generic call | 5 | 3.829 | 3.807 |
+| Vector `ldelem`, `stelem` and `newarr` loops | 5 | 3.648 | 3.648 |
+| `GenericsStress_0` | 8 | 80.47 | 79.89 |
+
+`GenericsStress_0` varies by up to 1.3 billion (1.6%) between runs of one binary. `840063cb`, the
+commit before slice 1, spans 79.8 to 81.1 billion with a median of 80.39, and `d7000acc` spans the
+same range. The increase from 80.0 to 81.0 billion noted for slice 1 is within that spread.
+
+### Wall time
+
+Release builds of `d7000acc` and slice 2, whole process, interleaved, 15 runs each after a warm-up.
+The machine was busy with other work (load average 70 to 77), so these runs can hide a difference of
+a few percent; the instruction counts above are the better comparison. Medians in milliseconds.
+
+| Program | Wall before | Wall after | CPU before | CPU after |
+|---|---:|---:|---:|---:|
+| Call loop | 574 | 550 | 503 | 484 |
+| Vector `ldelem`, `stelem` and `newarr` loops | 462 | 460 | 407 | 404 |
+| `linq/linq_allocation_pressure_pipeline_42` | 1728 | 1701 | 1619 | 1607 |
+| 250,000 `Set` and 250,000 `Get` on `int[100, 10]` | n/a | 508 | n/a | 481 |
+
+`dotnet` runs the last program in 28 ms wall, 19 ms CPU.
+
 ## Probe source
 
 ```csharp

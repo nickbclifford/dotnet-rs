@@ -1,6 +1,6 @@
 # Arrays with rank and lower bounds
 
-**Status:** In progress. Slice 1 is done; slice 2 uses the `ArrayAccessor` value (see "Decisions").
+**Status:** In progress. Slices 1 and 2 are done; slice 3 is next.
 **Outcome:** An array object knows whether it is a vector (`T[]`) or a general array (`T[,]`, `T[*]`)
 and, for a general array, the lower bound and length of every dimension. Element access through the
 `Get`, `Set` and `Address` methods the VES supplies for array types works, casts and store checks
@@ -132,14 +132,14 @@ probe's `a is IList<int>` is false for `int[,]` on the CLR and true on the VM to
 
 ### The five VES-supplied members
 
-A member reference whose parent is `BaseType::Array` names one of exactly five things. The proposal
-is to represent that as a value instead of a sentinel method per member. It is not yet accepted:
-see "Open before slice 2" below.
+A member reference whose parent is `BaseType::Array` can name one of five things that have no metadata
+row. They are represented as a value, `ArrayAccessor`
+(`crates/dotnet-runtime-resolver/src/array_accessor.rs`):
 
 ```rust
 pub enum ArrayAccessor {
-    /// `.ctor(int32 × rank)`
-    ConstructWithLengths,
+    /// `.ctor(int32 × rank)`; a vector of vectors also takes one length per nesting level
+    ConstructWithLengths { lengths: usize },
     /// `.ctor((int32 lower, int32 length) × rank)`
     ConstructWithBounds,
     /// `Get(int32 × rank) : T`
@@ -151,22 +151,30 @@ pub enum ArrayAccessor {
 }
 ```
 
-Classification is by name and parameter count against the rank in the signature; anything else on an
-array type is `MissingMethodException`, as on the CLR. `CtorArraySentinel` cannot be extended to
-cover this: one stub method has one signature, and these signatures vary with rank and element type.
+Classification is by name and parameter count against the rank in the signature. A reference that
+matches none of the five goes to ordinary lookup, so `int32[,]::get_Length` finds the member
+inherited from `System.Array`. Vectors have the accessors too. `CtorArraySentinel` could not be
+extended to cover this: one stub method has one signature, and these signatures vary with rank and
+element type.
 
-`newobj`, `call` and `callvirt` ask for the classification before ordinary method lookup when the
-reference's parent is an array type, and run the accessor inline: pop the indices, compute the
-flattened index through `ArrayShape` (throwing `IndexOutOfRangeException` per dimension, honouring
-lower bounds), then share the element read, write and address code with `ldelem`, `stelem` and
-`ldelema`. `Set` runs the same store check as `stelem`; `Address` runs the same exact-type check as
-`ldelema` and honours a `readonly.` prefix the same way. The constructors throw `OverflowException`
-for a negative length and `OutOfMemoryException` ("Array dimensions exceeded supported range.") for
-a length or a total that is too large; `dotnet` throws the latter for `new int[65536, 65536]` and
-for `new byte[int.MaxValue, 0]`.
+`find_generic_method` returns a `MethodTokenTarget`, either a method with its lookup or an
+`ArrayAccessorTarget` (accessor, array kind, element type), and the method-token cache holds either.
+`newobj`, `call` and `callvirt` run an accessor inline
+(`crates/dotnet-vm/src/instructions/objects/array_accessors.rs`): pop the indices, compute the
+flattened index through `ArrayShape`, then share the element read, write and address code with
+`ldelem`, `stelem` and `ldelema`. What `dotnet` 10.0.16 does, and the VM matches:
 
-`ldftn` or a delegate over an array accessor is not supported by this plan and fails with a named
-"not implemented" error. The C# compiler never emits one.
+- `Set` and `Address` check the type before the indices, where `stelem` checks the index first.
+- `Address` throws `ArrayTypeMismatchException` unless the array's element type is exactly the
+  reference type named. Value types are not checked.
+- A native int index is truncated to 32 bits.
+- The constructors throw `OverflowException` for a negative length, `ArgumentOutOfRangeException` when
+  a lower bound plus its length passes `int.MaxValue`, and `OutOfMemoryException` ("Array dimensions
+  exceeded supported range.") for a length or a total that is too large.
+- The constructors of `T[*]` return a vector when the lower bound is 0.
+
+`ldftn`, `ldvirtftn`, `ldtoken`, `jmp` and `constrained.` calls of an accessor fail with a
+"not implemented" error that names it. The C# compiler never emits one.
 
 #### Open before slice 2
 
@@ -259,15 +267,17 @@ as differential fixtures, and the full check matrix green.
 1. **Shape. Done.** Introduce `ArrayShape`, convert every constructor and reader of `Vector::dims`,
    make `get_Rank`, `GetLength`, `GetLowerBound`, `GetUpperBound` read it, and pass the shape to the
    cast and store checks. No new way to create a general array yet, so C# cannot reach `T[*]`; IL
-   that calls `int32[*]::.ctor(int32)` now gets one.
+   that called `int32[*]::.ctor(int32)` got one, where `dotnet` returns a vector (slice 2 fixed it).
    Probe cases fixed: `New`, `IsCheck`, `CastFail`, `Covariant`, `Clone`, and `NegLen` from slice 2.
    `Foreach` and `Jagged` still stop, now at the missing `Get` and `Set`: their bounds reads and
    array store match `dotnet`, and slice 2 finishes them. See "What slice 1 found".
-2. **Accessors.** `ArrayAccessor`, its classification, and execution in `newobj`, `call` and
-   `callvirt`; remove `CtorArraySentinel`. Probe cases fixed: `Set`, `Get`, `InitGet`, `Addr`,
+2. **Accessors. Done.** `ArrayAccessor`, its classification, and execution in `newobj`, `call` and
+   `callvirt`; `CtorArraySentinel` is gone. Probe cases fixed: `Set`, `Get`, `InitGet`, `Addr`,
    `RefElem`, `StructElem`, `OOB`, `OOB2`, `Foreach`, `Jagged`, `Rank3`, `Generic`, `Span`, `Bool`,
-   `Double`.
-   Adds one IL-authored fixture for the pair constructor, which C# cannot express.
+   `Double`. 28 of 40 match. The constructors with lower bounds and nested lengths, which C# cannot
+   express, are covered by IL assemblies the tests build
+   (`crates/dotnet-cli/tests/integration_tests_impl/array_constructors.rs`).
+   Not delivered: `readonly.` on `call Address`. See "What slice 2 found".
 3. **`System.Array` members.** `GetFlat`/`SetFlat`, the `GetValue`/`SetValue` overloads, rank
    checks, `Buffer`, structural comparison. Probe cases fixed: `GetValue`, `SetValue`, `GetValue1`,
    `CopyTo1D`, `IndexOf`, `Static`, `Equals`.
@@ -280,7 +290,7 @@ as differential fixtures, and the full check matrix green.
    `typeof(int[*])` for constructors and methods on `dotnet`, then return the same members and make
    `Invoke` work. Probe case fixed: `Ctor2`.
 
-Slices 1 and 2 are the ones user code hits. All five are committed to.
+Slices 1 and 2 are the ones user code hits most. All five are committed to.
 
 ### What slice 1 found
 
@@ -302,6 +312,22 @@ Slices 1 and 2 are the ones user code hits. All five are committed to.
   [plans index](README.md#not-yet-planned).
 - The Miri test in "Verification" writes through `Address`, so it belongs to slice 2.
 
+### What slice 2 found
+
+- **Generic code that takes an element's address does not run.** For `T[,]` with a generic `T`,
+  C# compiles `a[i, j].ToString()` and passing `in a[i, j]` to `readonly. call T[,]::Address`.
+  dotnetdll 0.5.2 accepts `readonly.` before `ldelema` only, so the whole method body fails to decode
+  and the VM stops with "no body in executing method". `a[i, j]`, `a[i, j] = v` and
+  `ref a[i, j]` use no prefix and work. The fix is in dotnetdll; after it, `call` needs to pass the
+  prefix to `Address`, which then skips the type check.
+- **`ldelema` has no exact-type check to share.** An earlier version of this plan said `Address` runs
+  the same one. `Address` has its own; `ldelema` is still listed under "Not yet planned".
+- **Arrays the VM refuses.** The VM allocates at most 0x40000000 elements and 0x7FFFFFFF bytes for one
+  array. Above that a general array throws `OutOfMemoryException`, where `dotnet` may allocate it.
+  `newarr` still stops the VM with "Massive allocation" where `dotnet` throws for `new int[int.MaxValue]`.
+- **`GetValue` and `SetValue` with several indices are unchanged:** both probe cases end in
+  `IndexOutOfRangeException` until slice 3.
+
 ## Verification
 
 - The 40 probe cases match `dotnet` on `net10.0`, and the same sources match when built for
@@ -309,9 +335,10 @@ Slices 1 and 2 are the ones user code hits. All five are committed to.
 - Existing fixtures and the three nextest lanes pass unchanged; `arrays/multidim_array_4.cs` stays.
 - A unit test on `ArrayShape` covers flattened-index computation with non-zero lower bounds, the
   per-dimension bounds failure, and length overflow.
-- Miri, with slice 2: one test that allocates a rank-2 array of object references, writes through `Address`, and
-  collects, in the existing heap shard. The storage layout does not change, so this checks the new
-  index arithmetic and nothing else.
+- Miri: `reference_written_through_address_reads_back_through_get` in
+  `crates/dotnet-vm/src/array_accessor_tests.rs` allocates a rank-2 array of object references with
+  lower bounds, writes through `Address`, collects, and reads back through `Get`. No CI shard
+  selects it: the shards list tests by exact name.
 - Interleaved wall time on the `end_to_end` benchmarks before and after slice 1, since the store
   check memo and every `Vector` allocation change shape. A regression above noise blocks the slice.
 

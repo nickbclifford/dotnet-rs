@@ -10,7 +10,7 @@ Newest first. Each plan's own `Status:` line is the only record of its status.
 
 | ID | Plan | Note |
 |---|---|---|
-| 41 | [Arrays with rank and lower bounds](41-array-shapes.md) | In progress; slice 1 of 5 is done: array objects record a vector or general shape, and casts and store checks respect rank. Remaining: the VES-supplied `Get`/`Set`/`Address` and the lower-bound constructor, `System.Array` members for general arrays, and reflection over the array-type members. Slice 2 uses the `ArrayAccessor` value as a second kind of method-token cache entry |
+| 41 | [Arrays with rank and lower bounds](41-array-shapes.md) | In progress; slices 1 and 2 of 5 are done: array objects record a vector or general shape, casts and store checks respect rank, and the VES-supplied `Get`, `Set`, `Address` and both constructors run. Remaining: `System.Array` members for general arrays, creation by type, and reflection over the array-type members |
 | 40 | [Execute runtime-async methods](40-runtime-async.md) | In progress, slices 1 to 4 of 5 done; suspend and resume interpreter frames for impl flag 0x2000, with `AsyncHelpers` replaced at its public surface; [observations](evidence/40-runtime-async.md) |
 | 39 | [Reflection objects shaped like the runtimes' own](39-reflection-object-model.md) | Complete; reflection overrides, events, attributes, method bodies and string members |
 | 38 | [Check the intrinsic registry against the class library](38-intrinsic-registry-boundary.md) | Complete; boundary audits, .NET 11 metadata in CI, and Enum formatting/parsing seam with an accepted direct `ToString()` handler; from the [boundary survey](evidence/bcl-boundary-survey.md) |
@@ -138,6 +138,14 @@ Evidence and IDs (p01…, R01…) are defined in the
 - **Array gaps left by the December correctness batch:**
   - `Array.GetValue(int, int)` and the other multi-index overloads are not implemented.
   - `ldelema` does not perform the covariance check of ECMA-335 III.4.9 (`stelem` does).
+  - `readonly. call T[,]::Address`, which C# emits for `a[i, j].ToString()` and `in a[i, j]` when `T`
+    is a type parameter, makes the method body fail to decode: dotnetdll 0.5.2 allows `readonly.`
+    before `ldelema` only. The dynamic-method decoder has the same rule.
+  - `ldftn`, `ldvirtftn` and `ldtoken` of an array accessor stop with a "not implemented" error; the
+    CLR accepts them. `call` of an array constructor does too, where the CLR throws
+    `InvalidProgramException`.
+  - `newarr` with more than 0x40000000 elements stops the VM with "Massive allocation"; the CLR
+    allocates the array or throws `OutOfMemoryException`. General arrays of that size always throw.
   - `Array.Copy(string[], int[])` throws `InvalidCastException`; the CLR throws
     `ArrayTypeMismatchException`.
   - `typeof(T[]).GetConstructors()` returns no constructors (the CLR reports one per rank
