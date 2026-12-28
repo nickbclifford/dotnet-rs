@@ -672,11 +672,6 @@ where
             ));
         }
 
-        Ok(Vector::new(
-            element,
-            layout,
-            vec![0; total_size.as_usize()],
-            vec![size],
-        ))
+        Ok(Vector::new(element, layout, vec![0; total_size.as_usize()]))
     }
 }

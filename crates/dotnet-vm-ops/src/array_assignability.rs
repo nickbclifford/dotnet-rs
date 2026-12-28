@@ -1,6 +1,9 @@
 //! Array assignability shared by casts and reflection.
 use dotnet_types::{
-    WellKnown, comparer::TypeComparer, error::TypeResolutionError, generics::ConcreteType,
+    WellKnown,
+    comparer::TypeComparer,
+    error::TypeResolutionError,
+    generics::{ArrayKind, ConcreteType},
 };
 use dotnetdll::prelude::*;
 
@@ -34,32 +37,52 @@ fn reduced_type(
     Ok(integer_reduced_type(base))
 }
 
-pub fn vector_matches_array_type(
+/// Whether an array of the given kind and element type is an instance of `target` because of what
+/// it is an array of: another array type by covariance (ECMA-335 I.8.7.1), or a generic collection
+/// interface, which only vectors implement (I.8.9.1).
+///
+/// `System.Array` and its non-generic interfaces are not considered here; callers find them by
+/// treating the array as a `System.Array`.
+pub fn array_matches_type(
     loader: &impl dotnet_types::TypeResolver,
+    kind: ArrayKind,
     element: &ConcreteType,
     target: &ConcreteType,
 ) -> Result<bool, TypeResolutionError> {
-    let comparer = TypeComparer::new(loader);
-    match target.get() {
-        BaseType::Vector(_, target_element) => {
-            if comparer.concrete_types_equal(element, target_element)? {
-                return Ok(true);
-            }
-            let source_reduced = reduced_type(loader, element)?;
-            let target_reduced = reduced_type(loader, target_element)?;
-            if source_reduced.is_some() && source_reduced == target_reduced {
-                return Ok(true);
-            }
-            if !element.try_is_value_type(loader)?
-                && !target_element.try_is_value_type(loader)?
-                && comparer.is_assignable_to(element, target_element)?
-            {
-                return Ok(true);
-            }
-            Ok(false)
+    match (kind, target.as_array()) {
+        (kind, Some((target_kind, target_element))) => Ok(kind.is_compatible_with(target_kind)
+            && array_elements_compatible(loader, element, target_element)?),
+        (ArrayKind::Vector, None) => {
+            vector_matches_generic_array_interfaces(loader, element, target)
         }
-        _ => vector_matches_generic_array_interfaces(loader, element, target),
+        (ArrayKind::General { .. }, None) => Ok(false),
     }
+}
+
+/// ECMA-335 I.8.7.1 "array-element-compatible-with".
+fn array_elements_compatible(
+    loader: &impl dotnet_types::TypeResolver,
+    element: &ConcreteType,
+    target_element: &ConcreteType,
+) -> Result<bool, TypeResolutionError> {
+    let comparer = TypeComparer::new(loader);
+    if comparer.concrete_types_equal(element, target_element)? {
+        return Ok(true);
+    }
+    let source_reduced = reduced_type(loader, element)?;
+    let target_reduced = reduced_type(loader, target_element)?;
+    if source_reduced.is_some() && source_reduced == target_reduced {
+        return Ok(true);
+    }
+    // Array covariance nests: `string[][,]` is an `object[][,]`.
+    if let Some((kind, inner)) = element.as_array()
+        && array_matches_type(loader, kind, inner, target_element)?
+    {
+        return Ok(true);
+    }
+    Ok(!element.try_is_value_type(loader)?
+        && !target_element.try_is_value_type(loader)?
+        && comparer.is_assignable_to(element, target_element)?)
 }
 
 pub fn vector_matches_generic_array_interfaces(
@@ -143,6 +166,7 @@ pub fn vector_matches_generic_array_interfaces(
 mod tests {
     use super::*;
     use dotnet_types::{TypeDescription, error::TypeResolutionError, resolution::ResolutionS};
+    use dotnetdll::binary::signature::encoded::ArrayShape;
 
     struct FailingResolver;
 
@@ -184,13 +208,71 @@ mod tests {
         let int64_vector = concrete_type(BaseType::vector(int64));
 
         assert_eq!(
-            vector_matches_array_type(&resolver, &int32, &int32_vector),
+            array_matches_type(&resolver, ArrayKind::Vector, &int32, &int32_vector),
             Ok(true)
         );
         assert_eq!(
-            vector_matches_array_type(&resolver, &int32, &int64_vector),
+            array_matches_type(&resolver, ArrayKind::Vector, &int32, &int64_vector),
             Ok(false)
         );
+    }
+
+    #[test]
+    fn array_matching_compares_rank_before_elements() {
+        const VECTOR: ArrayKind = ArrayKind::Vector;
+        const RANK_1: ArrayKind = ArrayKind::General { rank: 1 };
+        const RANK_2: ArrayKind = ArrayKind::General { rank: 2 };
+
+        let resolver = FailingResolver;
+        let array_of = |kind, element: &ConcreteType| {
+            concrete_type(match kind {
+                ArrayKind::Vector => BaseType::vector(element.clone()),
+                ArrayKind::General { rank } => BaseType::Array(
+                    element.clone(),
+                    ArrayShape {
+                        rank,
+                        sizes: vec![],
+                        lower_bounds: vec![],
+                    },
+                ),
+            })
+        };
+        let int32 = concrete_type(BaseType::Int32);
+        for (source, target, expected) in [
+            (VECTOR, VECTOR, true),
+            (VECTOR, RANK_1, true),
+            (VECTOR, RANK_2, false),
+            (RANK_1, VECTOR, false),
+            (RANK_1, RANK_1, true),
+            (RANK_2, VECTOR, false),
+            (RANK_2, RANK_1, false),
+            (RANK_2, RANK_2, true),
+        ] {
+            assert_eq!(
+                array_matches_type(&resolver, source, &int32, &array_of(target, &int32)),
+                Ok(expected),
+                "{source:?} to {target:?}"
+            );
+            // The same rule one level down, with element types that are compatible but not equal.
+            assert_eq!(
+                array_matches_type(
+                    &resolver,
+                    VECTOR,
+                    &array_of(source, &int32),
+                    &array_of(VECTOR, &array_of(target, &concrete_type(BaseType::UInt32))),
+                ),
+                // An incompatible reference element goes on to the hierarchy walk, which this
+                // resolver cannot answer.
+                if expected {
+                    Ok(true)
+                } else {
+                    Err(TypeResolutionError::TypeNotFound(
+                        "missing concrete type".into(),
+                    ))
+                },
+                "{source:?} to {target:?} as elements"
+            );
+        }
     }
 
     #[test]

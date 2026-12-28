@@ -55,7 +55,6 @@ fn primitive_i32_vector() -> Vector<'static> {
             length: PRIMITIVE_VECTOR_LENGTH,
         },
         vec![0; PRIMITIVE_VECTOR_LENGTH * size_of::<i32>()],
-        vec![PRIMITIVE_VECTOR_LENGTH],
     )
 }
 

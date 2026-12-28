@@ -13,7 +13,7 @@ public class Array : ICloneable, IList, IStructuralComparable, IStructuralEquata
 
     public extern int Length { [MethodImpl(MethodImplOptions.InternalCall)] get; }
 
-    public long LongLength => GetLongLength(0);
+    public long LongLength => Length;
 
     public nuint NativeLength => (nuint)Length;
 
@@ -21,27 +21,18 @@ public class Array : ICloneable, IList, IStructuralComparable, IStructuralEquata
 
     public extern int Rank { [MethodImpl(MethodImplOptions.InternalCall)] get; }
 
-    public virtual int GetLength(int dimension)
-    {
-        if (dimension != 0) throw new IndexOutOfRangeException();
-        return Length;
-    }
+    [MethodImpl(MethodImplOptions.InternalCall)]
+    public extern int GetLength(int dimension);
 
     public long GetLongLength(int dimension) => GetLength(dimension);
 
     public virtual int GetRank() => Rank;
 
-    public virtual int GetLowerBound(int dimension)
-    {
-        if (dimension != 0) throw new IndexOutOfRangeException();
-        return 0;
-    }
+    [MethodImpl(MethodImplOptions.InternalCall)]
+    public extern int GetLowerBound(int dimension);
 
-    public virtual int GetUpperBound(int dimension)
-    {
-        if (dimension != 0) throw new IndexOutOfRangeException();
-        return Length - 1;
-    }
+    [MethodImpl(MethodImplOptions.InternalCall)]
+    public extern int GetUpperBound(int dimension);
 
     [MethodImpl(MethodImplOptions.InternalCall)]
     public extern object? GetValue(int index);

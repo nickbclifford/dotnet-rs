@@ -161,7 +161,6 @@ fn owner_retention_transient_native_int_conversion_is_rejected() {
                 length: 2,
             },
             vec![0xA5; 2],
-            vec![2],
         );
         let owner = ObjectRef::new(gc_handle, HeapStorage::Vec(Box::new(vector)));
         let heap = ManagedPtr::new(
@@ -234,7 +233,6 @@ fn owner_retention_cli_to_cts_rejects_transient_integer_escape() {
                 length: 1,
             },
             vec![0xA5],
-            vec![1],
         );
         let owner = ObjectRef::new(gc, HeapStorage::Vec(Box::new(vector)));
         let heap = managed_ptr_to_heap_object_start(owner);
@@ -275,7 +273,6 @@ fn owner_retention_retained_ptr_heap_origin_reads_through_owner() {
                 length: 1,
             },
             vec![0xA5],
-            vec![1],
         );
         let obj = ObjectRef::new(gc_handle, HeapStorage::Vec(Box::new(vector)));
         let value = crate::StackValue::ManagedPtr(managed_ptr_to_heap_object_start(obj).into());
@@ -301,7 +298,6 @@ fn retained_checked_range_bounds_heap_payload() {
                 length: 4,
             },
             vec![1, 2, 3, 4],
-            vec![4],
         );
         let obj = ObjectRef::new(gc_handle, HeapStorage::Vec(Box::new(vector)));
         let start = managed_ptr_to_heap_object_start(obj);
@@ -549,7 +545,6 @@ fn heap_access_one_byte_heap_read() {
                 length: 1,
             },
             vec![0xA5],
-            vec![1],
         );
         let obj = ObjectRef::new(gc_handle, HeapStorage::Vec(Box::new(vector)));
         let ptr = ManagedPtr::new(
@@ -589,7 +584,6 @@ fn heap_access_heap_pointer_survives_typed_write() {
                         length: 1,
                     },
                     vec![0],
-                    vec![1],
                 )))
             } else {
                 let fields = FieldStorage::new(
@@ -676,7 +670,6 @@ fn heap_read_windows_are_exact_for_array_object_and_boxed_payloads() {
                             length: len,
                         },
                         expected.clone(),
-                        vec![len, 1],
                     ))),
                     StorageKind::Object | StorageKind::Boxed => {
                         let fields = FieldStorage::new(
@@ -755,7 +748,6 @@ fn heap_with_data_rejects_short_range() {
                 length: 1,
             },
             vec![0xA5],
-            vec![1],
         );
         let owner = ObjectRef::new(gc_handle, HeapStorage::Vec(Box::new(vector)));
         let ptr = ManagedPtr::new(
@@ -783,7 +775,6 @@ fn cross_arena_heap_read_uses_exact_payload_range() {
                 length: 1,
             },
             vec![0xA5],
-            vec![1],
         );
         let owner = ObjectRef::new(gc_handle, HeapStorage::Vec(Box::new(vector)));
         let base = owner.pointer().expect("heap payload base");
@@ -834,7 +825,6 @@ fn heap_address_observation_wraps_without_granting_read_access() {
                     length: 1,
                 },
                 vec![0xA5],
-                vec![1],
             ))),
             HeapStorage::Obj(Box::new(object())),
             HeapStorage::Boxed(Box::new(object())),
@@ -911,7 +901,6 @@ fn heap_access_safe_oob_address_observation() {
                 length: 1,
             },
             vec![0xA5],
-            vec![1],
         );
         let obj = ObjectRef::new(gc_handle, HeapStorage::Vec(Box::new(vector)));
         let base = obj.pointer().expect("retained heap allocation base");
@@ -2119,7 +2108,6 @@ fn ptr_arith_managed_ptr_far_oob_compare_and_difference() {
                 length: 1,
             },
             vec![0xA5],
-            vec![1],
         );
         let owner = ObjectRef::new(gc_handle, HeapStorage::Vec(Box::new(vector)));
         let near = ManagedPtr::new(
@@ -2186,7 +2174,6 @@ fn ptr_arith_managed_ptr_far_oob_compare_and_difference() {
                 length: 1,
             },
             vec![0x5A],
-            vec![1],
         );
         let other_owner = ObjectRef::new(gc_handle, HeapStorage::Vec(Box::new(other_vector)));
         let other_far = ManagedPtr::new(
@@ -2226,7 +2213,6 @@ fn ptr_arith_managed_ptr_arithmetic_boundaries_report_explicit_errors() {
                 length: 1,
             },
             vec![0xA5],
-            vec![1],
         );
         let owner = ObjectRef::new(gc_handle, HeapStorage::Vec(Box::new(vector)));
         let near = ManagedPtr::new(
@@ -2330,7 +2316,6 @@ mod owner_retention_cross_arena {
                         length: 1,
                     },
                     vec![0xA5],
-                    vec![1],
                 );
                 let owner = ObjectRef::new(gc_handle, HeapStorage::Vec(Box::new(vector)));
                 let base = owner.pointer().expect("heap payload base");
@@ -2715,7 +2700,6 @@ fn arena_identity_origin_aba() {
                 length: 1,
             },
             vec![0xA5],
-            vec![1],
         );
         let owner = ObjectRef::new(gc_handle, HeapStorage::Vec(Box::new(vector)));
         let local = ManagedPtr::new(

@@ -356,7 +356,6 @@ mod tests {
                     length: 2,
                 },
                 vec![0, 0xA5],
-                vec![2, 1],
             );
             let owner = ObjectRef::new(gc_handle, HeapStorage::Vec(Box::new(vector)));
             let managed = ManagedPtr::new(

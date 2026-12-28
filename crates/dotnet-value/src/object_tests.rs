@@ -280,7 +280,6 @@ mod tests {
                     length: 3,
                 },
                 array_payload,
-                vec![3, 1],
             );
             let array = HeapStorage::Vec(Box::new(vector));
             assert_eq!(array.payload_len(), 3);

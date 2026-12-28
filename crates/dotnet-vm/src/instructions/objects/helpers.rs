@@ -4,7 +4,7 @@ use crate::{
 };
 use dotnet_types::generics::ConcreteType;
 use dotnet_value::object::{HeapStorage, Object, ObjectRef};
-use dotnet_vm_ops::array_assignability::vector_matches_array_type;
+use dotnet_vm_ops::array_assignability::array_matches_type;
 use dotnetdll::prelude::*;
 
 pub(super) fn check_object_assignability<
@@ -30,9 +30,12 @@ pub(super) fn object_is_instance_of<'gc, T: ResolutionOps<'gc> + ReflectionOps<'
 ) -> Result<bool, StepResult> {
     let array_type_match = target_obj
         .try_as_heap_storage(|storage| match storage {
-            HeapStorage::Vec(v) => {
-                vector_matches_array_type(ctx.loader().as_ref(), &v.element, &target_ct)
-            }
+            HeapStorage::Vec(v) => array_matches_type(
+                ctx.loader().as_ref(),
+                v.shape().kind(),
+                &v.element,
+                &target_ct,
+            ),
             _ => Ok(false),
         })
         .map_err(|e| StepResult::Error(e.into()))?

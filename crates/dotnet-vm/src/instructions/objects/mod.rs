@@ -7,6 +7,8 @@ use crate::{
 };
 
 const INVALID_PROGRAM_MSG: &str = "Common Language Runtime detected an invalid program.";
+const OVERFLOW_MSG: &str = "Arithmetic operation resulted in an overflow.";
+const ARRAY_DIMENSIONS_MSG: &str = "Array dimensions exceeded supported range.";
 const ACCESS_VIOLATION_MSG: &str = "Attempted to read or write protected memory.";
 const OBJECT_IO_INLINE_BUFFER_SIZE: usize = 64;
 use dotnet_macros::dotnet_instruction;
@@ -14,7 +16,7 @@ use dotnet_types::{WellKnown, comparer::decompose_type_source, members::MethodDe
 use dotnet_value::{
     StackValue,
     layout::HasLayout,
-    object::{HeapStorage, ObjectRef, Vector},
+    object::{ArrayShape, Dimension, HeapStorage, ObjectRef, Vector},
     pointer::{PointerOrigin, UnmanagedPtr},
 };
 use dotnetdll::prelude::*;
@@ -121,23 +123,38 @@ pub fn new_object<'gc, T: VesOps<'gc>>(ctx: &mut T, ctor: &UserMethod) -> StepRe
             let concrete = dotnet_vm_ops::vm_try!(concrete);
             if let BaseType::Array(element, shape) = concrete.get() {
                 let rank = shape.rank;
-                let mut dims: Vec<usize> = Vec::with_capacity(rank);
+                let mut dimensions: Vec<Dimension> = Vec::with_capacity(rank);
                 for _ in 0..rank {
-                    let v = vm_pop!(ctx);
-                    match v {
-                        StackValue::Int32(i) => dims.push(i as usize),
-                        StackValue::NativeInt(i) => dims.push(i as usize),
+                    let length = match vm_pop!(ctx) {
+                        StackValue::Int32(i) => i as isize,
+                        StackValue::NativeInt(i) => i,
                         _ => {
                             return ctx.throw_by_name_with_message(
                                 "System.InvalidProgramException",
                                 INVALID_PROGRAM_MSG,
                             );
                         }
-                    }
+                    };
+                    let Ok(length) = usize::try_from(length) else {
+                        return ctx
+                            .throw_by_name_with_message("System.OverflowException", OVERFLOW_MSG);
+                    };
+                    dimensions.push(Dimension {
+                        lower_bound: 0,
+                        length,
+                    });
                 }
-                dims.reverse();
+                dimensions.reverse();
 
-                let total_len: usize = dims.iter().product();
+                let shape = ArrayShape::General {
+                    dimensions: dimensions.into_boxed_slice(),
+                };
+                let Some(total_len) = shape.total_length() else {
+                    return ctx.throw_by_name_with_message(
+                        "System.OutOfMemoryException",
+                        ARRAY_DIMENSIONS_MSG,
+                    );
+                };
 
                 let res_ctx = ctx.current_context();
                 let elem_type = dotnet_vm_ops::vm_try!(res_ctx.normalize_type(element.clone()));
@@ -149,11 +166,11 @@ pub fn new_object<'gc, T: VesOps<'gc>>(ctx: &mut T, ctor: &UserMethod) -> StepRe
                 ));
                 let total_size_bytes = layout.element_layout.size() * total_len;
 
-                let vec_obj = Vector::new(
+                let vec_obj = Vector::with_shape(
                     elem_type,
                     layout,
                     vec![0; total_size_bytes.as_usize()],
-                    dims,
+                    shape,
                 );
                 let o = ObjectRef::new(
                     ctx.gc_with_token(&ctx.no_active_borrows_token()),

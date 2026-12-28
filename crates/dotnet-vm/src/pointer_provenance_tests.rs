@@ -34,7 +34,7 @@ use dotnet_utils::ByteOffset;
 use dotnet_value::{
     StackValue,
     layout::{ArrayLayoutManager, LayoutManager, Scalar},
-    object::{HeapStorage, ObjectRef, Vector},
+    object::{ArrayShape, HeapStorage, ObjectRef, Vector},
     pointer::{ManagedPtr, unmanaged_ptr_from_addr},
 };
 use dotnet_vm_ops::ops::EvalStackOps;
@@ -1723,7 +1723,6 @@ fn unsafe_as_pointer_heap_array_element_round_trips_raw_write_read() {
                 length: 4,
             },
             vec![0; 4],
-            vec![4, 1],
         );
         let owner = ObjectRef::new(gc_handle, HeapStorage::Vec(Box::new(vector)));
         let element = ManagedPtr::new(
@@ -2260,7 +2259,6 @@ fn p24_unsafe_byte_offset_direction_and_deref() {
                 length: 4,
             },
             payload,
-            vec![4, 1],
         );
         let owner = ObjectRef::new(gc_handle, HeapStorage::Vec(Box::new(vector)));
         let origin = ManagedPtr::new(
@@ -3490,7 +3488,7 @@ fn frame_blocks_exception_lifecycle(filter_result: Option<i32>) {
                     let HeapStorage::Vec(vector) = storage else {
                         panic!("expected suspended array")
                     };
-                    assert_eq!(&*vector.dims, &[4]);
+                    assert_eq!(vector.shape(), &ArrayShape::Vector { length: 4 });
                 });
             }
             if let Some(slot) = frame.homes.local(0) {

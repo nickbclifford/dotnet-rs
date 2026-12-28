@@ -234,10 +234,7 @@ impl<'gc> HeapStorage<'gc> {
             name
         }
         match self {
-            HeapStorage::Vec(v) => {
-                let commas = ",".repeat(v.dims.len().saturating_sub(1));
-                format!("{:?}[{commas}]", v.element)
-            }
+            HeapStorage::Vec(v) => format!("{:?}{}", v.element, v.shape().kind()),
             HeapStorage::Obj(o) => object_name(o),
             HeapStorage::Str(_) => "System.String".to_owned(),
             HeapStorage::Boxed(o) => format!("{} (boxed)", object_name(o)),

@@ -10,7 +10,7 @@ use crate::{
 use crate::ValidationTag;
 use dotnet_types::{
     TypeDescription,
-    generics::{ConcreteType, GenericLookup},
+    generics::{ArrayKind, ConcreteType, GenericLookup},
 };
 use dotnet_utils::DebugStr;
 use gc_arena::{Collect, Mutation, collect::Trace};
@@ -165,6 +165,96 @@ pub(crate) const VECTOR_MAGIC: u64 = 0x5AFE_7EC7_0B00_0000;
 static TRACE_GC_PTR_READ: LazyLock<bool> =
     LazyLock::new(|| std::env::var("DOTNET_TRACE_GC_PTR_READ").is_ok());
 
+/// One dimension of a general array: valid indices run from `lower_bound` to
+/// `lower_bound + length - 1`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Dimension {
+    pub lower_bound: i32,
+    pub length: usize,
+}
+
+/// Whether an array object is a vector or a general array, and the extent of each dimension.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ArrayShape {
+    /// `T[]`: one dimension, lower bound 0.
+    Vector { length: usize },
+    /// `T[*]`, `T[,]`, `T[,,]`: one entry per dimension, in declaration order. One dimension is
+    /// `T[*]` whatever its lower bound.
+    General { dimensions: Box<[Dimension]> },
+}
+
+impl ArrayShape {
+    pub fn kind(&self) -> ArrayKind {
+        match self {
+            Self::Vector { .. } => ArrayKind::Vector,
+            Self::General { dimensions } => ArrayKind::General {
+                rank: dimensions.len(),
+            },
+        }
+    }
+
+    pub fn rank(&self) -> usize {
+        match self {
+            Self::Vector { .. } => 1,
+            Self::General { dimensions } => dimensions.len(),
+        }
+    }
+
+    /// The number of elements in all dimensions together, or `None` if it overflows.
+    pub fn total_length(&self) -> Option<usize> {
+        match self {
+            Self::Vector { length } => Some(*length),
+            Self::General { dimensions } => {
+                dimensions.iter().try_fold(1usize, |total, dimension| {
+                    total.checked_mul(dimension.length)
+                })
+            }
+        }
+    }
+
+    /// The dimension at `index`, counted from 0, or `None` past the last one.
+    pub fn dimension(&self, index: usize) -> Option<Dimension> {
+        match self {
+            Self::Vector { length } => (index == 0).then_some(Dimension {
+                lower_bound: 0,
+                length: *length,
+            }),
+            Self::General { dimensions } => dimensions.get(index).copied(),
+        }
+    }
+
+    /// The position in row-major storage of the element at `indices` (ECMA-335 I.8.9.1), or
+    /// `None` if there is not one index per dimension or any index is outside its dimension.
+    pub fn flat_index(&self, indices: &[i32]) -> Option<usize> {
+        if indices.len() != self.rank() {
+            return None;
+        }
+        indices
+            .iter()
+            .enumerate()
+            .try_fold(0usize, |flat, (position, &index)| {
+                let dimension = self.dimension(position)?;
+                let offset =
+                    usize::try_from(i64::from(index) - i64::from(dimension.lower_bound)).ok()?;
+                if offset >= dimension.length {
+                    return None;
+                }
+                flat.checked_mul(dimension.length)?.checked_add(offset)
+            })
+    }
+
+    /// Bytes the shape holds outside the array object itself.
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Vector { .. } => 0,
+            Self::General { dimensions } => size_of_val::<[Dimension]>(dimensions),
+        }
+    }
+}
+
+/// An array object of any shape: a vector (`T[]`) or a general array (`T[,]`, `T[*]`), as
+/// [`Vector::shape`] says. The elements are stored flat in row-major order, and `layout.length` is
+/// the length of all dimensions together.
 // Manual implementation of Clone and PartialEq to handle ThreadSafeLock
 pub struct Vector<'gc> {
     #[cfg(any(feature = "memory-validation", debug_assertions))]
@@ -172,7 +262,7 @@ pub struct Vector<'gc> {
     pub element: ConcreteType,
     pub layout: ArrayLayoutManager,
     pub(crate) storage: Vec<u8>,
-    pub dims: Box<[usize]>,
+    shape: ArrayShape,
     pub(crate) _contains_gc: PhantomData<fn(&'gc ()) -> &'gc ()>,
 }
 
@@ -185,7 +275,7 @@ impl<'gc> Clone for Vector<'gc> {
             element: self.element.clone(),
             layout: self.layout.clone(),
             storage: self.storage.clone(),
-            dims: self.dims.clone(),
+            shape: self.shape.clone(),
             _contains_gc: PhantomData,
         }
     }
@@ -198,7 +288,7 @@ impl<'gc> PartialEq for Vector<'gc> {
         self.element == other.element
             && self.layout == other.layout
             && self.storage == other.storage
-            && self.dims == other.dims
+            && self.shape == other.shape
     }
 }
 
@@ -246,19 +336,29 @@ unsafe impl<'gc> Collect<'gc> for Vector<'gc> {
 }
 
 impl<'gc> Vector<'gc> {
-    pub fn new(
+    /// A vector `element[]` of `layout.length` elements.
+    pub fn new(element: ConcreteType, layout: ArrayLayoutManager, storage: Vec<u8>) -> Self {
+        let shape = ArrayShape::Vector {
+            length: layout.length,
+        };
+        Self::with_shape(element, layout, storage, shape)
+    }
+
+    /// An array of any shape. `layout.length` must be the total length of `shape`.
+    pub fn with_shape(
         element: ConcreteType,
         layout: ArrayLayoutManager,
         storage: Vec<u8>,
-        dims: Vec<usize>,
+        shape: ArrayShape,
     ) -> Self {
+        debug_assert_eq!(shape.total_length(), Some(layout.length));
         Self {
             #[cfg(any(feature = "memory-validation", debug_assertions))]
             magic: ValidationTag::new(VECTOR_MAGIC),
             element,
             layout,
             storage,
-            dims: dims.into_boxed_slice(),
+            shape,
             _contains_gc: PhantomData,
         }
     }
@@ -268,9 +368,13 @@ impl<'gc> Vector<'gc> {
         self.magic.validate(VECTOR_MAGIC, "Vector");
     }
 
+    pub fn shape(&self) -> &ArrayShape {
+        &self.shape
+    }
+
     pub fn size_bytes(&self) -> usize {
         self.validate_magic();
-        size_of::<Vector>() + self.storage.len() + (self.dims.len() * size_of::<usize>())
+        size_of::<Vector>() + self.storage.len() + self.shape.heap_bytes()
     }
 
     pub fn validate_resurrection_invariants(&self) {
@@ -369,10 +473,14 @@ impl Debug for Vector<'_> {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_list()
             .entries(
-                iter::once(format!(
-                    "vector of {:?} (length {})",
-                    self.element, self.layout.length
-                ))
+                iter::once(match &self.shape {
+                    ArrayShape::Vector { length } => {
+                        format!("vector of {:?} (length {length})", self.element)
+                    }
+                    ArrayShape::General { dimensions } => {
+                        format!("array of {:?} (dimensions {dimensions:?})", self.element)
+                    }
+                })
                 .chain(
                     self.storage
                         .chunks(self.layout.element_layout.size().as_usize())
@@ -587,7 +695,6 @@ mod vector_object_ref_tests {
                 length,
             },
             vec![fill_byte; length * ObjectRef::SIZE],
-            vec![length],
         )
     }
 
@@ -630,6 +737,76 @@ mod vector_object_ref_tests {
         });
     }
 
+    fn general(dimensions: &[(i32, usize)]) -> ArrayShape {
+        ArrayShape::General {
+            dimensions: dimensions
+                .iter()
+                .map(|&(lower_bound, length)| Dimension {
+                    lower_bound,
+                    length,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn array_shape_flattens_indices_in_row_major_order() {
+        let shape = general(&[(5, 2), (-1, 3), (0, 4)]);
+        assert_eq!(shape.rank(), 3);
+        assert_eq!(shape.kind(), ArrayKind::General { rank: 3 });
+        assert_eq!(shape.total_length(), Some(24));
+
+        let mut expected = 0;
+        for i in 5..7 {
+            for j in -1..2 {
+                for k in 0..4 {
+                    assert_eq!(shape.flat_index(&[i, j, k]), Some(expected));
+                    expected += 1;
+                }
+            }
+        }
+
+        let vector = ArrayShape::Vector { length: 3 };
+        assert_eq!(vector.flat_index(&[2]), Some(2));
+        assert_eq!(vector.dimension(0), general(&[(0, 3)]).dimension(0));
+    }
+
+    #[test]
+    fn array_shape_checks_each_dimension_on_its_own() {
+        let shape = general(&[(5, 2), (-1, 3)]);
+        // Each of these is out of range in one dimension only. The flat position of `[5, 2]`,
+        // `(5 - 5) * 3 + (2 + 1)`, would be inside the array.
+        for indices in [[4, 0], [7, 0], [5, -2], [5, 2]] {
+            assert_eq!(shape.flat_index(&indices), None, "{indices:?}");
+        }
+        assert_eq!(shape.flat_index(&[5]), None);
+        assert_eq!(shape.flat_index(&[5, 0, 0]), None);
+        assert_eq!(shape.dimension(2), None);
+        assert_eq!(ArrayShape::Vector { length: 3 }.dimension(1), None);
+
+        // `index - lower_bound` does not fit in an `i32` here.
+        let extremes = general(&[(i32::MIN, 1)]);
+        assert_eq!(extremes.flat_index(&[i32::MIN]), Some(0));
+        assert_eq!(extremes.flat_index(&[i32::MAX]), None);
+        assert_eq!(general(&[(i32::MAX, 1)]).flat_index(&[i32::MIN]), None);
+    }
+
+    #[test]
+    fn array_shape_total_length_reports_overflow() {
+        assert_eq!(general(&[(0, usize::MAX), (0, 2)]).total_length(), None);
+        assert_eq!(general(&[(0, 3), (0, 0)]).total_length(), Some(0));
+    }
+
+    #[test]
+    fn one_dimensional_general_array_is_not_a_vector() {
+        assert_eq!(
+            general(&[(0, 3)]).kind(),
+            ArrayKind::General { rank: 1 },
+            "a zero lower bound does not make `T[*]` a vector"
+        );
+        assert_ne!(general(&[(0, 3)]), ArrayShape::Vector { length: 3 });
+    }
+
     #[test]
     fn tracing_a_primitive_vector_skips_element_storage() {
         let vector = Vector::new(
@@ -641,7 +818,6 @@ mod vector_object_ref_tests {
             // The fast path must not inspect primitive element storage at all. A non-empty
             // vector with no backing bytes would have panicked in the generic tracing loop.
             vec![],
-            vec![2],
         );
         let mut trace = NoopTrace;
 
@@ -686,7 +862,6 @@ mod vector_object_ref_tests {
                     length: 1,
                 },
                 storage,
-                vec![1],
             );
 
             let mut trace = CountingTrace::default();

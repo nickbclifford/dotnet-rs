@@ -11,7 +11,7 @@ use dotnet_macros::dotnet_intrinsic;
 use dotnet_runtime_memory::ops::HeapOps;
 use dotnet_types::{
     TypeDescription,
-    generics::{ConcreteType, GenericLookup},
+    generics::{ArrayKind, ConcreteType, GenericLookup},
     members::MethodDescription,
     runtime::{RuntimeType, runtime_type_from_concrete},
 };
@@ -306,10 +306,11 @@ pub(crate) fn runtime_type_from_heap(
         HeapStorage::Vec(v) => {
             let element_rt =
                 runtime_type_from_concrete(loader, &v.element).unwrap_or(RuntimeType::Object);
-            if v.dims.len() <= 1 {
-                RuntimeType::Vector(Box::new(element_rt))
-            } else {
-                RuntimeType::Array(Box::new(element_rt), v.dims.len() as u32)
+            match v.shape().kind() {
+                ArrayKind::Vector => RuntimeType::Vector(Box::new(element_rt)),
+                ArrayKind::General { rank } => {
+                    RuntimeType::Array(Box::new(element_rt), rank as u32)
+                }
             }
         }
         HeapStorage::Boxed(o) => runtime_type_from_object(loader, o),

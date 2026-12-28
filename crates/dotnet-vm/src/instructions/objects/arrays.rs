@@ -331,7 +331,7 @@ enum StoredType {
     String,
     Array {
         element: dotnet_types::generics::ConcreteType,
-        rank: usize,
+        kind: dotnet_types::generics::ArrayKind,
     },
     /// VM state, which a type query sees as a plain object.
     Opaque,
@@ -348,7 +348,7 @@ impl StoredType {
             HeapStorage::Opaque(_) => Self::Opaque,
             HeapStorage::Vec(v) => Self::Array {
                 element: v.element.clone(),
-                rank: v.dims.len(),
+                kind: v.shape().kind(),
             },
         }
     }
@@ -366,8 +366,8 @@ impl StoredType {
                     && *type_generics == object.generics.type_generics
             }
             (Self::String, HeapStorage::Str(_)) | (Self::Opaque, HeapStorage::Opaque(_)) => true,
-            (Self::Array { element, rank }, HeapStorage::Vec(v)) => {
-                *rank == v.dims.len() && *element == v.element
+            (Self::Array { element, kind }, HeapStorage::Vec(v)) => {
+                *kind == v.shape().kind() && *element == v.element
             }
             _ => false,
         }
@@ -407,7 +407,7 @@ impl StoreCheckMemo {
             HeapStorage::Str(_) | HeapStorage::Opaque(_) => {}
             HeapStorage::Vec(v) => {
                 v.element.hash(&mut hasher);
-                v.dims.len().hash(&mut hasher);
+                v.shape().kind().hash(&mut hasher);
             }
         }
         hasher.finish() as usize % Self::SLOTS

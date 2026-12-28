@@ -3,7 +3,7 @@ use dotnet_types::{generics::GenericLookup, members::MethodDescription};
 use dotnet_value::{
     StackValue,
     layout::{HasLayout, LayoutManager, Scalar},
-    object::{HeapStorage, ObjectRef, Vector},
+    object::{Dimension, HeapStorage, ObjectRef, Vector},
 };
 use dotnet_vm_data::StepResult;
 use dotnet_vm_ops::{
@@ -206,11 +206,50 @@ pub fn intrinsic_array_get_rank<'gc, T: TypedStackOps<'gc> + ExceptionOps<'gc>>(
 
     let heap = handle.borrow();
     let rank = match &heap.storage {
-        HeapStorage::Vec(_) => 1,
+        HeapStorage::Vec(v) => v.shape().rank() as i32,
         _ => return ctx.throw_by_name_with_message("System.ArgumentException", NOT_ARRAY_MSG),
     };
 
     ctx.push_i32(rank);
+    StepResult::Continue
+}
+
+/// Pops a dimension number and an array, and returns that dimension of the array.
+fn pop_dimension<'gc, T: TypedStackOps<'gc> + ExceptionOps<'gc>>(
+    ctx: &mut T,
+) -> Result<Dimension, StepResult> {
+    let index = ctx.pop_i32();
+    let obj = pop_object_ref(ctx, ArgPolicy::ManagedNullNre)?;
+    let Some(handle) = obj.0 else {
+        unreachable!("ManagedNullNre policy must reject null object references")
+    };
+
+    let heap = handle.borrow();
+    let HeapStorage::Vec(v) = &heap.storage else {
+        return Err(ctx.throw_by_name_with_message("System.ArgumentException", NOT_ARRAY_MSG));
+    };
+    usize::try_from(index)
+        .ok()
+        .and_then(|index| v.shape().dimension(index))
+        .ok_or_else(|| {
+            ctx.throw_by_name_with_message(
+                "System.IndexOutOfRangeException",
+                INDEX_OUT_OF_RANGE_MSG,
+            )
+        })
+}
+
+#[dotnet_intrinsic("int System.Array::GetLength(int)")]
+pub fn intrinsic_array_get_dimension_length<'gc, T: TypedStackOps<'gc> + ExceptionOps<'gc>>(
+    ctx: &mut T,
+    _method: MethodDescription,
+    _generics: &GenericLookup,
+) -> StepResult {
+    let dimension = match pop_dimension(ctx) {
+        Ok(dimension) => dimension,
+        Err(step) => return step,
+    };
+    ctx.push_i32(dimension.length as i32);
     StepResult::Continue
 }
 
@@ -220,29 +259,12 @@ pub fn intrinsic_array_get_lower_bound<'gc, T: TypedStackOps<'gc> + ExceptionOps
     _method: MethodDescription,
     _generics: &GenericLookup,
 ) -> StepResult {
-    let dimension = ctx.pop_i32();
-    let obj = match pop_object_ref(ctx, ArgPolicy::ManagedNullNre) {
-        Ok(obj) => obj,
+    let dimension = match pop_dimension(ctx) {
+        Ok(dimension) => dimension,
         Err(step) => return step,
     };
-    let Some(handle) = obj.0 else {
-        unreachable!("ManagedNullNre policy must reject null object references")
-    };
-
-    let heap = handle.borrow();
-    match &heap.storage {
-        HeapStorage::Vec(_) => {
-            if dimension != 0 {
-                return ctx.throw_by_name_with_message(
-                    "System.IndexOutOfRangeException",
-                    INDEX_OUT_OF_RANGE_MSG,
-                );
-            }
-            ctx.push_i32(0);
-            StepResult::Continue
-        }
-        _ => ctx.throw_by_name_with_message("System.ArgumentException", NOT_ARRAY_MSG),
-    }
+    ctx.push_i32(dimension.lower_bound);
+    StepResult::Continue
 }
 
 #[dotnet_intrinsic("int System.Array::GetUpperBound(int)")]
@@ -251,29 +273,18 @@ pub fn intrinsic_array_get_upper_bound<'gc, T: TypedStackOps<'gc> + ExceptionOps
     _method: MethodDescription,
     _generics: &GenericLookup,
 ) -> StepResult {
-    let dimension = ctx.pop_i32();
-    let obj = match pop_object_ref(ctx, ArgPolicy::ManagedNullNre) {
-        Ok(obj) => obj,
+    let dimension = match pop_dimension(ctx) {
+        Ok(dimension) => dimension,
         Err(step) => return step,
     };
-    let Some(handle) = obj.0 else {
-        unreachable!("ManagedNullNre policy must reject null object references")
-    };
-
-    let heap = handle.borrow();
-    match &heap.storage {
-        HeapStorage::Vec(v) => {
-            if dimension != 0 {
-                return ctx.throw_by_name_with_message(
-                    "System.IndexOutOfRangeException",
-                    INDEX_OUT_OF_RANGE_MSG,
-                );
-            }
-            ctx.push_i32(v.layout.length as i32 - 1);
-            StepResult::Continue
-        }
-        _ => ctx.throw_by_name_with_message("System.ArgumentException", NOT_ARRAY_MSG),
-    }
+    // `lower_bound + length - 1`, wrapping for an empty dimension at `int.MinValue`.
+    ctx.push_i32(
+        dimension
+            .lower_bound
+            .wrapping_add(dimension.length as i32)
+            .wrapping_sub(1),
+    );
+    StepResult::Continue
 }
 
 #[dotnet_intrinsic("object System.Array::GetValue(int)")]

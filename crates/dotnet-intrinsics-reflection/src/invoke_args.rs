@@ -197,13 +197,12 @@ fn reference_fits<'gc, T: ReflectionIntrinsicHost<'gc>>(
         return Ok(true);
     }
     if let Some(result) = object.as_heap_storage(|storage| match storage {
-        HeapStorage::Vec(v) => Some(
-            dotnet_vm_ops::array_assignability::vector_matches_array_type(
-                ctx.loader().as_ref(),
-                &v.element,
-                target,
-            ),
-        ),
+        HeapStorage::Vec(v) => Some(dotnet_vm_ops::array_assignability::array_matches_type(
+            ctx.loader().as_ref(),
+            v.shape().kind(),
+            &v.element,
+            target,
+        )),
         _ => None,
     }) {
         if result? {

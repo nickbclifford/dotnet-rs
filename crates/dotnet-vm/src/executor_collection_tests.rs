@@ -273,7 +273,6 @@ fn arena_lifetime_vm_collection_fixed_point_payload_and_reclamation() {
                             length: 1,
                         },
                         vec![0; ObjectRef::SIZE],
-                        vec![1, 1],
                     );
                     let obj = ObjectRef::new(handle, HeapStorage::Vec(Box::new(vector)));
                     let index = engine
