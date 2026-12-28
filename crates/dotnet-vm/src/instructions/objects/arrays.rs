@@ -20,11 +20,11 @@ use dotnet_value::{
 use dotnetdll::prelude::*;
 use std::ptr::NonNull;
 
-const INVALID_PROGRAM_MSG: &str = "Common Language Runtime detected an invalid program.";
-const INDEX_OUT_OF_RANGE_MSG: &str = "Index was outside the bounds of the array.";
+pub(super) const INVALID_PROGRAM_MSG: &str = "Common Language Runtime detected an invalid program.";
+pub(super) const INDEX_OUT_OF_RANGE_MSG: &str = "Index was outside the bounds of the array.";
 const OVERFLOW_MSG: &str = "Arithmetic operation resulted in an overflow.";
 const INVALID_CAST_MSG: &str = "Specified cast is not valid.";
-const ARRAY_TYPE_MISMATCH_MSG: &str =
+pub(super) const ARRAY_TYPE_MISMATCH_MSG: &str =
     "Attempted to access an element as a type incompatible with the array.";
 
 macro_rules! pop_array_index {
@@ -104,11 +104,23 @@ pub fn ldelem<
     let load_type = dotnet_vm_ops::vm_try!(res_ctx.make_concrete(param0));
     let layout = dotnet_vm_ops::vm_try!(type_layout(load_type.clone(), &res_ctx));
     let target_type = dotnet_vm_ops::vm_try!(ctx.loader().find_concrete_type(load_type));
+    load_element(ctx, obj, index, &layout, target_type)
+}
+
+/// Pushes the element of `obj` at flat position `index`, read as a `target_type` with `layout`.
+#[inline]
+pub(super) fn load_element<'gc, T: EvalStackOps<'gc> + ExceptionOps<'gc> + RawMemoryOps<'gc>>(
+    ctx: &mut T,
+    obj: ObjectRef<'gc>,
+    index: usize,
+    layout: &LayoutManager,
+    target_type: TypeDescription,
+) -> StepResult {
     let offset = checked_array_element_offset!(ctx, layout, index);
 
     // SAFETY: F10.RawMemoryAccessValid — the origin is the array `obj` itself; heap-origin reads bounds-check `offset` and check `layout` against the array's element layout, so a bad index or element type returns `Err` (thrown below) without reading.
     let value = match unsafe {
-        ctx.read_unaligned(PointerOrigin::Heap(obj), offset, &layout, Some(target_type))
+        ctx.read_unaligned(PointerOrigin::Heap(obj), offset, layout, Some(target_type))
     } {
         Ok(v) => v,
         Err(_) => {
@@ -226,9 +238,26 @@ fn ldelema_internal<
     let obj = check_array_obj!(ctx, null_first, vm_pop!(ctx));
 
     let res_ctx = ctx.current_context();
-    let concrete_t = dotnet_vm_ops::vm_try!(res_ctx.make_concrete(param0));
-    let element_layout = dotnet_vm_ops::vm_try!(type_layout(concrete_t.clone(), &res_ctx));
+    let element = dotnet_vm_ops::vm_try!(res_ctx.make_concrete(param0));
+    let element_layout = dotnet_vm_ops::vm_try!(type_layout(element.clone(), &res_ctx));
+    let target_type = ctx
+        .loader()
+        .find_concrete_type(element)
+        .expect("Array element type must exist for ldelema");
+    element_address(ctx, obj, index, &element_layout, target_type, readonly)
+}
 
+/// Pushes a managed pointer to the element of `obj` at flat position `index`, typed as
+/// `target_type`, whose layout is `element_layout`.
+#[inline]
+pub(super) fn element_address<'gc, T: EvalStackOps<'gc> + ExceptionOps<'gc>>(
+    ctx: &mut T,
+    obj: ObjectRef<'gc>,
+    index: usize,
+    element_layout: &LayoutManager,
+    target_type: TypeDescription,
+    readonly: bool,
+) -> StepResult {
     let element_offset = checked_array_element_offset!(ctx, element_layout, index);
     let result = dotnet_vm_ops::vm_try!(obj.try_as_vector(|v| {
         if index >= v.layout.length {
@@ -253,10 +282,6 @@ fn ldelema_internal<
         }
     };
 
-    let target_type: TypeDescription = ctx
-        .loader()
-        .find_concrete_type(concrete_t)
-        .expect("Array element type must exist for ldelema");
     ctx.push(StackValue::ManagedPtr(
         ManagedPtr::new(
             NonNull::new(ptr),
@@ -275,12 +300,12 @@ fn ldelema_internal<
 /// must be an instance of the array's own element type, which array covariance lets differ from
 /// the static type the instruction names (`object[] a = new string[1]; a[0] = 1;`).
 ///
-/// An out-of-range `index` reports compatible, so the store itself raises the range error first,
-/// as the CLR orders the two checks.
-fn store_is_compatible<'gc, T: ResolutionOps<'gc> + ReflectionOps<'gc> + LoaderOps>(
+/// With an `index`, one that is out of range reports compatible, so the store itself raises the
+/// range error first, as the CLR orders the two checks for `stelem`.
+pub(super) fn store_is_compatible<'gc, T: ResolutionOps<'gc> + ReflectionOps<'gc> + LoaderOps>(
     ctx: &mut T,
     array: ObjectRef<'gc>,
-    index: usize,
+    index: Option<usize>,
     value: &StackValue<'gc>,
 ) -> Result<bool, StepResult> {
     let StackValue::ObjectRef(value @ ObjectRef(Some(_))) = value else {
@@ -288,12 +313,14 @@ fn store_is_compatible<'gc, T: ResolutionOps<'gc> + ReflectionOps<'gc> + LoaderO
     };
     let value_is_string = value.as_heap_storage(|storage| matches!(storage, HeapStorage::Str(_)));
     let element = array.as_heap_storage(|storage| match storage {
-        HeapStorage::Vec(v) if index < v.layout.length => match v.element.get() {
-            // The two commonest element types need no hierarchy walk.
-            BaseType::Object => None,
-            BaseType::String if value_is_string => None,
-            _ => Some(v.element.clone()),
-        },
+        HeapStorage::Vec(v) if index.is_none_or(|index| index < v.layout.length) => {
+            match v.element.get() {
+                // The two commonest element types need no hierarchy walk.
+                BaseType::Object => None,
+                BaseType::String if value_is_string => None,
+                _ => Some(v.element.clone()),
+            }
+        }
         _ => None,
     });
     let Some(element) = element else {
@@ -472,7 +499,7 @@ impl std::hash::Hasher for WordMixer {
 
 macro_rules! check_array_store {
     ($ctx:expr, $array:expr, $index:expr, $value:expr) => {{
-        match store_is_compatible($ctx, $array, $index, $value) {
+        match store_is_compatible($ctx, $array, Some($index), $value) {
             Ok(true) => {}
             Ok(false) => {
                 return $ctx.throw_by_name_with_message(
@@ -509,10 +536,23 @@ pub fn stelem<
     let res_ctx = ctx.current_context();
     let store_type = dotnet_vm_ops::vm_try!(res_ctx.make_concrete(param0));
     let layout = dotnet_vm_ops::vm_try!(type_layout(store_type, &res_ctx));
+    store_element(ctx, obj, index, value, &layout)
+}
+
+/// Stores `value` into the element of `obj` at flat position `index`, whose layout is `layout`.
+/// The caller has done the store check.
+#[inline]
+pub(super) fn store_element<'gc, T: ExceptionOps<'gc> + RawMemoryOps<'gc>>(
+    ctx: &mut T,
+    obj: ObjectRef<'gc>,
+    index: usize,
+    value: StackValue<'gc>,
+    layout: &LayoutManager,
+) -> StepResult {
     let offset = checked_array_element_offset!(ctx, layout, index);
 
     // SAFETY: F10.RawMemoryAccessValid — the origin is the array `obj` itself; heap-origin writes bounds-check `offset`, check reference slots against the array's layout and apply write barriers, so a bad index returns `Err` (thrown below) without writing.
-    match unsafe { ctx.write_unaligned(PointerOrigin::Heap(obj), offset, value, &layout) } {
+    match unsafe { ctx.write_unaligned(PointerOrigin::Heap(obj), offset, value, layout) } {
         Ok(_) => StepResult::Continue,
         Err(_) => ctx
             .throw_by_name_with_message("System.IndexOutOfRangeException", INDEX_OUT_OF_RANGE_MSG),

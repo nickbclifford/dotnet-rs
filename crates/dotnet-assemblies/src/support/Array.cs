@@ -1,16 +1,12 @@
 using System.Collections;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
-using JetBrains.Annotations;
 
 namespace DotnetRs;
 
 [Stub(InPlaceOf = "System.Array")]
 public class Array : ICloneable, IList, IStructuralComparable, IStructuralEquatable
 {
-    // Sentinel for array constructors used by runtime
-    [UsedImplicitly] internal void CtorArraySentinel() { }
-
     public extern int Length { [MethodImpl(MethodImplOptions.InternalCall)] get; }
 
     public long LongLength => Length;

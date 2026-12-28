@@ -19,6 +19,8 @@ use std::sync::Arc;
 #[macro_use]
 mod macros;
 
+#[cfg(test)]
+mod array_accessor_tests;
 pub(crate) mod branch_hint;
 pub(crate) mod cache;
 pub mod context;

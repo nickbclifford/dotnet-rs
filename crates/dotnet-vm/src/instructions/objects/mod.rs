@@ -1,22 +1,21 @@
 use crate::{
     ExceptionOps, StepResult,
     instructions::NULL_REF_MSG,
-    layout::{create_array_layout, type_layout},
+    layout::type_layout,
     resolution::ValueResolution,
     stack::ops::{EvalStackOps, ResolutionOps, TypedStackOps, VesOps, VmResolutionOps},
 };
 
 const INVALID_PROGRAM_MSG: &str = "Common Language Runtime detected an invalid program.";
-const OVERFLOW_MSG: &str = "Arithmetic operation resulted in an overflow.";
-const ARRAY_DIMENSIONS_MSG: &str = "Array dimensions exceeded supported range.";
 const ACCESS_VIOLATION_MSG: &str = "Attempted to read or write protected memory.";
 const OBJECT_IO_INLINE_BUFFER_SIZE: usize = 64;
 use dotnet_macros::dotnet_instruction;
+use dotnet_runtime_resolver::MethodTokenTarget;
 use dotnet_types::{WellKnown, comparer::decompose_type_source, members::MethodDescription};
 use dotnet_value::{
     StackValue,
     layout::HasLayout,
-    object::{ArrayShape, Dimension, HeapStorage, ObjectRef, Vector},
+    object::ObjectRef,
     pointer::{PointerOrigin, UnmanagedPtr},
 };
 use dotnetdll::prelude::*;
@@ -37,6 +36,7 @@ fn object_write_error<'gc, T: ExceptionOps<'gc>>(
     ctx.throw_by_name_with_message("System.AccessViolationException", ACCESS_VIOLATION_MSG)
 }
 
+pub(crate) mod array_accessors;
 pub mod arrays;
 pub mod boxing;
 pub mod casting;
@@ -101,87 +101,16 @@ fn object_io_bytes_mut<'a>(
 
 #[dotnet_instruction(NewObject(ctor))]
 pub fn new_object<'gc, T: VesOps<'gc>>(ctx: &mut T, ctor: &UserMethod) -> StepResult {
-    let (mut method, lookup) = dotnet_vm_ops::vm_try!(
+    let target = dotnet_vm_ops::vm_try!(
         ctx.resolver()
             .find_generic_method(&MethodSource::User(*ctor), &ctx.current_context())
     );
-
-    if method.method().name == "CtorArraySentinel"
-        && let UserMethod::Reference(r) = *ctor
-    {
-        let resolution = ctx.current_frame().source_resolution;
-        let method_ref = &resolution[r];
-
-        if let MethodReferenceParent::Type(t) = &method_ref.parent {
-            let concrete = {
-                let res_ctx = ctx.current_context();
-                res_ctx
-                    .generics
-                    .make_concrete(resolution, t.clone(), res_ctx.loader().as_ref())
-            };
-
-            let concrete = dotnet_vm_ops::vm_try!(concrete);
-            if let BaseType::Array(element, shape) = concrete.get() {
-                let rank = shape.rank;
-                let mut dimensions: Vec<Dimension> = Vec::with_capacity(rank);
-                for _ in 0..rank {
-                    let length = match vm_pop!(ctx) {
-                        StackValue::Int32(i) => i as isize,
-                        StackValue::NativeInt(i) => i,
-                        _ => {
-                            return ctx.throw_by_name_with_message(
-                                "System.InvalidProgramException",
-                                INVALID_PROGRAM_MSG,
-                            );
-                        }
-                    };
-                    let Ok(length) = usize::try_from(length) else {
-                        return ctx
-                            .throw_by_name_with_message("System.OverflowException", OVERFLOW_MSG);
-                    };
-                    dimensions.push(Dimension {
-                        lower_bound: 0,
-                        length,
-                    });
-                }
-                dimensions.reverse();
-
-                let shape = ArrayShape::General {
-                    dimensions: dimensions.into_boxed_slice(),
-                };
-                let Some(total_len) = shape.total_length() else {
-                    return ctx.throw_by_name_with_message(
-                        "System.OutOfMemoryException",
-                        ARRAY_DIMENSIONS_MSG,
-                    );
-                };
-
-                let res_ctx = ctx.current_context();
-                let elem_type = dotnet_vm_ops::vm_try!(res_ctx.normalize_type(element.clone()));
-
-                let layout = dotnet_vm_ops::vm_try!(create_array_layout(
-                    elem_type.clone(),
-                    total_len,
-                    &res_ctx
-                ));
-                let total_size_bytes = layout.element_layout.size() * total_len;
-
-                let vec_obj = Vector::with_shape(
-                    elem_type,
-                    layout,
-                    vec![0; total_size_bytes.as_usize()],
-                    shape,
-                );
-                let o = ObjectRef::new(
-                    ctx.gc_with_token(&ctx.no_active_borrows_token()),
-                    HeapStorage::Vec(Box::new(vec_obj)),
-                );
-                ctx.register_new_object(&o);
-                ctx.push(StackValue::ObjectRef(o));
-                return StepResult::Continue;
-            }
+    let (mut method, lookup) = match target {
+        MethodTokenTarget::Method(method, lookup) => (method, lookup),
+        MethodTokenTarget::ArrayAccessor(target) => {
+            return array_accessors::construct_array(ctx, &target);
         }
-    }
+    };
 
     let parent = method.parent;
     let object_type = parent;

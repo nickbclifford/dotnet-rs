@@ -16,7 +16,9 @@ use dotnet_types::{
 use dotnet_value::{StackValue, object::ObjectRef, pointer::PointerOrigin};
 
 const ACCESS_VIOLATION_MSG: &str = "Attempted to read or write protected memory.";
+use super::objects::array_accessors::{call_accessor, unsupported_accessor};
 use dotnet_macros::dotnet_instruction;
+use dotnet_runtime_resolver::MethodTokenTarget;
 use dotnetdll::prelude::*;
 
 fn merge_receiver_type_generics_into_lookup(
@@ -188,10 +190,16 @@ fn dispatch_callvirt<'gc, T: VesOps<'gc>>(
     tail_call: bool,
 ) -> StepResult {
     // Determine number of arguments to extract this_type
-    let (base_method, lookup) = dotnet_vm_ops::vm_try!(
+    let target = dotnet_vm_ops::vm_try!(
         ctx.resolver()
             .find_generic_method(param0, &ctx.current_context())
     );
+    let (base_method, lookup) = match target {
+        MethodTokenTarget::Method(method, lookup) => (method, lookup),
+        MethodTokenTarget::ArrayAccessor(target) => {
+            return call_accessor(ctx, &target);
+        }
+    };
     if base_method.signature().calling_convention == CallingConvention::Vararg {
         return ctx.throw_by_name_with_message(
             "System.InvalidProgramException",
@@ -270,10 +278,16 @@ fn dispatch_constrained_static<'gc, T: VmCallOps<'gc> + VmResolutionOps<'gc> + V
     tail_call: bool,
 ) -> StepResult {
     let constraint_type = dotnet_vm_ops::vm_try!(ctx.current_context().make_concrete(constraint));
-    let (method, lookup) = dotnet_vm_ops::vm_try!(
+    let target = dotnet_vm_ops::vm_try!(
         ctx.resolver()
             .find_generic_method(source, &ctx.current_context())
     );
+    let (method, lookup) = match target {
+        MethodTokenTarget::Method(method, lookup) => (method, lookup),
+        MethodTokenTarget::ArrayAccessor(target) => {
+            return unsupported_accessor("constrained. call", &target);
+        }
+    };
     let target = dotnet_vm_ops::vm_try!(ctx.resolver().resolve_static_constrained_method(
         constraint_type.clone(),
         method,
@@ -340,10 +354,16 @@ fn dispatch_constrained_virtual<'gc, T: VesOps<'gc>>(
     source: &MethodSource,
     tail_call: bool,
 ) -> StepResult {
-    let (base_method, lookup) = dotnet_vm_ops::vm_try!(
+    let target = dotnet_vm_ops::vm_try!(
         ctx.resolver()
             .find_generic_method(source, &ctx.current_context())
     );
+    let (base_method, lookup) = match target {
+        MethodTokenTarget::Method(method, lookup) => (method, lookup),
+        MethodTokenTarget::ArrayAccessor(target) => {
+            return unsupported_accessor("constrained. callvirt", &target);
+        }
+    };
 
     // Pop all arguments (this + parameters)
     let num_args = 1 + base_method.signature().parameters.len();

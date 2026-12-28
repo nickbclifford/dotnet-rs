@@ -3,7 +3,8 @@
 //! This crate centralizes metadata-driven resolution and caching that the VM
 //! depends on while executing IL. Internally, functionality is split across
 //! `types.rs` (type hierarchy and trait/value-type queries), `methods.rs`
-//! (method dispatch and override resolution), `layout.rs` (instance/type layout
+//! (method dispatch and override resolution), `array_accessor.rs` (the members the
+//! VES supplies for array types), `layout.rs` (instance/type layout
 //! caching), and `factory.rs` (construction helpers). The public `resolution`
 //! module exposes resolution data structures used by call sites.
 //!
@@ -26,12 +27,14 @@ use dotnet_value::layout::{FieldLayoutManager, LayoutManager};
 use dotnetdll::prelude::{FieldIndex, FieldRefIndex, MethodType, UserMethod};
 use std::{collections::HashMap, sync::Arc};
 
+mod array_accessor;
 mod factory;
 mod layout;
 mod methods;
 pub mod resolution;
 mod types;
 
+pub use array_accessor::{ArrayAccessor, ArrayAccessorTarget, MAX_ARRAY_RANK, MethodTokenTarget};
 pub use layout::LayoutFactory;
 
 #[cfg(feature = "multithreading")]
@@ -133,7 +136,7 @@ pub struct MethodTokenCacheKey {
     pub caller: GenericLookup,
 }
 
-/// What a method token resolves to: the metadata method and the lookup the callee runs under.
+/// What a method token resolves to: a metadata method, or an accessor of an array type.
 ///
 /// This is `find_generic_method`'s result and nothing later. Virtual, constrained and delegate
 /// targets are selected from it afterwards, and the VMT remains the only virtual-target cache.
@@ -142,8 +145,7 @@ pub struct MethodTokenCacheEntry {
     /// The `MethodSpec` arguments this entry was resolved for. A hit compares them with the
     /// token's, because the key holds only their hash.
     pub instantiation: Option<Arc<[MethodType]>>,
-    pub method: MethodDescription,
-    pub lookup: GenericLookup,
+    pub target: MethodTokenTarget,
 }
 
 /// Owned key for one field token.

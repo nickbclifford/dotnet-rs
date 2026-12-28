@@ -731,25 +731,6 @@ impl AssemblyLoader {
                             generic_inst.make_concrete(resolution, t.clone(), self)?
                         };
 
-                        if method_ref.name == ".ctor"
-                            && let BaseType::Array(_, _) = concrete.get()
-                        {
-                            let array_type = self.corlib_wkt(WellKnown::Array)?;
-                            for (idx, method) in array_type.definition().methods.iter().enumerate()
-                            {
-                                if method.name == "CtorArraySentinel" {
-                                    return Ok(MethodDescription::new(
-                                        array_type,
-                                        GenericLookup::default(),
-                                        MethodMemberIndex::Method(idx),
-                                    ));
-                                }
-                            }
-                            return Err(TypeResolutionError::MethodNotFound(
-                                "CtorArraySentinel not found in System.Array".into(),
-                            ));
-                        }
-
                         let parent_type: TypeDescription =
                             self.find_concrete_type(concrete.clone())?;
                         let parent_generics = concrete.make_lookup();

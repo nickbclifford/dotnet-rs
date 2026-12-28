@@ -272,6 +272,13 @@ pub enum ArrayKind {
 }
 
 impl ArrayKind {
+    pub fn rank(self) -> usize {
+        match self {
+            Self::Vector => 1,
+            Self::General { rank } => rank,
+        }
+    }
+
     /// Whether an array of this kind can be an instance of an array type of kind `target`, given
     /// compatible element types. The ranks must be equal, and a vector is also an instance of the
     /// one-dimensional `T[*]`; the converse does not hold.

@@ -138,7 +138,7 @@ throw `NotSupportedException`.
 
 ### Virtual Dispatch Algorithm (`callvirt` in `instructions/calls.rs`)
 
-1. **Resolve**: `dispatch_callvirt` resolves the base method with `find_generic_method` (a vararg target throws `InvalidProgramException`).
+1. **Resolve**: `dispatch_callvirt` resolves the base method with `find_generic_method` (a vararg target throws `InvalidProgramException`; an array accessor runs in place, see below).
 2. **Peek receiver**: it reads `this` with `peek_stack_at(num_args - 1)`; arguments stay on the stack.
 3. **Null Check**: If `this` is a null `ObjectRef`, it drops the arguments and throws `System.NullReferenceException` (a non-reference receiver is a type error).
 4. **Type Extraction**: The runtime type of `this` is taken from its heap descriptor, or from the managed pointer's `inner_type` for value types.
@@ -214,13 +214,22 @@ The `MethodSource` enum (from the `dotnetdll` crate) represents an unresolved me
 calls. `UnifiedDispatchTarget` is `Source(&MethodSource)` or `Resolved(MethodDescription, GenericLookup)`;
 `call` passes `Source`, while `callvirt` and `calli` pass `Resolved`. The shared
 `unified_dispatch_common`:
-1. Resolves a `Source` with `find_generic_method`.
+1. Resolves a `Source` with `find_generic_method`. An array accessor runs in place and returns here.
 2. Throws `InvalidProgramException` for the vararg calling convention.
 3. If `this_type` is provided, merges the receiver's generic arguments into the lookup, performs
    virtual dispatch via `resolve_virtual_method` (an interface method the receiver does not
    implement throws `InvalidCastException`), and rebinds the lookup to the resolved method.
 4. Forwards to `dispatch_method` (or `dispatch_method_tail` for `unified_dispatch_tail`),
    which reach `dispatch_resolved_method`.
+
+### Array Accessors
+
+The VES supplies the constructors of array types and their `Get`, `Set` and `Address` methods
+(ECMA-335 II.14.2); they have no metadata row, so no `MethodDescription`. `find_generic_method`
+returns `MethodTokenTarget::ArrayAccessor` for a reference to one, and
+`instructions/objects/array_accessors.rs` runs it without a frame from `newobj`, `call` and
+`callvirt`. `ldftn`, `ldvirtftn`, `ldtoken`, `jmp` and `constrained.` calls stop with a
+`NotImplemented` error that names the accessor.
 
 ### Delegate Creation (`newobj`)
 

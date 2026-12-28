@@ -1,5 +1,6 @@
 use crate::{
     BasePointer, ByteOffset, MethodInfo, ResolutionContext, StepResult,
+    instructions::objects::array_accessors::{call_accessor, unsupported_accessor},
     resolution::{TypeResolutionExt, ValueResolution},
     stack::{
         context::VesContext,
@@ -10,6 +11,7 @@ use crate::{
         receiver_object_generics,
     },
 };
+use dotnet_runtime_resolver::MethodTokenTarget;
 use dotnet_types::{
     TypeDescription,
     error::TypeResolutionError,
@@ -482,7 +484,10 @@ impl<'a, 'gc> VmCallOps<'gc> for VesContext<'a, 'gc> {
         tracing::debug!("unified_dispatch_jmp: source={:?}", source);
 
         let (resolved, lookup) = match self.resolver().find_generic_method(source, &context) {
-            Ok(v) => v,
+            Ok(MethodTokenTarget::Method(method, lookup)) => (method, lookup),
+            Ok(MethodTokenTarget::ArrayAccessor(target)) => {
+                return unsupported_accessor("jmp", &target);
+            }
             Err(e) => return StepResult::Error(e.into()),
         };
 
@@ -1289,7 +1294,12 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
         let (resolved, mut lookup) = match target {
             UnifiedDispatchTarget::Source(source) => {
                 match self.resolver().find_generic_method(source, &context) {
-                    Ok(v) => v,
+                    Ok(MethodTokenTarget::Method(method, lookup)) => (method, lookup),
+                    // The VES runs an accessor in place, so there is no frame to push or, for a
+                    // tail call, to replace.
+                    Ok(MethodTokenTarget::ArrayAccessor(target)) => {
+                        return call_accessor(self, &target);
+                    }
                     Err(e) => return StepResult::Error(e.into()),
                 }
             }

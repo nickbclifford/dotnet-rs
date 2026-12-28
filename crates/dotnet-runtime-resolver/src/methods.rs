@@ -1,7 +1,7 @@
 use crate::{
-    FieldTokenCacheEntry, FieldTokenCacheKey, MethodTokenCacheEntry, MethodTokenCacheKey,
-    ResolverExecutionContext, ResolverService, StaticConstrainedCacheKey,
-    StaticConstrainedCallKind,
+    ArrayAccessorTarget, FieldTokenCacheEntry, FieldTokenCacheKey, MethodTokenCacheEntry,
+    MethodTokenCacheKey, MethodTokenTarget, ResolverExecutionContext, ResolverService,
+    StaticConstrainedCacheKey, StaticConstrainedCallKind,
 };
 use dotnet_types::{
     TypeDescription, WellKnown,
@@ -47,17 +47,18 @@ where
         result
     }
 
-    /// Resolves a method token to its metadata method and the lookup the callee runs under.
+    /// Resolves a method token to its metadata method and the lookup the callee runs under, or to
+    /// the array accessor it names.
     ///
     /// Successful results are cached per `(resolution, token, caller lookup)`; see
     /// [`MethodTokenCacheKey`]. Errors are not cached, as a failed lookup can succeed after a
-    /// later assembly load. Debug builds resolve again on every hit and assert that the method
-    /// and the lookup both match.
+    /// later assembly load. Debug builds resolve again on every hit and assert that the results
+    /// match.
     pub fn find_generic_method<Ctx: ResolverExecutionContext>(
         &self,
         source: &MethodSource,
         ctx: &Ctx,
-    ) -> Result<(MethodDescription, GenericLookup), TypeResolutionError> {
+    ) -> Result<MethodTokenTarget, TypeResolutionError> {
         let (base, instantiation) = match source {
             MethodSource::User(u) => (*u, None),
             MethodSource::Generic(g) => (g.base, Some(g.parameters.as_slice())),
@@ -75,27 +76,25 @@ where
                 {
                     let uncached = self.find_generic_method_uncached(source, ctx)?;
                     assert_eq!(
-                        (&entry.method, &entry.lookup),
-                        (&uncached.0, &uncached.1),
+                        entry.target, uncached,
                         "method token cache disagreed with resolver for {key:?}"
                     );
                 }
-                Ok((entry.method, entry.lookup))
+                Ok(entry.target)
             }
             // Two instantiations whose hashes collide share a key. The first one keeps the
             // entry and the other resolves every time.
             Some(_) => self.find_generic_method_uncached(source, ctx),
             None => {
-                let (method, lookup) = self.find_generic_method_uncached(source, ctx)?;
+                let target = self.find_generic_method_uncached(source, ctx)?;
                 self.caches.set_method_token_cached(
                     key,
                     MethodTokenCacheEntry {
                         instantiation: instantiation.map(Arc::from),
-                        method: method.clone(),
-                        lookup: lookup.clone(),
+                        target: target.clone(),
                     },
                 );
-                Ok((method, lookup))
+                Ok(target)
             }
         }
     }
@@ -104,7 +103,7 @@ where
         &self,
         source: &MethodSource,
         ctx: &Ctx,
-    ) -> Result<(MethodDescription, GenericLookup), TypeResolutionError> {
+    ) -> Result<MethodTokenTarget, TypeResolutionError> {
         tracing::debug!(
             "find_generic_method: source={:?}, ctx.generics={:?}",
             source,
@@ -139,6 +138,11 @@ where
             tracing::debug!("find_generic_method: parent_type={:?}", t);
             let parent = self.make_concrete(*ctx.resolution(), ctx.generics(), t)?;
             tracing::debug!("find_generic_method: parent_type concrete={:?}", parent);
+            if matches!(source, MethodSource::User(_))
+                && let Some(accessor) = self.array_accessor(*ctx.resolution(), r, &parent)?
+            {
+                return Ok(MethodTokenTarget::ArrayAccessor(accessor));
+            }
             // Use make_lookup() which goes through the thread-local LRU cache.
             let parent_lookup = parent.make_lookup();
             let parent_arity = self
@@ -183,7 +187,35 @@ where
             }
         }
 
-        Ok((method_desc, new_lookup))
+        Ok(MethodTokenTarget::Method(method_desc, new_lookup))
+    }
+
+    /// The accessor `reference` names if its parent `array` is an array type, with the element type
+    /// normalized.
+    fn array_accessor(
+        &self,
+        resolution: ResolutionS,
+        reference: MethodRefIndex,
+        array: &ConcreteType,
+    ) -> Result<Option<ArrayAccessorTarget>, TypeResolutionError> {
+        if array.as_array().is_none() {
+            return Ok(None);
+        }
+        let definition = resolution.definition();
+        let signature = definition.method_ref_signature(reference).map_err(|e| {
+            TypeResolutionError::MethodNotFound(
+                format!("failed to decode method ref signature: {e}").into(),
+            )
+        })?;
+        let Some(target) =
+            ArrayAccessorTarget::classify(&definition[reference].name, signature, array)
+        else {
+            return Ok(None);
+        };
+        Ok(Some(ArrayAccessorTarget {
+            element: self.normalize_type(target.element)?,
+            ..target
+        }))
     }
 
     fn method_for_lookup(

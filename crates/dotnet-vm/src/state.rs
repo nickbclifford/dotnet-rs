@@ -270,7 +270,8 @@ define_global_caches! {
         capacity: unbounded,
         front: (none)
     };
-    /// Method-token resolution: `(resolution, token, caller lookup)` -> method and callee lookup.
+    /// Method-token resolution: `(resolution, token, caller lookup)` -> method and callee
+    /// lookup, or array accessor.
     /// It holds `find_generic_method`'s result only; virtual targets stay in the VMT.
     method_token_cache: ShardedCache<
         dotnet_runtime_resolver::MethodTokenCacheKey,

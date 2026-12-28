@@ -210,13 +210,13 @@ fn run_i32_entrypoint(shared: Arc<SharedGlobalState>, entrypoint: MethodDescript
     final_int.expect("entrypoint did not produce an Int32 return value")
 }
 
-enum Observe {
+pub(crate) enum Observe {
     Continue,
     Stop,
     Collect,
 }
 
-fn run_entrypoint_observed(
+pub(crate) fn run_entrypoint_observed(
     shared: Arc<SharedGlobalState>,
     entrypoint: MethodDescription,
     observer: impl for<'gc> FnMut(&mut crate::dispatch::ExecutionEngine<'gc>, &StepResult) -> Observe,
@@ -271,7 +271,7 @@ fn run_entrypoint_observed_with_setup(
     drop(arena);
 }
 
-fn local(base: BaseType<MethodType>) -> LocalVariable {
+pub(crate) fn local(base: BaseType<MethodType>) -> LocalVariable {
     LocalVariable::Variable {
         custom_modifiers: vec![],
         pinned: false,
@@ -321,14 +321,14 @@ fn run_il(
     run_i32_entrypoint(shared, entrypoint)
 }
 
-fn stind(t: StoreType) -> Instruction {
+pub(crate) fn stind(t: StoreType) -> Instruction {
     Instruction::StoreIndirect {
         param0: t,
         unaligned: None,
         volatile: false,
     }
 }
-fn ldind(t: LoadType) -> Instruction {
+pub(crate) fn ldind(t: LoadType) -> Instruction {
     Instruction::LoadIndirect {
         param0: t,
         unaligned: None,
@@ -570,7 +570,7 @@ fn new_static_field(name: &str, ty: BaseType<MemberType>) -> Field<'static> {
 }
 
 /// `setup` receives the resolution + type index and returns (max_stack, locals, instructions) for `Run`.
-fn run_program(
+pub(crate) fn run_program(
     asm: &str,
     setup: impl FnOnce(
         &mut Resolution<'static>,
@@ -613,7 +613,7 @@ fn run_program_with_collection(
 }
 
 /// Registers a test assembly whose `Run` method is built by `setup` and returns its entrypoint.
-fn build_program(
+pub(crate) fn build_program(
     asm: &str,
     setup: impl FnOnce(
         &mut Resolution<'static>,
@@ -1340,7 +1340,7 @@ fn push_leaking_method(res: &mut Resolution<'static>, type_idx: TypeIndex) -> Me
 }
 
 /// Runs `Run` and returns the host error it stops with.
-fn run_expecting_error(
+pub(crate) fn run_expecting_error(
     asm: &str,
     setup: impl FnOnce(
         &mut Resolution<'static>,

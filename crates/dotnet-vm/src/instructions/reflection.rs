@@ -1,16 +1,22 @@
+use super::objects::array_accessors::unsupported_accessor;
 use crate::{StepResult, resolution::ValueResolution, stack::ops::VesOps};
 use dotnet_assemblies::support_contract::SupportSlotOps;
 use dotnet_macros::dotnet_instruction;
+use dotnet_runtime_resolver::MethodTokenTarget;
 use dotnet_types::WellKnown;
 use dotnet_value::StackValue;
 use dotnetdll::prelude::*;
 
 #[dotnet_instruction(LoadMethodPointer(param0))]
 pub fn ldftn<'gc, T: VesOps<'gc>>(ctx: &mut T, param0: &MethodSource) -> StepResult {
-    let (method, lookup) = dotnet_vm_ops::vm_try!(
+    let target = dotnet_vm_ops::vm_try!(
         ctx.resolver()
             .find_generic_method(param0, &ctx.current_context())
     );
+    let (method, lookup) = match target {
+        MethodTokenTarget::Method(method, lookup) => (method, lookup),
+        MethodTokenTarget::ArrayAccessor(target) => return unsupported_accessor("ldftn", &target),
+    };
 
     let index = ctx.get_runtime_method_index(method, lookup);
     ctx.push_isize(dotnet_types::runtime::managed_method_pointer(index));
@@ -31,10 +37,16 @@ pub fn ldvirtftn<'gc, T: VesOps<'gc>>(
         );
     }
 
-    let (base_method, mut lookup) = dotnet_vm_ops::vm_try!(
+    let target = dotnet_vm_ops::vm_try!(
         ctx.resolver()
             .find_generic_method(param0, &ctx.current_context())
     );
+    let (base_method, mut lookup) = match target {
+        MethodTokenTarget::Method(method, lookup) => (method, lookup),
+        MethodTokenTarget::ArrayAccessor(target) => {
+            return unsupported_accessor("ldvirtftn", &target);
+        }
+    };
 
     let this_type = dotnet_vm_ops::vm_try!(ctx.get_heap_description(obj));
 
@@ -100,10 +112,16 @@ pub(crate) fn complete_type_token<'gc>(
 
 #[dotnet_instruction(LoadTokenMethod(param0))]
 pub fn ldtoken_method<'gc, T: VesOps<'gc>>(ctx: &mut T, param0: &MethodSource) -> StepResult {
-    let (method, lookup) = dotnet_vm_ops::vm_try!(
+    let target = dotnet_vm_ops::vm_try!(
         ctx.resolver()
             .find_generic_method(param0, &ctx.current_context())
     );
+    let (method, lookup) = match target {
+        MethodTokenTarget::Method(method, lookup) => (method, lookup),
+        MethodTokenTarget::ArrayAccessor(target) => {
+            return unsupported_accessor("ldtoken", &target);
+        }
+    };
 
     #[cfg(feature = "multithreading")]
     if let Some(step) = ctx.await_token_object(crate::stack::ops::ReflectionObjectKey::Method(
