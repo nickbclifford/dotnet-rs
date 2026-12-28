@@ -6,6 +6,8 @@ All of this is static analysis. No path was confirmed by running the VM.
 
 **Update, 2026-12-27:** commit `75e87967` (VM-owned mutexes, semaphores and multi-object waits) closed ten of the clusters below and removed them from the test's table: the runtime clusters `System.Threading.WaitHandle`, `System.Threading.Mutex` and `System.Threading.Semaphore`, and the seven `libSystem.Native` clusters reached through named mutexes on .NET 11 (`AutoReleaseFileLock`, `MemoryMappedFileHolder`, `SharedMemoryHelpers`, `SharedMemoryId`, ``SharedMemoryProcessDataHeader`1``, `NamedMutexProcessDataBase`, `NamedMutexProcessDataWithPThreads`). Every total and count in this file predates that commit and has not been recomputed. The affected rows and list items are marked closed in place.
 
+**Update, 2026-12-28:** five commits closed four more clusters, `System.Runtime.DependentHandle` (`49bafb35`), the runtime cluster `System.Environment` (`540a1cfd`), `System.Diagnostics.StackTrace` and `System.Exception` (`35132507`), and the public members of `System.Threading.Thread` (`78b5b386`); `3c33199b` hooked `RuntimeHelpers.GetHashCode` itself. For these members the failures were confirmed by running the VM and `dotnet` before the change. The counts below predate these commits too.
+
 ## Result
 
 Public CoreLib methods can reach 386 natives without a handler on .NET 10 and 404 on .NET 11. The rule does not hold today; the test records the current places in a table and fails on new ones.
@@ -46,21 +48,21 @@ Ordered by the larger of the two majors.
 
 "Direct roots" counts public methods that get there without assuming which override a virtual call picks. With overrides included almost every cluster saturates at about 9500 roots (10,700 on .NET 11), because `Object.ToString` or `Dispose` can be anything, so that number does not rank.
 
-1. **`RuntimeHelpers`** (8498 / 9424). Nearly all through `GetHashCode` -> `GetHashCodeSlow`. That does not run today, because the hooked `TryGetHashCode` never returns 0 for a non-null object. Hook `RuntimeHelpers.GetHashCode` itself, so that this no longer depends on a return value. `SizeOf(RuntimeTypeHandle)`, `Equals` (`ContentEquals`), `PrepareMethod`, `PrepareDelegate`, `RunModuleConstructor` and `AllocateTypeAssociatedMemory` are public and fail when called.
+1. **`RuntimeHelpers`** (8498 / 9424). Nearly all through `GetHashCode` -> `GetHashCodeSlow`. That does not run today, because the hooked `TryGetHashCode` never returns 0 for a non-null object. **`GetHashCode` closed by `3c33199b`,** which hooks it directly; `TryGetHashCode` stays hooked because `ConditionalWeakTable` calls it. `SizeOf(RuntimeTypeHandle)`, `Equals` (`ContentEquals`), `PrepareMethod`, `PrepareDelegate`, `RunModuleConstructor` and `AllocateTypeAssociatedMemory` are public and fail when called.
 2. **`NativeLibrary`** (8410 / 9327). The count comes from `GlobalizationMode.LoadAppLocalIcu`, which runs only with the app-local ICU switch. The public `Load`, `TryLoad`, `GetExport` and `Free` are the real gap: hook them over `dotnet-pinvoke`'s `NativeLibraries`. On .NET 11 only `LoadByName` is still a QCall; the rest moved to `libSystem.Native`.
 3. **`Array`** (617 / 706). `Array.CreateInstance` -> `InternalCreate` and `Array.BinarySearch` -> `GetCorElementTypeOfElementType`. Hook `Array.CreateInstance`, and the untyped `BinarySearch`, `IndexOf`, `LastIndexOf`, `Reverse` and `Sort` paths that ask for the element type.
-4. **`Thread`** (580 / 663). Public members next to the hooked ones: `UnsafeStart(object)`, the constructors with `maxStackSize`, `Priority`, `ThreadState`, and `Interrupt` on 10. Hook each at the public member. `SpinWait` -> `OptimalMaxSpinWaitsPerSpinIteration` is avoided at run time because `ProcessorCount` answers 1. .NET 11 adds `SetWaitSleepJoinState` and `ClearWaitSleepJoinState`, both reached from `WaitSubsystem` waits.
+4. **`Thread`** (580 / 663). **Public members closed by `78b5b386`;** `OptimalMaxSpinWaitsPerSpinIteration` and `CurrentOSThreadId` (`EventWrittenEventArgs.OSThreadId`) remain. Public members next to the hooked ones: `UnsafeStart(object)`, the constructors with `maxStackSize`, `Priority`, `ThreadState`, and `Interrupt` on 10. Hook each at the public member. `SpinWait` -> `OptimalMaxSpinWaitsPerSpinIteration` is avoided at run time because `ProcessorCount` answers 1. .NET 11 adds `SetWaitSleepJoinState` and `ClearWaitSleepJoinState`, both reached from `WaitSubsystem` waits.
 5. **`Debugger`** (268 / 644). `Break`, `Launch`, `IsLogging` and `NotifyOfCrossThreadDependency` need the same answer as the hooked `IsAttached`.
 6. **`Tracing.NativeRuntimeEventSource`** (91 / 622). Its callers ask the hooked `EventSource.IsEnabled()` first. The rise on 11 is `WaitHandle.WaitOne` logging wait start and stop.
-7. **`DependentHandle`** (474 / 578). `ConditionalWeakTable` users. The hooked `InternalAlloc` and `InternalFree` succeed, so the GC-transition fallbacks do not run. Hook the constructor and `Dispose`.
+7. **`DependentHandle`** (474 / 578). **Closed by `49bafb35`** with a support type. `ConditionalWeakTable` users. The hooked `InternalAlloc` and `InternalFree` succeed, so the GC-transition fallbacks do not run. Hook the constructor and `Dispose`.
 8. **`Tracing.EventPipeInternal`** (507 / 566). Mostly dead behind the hooked `EventSource.IsSupported`, which the analysis does not evaluate. The exception I found in the IL is `EventListener.EnableEvents(NativeRuntimeEventSource.Log, ...)`, which goes to `EventPipeEventDispatcher` without asking `IsSupported`. Hook at the public `EventSource` and `EventListener` members.
 9. **`RuntimeTypeHandle`** (290 / 383). `Array.Sort(keys, items)` builds `ArraySortHelper<TKey, TValue>` through `CreateInstanceForAnotherGenericParameter`; `Type.IsVisible` has its own QCall. Hook those two. The rest serves CoreLib's `RuntimeType`, which the support assembly replaces.
 10. **`ModuleHandle`** (262 / 355), 11. **`GCHandle.InternalCompareExchange`** (252 / 345) and 12. **`RuntimeMethodHandle`** (249 / 334) are one problem: CoreLib code that builds its own `Runtime*Info` objects, starting at `RuntimeType.GetMethodBase`, `RuntimeType.InitializeCache` and `ModuleHandle.Resolve*Handle`. Return support reflection objects from those, and `MetadataImport`, `Signature` and `CustomAttribute` should go with them.
-13. **`StackTrace`** (218 / 303). `new StackFrame()` and `new StackTrace()` -> `GetStackFramesInternal`. Hook the constructors and fill the frames from VM frames.
+13. **`StackTrace`** (218 / 303). **Closed by `35132507`,** at `StackFrameHelper`, which every constructor reads the stack through. `new StackFrame()` and `new StackTrace()` -> `GetStackFramesInternal`. Hook the constructors and fill the frames from VM frames.
 14. **`WaitHandle`** (115, .NET 10 only). **Closed by `75e87967`.** `WaitAny` and `WaitAll` -> `WaitMultipleIgnoringSyncContext`, and `SignalAndWait`. Hook the managed methods, along with `Mutex` (12) and `Semaphore` (3), which are QCalls from their constructors on.
 15. **`AssemblyLoadContext`** (49 / 49). `new AssemblyLoadContext`, `LoadFromAssemblyPath`, `LoadFromStream`, `AppDomain.GetAssemblies`. Hook the public methods over the VM's `AssemblyLoader`.
 
-If you fix by likely user impact instead of root count, I would start with `WaitHandle`/`Mutex`/`Semaphore` on 10, then `Thread`, `Array.CreateInstance`, `StackTrace`, `Environment.GetEnvironmentVariables`/`SetEnvironmentVariable`/`Exit`, and the public `GC` methods. That order is judgment, not something the audit measures. The first item, `WaitHandle`/`Mutex`/`Semaphore`, is closed by `75e87967`; the order starts at `Thread`.
+If you fix by likely user impact instead of root count, I would start with `WaitHandle`/`Mutex`/`Semaphore` on 10, then `Thread`, `Array.CreateInstance`, `StackTrace`, `Environment.GetEnvironmentVariables`/`SetEnvironmentVariable`/`Exit`, and the public `GC` methods. That order is judgment, not something the audit measures. The first item, `WaitHandle`/`Mutex`/`Semaphore`, is closed by `75e87967`, and `Thread`, `StackTrace` and the `Environment` members by the commits listed at the top; `Array.CreateInstance` and the `GC` methods remain.
 
 ## .NET 10 and .NET 11
 
@@ -114,19 +116,19 @@ Sorted by direct roots, the larger of the two majors. `-` means not reached on t
 
 | Owner | natives 10/11 | direct roots 10/11 | with overrides 10/11 | Hook to raise |
 |---|---|---|---|---|
-| `System.Runtime.CompilerServices.RuntimeHelpers` | 7/8 | 8498/9424 | 9517/10680 | the public RuntimeHelpers methods themselves; GetHashCode should be hooked instead of TryGetHashCode, whose non-zero answer is all that keeps GetHashCodeSlow from running |
+| `System.Runtime.CompilerServices.RuntimeHelpers` | 7/8 | 8498/9424 | 9517/10680 | the public RuntimeHelpers methods themselves; GetHashCode is hooked since `3c33199b` |
 | `System.Runtime.InteropServices.NativeLibrary` | 4/1 | 8410/9327 | 9510/10670 | NativeLibrary.Load, TryLoad, GetExport and Free, on top of dotnet-pinvoke's NativeLibraries |
 | `System.Array` | 2/2 | 617/706 | 9507/10670 | Array.CreateInstance (all overloads) and the typed fast paths of Array.BinarySearch/IndexOf/LastIndexOf/Reverse/Sort |
-| `System.Threading.Thread` | 7/8 | 580/663 | 9519/10682 | Thread's public members beside the hooked ones: UnsafeStart(object), constructors with maxStackSize, Priority, ThreadState and Interrupt |
+| `System.Threading.Thread` | 7/8 | 580/663 | 9519/10682 | Public members closed by `78b5b386`. Left: SpinWait.SpinOnce (OptimalMaxSpinWaitsPerSpinIteration) and EventWrittenEventArgs.OSThreadId |
 | `System.Diagnostics.Debugger` | 4/4 | 268/644 | 9511/10674 | Debugger.Break, Launch, IsLogging and NotifyOfCrossThreadDependency, answered like the hooked IsAttached |
 | `System.Diagnostics.Tracing.NativeRuntimeEventSource` | 7/9 | 91/622 | 9507/10670 | NativeRuntimeEventSource's event methods; their callers ask the hooked EventSource.IsEnabled first |
-| `System.Runtime.DependentHandle` | 2/2 | 474/578 | 9509/10672 | DependentHandle's constructor and Dispose; the hooked InternalAlloc and InternalFree are all that keep the GC-transition path from running |
+| `System.Runtime.DependentHandle` | 2/2 | 474/578 | 9509/10672 | **Closed by `49bafb35`.** DependentHandle's constructor and Dispose; the hooked InternalAlloc and InternalFree are all that keep the GC-transition path from running |
 | `System.Diagnostics.Tracing.EventPipeInternal` | 11/11 | 507/566 | 9508/10671 | the public EventSource and EventListener members; what sits behind the hooked EventSource.IsSupported counts here but does not run |
 | `System.RuntimeTypeHandle` | 16/16 | 290/383 | 9507/10670 | Type.IsVisible, RuntimeType.InitializeCache, RuntimeHelpers.Box and the ArraySortHelper<TKey, TValue> default |
 | `System.ModuleHandle` | 5/5 | 262/355 | 9508/10671 | Module.Resolve{Type,Method,Field} and ModuleHandle.Resolve*Handle; RuntimeType.GetMethodBase for the module type |
 | `System.Runtime.InteropServices.GCHandle` | 1/1 | 252/345 | 9507/10670 | RuntimeType.InitializeCache: keep CoreLib from using RuntimeType's native cache (see RuntimeTypeHandle) |
 | `System.RuntimeMethodHandle` | 24/26 | 249/334 | 9512/10675 | RuntimeType.GetMethodBase and MethodBase.GetMethodFromHandle: return support reflection objects, so CoreLib's Runtime*Info types never exist |
-| `System.Diagnostics.StackTrace` | 1/1 | 218/303 | 9507/10670 | StackTrace and StackFrame constructors: build StackFrame objects from VM frames |
+| `System.Diagnostics.StackTrace` | 1/1 | 218/303 | 9507/10670 | **Closed by `35132507`.** StackTrace and StackFrame constructors: build StackFrame objects from VM frames |
 | `System.Threading.WaitHandle` | 2/- | 115/- | 9508/- | **Closed by `75e87967`.** WaitHandle.WaitAny, WaitAll and SignalAndWait |
 | `System.Runtime.Loader.AssemblyLoadContext` | 11/11 | 49/49 | 9510/10673 | AssemblyLoadContext's public methods, on top of the VM's AssemblyLoader |
 | `System.IO.Stream` | 1/1 | 14/39 | 9507/10670 | Stream.HasOverriddenBeginEndRead and HasOverriddenBeginEndWrite: a method table question the VM can answer |
@@ -134,7 +136,7 @@ Sorted by direct roots, the larger of the two majors. `-` means not reached on t
 | `System.GC` | 20/20 | 33/33 | 9517/10680 | the public GC methods that forward to these natives (GetTotalMemory, CollectionCount, GetGeneration, AllocateArray, AddMemoryPressure, TryStartNoGCRegion, ...) |
 | `System.Buffer` | 1/1 | 23/23 | 9507/10670 | Array.SetValue(object, params int[]) and Buffer.BulkMoveWithWriteBarrier |
 | `System.Reflection.Assembly` | 2/2 | 23/23 | 9509/10671 | Assembly.GetEntryAssembly and GetExecutingAssembly |
-| `System.Exception` | 1/1 | 21/22 | 22/23 | Exception.TargetSite |
+| `System.Exception` | 1/1 | 21/22 | 22/23 | **Closed by `35132507`.** Exception.TargetSite |
 | `System.IO.Win32Marshal` | 1/- | 20/- | 20/- | the Mutex, Semaphore and EventWaitHandle members that report Win32 errors; goes away with hooks on those (still open: `Mutex` and `Semaphore` are hooked since `75e87967`, the named `EventWaitHandle` constructors are not) |
 | `System.Reflection.RuntimeAssembly` | 7/7 | 18/20 | 9508/10671 | TypeNameResolver.GetType, Assembly.Load and the RuntimeAssembly name accessors, beside the hooked RuntimeAssembly.GetType and GetName |
 | `System.Runtime.CompilerServices.CastHelpers` | 2/2 | 17/17 | 9507/10670 | Array.SetValue(object, params int[]) and RuntimeHelpers.Box; casts in IL never get here |
@@ -147,7 +149,7 @@ Sorted by direct roots, the larger of the two majors. `-` means not reached on t
 | `System.Reflection.MetadataImport` | 13/13 | 9/9 | 9507/10670 | the reflection entry points that produce CoreLib Runtime*Info objects (MethodBase.GetCurrentMethod, ModuleHandle.Resolve*): return support reflection objects instead |
 | `System.Delegate` | 2/2 | 8/8 | 9507/10670 | Delegate.CreateDelegate, for the overloads that bind by name or to a MethodInfo with loose signatures |
 | `System.Signature` | 5/5 | 8/8 | 9507/10674 | MethodInvoker.Create and ParameterInfo's custom modifier queries |
-| `System.Environment` | 6/6 | 7/7 | 7/7 | Environment.GetEnvironmentVariables, SetEnvironmentVariable, Exit and ExitCode |
+| `System.Environment` | 6/6 | 7/7 | 7/7 | **Closed by `540a1cfd`.** Environment.GetEnvironmentVariables, SetEnvironmentVariable, Exit and ExitCode |
 | `System.Runtime.GCSettings` | 5/5 | 5/5 | 5/5 | the GCSettings properties |
 | `System.Runtime.InteropServices.TrackerObjectManager` | 3/3 | 4/4 | 4/4 | ComWrappers' public methods (see ComWrappers) |
 | `System.Threading.EventWaitHandle` | 1/- | 4/- | 4/- | EventWaitHandle's named constructors: CreateEventCore is hooked only for unnamed events |

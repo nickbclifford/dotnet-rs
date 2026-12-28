@@ -85,10 +85,11 @@ Evidence and IDs (p01…, R01…) are defined in the
   through `libSystem.Globalization.Native`.
 - **Natives reachable from public CoreLib methods without a handler:** the
   [QCall reachability audit](evidence/qcall-reachability-audit.md) lists every cluster by owner
-  type with the public member to hook. The wait-handle, mutex, semaphore and named-mutex
-  clusters are closed; the rest are open, and the audit ranks `Thread`, `Array.CreateInstance`,
-  `StackTrace`, the `Environment` variable and exit members and the public `GC` methods first by
-  likely user impact. `reachable_natives_are_known`
+  type with the public member to hook. The wait-handle, mutex, semaphore, named-mutex,
+  `StackTrace`, `DependentHandle`, `Exception.TargetSite` and `Environment` variable and exit
+  clusters are closed, and so are the public `Thread` members. The rest are open; of those, the
+  audit ranks `Array.CreateInstance` and the public `GC` methods first by likely user impact.
+  `reachable_natives_are_known`
   (`crates/dotnet-vm/src/intrinsics/metadata/tests/native_reachability.rs`) holds the current
   table and fails on a new cluster.
 - **Unicode whitespace path:** the amplified `string` fixture shows a 39.30% disjoint
@@ -152,8 +153,25 @@ Evidence and IDs (p01…, R01…) are defined in the
   `new string(sbyte*, int, int, Encoding)` has no implementation.
 - **Case-insensitive `Type.GetType`:** `Type.GetType(name, throwOnError, ignoreCase: true)` and
   `Assembly.GetType` with `ignoreCase` throw `NotSupportedException`.
-- **`ExceptionDispatchInfo.Throw` loses the captured stack trace:** the rethrown exception's
-  `StackTrace` starts at the rethrow site.
+- **`ExceptionDispatchInfo.Throw` loses the captured stack trace string:** the rethrown
+  exception's `StackTrace` property starts at the rethrow site. `new StackTrace(exception)` has
+  the captured frames; the property reads a string the VM formats separately, with instruction
+  indices instead of source lines, down to the thread's first frame instead of the catching one.
+- **Stack trace frames the CLR has and the VM does not:** a method the VM implements in Rust
+  has no frame when it throws, so `ArgumentNullException.ThrowIfNull(null)` reports its caller as
+  `TargetSite`. `StackFrame.GetNativeOffset()` returns `OFFSET_UNKNOWN`: there is no native code.
+- **Reflection members on the way to a stack trace:** `MethodInfo.ToString()` returns
+  `DotnetRs.MethodInfo`, `MemberInfo.MetadataToken` throws `InvalidOperationException` and
+  `Assembly.Location` fails with `DllNotFoundException` for `QCall`.
+- **`AppDomain.ProcessExit` when `Main` returns:** the event is raised by `Environment.Exit`
+  only. The CLR raises it at the end of every normal run.
+- **`Environment.FailFast` does nothing:** the hook
+  (`crates/dotnet-intrinsics-core/src/math.rs`) returns to the caller. The CLR aborts the process
+  (status 134).
+- **`Thread.Interrupt` during `Join` on .NET 11:** the VM interrupts `Join` on every version, as
+  .NET 10 does. On .NET 11.0.1 `Join` ignores the interrupt and completes.
+- **`ArgumentNullException.ThrowIfNull` drops the parameter name:** the intrinsic throws with the
+  message `Value cannot be null.`, without `(Parameter 'name')`.
 - **Dead support comparers:** `EqualityComparer<T>.Default` and `Comparer<T>.Default` now run
   CoreLib's `ComparerHelpers`, so `DotnetRs.Comparers`, its `EnumEqualityComparer<T>.Equals`
   intrinsic and the three `WellKnown::SupportComparers*` handles are unreferenced. Removing the

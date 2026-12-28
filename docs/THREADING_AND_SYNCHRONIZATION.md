@@ -639,9 +639,11 @@ Following the direction of modern .NET (.NET 5+ and .NET Core), `dotnet-rs` **do
 
 ### Thread.Interrupt
 
-`Thread.Interrupt` is **not implemented** in the `dotnet-rs` VM.
+`Thread.Interrupt` ends the target's current guest wait, or its next one, with `ThreadInterruptedException`. It never interrupts running code.
 
-- Modern .NET supports `Thread.Interrupt` for waking threads from waiting states (`Wait`, `Sleep`, `Join`). The VM's thread state machine has no interruptible-wait state and never raises `ThreadInterruptedException`.
+- Each managed thread has a `ThreadControl` (`crates/dotnet-vm/src/threading/control.rs`): whether an interrupt is pending, whether the thread is in a guest wait, and the endpoint that wakes it. `Thread.ThreadState` reports `WaitSleepJoin` from the same flag.
+- Guest waits are `Thread.Sleep`, `Thread.Join`, waits on events and other wait handles, contended `Monitor.Enter`, and `Monitor.Wait`. A pending interrupt ends a wait even if the wait could have completed at once. Two exceptions: `Monitor.Enter` on a free monitor does not wait, and a `Monitor.Wait` that was already pulsed completes and leaves the interrupt pending. An interrupted `Monitor.Wait` acquires the monitor again before it throws.
+- Waits the guest did not ask for are not interruptible: `LowLevelLock`, type initialization by another thread, finalizers and stop-the-world.
 
 ## Upstream Crate Contributor Notes
 
