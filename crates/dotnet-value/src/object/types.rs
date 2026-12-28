@@ -183,7 +183,60 @@ pub enum ArrayShape {
     General { dimensions: Box<[Dimension]> },
 }
 
+/// Why an array cannot have the dimensions asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArrayShapeError {
+    /// A length is negative.
+    NegativeLength,
+    /// A dimension's last index is above `int.MaxValue`.
+    UpperBoundOverflow,
+    /// A length is above [`ArrayShape::MAX_LENGTH`], or the total length overflows 32 bits.
+    TooLarge,
+}
+
 impl ArrayShape {
+    /// The longest any one dimension can be: `Array.MaxLength`.
+    pub const MAX_LENGTH: i32 = 0x7FFF_FFC7;
+
+    /// The shape of a vector of `length` elements.
+    pub fn vector(length: i32) -> Result<Self, ArrayShapeError> {
+        match usize::try_from(length) {
+            Err(_) => Err(ArrayShapeError::NegativeLength),
+            Ok(_) if length > Self::MAX_LENGTH => Err(ArrayShapeError::TooLarge),
+            Ok(length) => Ok(Self::Vector { length }),
+        }
+    }
+
+    /// The shape of a general array with these `(lower bound, length)` pairs.
+    ///
+    /// With several faults the error is the one the CLR reports: it goes through the dimensions
+    /// in order, but reports a length above the maximum only once all of them have passed.
+    pub fn general(bounds: &[(i32, i32)]) -> Result<Self, ArrayShapeError> {
+        let mut dimensions = Vec::with_capacity(bounds.len());
+        let mut total = 1u32;
+        let mut length_above_maximum = false;
+        for &(lower_bound, length) in bounds {
+            let unsigned = u32::try_from(length).map_err(|_| ArrayShapeError::NegativeLength)?;
+            length_above_maximum |= length > Self::MAX_LENGTH;
+            if length > 0 && lower_bound.checked_add(length - 1).is_none() {
+                return Err(ArrayShapeError::UpperBoundOverflow);
+            }
+            total = total
+                .checked_mul(unsigned)
+                .ok_or(ArrayShapeError::TooLarge)?;
+            dimensions.push(Dimension {
+                lower_bound,
+                length: unsigned as usize,
+            });
+        }
+        if length_above_maximum {
+            return Err(ArrayShapeError::TooLarge);
+        }
+        Ok(Self::General {
+            dimensions: dimensions.into_boxed_slice(),
+        })
+    }
+
     pub fn kind(&self) -> ArrayKind {
         match self {
             Self::Vector { .. } => ArrayKind::Vector,
@@ -769,6 +822,47 @@ mod vector_object_ref_tests {
         let vector = ArrayShape::Vector { length: 3 };
         assert_eq!(vector.flat_index(&[2]), Some(2));
         assert_eq!(vector.dimension(0), general(&[(0, 3)]).dimension(0));
+    }
+
+    #[test]
+    fn general_shape_reports_the_fault_the_clr_reports() {
+        use ArrayShapeError::*;
+        const MAX: i32 = i32::MAX;
+        assert_eq!(
+            ArrayShape::general(&[(5, 2), (-1, 3)]),
+            Ok(general(&[(5, 2), (-1, 3)]))
+        );
+        assert_eq!(
+            ArrayShape::general(&[(MAX, 1), (0, 0)]),
+            Ok(general(&[(MAX, 1), (0, 0)]))
+        );
+        // A zero before the large lengths keeps the running total at zero.
+        assert!(ArrayShape::general(&[(0, 0), (0, 65536), (0, 65536)]).is_ok());
+        for (bounds, error) in [
+            (&[(0, 2), (0, -1)][..], NegativeLength),
+            (&[(0, 0), (0, -1)], NegativeLength),
+            (&[(0, 65536), (0, 65536)], TooLarge),
+            (&[(0, 65536), (0, 65536), (0, 0)], TooLarge),
+            (&[(0, MAX), (0, 0)], TooLarge),
+            // Faults in two dimensions.
+            (&[(0, 65536), (0, 65536), (0, -1)], TooLarge),
+            (&[(0, MAX), (0, -1)], NegativeLength),
+            (&[(MAX, 2), (0, -1)], UpperBoundOverflow),
+            (&[(0, MAX), (MAX, 2)], UpperBoundOverflow),
+        ] {
+            assert_eq!(ArrayShape::general(bounds), Err(error), "{bounds:?}");
+        }
+    }
+
+    #[test]
+    fn vector_shape_checks_its_length() {
+        assert_eq!(ArrayShape::vector(3), Ok(ArrayShape::Vector { length: 3 }));
+        assert_eq!(ArrayShape::vector(-1), Err(ArrayShapeError::NegativeLength));
+        assert!(ArrayShape::vector(ArrayShape::MAX_LENGTH).is_ok());
+        assert_eq!(
+            ArrayShape::vector(ArrayShape::MAX_LENGTH + 1),
+            Err(ArrayShapeError::TooLarge)
+        );
     }
 
     #[test]
