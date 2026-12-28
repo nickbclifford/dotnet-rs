@@ -202,8 +202,10 @@ mapfile -t CITED_PREDICATES < <(
     | sort -u
 )
 
+# `grep -q` exits at the first match. Fed from a pipe under `pipefail`, that can kill `printf` with
+# SIGPIPE and fail the pipeline on a match, so both membership tests read a here-string instead.
 for predicate in "${CITED_PREDICATES[@]}"; do
-  if ! printf '%s\n' "${REGISTRY_PREDICATES[@]}" | grep -qxF "$predicate"; then
+  if ! grep -qxF "$predicate" <<<"$(printf '%s\n' "${REGISTRY_PREDICATES[@]}")"; then
     FAIL=$((FAIL + 1))
     echo "[INVARIANT] source cites '$predicate', but it is absent from docs/INVARIANT_REGISTRY.md"
   else
@@ -212,7 +214,7 @@ for predicate in "${CITED_PREDICATES[@]}"; do
 done
 
 for predicate in "${REGISTRY_PREDICATES[@]}"; do
-  if ! printf '%s\n' "${CITED_PREDICATES[@]}" | grep -qxF "$predicate"; then
+  if ! grep -qxF "$predicate" <<<"$(printf '%s\n' "${CITED_PREDICATES[@]}")"; then
     FAIL=$((FAIL + 1))
     echo "[INVARIANT] registry predicate '$predicate' has no SAFETY or INVARIANT citation"
   fi
