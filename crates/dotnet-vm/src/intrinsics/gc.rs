@@ -12,7 +12,6 @@ use dotnet_value::{
     StackValue,
     layout::{LayoutManager, Scalar},
     object::{HeapStorage, ObjectRef},
-    with_string,
 };
 use dotnet_vm_ops::effects::{NativeResult, VmEffects};
 
@@ -33,27 +32,6 @@ pub fn intrinsic_argument_null_exception_throw_if_null<
     {
         return ctx
             .throw_by_name_with_message("System.ArgumentNullException", "Value cannot be null.");
-    }
-    StepResult::Continue
-}
-
-/// System.Environment::GetEnvironmentVariableCore(string)
-#[dotnet_intrinsic("static string System.Environment::GetEnvironmentVariableCore(string)")]
-#[dotnet_intrinsic(
-    "static string System.Environment::GetEnvironmentVariableCore_NoArrayPool(string)"
-)]
-pub fn intrinsic_environment_get_variable_core<
-    'gc,
-    T: EvalStackOps<'gc> + TypedStackOps<'gc> + ExceptionOps<'gc> + RawMemoryOps<'gc>,
->(
-    ctx: &mut T,
-    _method: MethodDescription,
-    _generics: &GenericLookup,
-) -> StepResult {
-    let value = with_string!(ctx, ctx.pop(), |s| std::env::var(s.as_string()));
-    match value.ok() {
-        Some(s) => ctx.push_string(s.into()),
-        None => ctx.push_obj(ObjectRef(None)),
     }
     StepResult::Continue
 }

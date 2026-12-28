@@ -120,6 +120,7 @@ pub mod constants;
 pub mod cpu_intrinsics;
 pub mod diagnostics;
 mod enum_ops;
+pub mod environment;
 pub mod exceptions;
 pub mod gc;
 pub mod linq_expressions;

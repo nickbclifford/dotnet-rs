@@ -413,6 +413,7 @@ pub struct SharedGlobalState {
     pub(crate) workers: crate::threading::workers::WorkerRegistry,
     pub(crate) pool: crate::threading::pool::ThreadPool,
     pub(crate) wait_objects: crate::threading::wait_objects::WaitObjects,
+    pub(crate) process: crate::process::Process,
     #[cfg(feature = "multithreading")]
     fatal_exception: Mutex<Option<dotnet_vm_data::ManagedException>>,
     #[cfg(feature = "multithreading")]
@@ -593,6 +594,7 @@ impl SharedGlobalState {
             workers: crate::threading::workers::WorkerRegistry::default(),
             pool: crate::threading::pool::ThreadPool::default(),
             wait_objects: crate::threading::wait_objects::WaitObjects::default(),
+            process: crate::process::Process::from_host(),
             #[cfg(feature = "multithreading")]
             fatal_exception: Mutex::new(None),
             #[cfg(feature = "multithreading")]
@@ -709,6 +711,14 @@ impl SharedGlobalState {
     /// Returns whether an abort has been requested for this executor.
     pub(crate) fn is_abort_requested(&self) -> bool {
         self.abort_requested.requested.load(Ordering::Acquire)
+    }
+
+    /// Ends the process for guest code: every executor stops at its next abort check, without
+    /// running guest finally blocks.
+    pub(crate) fn end_process(&self, end: crate::process::ProcessEnd) {
+        // Publish how the process ended before signaling executors through the abort flag.
+        self.process.end(end);
+        self.abort_signal().request_abort();
     }
 
     #[cfg(feature = "multithreading")]

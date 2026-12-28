@@ -1096,12 +1096,6 @@ const KNOWN_CLUSTERS: &[(Provider, &str, Option<Major>, &str)] = &[
         None,
         "EventSource.Write; XplatEventLogger is created only if the hooked IsEventSourceLoggingEnabled says so",
     ),
-    (
-        RUNTIME,
-        "System.Environment",
-        None,
-        "Environment.GetEnvironmentVariables, SetEnvironmentVariable, Exit and ExitCode",
-    ),
     (RUNTIME, "System.Exception", None, "Exception.TargetSite"),
     (
         RUNTIME,

@@ -349,6 +349,7 @@ fn main() {
             || file_name == "monitor_static_flags_42"
             || file_name == "monitor_fresh_object_race_42"
             || file_name == "foreground_worker_42"
+            || file_name == "environment_exit_worker_42"
             || file_name == "thread_sleep_gc_42"
             || file_name == "thread_background_42"
             || file_name == "monitor_wait_threads_42"

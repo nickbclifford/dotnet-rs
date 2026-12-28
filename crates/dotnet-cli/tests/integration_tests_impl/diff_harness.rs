@@ -2023,3 +2023,20 @@ diff_test!(
     runtime_helpers_hash_code_matches_dotnet,
     "tests/fixtures/basic/runtime_helpers_hash_code_42.cs"
 );
+diff_test!(
+    environment_variables_matches_dotnet,
+    "tests/fixtures/basic/environment_variables_42.cs"
+);
+diff_test!(
+    environment_exit_matches_dotnet,
+    "tests/fixtures/basic/environment_exit_42.cs"
+);
+diff_test!(
+    environment_exit_code_matches_dotnet,
+    "tests/fixtures/basic/environment_exit_code_42.cs"
+);
+#[cfg(feature = "multithreading")]
+diff_test!(
+    environment_exit_worker_matches_dotnet,
+    "tests/fixtures/threading/environment_exit_worker_42.cs"
+);

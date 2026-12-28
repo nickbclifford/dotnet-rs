@@ -4,6 +4,7 @@ use crate::{
     dispatch::{DriverOutcome, ExecutionEngine, FinalizerAdmission},
     error::{ExecutionError, VmError},
     gc::coordinator::*,
+    process::ProcessEnd,
     stack::{
         CallStack, GCArena,
         native_effects::{ParkRecheck, ParkTicket},
@@ -110,6 +111,9 @@ pub struct Executor {
     _profiling: dotnet_profiler::ThreadRegistration,
     wake: Arc<WakeEndpoint>,
     wake_subscriptions: Vec<WakeSubscription>,
+    /// Whether the entry method's return value replaces `Environment.ExitCode`. A `void` one
+    /// leaves the exit code to guest code.
+    entry_returns_exit_code: bool,
     /// Set on the finalizer executor, which owns the canonical allocation service.
     #[cfg(feature = "multithreading")]
     canonical_owner: bool,
@@ -317,6 +321,7 @@ impl Executor {
             registration: std::cell::RefCell::new(None),
             #[cfg(not(feature = "multithreading"))]
             arena,
+            entry_returns_exit_code: true,
             #[cfg(feature = "fuzzing")]
             instruction_budget: None,
             #[cfg(not(feature = "multithreading"))]
@@ -376,6 +381,7 @@ impl Executor {
         let _metrics_scope = dotnet_metrics::ActiveRuntimeMetricsGuard::enter(&metrics);
         #[cfg(feature = "memory-validation")]
         let thread_id = self.thread_id;
+        self.entry_returns_exit_code = method.signature().return_type.1.is_some();
         self.with_arena(|arena| {
             arena.mutate_root(|gc, c| -> Result<(), VmError> {
                 let gc_handle = GCHandle::new(
@@ -978,6 +984,11 @@ impl Executor {
         #[cfg(feature = "multithreading")]
         self.start_finalizer_thread();
         let result = self.run_inner(false);
+        if let ExecutorResult::Exited(code) = result
+            && self.entry_returns_exit_code
+        {
+            self.shared.process.set_exit_code(i32::from(code));
+        }
         #[cfg(feature = "multithreading")]
         if let ExecutorResult::Threw(exception) = &result {
             // Publish before waiting for workers: a worker may be blocked on a monitor
@@ -1185,12 +1196,18 @@ impl Executor {
     }
 
     /// Runs the entry point with its arguments already on the stack, and waits for foreground
-    /// workers before returning. The first unhandled exception takes precedence over its result.
+    /// workers before returning. `Environment.Exit` on any thread decides the result; otherwise
+    /// the first unhandled exception takes precedence over the entry point's own result.
     pub fn run(&mut self) -> ExecutorResult {
         let result = self.run_entrypoint();
         // Foreground workers can throw after the entry method has returned. Keep the entry
         // arena participating in GC until they stop, then return the first fatal exception.
         self.wait_for_foreground_workers();
+        match self.shared.process.ended() {
+            Some(ProcessEnd::Exited) => return self.exited(),
+            Some(ProcessEnd::Threw(exception)) => return ExecutorResult::Threw(exception),
+            None => {}
+        }
         #[cfg(feature = "multithreading")]
         if let Some(exception) = self.shared.fatal_exception() {
             return ExecutorResult::Threw(exception);
@@ -1199,7 +1216,16 @@ impl Executor {
         if let Some(error) = self.shared.fatal_worker_error() {
             return ExecutorResult::Error(error);
         }
-        result
+        match result {
+            // Foreground workers may have set `Environment.ExitCode` since.
+            ExecutorResult::Exited(_) => self.exited(),
+            failed => failed,
+        }
+    }
+
+    /// The host keeps the low byte of the exit code.
+    fn exited(&self) -> ExecutorResult {
+        ExecutorResult::Exited(self.shared.process.exit_code() as u8)
     }
 
     fn run_inner(&mut self, finalizers_only: bool) -> ExecutorResult {

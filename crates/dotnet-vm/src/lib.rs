@@ -42,6 +42,7 @@ mod jmp_tests;
 pub mod layout;
 #[cfg(test)]
 mod pointer_provenance_tests;
+mod process;
 pub mod resolution;
 pub mod resolver;
 mod stack;
