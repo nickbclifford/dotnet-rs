@@ -30,9 +30,13 @@ public struct RuntimeTypeHandle : IEquatable<RuntimeTypeHandle>, ISerializable
     
     public static RuntimeTypeHandle FromIntPtr(IntPtr value) => new (value);
 
-    // CoreLib's ComparerHelpers builds the default comparers through this seam.
+    // CoreLib's ComparerHelpers builds the default comparers through this seam, and
+    // ArraySortHelper<TKey, TValue> its default sort helper through the two-argument overload.
     [MethodImpl(MethodImplOptions.InternalCall)]
     internal static extern object CreateInstanceForAnotherGenericParameter(RuntimeType type, RuntimeType genericParameter);
+
+    [MethodImpl(MethodImplOptions.InternalCall)]
+    internal static extern object CreateInstanceForAnotherGenericParameter(RuntimeType type, RuntimeType genericParameter1, RuntimeType genericParameter2);
     
     public override int GetHashCode() => _value.GetHashCode();
     

@@ -402,10 +402,11 @@ pub fn handle_make_array_type<'gc, T: ReflectionIntrinsicHost<'gc>>(
     StepResult::Continue
 }
 
-/// `RuntimeTypeHandle.CreateInstanceForAnotherGenericParameter(RuntimeType, RuntimeType)`:
-/// instantiates the generic definition of `type` over `genericParameter`. CoreLib's
-/// `ComparerHelpers` is the only caller; the comparer classes it names have empty constructors, so
-/// the object is allocated without running one.
+/// `RuntimeTypeHandle.CreateInstanceForAnotherGenericParameter`: instantiates the generic
+/// definition of `type` over the given type arguments. CoreLib calls it from `ComparerHelpers`
+/// (one argument) and from `ArraySortHelper<TKey, TValue>` (two) to pick a default comparer or
+/// sort helper; the classes it names have empty constructors, so the object is allocated without
+/// running one.
 #[dotnet_intrinsic(
     "static object System.RuntimeTypeHandle::CreateInstanceForAnotherGenericParameter(System.RuntimeType, System.RuntimeType)"
 )]
@@ -417,9 +418,39 @@ pub fn intrinsic_create_instance_for_another_generic_parameter<
     _method: MethodDescription,
     _generics: &GenericLookup,
 ) -> StepResult {
-    let parameter = ctx.pop_obj();
+    create_instance_for_other_generic_parameters::<_, 1>(ctx)
+}
+
+#[dotnet_intrinsic(
+    "static object System.RuntimeTypeHandle::CreateInstanceForAnotherGenericParameter(System.RuntimeType, System.RuntimeType, System.RuntimeType)"
+)]
+pub fn intrinsic_create_instance_for_two_other_generic_parameters<
+    'gc,
+    T: ReflectionIntrinsicHost<'gc>,
+>(
+    ctx: &mut T,
+    _method: MethodDescription,
+    _generics: &GenericLookup,
+) -> StepResult {
+    create_instance_for_other_generic_parameters::<_, 2>(ctx)
+}
+
+/// Pops `N` type arguments and the template type beneath them.
+fn create_instance_for_other_generic_parameters<
+    'gc,
+    T: ReflectionIntrinsicHost<'gc>,
+    const N: usize,
+>(
+    ctx: &mut T,
+) -> StepResult {
+    let mut arguments = Vec::with_capacity(N);
+    for _ in 0..N {
+        let argument = ctx.pop_obj();
+        let argument = dotnet_vm_ops::vm_try!(crate::common::resolve_runtime_type(ctx, argument));
+        arguments.push(argument.to_concrete(ctx.loader().as_ref()));
+    }
+    arguments.reverse();
     let template = ctx.pop_obj();
-    let parameter = dotnet_vm_ops::vm_try!(crate::common::resolve_runtime_type(ctx, parameter));
     let template = dotnet_vm_ops::vm_try!(crate::common::resolve_runtime_type(ctx, template));
     let (RuntimeType::Type(definition) | RuntimeType::Generic(definition, _)) = template else {
         return ctx.throw_by_name_with_message(
@@ -427,7 +458,7 @@ pub fn intrinsic_create_instance_for_another_generic_parameter<
             "The template type must be a generic class.",
         );
     };
-    let lookup = GenericLookup::new(vec![parameter.to_concrete(ctx.loader().as_ref())]);
+    let lookup = GenericLookup::new(arguments);
     let instance = dotnet_vm_ops::vm_try!(ctx.new_object_with_lookup(definition, &lookup));
     let instance = ObjectRef::new(
         ctx.gc_with_token(&ctx.no_active_borrows_token()),

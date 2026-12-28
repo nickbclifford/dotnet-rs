@@ -17,7 +17,7 @@ public class Array : ICloneable, IList, IStructuralComparable, IStructuralEquata
 
     public nuint NativeLength => (nuint)Length;
 
-    public static int MaxLength => int.MaxValue;
+    public static int MaxLength => 0X7FFFFFC7;
 
     public extern int Rank { [MethodImpl(MethodImplOptions.InternalCall)] get; }
 
@@ -271,6 +271,151 @@ public class Array : ICloneable, IList, IStructuralComparable, IStructuralEquata
         {
             destinationArray.SetValue(sourceArray.GetValue(sourceIndex + i), destinationIndex + i);
         }
+    }
+
+    // The non-generic Sort, BinarySearch and Reverse members and ConstrainedCopy are declared
+    // here because CoreLib's bodies read the array's MethodTable. Generic members such as
+    // Sort<T>, BinarySearch<T> and Find<T> are not declared: a call to them resolves to
+    // CoreLib's IL, which works on a T[] directly.
+
+    public static void Sort(System.Array array) => Sort(array, null, null);
+
+    public static void Sort(System.Array keys, System.Array? items) => Sort(keys, items, null);
+
+    public static void Sort(System.Array array, int index, int length) => Sort(array, null, index, length, null);
+
+    public static void Sort(System.Array keys, System.Array? items, int index, int length) =>
+        Sort(keys, items, index, length, null);
+
+    public static void Sort(System.Array array, IComparer? comparer) => Sort(array, null, comparer);
+
+    public static void Sort(System.Array keys, System.Array? items, IComparer? comparer)
+    {
+        ArgumentNullException.ThrowIfNull(keys);
+        Sort(keys, items, 0, keys.Length, comparer);
+    }
+
+    public static void Sort(System.Array array, int index, int length, IComparer? comparer) =>
+        Sort(array, null, index, length, comparer);
+
+    public static void Sort(System.Array keys, System.Array? items, int index, int length, IComparer? comparer)
+    {
+        ArgumentNullException.ThrowIfNull(keys);
+        if (keys.Rank != 1 || (items != null && items.Rank != 1)) throw new RankException();
+        ArgumentOutOfRangeException.ThrowIfNegative(index);
+        ArgumentOutOfRangeException.ThrowIfNegative(length);
+        if (keys.Length - index < length || (items != null && index > items.Length - length))
+        {
+            throw new ArgumentException();
+        }
+        if (length < 2) return;
+
+        // Sort boxed copies with CoreLib's generic sort, then write them back.
+        IComparer nonGeneric = comparer ?? Comparer.Default;
+        IComparer<object?> generic = Comparer<object?>.Create((x, y) => nonGeneric.Compare(x, y));
+        object?[] sortedKeys = new object?[length];
+        for (int i = 0; i < length; i++) sortedKeys[i] = keys.GetValue(index + i);
+
+        if (items == null)
+        {
+            System.Array.Sort(sortedKeys, 0, length, generic);
+        }
+        else
+        {
+            object?[] sortedItems = new object?[length];
+            for (int i = 0; i < length; i++) sortedItems[i] = items.GetValue(index + i);
+            System.Array.Sort(sortedKeys, sortedItems, 0, length, generic);
+            for (int i = 0; i < length; i++) items.SetValue(sortedItems[i], index + i);
+        }
+        for (int i = 0; i < length; i++) keys.SetValue(sortedKeys[i], index + i);
+    }
+
+    public static int BinarySearch(System.Array array, object? value)
+    {
+        ArgumentNullException.ThrowIfNull(array);
+        return BinarySearch(array, 0, array.Length, value, null);
+    }
+
+    public static int BinarySearch(System.Array array, int index, int length, object? value) =>
+        BinarySearch(array, index, length, value, null);
+
+    public static int BinarySearch(System.Array array, object? value, IComparer? comparer)
+    {
+        ArgumentNullException.ThrowIfNull(array);
+        return BinarySearch(array, 0, array.Length, value, comparer);
+    }
+
+    public static int BinarySearch(System.Array array, int index, int length, object? value, IComparer? comparer)
+    {
+        ArgumentNullException.ThrowIfNull(array);
+        ArgumentOutOfRangeException.ThrowIfNegative(index);
+        ArgumentOutOfRangeException.ThrowIfNegative(length);
+        if (array.Length - index < length) throw new ArgumentException();
+        if (array.Rank != 1) throw new RankException();
+
+        comparer ??= Comparer.Default;
+        int lo = index;
+        int hi = index + length - 1;
+        while (lo <= hi)
+        {
+            int i = lo + ((hi - lo) >> 1);
+            int order;
+            try
+            {
+                order = comparer.Compare(array.GetValue(i), value);
+            }
+            catch (Exception e)
+            {
+                throw new InvalidOperationException("Failed to compare two elements in the array.", e);
+            }
+
+            if (order == 0) return i;
+            if (order < 0) lo = i + 1;
+            else hi = i - 1;
+        }
+        return ~lo;
+    }
+
+    public static void Reverse(System.Array array)
+    {
+        ArgumentNullException.ThrowIfNull(array);
+        Reverse(array, 0, array.Length);
+    }
+
+    public static void Reverse(System.Array array, int index, int length)
+    {
+        ArgumentNullException.ThrowIfNull(array);
+        ArgumentOutOfRangeException.ThrowIfNegative(index);
+        ArgumentOutOfRangeException.ThrowIfNegative(length);
+        if (array.Length - index < length) throw new ArgumentException();
+        if (array.Rank != 1) throw new RankException();
+
+        int left = index;
+        int right = index + length - 1;
+        while (left < right)
+        {
+            object? value = array.GetValue(left);
+            array.SetValue(array.GetValue(right), left);
+            array.SetValue(value, right);
+            left++;
+            right--;
+        }
+    }
+
+    // Copy that never boxes, unboxes, widens or downcasts: the element types must be the same,
+    // or the destination's a base class or interface of the source's.
+    public static void ConstrainedCopy(Array sourceArray, int sourceIndex, Array destinationArray, int destinationIndex, int length)
+    {
+        ArgumentNullException.ThrowIfNull(sourceArray);
+        ArgumentNullException.ThrowIfNull(destinationArray);
+        Type source = sourceArray.GetType().GetElementType()!;
+        Type destination = destinationArray.GetType().GetElementType()!;
+        if (source != destination
+            && (source.IsValueType || destination.IsValueType || !destination.IsAssignableFrom(source)))
+        {
+            throw new ArrayTypeMismatchException();
+        }
+        Copy(sourceArray, sourceIndex, destinationArray, destinationIndex, length);
     }
 
     public static void Clear(Array array)

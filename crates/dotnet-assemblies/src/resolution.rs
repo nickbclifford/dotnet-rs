@@ -568,12 +568,21 @@ impl AssemblyLoader {
         resolution: ResolutionS,
         lookup: &GenericLookup,
     ) -> Result<Option<MethodDescription>, TypeResolutionError> {
-        let Some(corelib_res) = self.get_assembly("System.Private.CoreLib").ok() else {
-            return Ok(None);
-        };
-        let Some(corelib_parent) = self.try_find_in_assembly(corelib_res, &parent_type.type_name())
-        else {
-            return Ok(None);
+        // A support stub may be named differently from the type it stands in for
+        // (`DotnetRs.Array` for `System.Array`), so ask the stub map before looking the
+        // parent's own name up in CoreLib.
+        let corelib_parent = match self.stubbed_corelib_type(*parent_type) {
+            Some(original) => original,
+            None => {
+                let Some(corelib_res) = self.get_assembly("System.Private.CoreLib").ok() else {
+                    return Ok(None);
+                };
+                let Some(found) = self.try_find_in_assembly(corelib_res, &parent_type.type_name())
+                else {
+                    return Ok(None);
+                };
+                found
+            }
         };
         let Ok(sig) = resolution.definition().method_ref_signature(method_ref_idx) else {
             return Ok(None);

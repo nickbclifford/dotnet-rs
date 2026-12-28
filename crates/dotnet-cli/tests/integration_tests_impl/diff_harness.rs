@@ -54,6 +54,18 @@ fn output_with_deadline(
 }
 
 #[cfg(not(feature = "fuzzing"))]
+/// `dotnet <dll>` in invariant globalization mode, which is the only mode the VM has
+/// (`System.Globalization.Invariant` in `SharedGlobalState`). Without it the CLR formats with
+/// the host's culture and culture-sensitive output differs for a reason that is not a VM defect.
+pub(super) fn clr_command(dll: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    let mut command = std::process::Command::new("dotnet");
+    command
+        .arg(dll)
+        .env("DOTNET_SYSTEM_GLOBALIZATION_INVARIANT", "1");
+    command
+}
+
+#[cfg(not(feature = "fuzzing"))]
 pub(super) fn fixture_output(
     command: &mut std::process::Command,
     runtime: &str,
@@ -204,12 +216,12 @@ macro_rules! diff_test {
         #[test]
         fn $name() {
             use crate::integration_tests_impl::harness::TestHarness;
-            use std::{path::Path, process::Command};
+            use std::path::Path;
 
             let harness = TestHarness::get();
             let dll_path = harness.ensure_dll(Path::new($fixture_path));
 
-            let dotnet_output = fixture_output(Command::new("dotnet").arg(&dll_path), "CLR");
+            let dotnet_output = fixture_output(&mut clr_command(&dll_path), "CLR");
             let dotnet_exit_code = dotnet_output.status.code().unwrap_or(255) as u8;
             let dotnet_stdout = String::from_utf8_lossy(&dotnet_output.stdout).to_string();
 
@@ -242,12 +254,12 @@ macro_rules! diff_test_exit_code {
         #[test]
         fn $name() {
             use crate::integration_tests_impl::harness::TestHarness;
-            use std::{path::Path, process::Command};
+            use std::path::Path;
 
             let harness = TestHarness::get();
             let dll_path = harness.ensure_dll(Path::new($fixture_path));
 
-            let dotnet_output = fixture_output(Command::new("dotnet").arg(&dll_path), "CLR");
+            let dotnet_output = fixture_output(&mut clr_command(&dll_path), "CLR");
             let dotnet_exit_code = dotnet_output.status.code().unwrap_or(255) as u8;
 
             let vm_output = fixture_output(&mut harness.cli_command(&dll_path), "VM");
@@ -436,7 +448,7 @@ fn threading_fatal_exceptions_match_dotnet() {
     ] {
         let source = format!("tests/debug_fixtures/fatal_{fixture}.cs");
         let dll = harness.ensure_dll(Path::new(&source));
-        let clr = output_with_timeout(Command::new("dotnet").arg(&dll));
+        let clr = output_with_timeout(&mut clr_command(&dll));
         let vm = output_with_timeout(&mut harness.cli_command(&dll));
         assert_eq!(
             clr.status.signal(),
@@ -523,7 +535,7 @@ diff_test!(
 #[test]
 fn statics_circular_init_mt_matches_dotnet() {
     use crate::integration_tests_impl::harness::TestHarness;
-    use std::{path::Path, process::Command, time::Duration};
+    use std::{path::Path, time::Duration};
 
     let harness = TestHarness::get();
     let fixture = harness.ensure_dll(Path::new("tests/fixtures/statics/circular_init_mt_42.cs"));
@@ -535,10 +547,8 @@ fn statics_circular_init_mt_matches_dotnet() {
 
     // Invoke both entry points in one CLR process so their type initialization state is shared,
     // matching the VM's two-entry multi-arena control.
-    let (clr, timed_out) = output_with_deadline(
-        Command::new("dotnet").arg(&launcher).arg(&fixture),
-        Duration::from_secs(5),
-    );
+    let (clr, timed_out) =
+        output_with_deadline(clr_command(&launcher).arg(&fixture), Duration::from_secs(5));
     assert!(
         !timed_out,
         "CLR cross-thread type initialization timed out; stdout: {}, stderr: {}",
@@ -1096,7 +1106,7 @@ diff_test!(
 fn exceptions_fault_inside_finally_matches_dotnet() {
     use crate::integration_tests_impl::harness::TestHarness;
     use dotnetdll::prelude::*;
-    use std::{fs, path::Path, process::Command};
+    use std::{fs, path::Path};
 
     let harness = TestHarness::get();
     let reference =
@@ -1240,7 +1250,7 @@ fn exceptions_fault_inside_finally_matches_dotnet() {
         fs::write(&dll, bytes).expect("write fault fixture");
         fs::write(dll.with_extension("runtimeconfig.json"), &runtime_config)
             .expect("write runtime configuration");
-        let clr = fixture_output(Command::new("dotnet").arg(&dll), "CLR");
+        let clr = fixture_output(&mut clr_command(&dll), "CLR");
         let expected = if pending { 42 } else { 41 };
         assert_eq!(
             clr.status.code(),
@@ -1408,7 +1418,7 @@ fn monitor_transient_stack_value_il_is_rejected_by_clr() {
     let dll = TestHarness::get().ensure_dll(std::path::Path::new(
         "tests/debug_fixtures/monitor_transient_il_42.cs",
     ));
-    let output = fixture_output(std::process::Command::new("dotnet").arg(dll), "CLR");
+    let output = fixture_output(&mut clr_command(dll), "CLR");
     assert_eq!(output.status.code(), Some(42));
     assert_eq!(output.stdout, b"rejected\n");
 }
@@ -1482,7 +1492,7 @@ fn reflection_event_raise_matches_dotnet() {
         String::from_utf8_lossy(&build.stdout)
     );
     let dll = output.join("EventRaise.dll");
-    let clr = fixture_output(Command::new("dotnet").arg(&dll), "CLR");
+    let clr = fixture_output(&mut clr_command(&dll), "CLR");
     let vm = fixture_output(&mut TestHarness::get().cli_command(&dll), "VM");
     assert_eq!(
         clr.status.code(),

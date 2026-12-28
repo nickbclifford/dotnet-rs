@@ -65,7 +65,7 @@ fn reflection_tail_dispatch_matches_dotnet() {
         );
     }
     let clr = crate::integration_tests_impl::diff_harness::fixture_output(
-        Command::new("dotnet").arg(&dll),
+        &mut crate::integration_tests_impl::diff_harness::clr_command(&dll),
         "CLR",
     );
     assert_eq!(clr.status.code(), Some(42));

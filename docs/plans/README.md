@@ -77,6 +77,11 @@ Evidence and IDs (p01…, R01…) are defined in the
   `OpenExisting`/`TryOpenExisting` throw the same. A thread that exits while owning a mutex
   leaves it owned: the CLR releases it and the next acquirer gets `AbandonedMutexException`
   (wait status 128 + index). The named `EventWaitHandle` constructors are still unhooked.
+- **Invariant globalization only:** the VM sets `System.Globalization.Invariant`
+  (`crates/dotnet-vm/src/state.rs`), so `CultureInfo.CurrentCulture` is the invariant culture
+  whatever `LANG` says and culture-sensitive formatting matches `dotnet` only when it runs with
+  `DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1`. Culture data would need ICU, which CoreLib reaches
+  through `libSystem.Globalization.Native`.
 - **Natives reachable from public CoreLib methods without a handler:** the
   [QCall reachability audit](evidence/qcall-reachability-audit.md) lists every cluster by owner
   type with the public member to hook. The wait-handle, mutex, semaphore and named-mutex
