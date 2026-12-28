@@ -1,0 +1,271 @@
+# Arrays with rank and lower bounds
+
+**Status:** Proposed
+**Outcome:** An array object knows whether it is a vector (`T[]`) or a general array (`T[,]`, `T[*]`)
+and, for a general array, the lower bound and length of every dimension. Element access through the
+`Get`, `Set` and `Address` methods the VES supplies for array types works, casts and store checks
+respect rank, and the public `System.Array` members that take or produce a general array match
+`dotnet` in differential fixtures.
+
+**Dependencies:** none queued. Builds on the uncommitted `System.Array` fallback change
+(`try_resolve_method_via_corelib_fallback` asking `stubbed_corelib_type` first), which should land
+before slice 1.
+
+## Problem
+
+`new int[2, 3]` allocates, and `a[1, 2] = 7` on the next line stops the VM:
+
+```text
+Internal VM error: Type resolution failed: Method not found: could not find void Set(int, int, int) in type DotnetRs.Array
+```
+
+A 40-case probe run on `dotnet` 10.0.16 and on the VM matches in 8 cases
+([evidence](evidence/41-array-shapes.md)). The 32 differences have four causes.
+
+1. **The array object records lengths only.** `Vector::dims` (`crates/dotnet-value/src/object/types.rs`)
+   is a `Box<[usize]>` of lengths. There is no lower bound, and "is this a vector" is inferred from
+   `dims.len() <= 1` (`crates/dotnet-vm/src/intrinsics/object_ops.rs:301`), so a rank-1 array with a
+   lower bound (`System.Int32[*]`) cannot exist. Several readers ignore `dims` altogether:
+   `get_Rank` returns 1 for every array, and `GetLowerBound`, `GetUpperBound` and the stub's
+   `GetLength` throw `IndexOutOfRangeException` for any dimension but 0
+   (`crates/dotnet-intrinsics-core/src/array_ops.rs`, `support/Array.cs:24`). `foreach` over
+   `int[,]` fails for that reason, because the compiler lowers it to `GetUpperBound` per dimension.
+2. **Type checks ignore rank.** `vector_matches_array_type`
+   (`crates/dotnet-vm-ops/src/array_assignability.rs`) is given the element type and nothing else,
+   so for an `int[2, 3]` object `a is int[]` is true, `a is int[,]` is false, `(int[])a` succeeds
+   and returns an array of length 6, and storing an `int[,]` into an `int[][,]` throws
+   `ArrayTypeMismatchException`. `Clone()` on `int[,]` then fails its own cast back.
+3. **Only the first of the five VES-supplied members resolves.** ECMA-335 II.14.2 gives every
+   non-vector array type two constructors (lengths; lower-bound and length pairs) and `Get`, `Set`
+   and `Address`. `locate_method` (`crates/dotnet-assemblies/src/resolution.rs:728`) maps `.ctor`
+   to the stub method `CtorArraySentinel` and `new_object` handles it
+   (`crates/dotnet-vm/src/instructions/objects/mod.rs:107`), reading one length per dimension. The
+   pair constructor is read as if it were the length constructor, and a negative length is cast to
+   `usize` and panics with "attempt to multiply with overflow" where the CLR throws
+   `OverflowException`. `Get`, `Set` and `Address` are looked up as ordinary methods and not found.
+4. **`System.Array` members assume a vector.** `GetValue`/`SetValue` are registered for `(int)`,
+   `(long)` and `(int[])` and read only the first index, so `a.GetValue(1)` on a rank-2 array
+   returns 0 where the CLR throws `ArgumentException`, and the two- and three-index overloads fall
+   to CoreLib and throw. `Array.Copy` from `int[,]` to `int[]` and `Array.IndexOf` on `int[,]`
+   succeed where the CLR throws `RankException`. Every `Array.CreateInstance` overload except
+   `(Type, int)`, and `CreateInstanceFromArrayType`, runs CoreLib's body into `RuntimeType.m_handle`,
+   which the support `RuntimeType` does not model. `Buffer.ByteLength` reaches the bodiless
+   `Array.GetCorElementTypeOfElementType`. The stub's `IStructuralEquatable` and
+   `IStructuralComparable` members throw `NotImplementedException` for every array, vectors included.
+
+What already matches: array initializers (`new int[,] {{1,2,3},{4,5,6}}`), `Length`, `GetType()` and
+`typeof(int[,])` names and rank, `MakeArrayType(rank)` including `Int32[*]`, `Array.Clear`,
+same-rank `Array.Copy`, and the non-generic enumerator.
+
+## Scope
+
+**In**
+
+- The shape of an array object: vector or general, with per-dimension lower bound and length.
+- `newobj` with both array constructors, and `call`/`callvirt` of `Get`, `Set` and `Address` on an
+  array type, for any element type including generic parameters.
+- `castclass`, `isinst`, the `stelem` store check and `GetType()` for general arrays, with the
+  same-rank covariance of ECMA-335 I.8.7.1 rule 6.
+- `System.Array` public members where rank or bounds change the answer: `Rank`, `GetLength`,
+  `GetLongLength`, `GetLowerBound`, `GetUpperBound`, every `GetValue` and `SetValue` overload,
+  `Copy`, `ConstrainedCopy`, `CopyTo`, `Clone`, `IndexOf`, `LastIndexOf`, `Reverse`, `Sort`,
+  `BinarySearch` (the last five throw `RankException` for rank above 1), every `CreateInstance`
+  overload, `CreateInstanceFromArrayType`, and `Buffer.ByteLength`/`Buffer.BlockCopy`.
+- Reflection over the members of an array type: `typeof(int[,]).GetConstructors()` returns 2 and
+  `GetMethods()` lists `Get`, `Set` and `Address` on the CLR, and the VM returns none.
+- `IStructuralEquatable` and `IStructuralComparable` on the `Array` stub. They are rank-independent
+  but sit in the same file and the probe found them unimplemented.
+
+**Out**
+
+- Marshalling general arrays through P/Invoke.
+- Signature bounds. `ArrayShape` in metadata can carry sizes and lower bounds
+  (`int32[0...3, 1...]`); the CLR ignores them for type identity and so does this plan. Only rank
+  takes part in identity.
+- Speed. General arrays get a correct bounds-checked index computation and no call-site caching
+  beyond what `call` already does for any method.
+
+## Design
+
+### Shape belongs to the object
+
+Replace `Vector::dims: Box<[usize]>` with one value that says which kind of array this is:
+
+```rust
+pub enum ArrayShape {
+    /// `T[]`: one dimension, lower bound 0.
+    Vector { length: usize },
+    /// `T[,]`, `T[,,]`, `T[*]`: one entry per dimension, rank >= 1.
+    General { dimensions: Box<[Dimension]> },
+}
+
+pub struct Dimension {
+    pub lower_bound: i32,
+    pub length: usize,
+}
+```
+
+Rank, total length, the runtime type (`RuntimeType::Vector` or `RuntimeType::Array(_, rank)`) and the
+flattened index of an index tuple are methods on `ArrayShape`. `General` with one dimension is
+`T[*]` whatever its lower bound, which is what the CLR reports for
+`Array.CreateInstance(typeof(int), new[] { 2 }, new[] { 5 })` (`System.Int32[*]`, `is int[]` false).
+The CLR returns a true vector from that call when the lower bound is 0; `CreateInstance` makes that
+choice, not the shape type.
+
+Storage stays one flat row-major `Vec<u8>` (I.8.9.1 requires row-major order), so `ldelem`-family
+instructions, `Array.Clear`, the blit path and the GC trace are unchanged. The `Vector` type keeps
+its name in this plan; renaming it touches every crate that matches on `HeapStorage` and changes no behaviour.
+
+Every reader that today infers the kind from `dims.len()` asks the shape instead: `StoredType::of`
+and `StoreCheckMemo::slot` in `instructions/objects/arrays.rs`, `runtime_type_of_object` in
+`intrinsics/object_ops.rs`, the `Debug` rendering in `heap_storage.rs`.
+
+### Type checks take the shape
+
+`vector_matches_array_type(loader, element, target)` becomes a function of the source shape as well.
+A vector matches `BaseType::Vector` targets only; a general array of rank r matches `BaseType::Array`
+targets of rank r; element compatibility is the existing array-element-compatible-with test in both
+cases. `System.Array`, `object`, `ICloneable`, `IList`, `IStructuralComparable` and
+`IStructuralEquatable` accept both kinds. The generic `IList<T>` family accepts vectors only (the
+probe's `a is IList<int>` is false for `int[,]` on the CLR and true on the VM today).
+
+### The five VES-supplied members
+
+A member reference whose parent is `BaseType::Array` names one of exactly five things. The proposal
+is to represent that as a value instead of a sentinel method per member. It is not yet accepted:
+see "Open before slice 2" below.
+
+```rust
+pub enum ArrayAccessor {
+    /// `.ctor(int32 × rank)`
+    ConstructWithLengths,
+    /// `.ctor((int32 lower, int32 length) × rank)`
+    ConstructWithBounds,
+    /// `Get(int32 × rank) : T`
+    Get,
+    /// `Set(int32 × rank, T) : void`
+    Set,
+    /// `Address(int32 × rank) : T&`
+    Address,
+}
+```
+
+Classification is by name and parameter count against the rank in the signature; anything else on an
+array type is `MissingMethodException`, as on the CLR. `CtorArraySentinel` cannot be extended to
+cover this: one stub method has one signature, and these signatures vary with rank and element type.
+
+`newobj`, `call` and `callvirt` ask for the classification before ordinary method lookup when the
+reference's parent is an array type, and run the accessor inline: pop the indices, compute the
+flattened index through `ArrayShape` (throwing `IndexOutOfRangeException` per dimension, honouring
+lower bounds), then share the element read, write and address code with `ldelem`, `stelem` and
+`ldelema`. `Set` runs the same store check as `stelem`; `Address` runs the same exact-type check as
+`ldelema` and honours a `readonly.` prefix the same way. The constructors throw `OverflowException`
+for a negative length and for a total that overflows.
+
+`ldftn` or a delegate over an array accessor is not supported by this plan and fails with a named
+"not implemented" error. The C# compiler never emits one.
+
+#### Open before slice 2
+
+The maintainer deferred the choice between this value and more sentinel stub methods until the call
+path has been read. `call` and `callvirt` go through `unified_dispatch` and `dispatch_callvirt`
+(`crates/dotnet-vm/src/instructions/calls.rs`), which resolve a `MethodSource` to a
+`MethodDescription` and cache it per call site; an accessor has no `MethodDescription`. During
+slice 1, read that path and report:
+
+- where an accessor would be recognised (before the cache is consulted, or as a second kind of
+  cache entry), and what each costs an ordinary call in instructions;
+- what the sentinel alternative needs instead: three stub methods on `DotnetRs.Array` matched by
+  name only, and where rank, element type and generic element types (`T[,]` inside `G<T>`) are then
+  checked;
+- which of the two slice 5 can build reflection objects on.
+
+Slice 2 does not start until the maintainer has picked one.
+
+### Reflection over array-type members
+
+`GetConstructors`, `GetMethods`, `GetMethod` and `GetConstructor` on an array `RuntimeType` of a
+general array return the two constructors and `Get`, `Set`, `Address`, with parameter and return
+types built from the rank and element type, and `Invoke` on them runs the accessor. The reflection
+object model from plan 39 builds `MethodInfo` and `ConstructorInfo` from a metadata method; these
+five have no metadata row, so the method identity those objects hold needs a second case for an
+array accessor on a given array type. Vectors keep what the CLR reports for `typeof(int[])`, which
+slice 5 probes first: the baseline probe covers `int[,]` only.
+
+### `System.Array` members are written once, in the stub, over two primitives
+
+CoreLib implements `GetValue`, `SetValue`, `CreateInstance` and `Clone` over private natives
+(`InternalGetValue`, `InternalSetValue`, `InternalCreate`, `GetCorElementTypeOfElementType`). Those
+are not handled. The public members are declared on the `DotnetRs.Array` stub in C#, where argument
+validation and exception types can follow CoreLib's source line for line, over a small set of VM
+primitives on `DotnetRs.ArrayOps` next to the existing `TryBlit`:
+
+| Primitive | Replaces |
+|---|---|
+| `object? GetFlat(Array, nint flatIndex)` | the three `GetValue` intrinsics |
+| `void SetFlat(Array, nint flatIndex, object?)` (store check and unboxing with CLR widening rules) | the three `SetValue` intrinsics |
+| `Array Create(Type elementType, int[] lengths, int[]? lowerBounds)` | the `CreateInstance(Type, int)` intrinsic |
+| `int GetLowerBound(Array, int)`, `int GetLength(Array, int)`, `int Rank(Array)` | the existing rank/bound intrinsics, now reading the shape |
+
+`GetUpperBound`, the eight `GetValue` and eight `SetValue` overloads, the six `CreateInstance`
+overloads, `CreateInstanceFromArrayType` (three overloads) and the rank checks in `Copy`, `IndexOf`
+and friends are C# over these. `Create` returns a vector when `lowerBounds` is null or `{0}` and
+rank is 1, a general array otherwise. `CreateInstanceFromArrayType` takes its rank and element type
+from the `Type` (`GetArrayRank`, `GetElementType`), which already work.
+
+`Buffer.ByteLength` and `Buffer.BlockCopy` are hooked at those public members; they need the
+element size and a primitive-element check, which the array layout already holds.
+
+`IStructuralEquatable` and `IStructuralComparable` are ported from CoreLib's `Array.cs`; they use
+`GetValue` and `Length` only.
+
+## Slices
+
+Each slice ends with the probe cases it names moved into `crates/dotnet-cli/tests/fixtures/arrays/`
+as differential fixtures, and the full check matrix green.
+
+1. **Shape.** Introduce `ArrayShape`, convert every constructor and reader of `Vector::dims`, make
+   `get_Rank`, `GetLength`, `GetLowerBound`, `GetUpperBound` read it, and pass the shape to the
+   cast and store checks. No new way to create a general array yet, so `T[*]` is unreachable.
+   Probe cases fixed: `New`, `Foreach`, `IsCheck`, `CastFail`, `Covariant`, `Jagged`, `Clone`.
+2. **Accessors.** `ArrayAccessor`, its classification, and execution in `newobj`, `call` and
+   `callvirt`; remove `CtorArraySentinel`. Probe cases fixed: `Set`, `Get`, `InitGet`, `Addr`,
+   `RefElem`, `StructElem`, `OOB`, `OOB2`, `NegLen`, `Rank3`, `Generic`, `Span`, `Bool`, `Double`.
+   Adds one IL-authored fixture for the pair constructor, which C# cannot express.
+3. **`System.Array` members.** `GetFlat`/`SetFlat`, the `GetValue`/`SetValue` overloads, rank
+   checks, `Buffer`, structural comparison. Probe cases fixed: `GetValue`, `SetValue`, `GetValue1`,
+   `CopyTo1D`, `IndexOf`, `Static`, `Equals`.
+4. **Creation by type.** `ArrayOps.Create`, the `CreateInstance` overloads,
+   `CreateInstanceFromArrayType`, lower bounds end to end. Probe cases fixed: `Create2`,
+   `CreateBounds`, `CreateBounds1`, `CreateFromArrayType`, and the seven creation cases of the
+   earlier 37-case `System.Array` probe. Updates `docs/plans/README.md`.
+
+5. **Reflection over array-type members.** Probe `typeof(int[])`, `typeof(int[,])` and
+   `typeof(int[*])` for constructors and methods on `dotnet`, then return the same members and make
+   `Invoke` work. Probe case fixed: `Ctor2`.
+
+Slices 1 and 2 are the ones user code hits. All five are committed to.
+
+## Verification
+
+- The 40 probe cases match `dotnet` on `net10.0`, and the same sources match when built for
+  `net11.0` in the net11 lane.
+- Existing fixtures and the three nextest lanes pass unchanged; `arrays/multidim_array_4.cs` stays.
+- A unit test on `ArrayShape` covers flattened-index computation with non-zero lower bounds, the
+  per-dimension bounds failure, and length overflow.
+- Miri: one test that allocates a rank-2 array of object references, writes through `Address`, and
+  collects, in the existing heap shard. The storage layout does not change, so this checks the new
+  index arithmetic and nothing else.
+- Interleaved wall time on the `end_to_end` benchmarks before and after slice 1, since the store
+  check memo and every `Vector` allocation change shape. A regression above noise blocks the slice.
+
+## Decisions
+
+Taken by the maintainer on 2026-12-27.
+
+1. **Accessor representation:** open. Decide between the `ArrayAccessor` value and sentinel stub
+   methods after the call path has been read during slice 1 ("Open before slice 2").
+2. **Naming:** the heap type stays `Vector` and the variant `HeapStorage::Vec`. A doc comment on the
+   type says it also holds general arrays.
+3. **Array-type reflection:** in, as slice 5.
+4. **Extent:** all slices are in this plan.

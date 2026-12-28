@@ -1,0 +1,139 @@
+# Plan 41 evidence: array shapes
+
+## Baseline probe, 2026-12-27
+
+Working tree: `main` at `0a75a62d` plus the uncommitted slice 4 and `System.Array` fallback changes.
+The probe below was built for `net10.0` and run once per case (`CASE=<name>`), on `dotnet` 10.0.16
+with `DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1` and on `target/debug/dotnet-rs`. 8 of 40 cases match.
+VM lines are the last line of output, cut at 230 characters.
+
+```text
+DIFF clr: New 2 6 3 2 0 6
+     vm:  New IndexOutOfRangeException
+DIFF clr: Set ok
+     vm:  Internal VM error: Type resolution failed: Method not found: could not find void Set(int, int, int) in type DotnetRs.Array
+DIFF clr: Get 0
+     vm:  Internal VM error: Type resolution failed: Method not found: could not find int Get(int, int) in type DotnetRs.Array
+OK   Init 6
+DIFF clr: InitGet 5
+     vm:  Internal VM error: Type resolution failed: Method not found: could not find int Get(int, int) in type DotnetRs.Array
+DIFF clr: Addr 6
+     vm:  Internal VM error: Type resolution failed: Method not found: could not find ref int Address(int, int) in type DotnetRs.Array
+DIFF clr: RefElem xTrue
+     vm:  Internal VM error: Type resolution failed: Method not found: could not find void Set(int, int, string) in type DotnetRs.Array
+DIFF clr: StructElem (4, 4)
+     vm:  Internal VM error: Type resolution failed: Method not found: could not find void Set(int, int, valuetype [System.Runtime]System.ValueTuple`2<int, long>) in type DotnetRs.Array
+DIFF clr: OOB IndexOutOfRangeException
+     vm:  Internal VM error: Type resolution failed: Method not found: could not find int Get(int, int) in type DotnetRs.Array
+DIFF clr: OOB2 IndexOutOfRangeException
+     vm:  Internal VM error: Type resolution failed: Method not found: could not find int Get(int, int) in type DotnetRs.Array
+DIFF clr: NegLen OverflowException
+     vm:  note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+DIFF clr: Foreach 1234
+     vm:  Foreach IndexOutOfRangeException
+DIFF clr: Rank3 9 24
+     vm:  Internal VM error: Type resolution failed: Method not found: could not find void Set(int, int, int, int) in type DotnetRs.Array
+OK   TypeName System.Int32[,] 2 System.Int32 True
+DIFF clr: IsCheck True False True True False
+     vm:  IsCheck False True True True True
+DIFF clr: CastFail InvalidCastException
+     vm:  CastFail 6
+DIFF clr: Covariant True
+     vm:  Covariant False
+DIFF clr: Jagged 4
+     vm:  Jagged ArrayTypeMismatchException
+DIFF clr: GetValue 6 2
+     vm:  GetValue ArgumentException
+DIFF clr: SetValue 8
+     vm:  SetValue ArgumentException
+DIFF clr: GetValue1 ArgumentException
+     vm:  GetValue1 0
+OK   Clear 0
+OK   ClearRange 1,0,0,4
+OK   Copy 1,2,3,4
+DIFF clr: CopyTo1D RankException
+     vm:  CopyTo1D 1,2,3,4
+DIFF clr: Clone 2 2 System.Int32[,]
+     vm:  Clone InvalidCastException
+DIFF clr: IndexOf RankException
+     vm:  IndexOf 0
+OK   Enumerator 2
+DIFF clr: Create2 2 6 System.Int32[,]
+     vm:  Internal VM error: Method execution failed: Not implemented: System.RuntimeType.m_handle is not modeled by support stub DotnetRs.RuntimeType (accessed from System.RuntimeType.GetUnderlyingNativeHandle); implement that method on th
+DIFF clr: CreateBounds 5 1 4 System.Int32[,]
+     vm:  Internal VM error: Method execution failed: Not implemented: System.RuntimeType.m_handle is not modeled by support stub DotnetRs.RuntimeType (accessed from System.RuntimeType.GetUnderlyingNativeHandle); implement that method on th
+DIFF clr: CreateBounds1 5 4 System.Int32[*] False
+     vm:  Internal VM error: Method execution failed: Not implemented: System.RuntimeType.m_handle is not modeled by support stub DotnetRs.RuntimeType (accessed from System.RuntimeType.GetUnderlyingNativeHandle); implement that method on th
+OK   MakeArrayType System.Int32[,] System.Int32[*] System.Int32[] False
+DIFF clr: CreateFromArrayType 6 System.Int32[,]
+     vm:  Internal VM error: Method execution failed: Not implemented: System.RuntimeType.m_handle is not modeled by support stub DotnetRs.RuntimeType (accessed from System.RuntimeType.GetUnderlyingNativeHandle); implement that method on th
+DIFF clr: Static 16
+     vm:  Internal VM error: Method execution failed: Not implemented: no body in executing method: System.Array.GetCorElementTypeOfElementType
+DIFF clr: Equals True
+     vm:  Equals NotImplementedException
+DIFF clr: Generic System.String[,]
+     vm:  Internal VM error: Type resolution failed: Method not found: could not find void Set(int, int, T0) in type DotnetRs.Array
+DIFF clr: Ctor2 2 Get|Set|Address
+     vm:  Ctor2 0 
+DIFF clr: Span 4
+     vm:  Internal VM error: Type resolution failed: Method not found: could not find ref int Address(int, int) in type DotnetRs.Array
+DIFF clr: Bool True False
+     vm:  Internal VM error: Type resolution failed: Method not found: could not find void Set(int, int, bool) in type DotnetRs.Array
+DIFF clr: Double 3
+     vm:  Internal VM error: Type resolution failed: Method not found: could not find void Set(int, int, double) in type DotnetRs.Array
+```
+
+`NegLen` panics the VM: "attempt to multiply with overflow" in the `dims.iter().product()` of
+`new_object` (`crates/dotnet-vm/src/instructions/objects/mod.rs`), after a negative length was cast to
+`usize`.
+
+## Probe source
+
+```csharp
+using System;
+using System.Collections;
+using System.Linq;
+string c = Environment.GetEnvironmentVariable("CASE") ?? "";
+void T(string n, Func<object> f) { if (c != n) return; try { Console.WriteLine(n + " " + f()); } catch (Exception e) { Console.WriteLine(n + " " + e.GetType().Name); } }
+T("New", () => { var a = new int[2,3]; return a.Rank+" "+a.Length+" "+a.GetLength(1)+" "+a.GetUpperBound(1)+" "+a.GetLowerBound(1)+" "+a.LongLength; });
+T("Set", () => { var a = new int[2,3]; a[1,2] = 7; return "ok"; });
+T("Get", () => { var a = new int[2,3]; return a[1,2]; });
+T("Init", () => { var a = new int[,] {{1,2,3},{4,5,6}}; return a.Length; });
+T("InitGet", () => { var a = new int[,] {{1,2,3},{4,5,6}}; return a[1,1]; });
+T("Addr", () => { var a = new int[2,3]; ref int r = ref a[1,2]; r = 5; a[0,0]++; return a[1,2]+a[0,0]; });
+T("RefElem", () => { var a = new string[2,2]; a[1,1] = "x"; return a[1,1] + (a[0,0] == null); });
+T("StructElem", () => { var a = new (int,long)[2,2]; a[1,0] = (3,4); a[1,0].Item1++; return a[1,0]; });
+T("OOB", () => { var a = new int[2,3]; return a[2,0]; });
+T("OOB2", () => { var a = new int[2,3]; return a[0,3]; });
+T("NegLen", () => new int[2,int.Parse("-1")].Length);
+T("Foreach", () => { var a = new int[,] {{1,2},{3,4}}; int s = 0; foreach (var x in a) s = s*10+x; return s; });
+T("Rank3", () => { var a = new int[2,3,4]; a[1,2,3] = 9; return a[1,2,3] + " " + a.Length; });
+T("TypeName", () => new int[2,3].GetType() + " " + typeof(int[,]).GetArrayRank() + " " + typeof(int[,]).GetElementType() + " " + (typeof(int[,]) == new int[1,1].GetType()));
+T("IsCheck", () => { object a = new int[2,3]; return (a is int[,]) + " " + (a is int[]) + " " + (a is Array) + " " + (a is IList) + " " + (a is System.Collections.Generic.IList<int>); });
+T("CastFail", () => { object a = new int[2,3]; return ((int[])a).Length; });
+T("Covariant", () => { object a = new string[2,2]; return (a is object[,]); });
+T("Jagged", () => { var a = new int[2][,]; a[0] = new int[1,2]; a[0][0,1] = 4; return a[0][0,1]; });
+T("GetValue", () => { var a = new int[,] {{1,2,3},{4,5,6}}; return a.GetValue(1,2) + " " + a.GetValue(new[]{0,1}); });
+T("SetValue", () => { var a = new int[2,3]; a.SetValue(8, 1, 1); return a.GetValue(1,1); });
+T("GetValue1", () => { var a = new int[2,3]; return a.GetValue(1); });
+T("Clear", () => { var a = new int[,] {{1,2},{3,4}}; Array.Clear(a); return a.Cast<int>().Sum(); });
+T("ClearRange", () => { var a = new int[,] {{1,2},{3,4}}; Array.Clear(a, 1, 2); return string.Join(",", a.Cast<int>()); });
+T("Copy", () => { var a = new int[,] {{1,2},{3,4}}; var b = new int[2,2]; Array.Copy(a, b, 4); return string.Join(",", b.Cast<int>()); });
+T("CopyTo1D", () => { var a = new int[,] {{1,2},{3,4}}; var b = new int[4]; Array.Copy(a, b, 4); return string.Join(",", b); });
+T("Clone", () => { var a = new int[,] {{1,2},{3,4}}; var b = (int[,])a.Clone(); return b.Rank + " " + b.GetLength(1) + " " + b.GetType(); });
+T("IndexOf", () => { var a = new int[2,2]; return Array.IndexOf(a, 0); });
+T("Enumerator", () => { var a = new int[,] {{1,2},{3,4}}; var e = a.GetEnumerator(); e.MoveNext(); e.MoveNext(); return e.Current; });
+T("Create2", () => { var a = Array.CreateInstance(typeof(int), 2, 3); return a.Rank+" "+a.Length+" "+a.GetType(); });
+T("CreateBounds", () => { var a = Array.CreateInstance(typeof(int), new[]{2,3}, new[]{5,-1}); a.SetValue(4, 6, 1); return a.GetLowerBound(0)+" "+a.GetUpperBound(1)+" "+a.GetValue(6,1)+" "+a.GetType(); });
+T("CreateBounds1", () => { var a = Array.CreateInstance(typeof(int), new[]{2}, new[]{5}); a.SetValue(4, 6); return a.GetLowerBound(0)+" "+a.GetValue(6)+" "+a.GetType()+" "+(a is int[]); });
+T("MakeArrayType", () => typeof(int).MakeArrayType(2) + " " + typeof(int).MakeArrayType(1) + " " + typeof(int).MakeArrayType() + " " + (typeof(int).MakeArrayType(1) == typeof(int[])));
+T("CreateFromArrayType", () => { var a = Array.CreateInstanceFromArrayType(typeof(int[,]), new[]{2,3}); return a.Length+" "+a.GetType(); });
+T("Static", () => { var a = new int[,] {{1,2},{3,4}}; return Buffer.ByteLength(a); });
+T("Equals", () => { var a = new int[,] {{1,2},{3,4}}; return StructuralComparisons.StructuralEqualityComparer.Equals(new[]{1,2}, new[]{1,2}); });
+T("Generic", () => G<string>.Make(2,2).GetType());
+T("Ctor2", () => { var t = typeof(int[,]); return t.GetConstructors().Length + " " + string.Join("|", t.GetMethods().Where(m => m.DeclaringType == t).Select(m => m.Name)); });
+T("Span", () => { var a = new int[,] {{1,2},{3,4}}; return System.Runtime.InteropServices.MemoryMarshal.CreateSpan(ref a[0,0], 4)[3]; });
+T("Bool", () => { var a = new bool[3,3]; a[2,2] = true; return a[2,2] + " " + a[2,1]; });
+T("Double", () => { var a = new double[2,2]; a[1,1] = 1.5; a[1,1] *= 2; return a[1,1]; });
+class G<T> { public static T[,] Make(int x, int y) { var a = new T[x,y]; a[0,0] = default!; return a; } }
+```
