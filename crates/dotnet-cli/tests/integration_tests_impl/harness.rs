@@ -463,6 +463,17 @@ impl TestHarness {
         command
     }
 
+    /// The CLI binary run on `dll_path` with no `-a`: it takes the shared framework from the
+    /// runtimeconfig next to the assembly, as `dotnet` does.
+    #[cfg(not(feature = "fuzzing"))]
+    pub fn cli_command_from_runtimeconfig(dll_path: &Path) -> Command {
+        let bin_path = std::env::var_os("CARGO_BIN_EXE_dotnet-rs")
+            .unwrap_or_else(|| env!("CARGO_BIN_EXE_dotnet-rs").into());
+        let mut command = Command::new(bin_path);
+        command.arg(dll_path);
+        command
+    }
+
     #[cfg(not(feature = "fuzzing"))]
     pub fn run_cli(&self, dll_path: &Path) -> (u8, String) {
         let output = crate::integration_tests_impl::diff_harness::fixture_output(

@@ -520,6 +520,55 @@ jobs:
   # explicit setup/compile/execute phase with durable logs and status metadata. CI_DIAG_DEADLINE
   # is set at the first step to timeout-minutes minus 3 minutes (keep both numbers in sync),
   # allowing time for summary/upload; runner startup or hard cancellation can reduce that time.
+  # The net11.0 runtime-async fixtures need the .NET 11 SDK to build and the 11.x shared
+  # framework to run. Every other job installs only the 10.x SDK, where build.rs marks these
+  # tests ignored; this job is the one that runs them.
+  test-net11:
+    name: Runtime-async fixtures (.NET 11)
+    runs-on: ubuntu-latest
+    needs: [build-fixtures]
+    timeout-minutes: 30
+    env:
+      DOTNET_TEST_TIMEOUT_SECS: "180"
+      DOTNET_USE_PREBUILT_FIXTURES: "1"
+      DOTNET_REQUIRE_NET11_FIXTURES: "1"
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2.8.2
+
+      - name: Setup .NET SDKs
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: |
+            10.0.x
+            11.0.x
+
+      - name: Download .NET fixtures
+        uses: actions/download-artifact@v4
+        with:
+          name: dotnet-fixtures
+          path: ${{ needs.build-fixtures.outputs.fixtures-path }}
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libffi-dev
+
+      - name: Build net11.0 fixtures
+        run: cargo run -p xtask -- fixtures build-net11 --output-dir "${{ needs.build-fixtures.outputs.fixtures-path }}"
+
+      - name: Run net11.0 fixtures (multithreading)
+        run: cargo test -p dotnet-cli --test integration_tests --no-default-features --features multithreading net11_ -- --nocapture
+
+      - name: Run net11.0 fixtures (no features)
+        run: cargo test -p dotnet-cli --test integration_tests --no-default-features net11_ -- --nocapture
+
   miri-value:
     name: Miri (dotnet-value)
     runs-on: ubuntu-latest
@@ -1380,6 +1429,7 @@ jobs:
       - build-script-regression
       - build-fixtures
       - test
+      - test-net11
       - miri-value
       - miri-frame-blocks
       - miri-owner-retention

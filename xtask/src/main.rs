@@ -1,6 +1,6 @@
 use dotnet_build_tools::{
-    collect_files_with_extension, find_repo_root, fixture_cache_hash, fixture_output_base,
-    hash_value_u64, shared_msbuild_input_candidates,
+    NET11_FIXTURE_LANE, collect_files_with_extension, dotnet_sdk_at_least, find_repo_root,
+    fixture_cache_hash, fixture_output_base, hash_value_u64, shared_msbuild_input_candidates,
     support_slots::{SlotView, SupportSlot, parse_support_slots},
 };
 use std::{
@@ -74,6 +74,9 @@ fn run(args: Vec<String>) -> Result<(), String> {
         }
         [group, action, rest @ ..] if group == "fixtures" && action == "build" => {
             fixtures_build(rest)
+        }
+        [group, action, rest @ ..] if group == "fixtures" && action == "build-net11" => {
+            fixtures_build_net11(rest)
         }
         [group, action, rest @ ..] if group == "fixtures" && action == "output-dir" => {
             fixtures_output_dir(rest)
@@ -155,8 +158,69 @@ fn fixtures_build(args: &[String]) -> Result<(), String> {
         .map_err(|error| format!("failed to write fixture hash file: {error}"))?;
 
     println!("Fixtures built successfully.");
+
+    if dotnet_sdk_at_least(NET11_FIXTURE_LANE.sdk_major) {
+        build_net11_lane(&repo_root, &output_abs)?;
+    } else {
+        println!(
+            "No .NET {} SDK found: skipped the {} fixtures; their tests will be ignored.",
+            NET11_FIXTURE_LANE.sdk_major, NET11_FIXTURE_LANE.source_dir
+        );
+    }
+
     println!("To use these fixtures in tests, run:");
     println!("  DOTNET_USE_PREBUILT_FIXTURES=1 cargo test");
+    Ok(())
+}
+
+/// Builds only the net11.0 runtime-async fixtures, into the same output directory as
+/// `fixtures build`. Fails when no .NET 11 SDK is installed.
+fn fixtures_build_net11(args: &[String]) -> Result<(), String> {
+    if has_help(args) {
+        print_help();
+        return Ok(());
+    }
+
+    let repo_root = repo_root()?;
+    let options = parse_fixtures_options(args)?;
+    let output_dir = resolve_fixture_output_dir(&repo_root, &options)?;
+    fs::create_dir_all(&output_dir)
+        .map_err(|error| format!("failed to create output dir: {error}"))?;
+    let output_abs = output_dir
+        .canonicalize()
+        .map_err(|error| format!("failed to canonicalize output dir: {error}"))?;
+
+    let lane = NET11_FIXTURE_LANE;
+    if !dotnet_sdk_at_least(lane.sdk_major) {
+        return Err(format!(
+            "the {} fixtures need a .NET {} SDK, and `dotnet --list-sdks` reports none",
+            lane.source_dir, lane.sdk_major
+        ));
+    }
+    build_net11_lane(&repo_root, &output_abs)
+}
+
+fn build_net11_lane(repo_root: &Path, output_abs: &Path) -> Result<(), String> {
+    let lane = NET11_FIXTURE_LANE;
+    let tests_dir = repo_root.join("crates/dotnet-cli/tests");
+    let shared_inputs = shared_msbuild_input_candidates(&tests_dir, repo_root);
+    let fixtures = lane
+        .fixtures(&tests_dir)
+        .map_err(|error| format!("failed to collect {} files: {error}", lane.source_dir))?;
+    let hash = lane
+        .cache_hash(&fixtures, &tests_dir, &shared_inputs)
+        .map_err(|error| format!("failed to hash the {} fixtures: {error}", lane.source_dir))?;
+
+    println!(
+        "Building {} {} fixtures...",
+        fixtures.len(),
+        lane.source_dir
+    );
+    lane.build(&tests_dir, output_abs, hash)?;
+    println!(
+        "  Output dir: {}",
+        display_repo_relative_path(repo_root, &output_abs.join(lane.output_dir))
+    );
     Ok(())
 }
 
@@ -591,6 +655,7 @@ fn meta_mentions_test(meta: &syn::Meta) -> bool {
 fn help_text() -> &'static str {
     "Usage:
   cargo run -p xtask -- fixtures build [options]
+  cargo run -p xtask -- fixtures build-net11 [options]
   cargo run -p xtask -- fixtures output-dir [options]
   cargo run -p xtask -- fixtures cache-key [options]
   cargo run -p xtask -- matrix clippy-features [--format lines|json]
@@ -598,7 +663,9 @@ fn help_text() -> &'static str {
   cargo run -p xtask -- verify-slots
 
 Commands:
-  fixtures build       Build .NET test fixtures used by dotnet-cli integration tests.
+  fixtures build       Build .NET test fixtures used by dotnet-cli integration tests,
+                       including the net11.0 runtime-async fixtures when a .NET 11 SDK is installed.
+  fixtures build-net11 Build only the net11.0 runtime-async fixtures; requires a .NET 11 SDK.
   fixtures output-dir  Print resolved fixture output directory.
   fixtures cache-key   Print fixture cache key from build.rs-aligned inputs.
   matrix clippy-features  Print clippy feature matrix.

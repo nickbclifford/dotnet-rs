@@ -1,6 +1,6 @@
 # Execute runtime-async methods
 
-**Status:** In progress; slices 1 to 3 done
+**Status:** In progress; slices 1 to 4 done
 **Outcome:** A method with `MethodImplAttributes.Async` (0x2000) runs correctly however it is reached, by
 suspending and resuming its interpreter frames; framework async methods on .NET 11 and user code built
 with `runtime-async=on` match `dotnet` in differential fixtures; and no CoreCLR continuation internals
@@ -316,16 +316,31 @@ semantics; making the .NET 11 framework the default (README ".NET 11 class libra
    a resume on a pool thread in another arena. Not covered by a test: a suspension inside a filter
    (the exception is swallowed by the filter rules, observed by hand) and fixtures compiled by
    Roslyn with `runtime-async=on`, which wait for slice 4's lane.
-4. **Fixture lane.** `scripts/build_fixtures.sh` and the test harness gain a net11.0 `runtime-async=on`
-   project and run its fixtures with the 11.x shared framework when one is installed; CI runs them.
-   Fixtures: sync completion; suspension with a non-empty evaluation stack; await in `try` with `catch`
-   and `finally`; exception before and after the first suspension; cancellation; `AsyncLocal` flow in
-   and not out; `ConfigureAwait(false)`; custom awaiter through `AwaitAwaiter` and `UnsafeAwaitAwaiter`;
-   struct instance method; generic method and generic type; virtual and interface dispatch where one
-   implementation is runtime-async and another is a state machine; delegate and `MethodInfo.Invoke`;
-   an abandoned await collected by the GC; resumption on a pool thread; and the framework paths
-   `StreamReader.ReadLineAsync`/`ReadToEndAsync`, `Stream.CopyToAsync`, `SemaphoreSlim.WaitAsync` and
-   `File.ReadAllTextAsync`.
+4. **Fixture lane.** Done. `crates/dotnet-cli/tests/fixtures_net11/` holds 18 fixtures that
+   `SingleFileNet11.csproj` compiles for net11.0 with `runtime-async=on`. `dotnet-cli/build.rs` and
+   `xtask fixtures build` (so `scripts/build_fixtures.sh`) build them into `<fixture base>/net11/`
+   when `dotnet --list-sdks` reports an 11.x SDK, and `build.rs` writes one `net11_*` test per
+   fixture. Each test runs the assembly under `dotnet` and under the `dotnet-rs` binary, both taking
+   the 11.x framework from the fixture's runtimeconfig, and compares exit code and stdout. A fixture
+   whose assembly was not built gets an ignored test, so the other CI jobs and a machine with only
+   the 10.x SDK are unaffected; the `test-net11` CI job installs both SDKs, sets
+   `DOTNET_REQUIRE_NET11_FIXTURES=1` and runs the tests in the multithreading and no-features builds.
+
+   `async/` (14 fixtures, both builds) completes every await from `Main` through
+   `TaskCompletionSource` or a hand-written awaiter: sync completion; operands on the evaluation
+   stack across a suspension; await in `try` with `catch`, `finally` and a filter; exceptions before
+   and after the first suspension; cancellation observed after a suspension and before the first
+   await; `AsyncLocal` flow in and not out; `ConfigureAwait(false)` against a recording
+   `SynchronizationContext`; `INotifyCompletion`, `ICriticalNotifyCompletion` and struct awaiters;
+   a struct instance method; a generic method and a generic type; virtual and interface dispatch
+   over a runtime-async, a state-machine and a non-async implementation; delegates and
+   `MethodInfo.Invoke`; an abandoned await collected by the GC; and `StreamReader.ReadLineAsync`,
+   `ReadToEndAsync` and `Stream.CopyToAsync` over a stream whose reads stay pending. `pool/`
+   (4 fixtures, ignored without the multithreading feature) needs the thread pool or a timer:
+   `Task.Yield`, `Task.Delay`, `Task.Run`, `WhenAll`, `WhenAny`; cancellation of a pending
+   `Task.Delay`; `SemaphoreSlim.WaitAsync`; and `File.ReadAllTextAsync` with the other `File` and
+   `FileStream` async reads. What decides the split is recorded in the
+   [evidence](evidence/40-runtime-async.md#slice-4).
 5. **Measure.** Compare an await-heavy fixture built both ways on the same framework (state machines
    against runtime-async), split by completes-synchronously and suspends. Decide from the numbers
    whether deferred activation or direct async-to-async calls are worth a follow-up plan.

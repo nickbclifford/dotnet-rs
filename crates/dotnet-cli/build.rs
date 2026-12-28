@@ -1,6 +1,7 @@
 use dotnet_build_tools::{
-    cargo_profile_target_dir_from_out_dir, collect_files_with_extension, find_repo_root,
-    fixture_cache_hash, shared_msbuild_input_candidates, should_skip_dotnet_build,
+    LaneBuildState, NET11_FIXTURE_LANE, cargo_profile_target_dir_from_out_dir,
+    collect_files_with_extension, dotnet_sdk_at_least, find_repo_root, fixture_cache_hash,
+    shared_msbuild_input_candidates, should_skip_dotnet_build,
 };
 use std::{
     fs::File,
@@ -19,6 +20,9 @@ fn main() {
     println!("cargo:rerun-if-changed=tests/BatchFixtures.csproj");
     // Ensure adding/removing fixtures triggers regeneration of `tests.rs`.
     println!("cargo:rerun-if-changed=tests/fixtures");
+    println!("cargo:rerun-if-changed=tests/SingleFileNet11.csproj");
+    println!("cargo:rerun-if-changed=tests/fixtures_net11");
+    println!("cargo:rerun-if-env-changed=DOTNET_REQUIRE_NET11_FIXTURES");
     println!("cargo:rerun-if-env-changed=DOTNET_SKIP_BUILD");
     println!("cargo:rerun-if-env-changed=DOTNET_USE_PREBUILT_FIXTURES");
     println!("cargo:rerun-if-env-changed=DOTNET_FIXTURES_BASE");
@@ -478,5 +482,108 @@ fn main() {
             "Stale/incomplete artifact: {} DLLs missing. Run scripts/build_fixtures.sh to update.",
             missing_prebuilt_dlls.len()
         );
+    }
+
+    write_net11_tests(&mut f, &tests_dir, &output_base, &shared_msbuild_inputs);
+}
+
+/// Builds the net11.0 runtime-async fixtures when a .NET 11 SDK is installed and writes one
+/// differential test per fixture.
+///
+/// A fixture whose assembly is missing gets an ignored test, so a machine with only the
+/// .NET 10 SDK still builds and reports what it skipped. `DOTNET_REQUIRE_NET11_FIXTURES=1`
+/// turns a missing assembly into a build failure; the CI job that owns this lane sets it.
+fn write_net11_tests(
+    f: &mut File,
+    tests_dir: &Path,
+    output_base: &Path,
+    shared_msbuild_inputs: &[PathBuf],
+) {
+    let lane = NET11_FIXTURE_LANE;
+    let mut fixtures = lane
+        .fixtures(tests_dir)
+        .unwrap_or_else(|error| panic!("Failed to scan the {} fixtures: {error}", lane.source_dir));
+    if let Ok(filter) = std::env::var("DOTNET_TEST_FILTER")
+        && !filter.is_empty()
+    {
+        fixtures.retain(|p| p.to_string_lossy().contains(&filter));
+    }
+
+    let hash = lane
+        .cache_hash(&fixtures, tests_dir, shared_msbuild_inputs)
+        .unwrap_or_else(|error| panic!("Failed to hash the {} fixtures: {error}", lane.source_dir));
+    if !use_prebuilt_fixtures()
+        && !should_skip_dotnet_build()
+        && lane.build_state(output_base, hash) != LaneBuildState::Current
+        && dotnet_sdk_at_least(lane.sdk_major)
+    {
+        lane.build(tests_dir, output_base, hash)
+            .unwrap_or_else(|error| panic!("{error}"));
+    }
+
+    // Assemblies built from other sources never run: prebuilt mode fails as it does for the
+    // default fixtures, and otherwise the tests are ignored until a .NET 11 SDK rebuilds them.
+    let state = lane.build_state(output_base, hash);
+    let lane_output = output_base.join(lane.output_dir);
+    let require = std::env::var("DOTNET_REQUIRE_NET11_FIXTURES").is_ok_and(|v| v == "1");
+    if require && state != LaneBuildState::Current {
+        panic!(
+            "DOTNET_REQUIRE_NET11_FIXTURES=1 but the {} fixtures under {} are {state:?}. \
+             Run scripts/build_fixtures.sh with a .NET {} SDK installed.",
+            lane.source_dir,
+            lane_output.display(),
+            lane.sdk_major
+        );
+    }
+    if use_prebuilt_fixtures() && state == LaneBuildState::Stale {
+        panic!(
+            "Stale artifact: the {} fixtures under {} were built from different sources. \
+             Run scripts/build_fixtures.sh to update.",
+            lane.source_dir,
+            lane_output.display()
+        );
+    }
+
+    let is_multithreading_enabled = std::env::var("CARGO_FEATURE_MULTITHREADING").is_ok();
+    let lane_dir = tests_dir.join(lane.source_dir);
+    for path in fixtures {
+        let relative_path = path.strip_prefix(&lane_dir).unwrap();
+        let file_name = path.file_stem().unwrap().to_str().unwrap();
+        let expected_exit_code: u8 = file_name
+            .split('_')
+            .next_back()
+            .unwrap()
+            .parse()
+            .expect("fixture file name must end with _<exit_code>.cs");
+        let test_name = format!(
+            "{}_{}",
+            lane.output_dir,
+            relative_path
+                .with_extension("")
+                .to_str()
+                .unwrap()
+                .replace(['/', '\\'], "_")
+        );
+        let dll_path = lane.dll_path(tests_dir, output_base, &path);
+        // Fixtures under pool/ complete awaits on the thread pool or a timer, which a
+        // single-threaded build does not have.
+        let needs_thread_pool = relative_path.starts_with("pool");
+        let ignore = if state != LaneBuildState::Current
+            || !dll_path.exists()
+            || (needs_thread_pool && !is_multithreading_enabled)
+        {
+            "#[ignore] "
+        } else {
+            ""
+        };
+        writeln!(
+            f,
+            "net11_diff_test!({}{}, {:?}, {});",
+            ignore,
+            test_name,
+            dll_path.to_str().unwrap(),
+            expected_exit_code
+        )
+        .unwrap();
     }
 }

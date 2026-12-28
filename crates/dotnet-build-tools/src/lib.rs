@@ -16,6 +16,7 @@ use std::{
     hash::{Hash, Hasher},
     io,
     path::{Path, PathBuf},
+    process::Command,
 };
 
 pub mod support_slots;
@@ -182,12 +183,198 @@ pub fn fixture_cache_hash(
     Ok(hasher.finish())
 }
 
+/// A fixture lane besides the default one: sources under `tests/<source_dir>`, compiled one
+/// assembly per file by `tests/<project>` into `<fixture output base>/<output_dir>`.
+#[derive(Debug, Clone, Copy)]
+pub struct FixtureLane {
+    pub source_dir: &'static str,
+    pub project: &'static str,
+    pub output_dir: &'static str,
+    /// `project`'s target framework. `BatchFixtures.csproj` reads the assets file restored for
+    /// `project`, so it is built for the same framework.
+    pub target_framework: &'static str,
+    /// The oldest SDK major version that can build `project`.
+    pub sdk_major: u32,
+}
+
+/// Fixtures built for net11.0 with `runtime-async=on` (see `SingleFileNet11.csproj`). They need
+/// a .NET 11 SDK to build and the 11.x shared framework to run.
+pub const NET11_FIXTURE_LANE: FixtureLane = FixtureLane {
+    source_dir: "fixtures_net11",
+    project: "SingleFileNet11.csproj",
+    output_dir: "net11",
+    target_framework: "net11.0",
+    sdk_major: 11,
+};
+
+/// What a lane's output directory holds, relative to the current inputs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaneBuildState {
+    /// The lane has never been built there.
+    Absent,
+    /// It was built from different inputs.
+    Stale,
+    /// It was built from the current inputs.
+    Current,
+}
+
+impl FixtureLane {
+    /// The lane's fixture sources, sorted by path.
+    pub fn fixtures(&self, tests_dir: &Path) -> io::Result<Vec<PathBuf>> {
+        let mut fixtures = collect_files_with_extension(&tests_dir.join(self.source_dir), "cs")?;
+        fixtures.sort_by_key(|path| path.to_string_lossy().to_string());
+        Ok(fixtures)
+    }
+
+    /// The assembly a fixture source compiles to.
+    pub fn dll_path(&self, tests_dir: &Path, output_base: &Path, fixture: &Path) -> PathBuf {
+        let relative = fixture
+            .strip_prefix(tests_dir.join(self.source_dir))
+            .expect("fixture is under the lane's source directory");
+        output_base
+            .join(self.output_dir)
+            .join(relative.with_extension(""))
+            .join("SingleFile.dll")
+    }
+
+    /// Hash of everything the lane's build reads.
+    pub fn cache_hash(
+        &self,
+        fixtures: &[PathBuf],
+        tests_dir: &Path,
+        shared_msbuild_inputs: &[PathBuf],
+    ) -> io::Result<u64> {
+        let mut hasher = DefaultHasher::new();
+        for csproj in [self.project, "BatchFixtures.csproj"] {
+            hash_if_present(&mut hasher, &tests_dir.join(csproj))?;
+        }
+        for path in fixtures.iter().chain(shared_msbuild_inputs) {
+            hash_if_present(&mut hasher, path)?;
+        }
+        Ok(hasher.finish())
+    }
+
+    fn hash_file(&self, output_base: &Path) -> PathBuf {
+        output_base.join(self.output_dir).join(".fixtures_hash")
+    }
+
+    /// Compares the hash recorded by the last successful [`Self::build`] into `output_base`
+    /// with `hash`.
+    pub fn build_state(&self, output_base: &Path, hash: u64) -> LaneBuildState {
+        match fs::read_to_string(self.hash_file(output_base)) {
+            Err(_) => LaneBuildState::Absent,
+            Ok(recorded) if recorded.trim().parse::<u64>().ok() == Some(hash) => {
+                LaneBuildState::Current
+            }
+            Ok(_) => LaneBuildState::Stale,
+        }
+    }
+
+    /// Restores `project` and compiles every fixture of the lane, then records `hash`.
+    pub fn build(&self, tests_dir: &Path, output_base: &Path, hash: u64) -> Result<(), String> {
+        let lane_output = output_base.join(self.output_dir);
+        fs::create_dir_all(&lane_output)
+            .map_err(|error| format!("failed to create {}: {error}", lane_output.display()))?;
+        // The lane keeps its own restore output: two projects restored into one directory
+        // overwrite each other's project.assets.json.
+        let msbuild_dirs = [
+            format!(
+                "-p:BaseIntermediateOutputPath={}/",
+                lane_output.join("msbuild-obj").display()
+            ),
+            format!(
+                "-p:BaseOutputPath={}/",
+                lane_output.join("msbuild-bin").display()
+            ),
+        ];
+        let run = |args: &[&str], extra: &[String]| -> Result<(), String> {
+            let status = Command::new("dotnet")
+                .args(args)
+                .args(extra)
+                .args(&msbuild_dirs)
+                .current_dir(tests_dir)
+                .status()
+                .map_err(|error| format!("failed to run dotnet {}: {error}", args[0]))?;
+            if status.success() {
+                Ok(())
+            } else {
+                Err(format!(
+                    "dotnet {} failed for the {} fixtures with {status}",
+                    args[0], self.source_dir
+                ))
+            }
+        };
+        run(&["restore", self.project, "-v:q", "--nologo"], &[])?;
+        run(
+            &[
+                "build",
+                "BatchFixtures.csproj",
+                "-m",
+                "-v:q",
+                "--nologo",
+                "-clp:ErrorsOnly",
+                "--no-restore",
+            ],
+            &[
+                format!("-p:FixtureSourceDir={}", self.source_dir),
+                format!("-p:SingleFileProject={}", self.project),
+                format!("-p:FixtureTargetFramework={}", self.target_framework),
+                format!("-p:FixtureOutputBase={}/", lane_output.display()),
+            ],
+        )?;
+        fs::write(self.hash_file(output_base), hash.to_string())
+            .map_err(|error| format!("failed to record the fixture hash: {error}"))
+    }
+}
+
+/// Whether `dotnet --list-sdks` reports an SDK whose major version is at least `major`.
+pub fn dotnet_sdk_at_least(major: u32) -> bool {
+    Command::new("dotnet")
+        .arg("--list-sdks")
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .is_some_and(|output| {
+            sdk_majors(&String::from_utf8_lossy(&output.stdout)).any(|found| found >= major)
+        })
+}
+
+/// Major versions in `dotnet --list-sdks` output, one `<version> [<path>]` line per SDK.
+fn sdk_majors(list_sdks_output: &str) -> impl Iterator<Item = u32> + '_ {
+    list_sdks_output
+        .lines()
+        .filter_map(|line| line.split('.').next()?.trim().parse().ok())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        cargo_profile_target_dir_from_out_dir, fixture_output_base, shared_msbuild_input_candidates,
+        NET11_FIXTURE_LANE, cargo_profile_target_dir_from_out_dir, fixture_output_base, sdk_majors,
+        shared_msbuild_input_candidates,
     };
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn reads_sdk_majors_from_list_sdks_output() {
+        let output =
+            "10.0.103 [/usr/share/dotnet/sdk]\n11.0.101 [/usr/share/dotnet/sdk]\n\nnot a version\n";
+        assert_eq!(sdk_majors(output).collect::<Vec<_>>(), [10, 11]);
+    }
+
+    #[test]
+    fn lane_dll_path_mirrors_the_source_layout() {
+        let tests_dir = Path::new("/repo/crates/dotnet-cli/tests");
+        assert_eq!(
+            NET11_FIXTURE_LANE.dll_path(
+                tests_dir,
+                Path::new("/repo/target/debug/dotnet-fixtures"),
+                &tests_dir.join("fixtures_net11/async/sync_completion_42.cs"),
+            ),
+            PathBuf::from(
+                "/repo/target/debug/dotnet-fixtures/net11/async/sync_completion_42/SingleFile.dll"
+            )
+        );
+    }
 
     #[test]
     fn derives_profile_dir_for_default_target_layout() {

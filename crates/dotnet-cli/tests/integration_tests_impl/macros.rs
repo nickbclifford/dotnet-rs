@@ -55,3 +55,44 @@ macro_rules! multi_arena_test {
         }
     };
 }
+
+/// A fixture built for net11.0 with runtime-async methods: runs under `dotnet` and under the
+/// CLI, each choosing the 11.x shared framework from the fixture's runtimeconfig, and
+/// compares exit code and stdout.
+macro_rules! net11_diff_test {
+    ($(#[$attr:meta])* $name:ident, $dll_path:expr, $expected:expr) => {
+        #[cfg(not(feature = "fuzzing"))]
+        #[test]
+        $(#[$attr])*
+        fn $name() {
+            use crate::integration_tests_impl::{
+                diff_harness::{clr_command, fixture_output},
+                harness::TestHarness,
+            };
+            use std::path::Path;
+
+            let dll_path = Path::new($dll_path);
+            let clr = fixture_output(&mut clr_command(dll_path), "CLR");
+            let vm = fixture_output(&mut TestHarness::cli_command_from_runtimeconfig(dll_path), "VM");
+            let vm_stderr = String::from_utf8_lossy(&vm.stderr);
+
+            let expected: i32 = $expected;
+            assert_eq!(
+                clr.status.code(),
+                Some(expected),
+                "sanity check failed: unexpected dotnet exit code; CLR stderr: {}",
+                String::from_utf8_lossy(&clr.stderr)
+            );
+            assert_eq!(
+                vm.status.code(),
+                clr.status.code(),
+                "dotnet-rs exit code diverged from dotnet; VM stderr: {vm_stderr}"
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&vm.stdout),
+                String::from_utf8_lossy(&clr.stdout),
+                "dotnet-rs stdout diverged from dotnet; VM stderr: {vm_stderr}"
+            );
+        }
+    };
+}

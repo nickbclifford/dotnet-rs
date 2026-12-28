@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    Fixtures under fixtures_net11/ are compiled for net11.0 with runtime-async methods:
+    Roslyn emits each async method as ordinary IL with the 0x2000 implementation flag and
+    calls to AsyncHelpers, with no state machine. They run on the 11.x shared framework.
+  -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net11.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>disable</Nullable>
+    <EnablePreviewFeatures>true</EnablePreviewFeatures>
+    <Features>$(Features);runtime-async=on</Features>
+    <NoWarn>$(NoWarn);SYSLIB5007;CA2252</NoWarn>
+    <AssemblyName>SingleFile</AssemblyName>
+    <!-- Disable default includes so we can specify the file to compile -->
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="$(TestFile)" />
+  </ItemGroup>
+</Project>

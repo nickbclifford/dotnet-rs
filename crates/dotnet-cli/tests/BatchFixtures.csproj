@@ -1,19 +1,26 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
-    <TargetFramework>net10.0</TargetFramework>
+    <!-- This project reads the assets file restored for $(SingleFileProject), so the two must
+         target the same framework. -->
+    <FixtureTargetFramework Condition="'$(FixtureTargetFramework)' == ''">net10.0</FixtureTargetFramework>
+    <TargetFramework>$(FixtureTargetFramework)</TargetFramework>
     <!-- This project doesn't compile anything itself -->
     <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
     <!-- Suppress normal build output - we only use custom targets -->
     <NoBuild>false</NoBuild>
+    <!-- A fixture lane names its source directory, the project that compiles one file and that
+         project's target framework. -->
+    <FixtureSourceDir Condition="'$(FixtureSourceDir)' == ''">fixtures</FixtureSourceDir>
+    <SingleFileProject Condition="'$(SingleFileProject)' == ''">SingleFile.csproj</SingleFileProject>
   </PropertyGroup>
 
   <!-- Discover all fixture .cs files -->
   <ItemGroup>
-    <TestFixture Include="fixtures/**/*.cs" />
+    <TestFixture Include="$(FixtureSourceDir)/**/*.cs" />
   </ItemGroup>
 
   <!--
-    BatchCompileFixtures: For each discovered .cs file, invoke SingleFile.csproj
+    BatchCompileFixtures: For each discovered .cs file, invoke $(SingleFileProject)
     with that file as input and a unique output directory.
     MSBuild item batching (%(metadata)) fans this out automatically.
     BuildInParallel="true" allows concurrent Roslyn compilations.
@@ -23,7 +30,7 @@
       <_FilteredFixtures Include="@(TestFixture)" 
                          Condition="'$(DOTNET_TEST_FILTER)' == '' or $([System.String]::new('%(RecursiveDir)%(Filename)').Contains('$(DOTNET_TEST_FILTER)'))" />
     </ItemGroup>
-    <MSBuild Projects="SingleFile.csproj"
+    <MSBuild Projects="$(SingleFileProject)"
              Condition="'@(_FilteredFixtures)' != ''"
              Properties="
                TestFile=%(_FilteredFixtures.FullPath);

@@ -256,3 +256,54 @@ What CoreCLR 11.0.1 does where the draft specification forbids or says nothing:
 - `AsyncHelpers.Await(pending)` from a method that is not runtime-async: `NullReferenceException`
   when no async method is on the stack; when one is, the call returns an integer that differs on
   each run (213955881 on one). The VM throws `InvalidOperationException`.
+
+## Slice 4
+
+The 18 fixtures under `crates/dotnet-cli/tests/fixtures_net11/`, built with SDK 11.0.101 and run on
+11.0.1, print the same lines and exit 42 under `dotnet` and under the multithreaded `dotnet-rs`
+build. The single-threaded build matches on the 14 in `async/`; the 4 in `pool/` fail there with
+"event wait would deadlock in single-threaded mode" or `PlatformNotSupportedException` from
+`new Thread`, and their tests are ignored in that build.
+
+Task behaviour that decided which fixtures can run without a thread pool. It comes from CoreLib's
+`Task`, and `dotnet` and `dotnet-rs` agree on it:
+
+- When several methods await one task, completing it runs one continuation inline on the completing
+  thread and queues the rest to the pool. A fixture in `async/` therefore gives every awaiting
+  method its own `TaskCompletionSource`.
+- `CancellationTokenSource.Cancel()` does not complete a method awaiting
+  `Task.Delay(Timeout.Infinite, token)` before it returns: the method's task is still
+  `WaitingForActivation` on the next line under both runtimes. That case is in `pool/`; `async/`
+  covers cancellation through `ThrowIfCancellationRequested` after a suspension.
+- `SemaphoreSlim.Release()` completes asynchronous waiters on the pool.
+- A continuation that captured a `SynchronizationContext` runs inline, without `Post`, when the
+  completing thread has the same context current. `configure_await_42.cs` clears the context before
+  completing its gates so the `Post` count is the same on every run.
+
+`RuntimeAsyncMethodGenerationAttribute` is internal to CoreLib 11 and missing from the reference
+pack. `mixed_dispatch_42.cs` declares its own copy in `System.Runtime.CompilerServices`; Roslyn
+honours it and emits a state machine for the method that carries `[RuntimeAsyncMethodGeneration(false)]`
+(the fixture prints the `Async` implementation flag of each method: `True False False`).
+
+Found on the way, unrelated to async:
+
+- A call to any `System.Array` member that the support library's `Array`
+  (`crates/dotnet-assemblies/src/support/Array.cs`) does not declare failed with "Method not found:
+  ... in type DotnetRs.Array". That was 65 public methods, among them every `Sort` and
+  `BinarySearch` overload, `Find`, `ConvertAll` and `ConstrainedCopy`. A lookup that misses on a
+  support type is meant to continue on the CoreLib type it replaces, but
+  `try_resolve_method_via_corelib_fallback` looked the CoreLib type up by the support type's own
+  name, which only finds it when the two names are equal (`System.MemoryExtensions`). It now asks
+  `stubbed_corelib_type`. The generic members then run CoreLib's IL. The non-generic `Sort`,
+  `BinarySearch` and `Reverse` overloads and `ConstrainedCopy` read the array's `MethodTable` in
+  CoreLib, so the support type declares them; `Array.MaxLength` now has CoreLib's value. On 10.0.16
+  `Array.Sort<TKey, TValue>` picks its sort helper through the three-argument
+  `RuntimeTypeHandle.CreateInstanceForAnotherGenericParameter`, which now has a handler beside the
+  two-argument one. Covered by
+  `arrays/array_static_members_42.cs`. Still failing: multi-dimensional arrays beyond construction
+  and `Length` (see "Not yet planned" in the [plans queue](../README.md)).
+- `DateTime.ToString()` with no format printed `01/01/0001 00:00:00` where `dotnet` printed
+  `1/1/0001 12:00:00 AM`. The VM always runs in invariant globalization mode
+  (`System.Globalization.Invariant` in `SharedGlobalState::new`), and `dotnet` with
+  `DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1` prints the VM's line. The differential tests now start
+  `dotnet` in that mode (`clr_command` in `diff_harness.rs`).
