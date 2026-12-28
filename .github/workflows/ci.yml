@@ -542,12 +542,18 @@ jobs:
       - name: Rust Cache
         uses: Swatinem/rust-cache@v2.8.2
 
-      - name: Setup .NET SDKs
+      - name: Setup .NET 10 SDK
         uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: |
-            10.0.x
-            11.0.x
+          dotnet-version: 10.0.x
+
+      # Installed with the install script, next to the 10.x SDK. The self-hosted runner image's
+      # pin check requires every setup-dotnet version in this file to be the image's channel.
+      - name: Install .NET 11 SDK
+        run: |
+          curl -sSfL https://dot.net/v1/dotnet-install.sh -o "$RUNNER_TEMP/dotnet-install.sh"
+          bash "$RUNNER_TEMP/dotnet-install.sh" --channel 11.0 --install-dir "$DOTNET_ROOT"
+          dotnet --list-sdks
 
       - name: Download .NET fixtures
         uses: actions/download-artifact@v4
