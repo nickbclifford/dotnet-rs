@@ -1,7 +1,6 @@
 # Arrays with rank and lower bounds
 
-**Status:** In progress. Slice 1 is done; slice 2 waits for the maintainer's choice of accessor
-representation ("Open before slice 2").
+**Status:** In progress. Slice 1 is done; slice 2 uses the `ArrayAccessor` value (see "Decisions").
 **Outcome:** An array object knows whether it is a vector (`T[]`) or a general array (`T[,]`, `T[*]`)
 and, for a general array, the lower bound and length of every dimension. Element access through the
 `Get`, `Set` and `Address` methods the VES supplies for array types works, casts and store checks
@@ -171,6 +170,8 @@ for `new byte[int.MaxValue, 0]`.
 
 #### Open before slice 2
 
+Closed on 2026-12-28: see "Decisions". The question and the slice 1 report are kept below.
+
 The maintainer deferred the choice between this value and more sentinel stub methods until the call
 path has been read. `call` and `callvirt` go through `unified_dispatch` and `dispatch_callvirt`
 (`crates/dotnet-vm/src/instructions/calls.rs`), which resolve a `MethodSource` to a
@@ -318,8 +319,9 @@ Slices 1 and 2 are the ones user code hits. All five are committed to.
 
 Taken by the maintainer on 2026-12-27.
 
-1. **Accessor representation:** open. Decide between the `ArrayAccessor` value and sentinel stub
-   methods after the call path has been read during slice 1 ("Open before slice 2").
+1. **Accessor representation:** the `ArrayAccessor` value, stored as a second kind of method-token
+   cache entry. Decided on 2026-12-28 from the slice 1 call-path report, over sentinel stub methods
+   and one generated generic stub type per rank.
 2. **Naming:** the heap type stays `Vector` and the variant `HeapStorage::Vec`. A doc comment on the
    type says it also holds general arrays.
 3. **Array-type reflection:** in, as slice 5.

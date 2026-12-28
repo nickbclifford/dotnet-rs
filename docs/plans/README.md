@@ -10,7 +10,7 @@ Newest first. Each plan's own `Status:` line is the only record of its status.
 
 | ID | Plan | Note |
 |---|---|---|
-| 41 | [Arrays with rank and lower bounds](41-array-shapes.md) | In progress; slice 1 of 5 is done: array objects record a vector or general shape, and casts and store checks respect rank. Remaining: the VES-supplied `Get`/`Set`/`Address` and the lower-bound constructor, `System.Array` members for general arrays, and reflection over the array-type members. The accessor representation must be decided before slice 2 |
+| 41 | [Arrays with rank and lower bounds](41-array-shapes.md) | In progress; slice 1 of 5 is done: array objects record a vector or general shape, and casts and store checks respect rank. Remaining: the VES-supplied `Get`/`Set`/`Address` and the lower-bound constructor, `System.Array` members for general arrays, and reflection over the array-type members. Slice 2 uses the `ArrayAccessor` value as a second kind of method-token cache entry |
 | 40 | [Execute runtime-async methods](40-runtime-async.md) | In progress, slices 1 to 4 of 5 done; suspend and resume interpreter frames for impl flag 0x2000, with `AsyncHelpers` replaced at its public surface; [observations](evidence/40-runtime-async.md) |
 | 39 | [Reflection objects shaped like the runtimes' own](39-reflection-object-model.md) | Complete; reflection overrides, events, attributes, method bodies and string members |
 | 38 | [Check the intrinsic registry against the class library](38-intrinsic-registry-boundary.md) | Complete; boundary audits, .NET 11 metadata in CI, and Enum formatting/parsing seam with an accepted direct `ToString()` handler; from the [boundary survey](evidence/bcl-boundary-survey.md) |
