@@ -349,6 +349,30 @@ diff_test!(
     "tests/fixtures/arrays/copy_conversions_42.cs"
 );
 diff_test!(
+    general_array_elements_matches_dotnet,
+    "tests/fixtures/arrays/general_array_elements_42.cs"
+);
+diff_test!(
+    general_array_refs_matches_dotnet,
+    "tests/fixtures/arrays/general_array_refs_42.cs"
+);
+diff_test!(
+    general_array_set_checks_type_matches_dotnet,
+    "tests/fixtures/arrays/general_array_set_checks_type_42.cs"
+);
+diff_test!(
+    general_array_index_range_matches_dotnet,
+    "tests/fixtures/arrays/general_array_index_range_42.cs"
+);
+diff_test!(
+    general_array_foreach_matches_dotnet,
+    "tests/fixtures/arrays/general_array_foreach_42.cs"
+);
+diff_test!(
+    general_array_allocation_limits_matches_dotnet,
+    "tests/fixtures/arrays/general_array_allocation_limits_42.cs"
+);
+diff_test!(
     array_type_members_matches_dotnet,
     "tests/fixtures/reflection/array_type_members_42.cs"
 );
