@@ -1219,7 +1219,7 @@ const KNOWN_CLUSTERS: &[(Provider, &str, Option<Major>, &str)] = &[
         RUNTIME,
         "System.Runtime.CompilerServices.RuntimeHelpers",
         None,
-        "the public RuntimeHelpers methods themselves; GetHashCode should be hooked instead of TryGetHashCode, whose non-zero answer is all that keeps GetHashCodeSlow from running",
+        "the public RuntimeHelpers methods themselves (SizeOf, Equals, Prepare*, RunModuleConstructor, AllocateTypeAssociatedMemory, ...)",
     ),
     (
         RUNTIME,

@@ -39,20 +39,28 @@ pub fn object_memberwise_clone<'gc, T: TypedStackOps<'gc> + ExceptionOps<'gc> + 
     StepResult::Continue
 }
 
+/// RuntimeHelpers::GetHashCode(object): the identity hash, never zero for an object and zero for
+/// null.
+///
+/// `TryGetHashCode` is the lookup half that `ConditionalWeakTable` calls to skip a key that was
+/// never hashed, which it learns from a zero. Every object has its hash here, so it is the same
+/// function.
+#[dotnet_intrinsic(
+    "static int System.Runtime.CompilerServices.RuntimeHelpers::GetHashCode(object)"
+)]
 #[dotnet_intrinsic(
     "static int System.Runtime.CompilerServices.RuntimeHelpers::TryGetHashCode(object)"
 )]
-pub fn runtime_helpers_try_get_hash_code<'gc, T: TypedStackOps<'gc>>(
+pub fn runtime_helpers_get_hash_code<'gc, T: TypedStackOps<'gc>>(
     ctx: &mut T,
     _method: MethodDescription,
     _lookup: &GenericLookup,
 ) -> StepResult {
     let obj = ctx.pop_obj();
+    // Like CoreCLR's, a hash has 26 bits, so it is never negative: callers index buckets with it.
     let hash = obj.as_ptr().map_or(0, |ptr| {
-        let addr = ptr.as_ptr().addr();
-        let mixed = (addr ^ (addr >> 32)) as u32;
-        let non_zero = if mixed == 0 { 1 } else { mixed };
-        non_zero as i32
+        let addr = ptr.as_ptr().addr() >> 4;
+        (((addr ^ (addr >> 26)) & 0x03ff_ffff) as i32).max(1)
     });
     ctx.push_i32(hash);
     StepResult::Continue
