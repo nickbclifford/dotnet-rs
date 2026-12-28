@@ -56,14 +56,15 @@ pub(super) enum FrameEntry {
     /// A segment entry point. The VM pushed the arguments itself, in the form the method
     /// expects, and no caller frame accounts for them.
     EntryPoint,
-    /// The IL of a runtime-async method, run on behalf of `RuntimeAsync.Resume`. The arguments
-    /// were saved in the form the method expects and pushed back as the caller's operands.
-    AsyncBody,
+    /// A frame built by `RuntimeAsync.Resume`: the IL of a runtime-async method, or a frame
+    /// that was detached with it. The arguments were saved in the form the method expects and
+    /// pushed back as the caller's operands.
+    Resumed,
 }
 
 impl FrameEntry {
     fn consumes_caller_operands(self) -> bool {
-        matches!(self, Self::Call | Self::AsyncBody)
+        matches!(self, Self::Call | Self::Resumed)
     }
 
     fn takes_caller_form_of_this(self) -> bool {
@@ -416,6 +417,14 @@ impl<'a, 'gc> VmCallOps<'gc> for VesContext<'a, 'gc> {
         VesContext::resume_async_frames(self, frames)
     }
 
+    fn suspend_async_frames(&mut self, awaiting: ObjectRef<'gc>) -> StepResult {
+        VesContext::suspend_async_frames(self, awaiting)
+    }
+
+    fn awaiting_of(&self, suspended: ObjectRef<'gc>) -> Option<ObjectRef<'gc>> {
+        VesContext::awaiting_of(self, suspended)
+    }
+
     #[inline]
     fn unified_dispatch(
         &mut self,
@@ -488,7 +497,7 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
     /// Behaviour that must apply to both belongs here.
     ///
     /// Invoking a runtime-async method installs the frame of its `RuntimeAsync.Start*` method
-    /// instead; the method's own frame is installed with [`FrameEntry::AsyncBody`].
+    /// instead; the method's own frame is installed with [`FrameEntry::Resumed`].
     pub(super) fn install_invocation_frame(
         &mut self,
         method: MethodInfo<'static>,

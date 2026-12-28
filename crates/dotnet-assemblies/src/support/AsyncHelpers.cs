@@ -10,18 +10,18 @@ public static class AsyncHelpers
 {
     [StackTraceHidden]
     public static void AwaitAwaiter<TAwaiter>(TAwaiter awaiter) where TAwaiter : INotifyCompletion =>
-        RuntimeAsync.Suspend();
+        RuntimeAsync.Suspend(Awaiting.Notify(awaiter));
 
     [StackTraceHidden]
     public static void UnsafeAwaitAwaiter<TAwaiter>(TAwaiter awaiter)
         where TAwaiter : ICriticalNotifyCompletion =>
-        RuntimeAsync.Suspend();
+        RuntimeAsync.Suspend(Awaiting.Critical(awaiter));
 
     [StackTraceHidden]
     public static T Await<T>(Task<T> task)
     {
         var awaiter = task.GetAwaiter();
-        if (!awaiter.IsCompleted) RuntimeAsync.Suspend();
+        if (!awaiter.IsCompleted) RuntimeAsync.Suspend(Awaiting.Critical(awaiter));
         return awaiter.GetResult();
     }
 
@@ -29,7 +29,7 @@ public static class AsyncHelpers
     public static void Await(Task task)
     {
         var awaiter = task.GetAwaiter();
-        if (!awaiter.IsCompleted) RuntimeAsync.Suspend();
+        if (!awaiter.IsCompleted) RuntimeAsync.Suspend(Awaiting.Critical(awaiter));
         awaiter.GetResult();
     }
 
@@ -37,7 +37,7 @@ public static class AsyncHelpers
     public static T Await<T>(ValueTask<T> task)
     {
         var awaiter = task.GetAwaiter();
-        if (!awaiter.IsCompleted) RuntimeAsync.Suspend();
+        if (!awaiter.IsCompleted) RuntimeAsync.Suspend(Awaiting.Critical(awaiter));
         return awaiter.GetResult();
     }
 
@@ -45,7 +45,7 @@ public static class AsyncHelpers
     public static void Await(ValueTask task)
     {
         var awaiter = task.GetAwaiter();
-        if (!awaiter.IsCompleted) RuntimeAsync.Suspend();
+        if (!awaiter.IsCompleted) RuntimeAsync.Suspend(Awaiting.Critical(awaiter));
         awaiter.GetResult();
     }
 
@@ -53,7 +53,7 @@ public static class AsyncHelpers
     public static void Await(ConfiguredTaskAwaitable configuredAwaitable)
     {
         var awaiter = configuredAwaitable.GetAwaiter();
-        if (!awaiter.IsCompleted) RuntimeAsync.Suspend();
+        if (!awaiter.IsCompleted) RuntimeAsync.Suspend(Awaiting.Critical(awaiter));
         awaiter.GetResult();
     }
 
@@ -61,7 +61,7 @@ public static class AsyncHelpers
     public static void Await(ConfiguredValueTaskAwaitable configuredAwaitable)
     {
         var awaiter = configuredAwaitable.GetAwaiter();
-        if (!awaiter.IsCompleted) RuntimeAsync.Suspend();
+        if (!awaiter.IsCompleted) RuntimeAsync.Suspend(Awaiting.Critical(awaiter));
         awaiter.GetResult();
     }
 
@@ -69,7 +69,7 @@ public static class AsyncHelpers
     public static T Await<T>(ConfiguredTaskAwaitable<T> configuredAwaitable)
     {
         var awaiter = configuredAwaitable.GetAwaiter();
-        if (!awaiter.IsCompleted) RuntimeAsync.Suspend();
+        if (!awaiter.IsCompleted) RuntimeAsync.Suspend(Awaiting.Critical(awaiter));
         return awaiter.GetResult();
     }
 
@@ -77,7 +77,7 @@ public static class AsyncHelpers
     public static T Await<T>(ConfiguredValueTaskAwaitable<T> configuredAwaitable)
     {
         var awaiter = configuredAwaitable.GetAwaiter();
-        if (!awaiter.IsCompleted) RuntimeAsync.Suspend();
+        if (!awaiter.IsCompleted) RuntimeAsync.Suspend(Awaiting.Critical(awaiter));
         return awaiter.GetResult();
     }
 

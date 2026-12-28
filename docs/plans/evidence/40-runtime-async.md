@@ -214,3 +214,45 @@ Found on the way, unrelated to async: `Interlocked.Exchange<T>` on an enum `T` t
 path ("expected ObjectRef or NativeInt, got Int32"), which made `CancellationTokenSource.Cancel()` fail
 on 10.0.16 and 11.0.1, and the 8- and 16-bit paths took their signedness from the enum type and so
 zero-extended a negative `sbyte`/`short` enum. Fixed with `threading/interlocked_enum_42.cs`.
+
+## Slice 3
+
+All programs built `net11.0` with `runtime-async=on` (SDK 11.0.101), run on 11.0.1 and compared
+with `dotnet` line for line.
+
+| Program | Multithreaded build | Single-threaded build |
+|---|---|---|
+| A and B (above) | match, exit 42 | fails: no thread pool |
+| Struct `this` across an await | match, exit 42 | fails: no thread pool |
+| Slice 2 program | match, exit 42 | match |
+| Cancellation | match, exit 0 | match |
+| 15 suspension cases | match, exit 42 | fails: no thread pool |
+| `stackalloc` before and after an await | match (`stackalloc 11`) | fails: no thread pool |
+| Awaits completed by the main thread | match, exit 42 | match |
+
+The 15 cases: operands on the evaluation stack across an await; locals passed by `ref` before and
+after; a loop of awaits; recursion 40 deep with an await at each level; an await in `try` with
+`catch`, `finally` and a filter clause; a throw after a suspension; a hop to the pool with
+`ConfigureAwait(false)`; `ValueTask<T>`; a struct `this`; a custom `INotifyCompletion` awaiter;
+`AsyncLocal` flow in and not out; a generic method and type; `Task.WhenAll` over 50 methods; and
+`Wait()` on a faulted task.
+
+"No thread pool" is the single-threaded build's existing limit, not an async one: the first await of
+`Task.Yield()` or `Task.Delay` ends in `Internal VM error: ... event wait would deadlock in
+single-threaded mode`, and the same sources built as compiler state machines fail the same way. The
+last row drives every await from `Main` with `TaskCompletionSource<int>.SetResult` and a hand-written
+awaiter, and covers homed locals, `stackalloc`, operands, `try`/`catch`/`finally` across awaits in
+two nested methods, `ValueTask<int>` with `ConfigureAwait(false)` and 20 methods resumed in reverse
+order.
+
+What CoreCLR 11.0.1 does where the draft specification forbids or says nothing:
+
+- `stackalloc` in a runtime-async method, before and after an await: runs and prints the expected
+  value. The VM allows it and releases the memory at the suspension.
+- `AsyncHelpers.Await(pending)` called directly inside a `catch` block of a runtime-async method:
+  the process dies with SIGSEGV. The VM faults the task with `InvalidProgramException`, in a
+  `finally` block too. In a filter clause the VM's exception is swallowed by the filter, as any
+  exception in a filter is, and the original exception propagates.
+- `AsyncHelpers.Await(pending)` from a method that is not runtime-async: `NullReferenceException`
+  when no async method is on the stack; when one is, the call returns an integer that differs on
+  each run (213955881 on one). The VM throws `InvalidOperationException`.

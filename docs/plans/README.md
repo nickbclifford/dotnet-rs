@@ -10,7 +10,7 @@ Newest first. Each plan's own `Status:` line is the only record of its status.
 
 | ID | Plan | Note |
 |---|---|---|
-| 40 | [Execute runtime-async methods](40-runtime-async.md) | In progress, slices 1 and 2 of 5 done; suspend and resume interpreter frames for impl flag 0x2000, with `AsyncHelpers` replaced at its public surface; [observations](evidence/40-runtime-async.md) |
+| 40 | [Execute runtime-async methods](40-runtime-async.md) | In progress, slices 1 to 3 of 5 done; suspend and resume interpreter frames for impl flag 0x2000, with `AsyncHelpers` replaced at its public surface; [observations](evidence/40-runtime-async.md) |
 | 39 | [Reflection objects shaped like the runtimes' own](39-reflection-object-model.md) | Complete; reflection overrides, events, attributes, method bodies and string members |
 | 38 | [Check the intrinsic registry against the class library](38-intrinsic-registry-boundary.md) | Complete; boundary audits, .NET 11 metadata in CI, and Enum formatting/parsing seam with an accepted direct `ToString()` handler; from the [boundary survey](evidence/bcl-boundary-survey.md) |
 | 37 | [Compact benchmark and profiling artifacts](37-compact-artifacts.md) | Complete; streamed and compressed perf post-processing, run directories packed by rule with an integrity manifest; build-tree options left to the maintainer |
@@ -305,6 +305,17 @@ Evidence and IDs (p01…, R01…) are defined in the
   `SystemNative_LowLevelFutex_*`). CI checks registry keys and non-runnable public intrinsic
   metadata against the .NET 11.0.0 runtime pack in its no-features lane, but all fixture execution
   stays on .NET 10; CI does not run second-major fixtures.
+- **Byrefs survive an await that does not suspend:** the runtime-async draft clears byref and
+  byref-like locals after every suspension point, "even if the method continued executing
+  synchronously". The VM zeroes them only when frames are detached
+  (`value_across_suspension`, `crates/dotnet-vm/src/stack/runtime_async.rs`). Roslyn never reads
+  such a local after an await, so only hand-written IL can tell
+  ([plan 40](40-runtime-async.md#decisions-for-the-maintainer), decision 2).
+- **No thread pool in single-threaded builds:** an await of `Task.Yield()`, `Task.Delay` or
+  anything else the pool or a timer completes ends in `Internal VM error: ... event wait would
+  deadlock in single-threaded mode` (`crates/dotnet-vm/src/stack/native_effects.rs`), for compiler
+  state machines and runtime-async methods alike. Awaits that the main thread completes work
+  ([plan 40 evidence](evidence/40-runtime-async.md#slice-3)).
 
 ## Writing a plan
 

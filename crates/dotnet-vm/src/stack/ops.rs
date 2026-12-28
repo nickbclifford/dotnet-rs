@@ -438,6 +438,13 @@ pub trait VmCallOps<'gc>: CallArgumentBufferOps<'gc> {
     /// receives what the method's IL returns.
     fn resume_async_frames(&mut self, frames: ObjectRef<'gc>) -> StepResult;
 
+    /// Detach the calling `AsyncHelpers` frame and the runtime-async method below it, and make
+    /// the method that resumed them return an object holding both and `awaiting`.
+    fn suspend_async_frames(&mut self, awaiting: ObjectRef<'gc>) -> StepResult;
+
+    /// The `awaiting` object of a suspended invocation, or `None` if `suspended` is not one.
+    fn awaiting_of(&self, suspended: ObjectRef<'gc>) -> Option<ObjectRef<'gc>>;
+
     fn unified_dispatch(
         &mut self,
         target: UnifiedDispatchTarget<'_>,
