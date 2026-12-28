@@ -2016,6 +2016,10 @@ diff_test!(
     "tests/fixtures/threading/thread_local_lifetime_42.cs"
 );
 diff_test!(
+    dependent_handle_matches_dotnet,
+    "tests/fixtures/gc/dependent_handle_42.cs"
+);
+diff_test!(
     runtime_helpers_hash_code_matches_dotnet,
     "tests/fixtures/basic/runtime_helpers_hash_code_42.cs"
 );

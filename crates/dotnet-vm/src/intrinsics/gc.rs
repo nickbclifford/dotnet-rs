@@ -346,8 +346,8 @@ pub fn intrinsic_gchandle_internal_set<'gc, T: TypedStackOps<'gc> + HeapOps<'gc>
     StepResult::Continue
 }
 
-#[dotnet_intrinsic("static IntPtr System.Runtime.DependentHandle::InternalAlloc(object, object)")]
-pub fn intrinsic_dependent_handle_internal_alloc<'gc, T: TypedStackOps<'gc> + HeapOps<'gc>>(
+#[dotnet_intrinsic("static nint DotnetRs.DependentHandles::Alloc(object, object)")]
+pub fn intrinsic_dependent_handle_alloc<'gc, T: TypedStackOps<'gc> + HeapOps<'gc>>(
     ctx: &mut T,
     _method: MethodDescription,
     _generics: &GenericLookup,
@@ -361,8 +361,8 @@ pub fn intrinsic_dependent_handle_internal_alloc<'gc, T: TypedStackOps<'gc> + He
     StepResult::Continue
 }
 
-#[dotnet_intrinsic("static object System.Runtime.DependentHandle::InternalGetTarget(IntPtr)")]
-pub fn intrinsic_dependent_handle_internal_get_target<'gc, T: TypedStackOps<'gc> + HeapOps<'gc>>(
+#[dotnet_intrinsic("static object DotnetRs.DependentHandles::GetTarget(nint)")]
+pub fn intrinsic_dependent_handle_get_target<'gc, T: TypedStackOps<'gc> + HeapOps<'gc>>(
     ctx: &mut T,
     _method: MethodDescription,
     _generics: &GenericLookup,
@@ -380,11 +380,8 @@ pub fn intrinsic_dependent_handle_internal_get_target<'gc, T: TypedStackOps<'gc>
     StepResult::Continue
 }
 
-#[dotnet_intrinsic("static object System.Runtime.DependentHandle::InternalGetDependent(IntPtr)")]
-pub fn intrinsic_dependent_handle_internal_get_dependent<
-    'gc,
-    T: TypedStackOps<'gc> + HeapOps<'gc>,
->(
+#[dotnet_intrinsic("static object DotnetRs.DependentHandles::GetDependent(nint)")]
+pub fn intrinsic_dependent_handle_get_dependent<'gc, T: TypedStackOps<'gc> + HeapOps<'gc>>(
     ctx: &mut T,
     _method: MethodDescription,
     _generics: &GenericLookup,
@@ -401,10 +398,8 @@ pub fn intrinsic_dependent_handle_internal_get_dependent<
     StepResult::Continue
 }
 
-#[dotnet_intrinsic(
-    "static object System.Runtime.DependentHandle::InternalGetTargetAndDependent(IntPtr, object&)"
-)]
-pub fn intrinsic_dependent_handle_internal_get_target_and_dependent<
+#[dotnet_intrinsic("static object DotnetRs.DependentHandles::GetTargetAndDependent(nint, object&)")]
+pub fn intrinsic_dependent_handle_get_target_and_dependent<
     'gc,
     T: ExceptionOps<'gc> + RawMemoryOps<'gc> + TypedStackOps<'gc> + HeapOps<'gc>,
 >(
@@ -439,13 +434,8 @@ pub fn intrinsic_dependent_handle_internal_get_target_and_dependent<
     StepResult::Continue
 }
 
-#[dotnet_intrinsic(
-    "static void System.Runtime.DependentHandle::InternalSetDependent(IntPtr, object)"
-)]
-pub fn intrinsic_dependent_handle_internal_set_dependent<
-    'gc,
-    T: TypedStackOps<'gc> + HeapOps<'gc>,
->(
+#[dotnet_intrinsic("static void DotnetRs.DependentHandles::SetDependent(nint, object)")]
+pub fn intrinsic_dependent_handle_set_dependent<'gc, T: TypedStackOps<'gc> + HeapOps<'gc>>(
     ctx: &mut T,
     _method: MethodDescription,
     _generics: &GenericLookup,
@@ -459,11 +449,8 @@ pub fn intrinsic_dependent_handle_internal_set_dependent<
     StepResult::Continue
 }
 
-#[dotnet_intrinsic("static void System.Runtime.DependentHandle::InternalSetTargetToNull(IntPtr)")]
-pub fn intrinsic_dependent_handle_internal_set_target_to_null<
-    'gc,
-    T: TypedStackOps<'gc> + HeapOps<'gc>,
->(
+#[dotnet_intrinsic("static void DotnetRs.DependentHandles::Clear(nint)")]
+pub fn intrinsic_dependent_handle_clear<'gc, T: TypedStackOps<'gc> + HeapOps<'gc>>(
     ctx: &mut T,
     _method: MethodDescription,
     _generics: &GenericLookup,
@@ -476,8 +463,8 @@ pub fn intrinsic_dependent_handle_internal_set_target_to_null<
     StepResult::Continue
 }
 
-#[dotnet_intrinsic("static bool System.Runtime.DependentHandle::InternalFree(IntPtr)")]
-pub fn intrinsic_dependent_handle_internal_free<'gc, T: TypedStackOps<'gc> + HeapOps<'gc>>(
+#[dotnet_intrinsic("static void DotnetRs.DependentHandles::Free(nint)")]
+pub fn intrinsic_dependent_handle_free<'gc, T: TypedStackOps<'gc> + HeapOps<'gc>>(
     ctx: &mut T,
     _method: MethodDescription,
     _generics: &GenericLookup,
@@ -487,7 +474,6 @@ pub fn intrinsic_dependent_handle_internal_free<'gc, T: TypedStackOps<'gc> + Hea
         let index = (handle - 1) as usize;
         ctx.gc_handles().free_dependent(index);
     }
-    ctx.push_i32(1);
     StepResult::Continue
 }
 

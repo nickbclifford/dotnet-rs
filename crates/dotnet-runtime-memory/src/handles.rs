@@ -74,9 +74,11 @@ impl SharedGcHandles {
         }
     }
 
+    /// Allocates a pair. A pair without a key never has a value.
     pub fn alloc_dependent(&self, key: ObjectRef<'_>, value: ObjectRef<'_>) -> usize {
         let mut table = self.dependents.lock();
-        let entry = Some((key.as_ptr(), value.as_ptr()));
+        let key = key.as_ptr();
+        let entry = Some((key, key.and_then(|_| value.as_ptr())));
         if let Some(index) = table.slots.iter().position(Option::is_none) {
             table.slots[index] = entry;
             index
@@ -111,8 +113,9 @@ impl SharedGcHandles {
             })
     }
 
+    /// Replaces the value of a pair that still has its key; otherwise does nothing.
     pub fn set_dependent(&self, index: usize, value: ObjectRef<'_>) {
-        if let Some(Some((_, dependent))) = self.dependents.lock().slots.get_mut(index) {
+        if let Some(Some((Some(_), dependent))) = self.dependents.lock().slots.get_mut(index) {
             *dependent = value.as_ptr();
         }
     }

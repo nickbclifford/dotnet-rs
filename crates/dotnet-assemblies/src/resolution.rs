@@ -644,7 +644,7 @@ impl AssemblyLoader {
                 // Use the ptr-scan helper to recover the correct `MethodMemberIndex` variant.
                 let member_index = Self::method_member_index_from_index(resolution.definition(), d);
 
-                // Prefer support-stub implementations for three kinds of definition-bound CoreLib
+                // Prefer support-stub implementations for these kinds of definition-bound CoreLib
                 // call, and keep every other definition dispatch on its original declaring type
                 // to avoid broad behavior changes:
                 // - `System.Array.Copy` (e.g., HashSet.Resize).
@@ -656,6 +656,8 @@ impl AssemblyLoader {
                 // - `System.Runtime.CompilerServices.AsyncHelpers` members the stub implements.
                 //   CoreLib's own runtime-async methods await through these, and CoreLib's
                 //   bodies are CoreCLR's continuation protocol, which the VM does not run.
+                // - `System.Runtime.DependentHandle`, which `ConditionalWeakTable` uses. The stub
+                //   declares every member and has the same single field.
                 let parent_type_name = parent_type.type_name();
                 let canonical_parent = self.canonical_type_name(&parent_type_name);
                 let method_sig =
@@ -666,7 +668,9 @@ impl AssemblyLoader {
                     && !method_sig.instance;
                 let should_redirect_il_stub = matches!(
                     canonical_parent,
-                    "System.RuntimeType" | "System.Runtime.CompilerServices.AsyncHelpers"
+                    "System.RuntimeType"
+                        | "System.Runtime.CompilerServices.AsyncHelpers"
+                        | "System.Runtime.DependentHandle"
                 );
 
                 if (should_redirect_array_copy || should_redirect_il_stub)

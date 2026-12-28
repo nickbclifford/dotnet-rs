@@ -461,12 +461,8 @@ impl<'a> ClassLibrary<'a> {
         match method {
             UserMethod::Definition(index) => {
                 let parent = TypeDescription::new(resolution, index.parent_type());
-                // `locate_method` sends these two types' definitions to their support stubs.
+                // `locate_method` sends some of these types' definitions to their support stubs.
                 if self.stubbed.contains_key(&parent)
-                    && matches!(
-                        self.type_names[&parent].as_str(),
-                        "System.RuntimeType" | "System.Array"
-                    )
                     && let Ok(target) = self.loader.locate_method(
                         resolution,
                         method,
@@ -1232,12 +1228,6 @@ const KNOWN_CLUSTERS: &[(Provider, &str, Option<Major>, &str)] = &[
         "System.Runtime.ControlledExecution",
         None,
         "ControlledExecution.Run",
-    ),
-    (
-        RUNTIME,
-        "System.Runtime.DependentHandle",
-        None,
-        "DependentHandle's constructor and Dispose; the hooked InternalAlloc and InternalFree are all that keep the GC-transition path from running",
     ),
     (
         RUNTIME,
