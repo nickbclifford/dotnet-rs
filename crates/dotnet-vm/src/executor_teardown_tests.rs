@@ -352,15 +352,20 @@ fn worker_start_failure_retires_and_shutdown_reaps() {
     }
 }
 
+/// Upper bound on each wait in [`check_teardown`]. Every wait returns as soon as its condition
+/// holds, so the bound only turns a hang into a failure. Miri runs with isolation disabled and
+/// so on the wall clock; interpreting an `Executor` teardown has taken more than 10 seconds when
+/// other Miri shards compete for the host, which is why the Miri bound is far above what a quiet
+/// run needs.
+#[cfg(feature = "multithreading")]
+const TEARDOWN_WAIT: std::time::Duration =
+    std::time::Duration::from_secs(if cfg!(miri) { 300 } else { 30 });
+
 #[cfg(feature = "multithreading")]
 fn check_teardown(extracted: bool, unwind: bool) {
     use crate::test_utils::worker::Worker;
     use dotnet_utils::gc::cross_arena::try_acquire_lease;
-    use std::{
-        sync::mpsc,
-        thread,
-        time::{Duration, Instant},
-    };
+    use std::{sync::mpsc, thread, time::Instant};
 
     let drops = StdArc::new(AtomicUsize::new(0));
     let worker_drops = StdArc::clone(&drops);
@@ -378,12 +383,12 @@ fn check_teardown(extracted: bool, unwind: bool) {
             let guard = executor.extract_arena().expect("Executor arena");
             drop(executor);
             ready_tx.send(id).unwrap();
-            if start_rx.recv_timeout(Duration::from_secs(10)).is_ok() {
+            if start_rx.recv_timeout(TEARDOWN_WAIT).is_ok() {
                 drop(guard);
             }
         } else {
             ready_tx.send(id).unwrap();
-            if start_rx.recv_timeout(Duration::from_secs(10)).is_ok() {
+            if start_rx.recv_timeout(TEARDOWN_WAIT).is_ok() {
                 if unwind {
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         let _executor = executor;
@@ -400,14 +405,14 @@ fn check_teardown(extracted: bool, unwind: bool) {
 
     let mut worker = Worker::new(worker, (start_tx, None));
     let id = ready_rx
-        .recv_timeout(Duration::from_secs(10))
+        .recv_timeout(TEARDOWN_WAIT)
         .expect("Executor ready");
     worker.resources_mut().1 =
         Some(try_acquire_lease(id).expect("actual Executor arena registered"));
     let lease = worker.resources().1.as_ref().unwrap();
     let before = drops.load(AtomicOrdering::SeqCst);
     worker.resources().0.send(()).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + TEARDOWN_WAIT;
     while lease.is_valid() && Instant::now() < deadline {
         thread::yield_now();
     }
@@ -419,7 +424,7 @@ fn check_teardown(extracted: bool, unwind: bool) {
     // Always release before any assertions: a failing regression must not strand
     // Executor or ArenaGuard in unregister_arena's lease drain.
     drop(worker.resources_mut().1.take());
-    let completed = completed_while_held || done_rx.recv_timeout(Duration::from_secs(10)).is_ok();
+    let completed = completed_while_held || done_rx.recv_timeout(TEARDOWN_WAIT).is_ok();
     worker.finish().unwrap();
     let after = drops.load(AtomicOrdering::SeqCst);
     assert_eq!(before, 0, "witness died before teardown");
