@@ -165,6 +165,20 @@ DIFF clr: Double 3
      vm:  Internal VM error: Type resolution failed: Method not found: could not find void Set(int, int, double) in type DotnetRs.Array
 ```
 
+### Wall time
+
+Release builds of `840063cb` and slice 1, whole process, interleaved, 15 runs each after a warm-up,
+load average 1.0 to 1.6. Medians in milliseconds.
+
+| Program | Before | After |
+|---|---:|---:|
+| Vector `ldelem`, `stelem` and `newarr` loops | 461 | 447 |
+| `linq/linq_allocation_pressure_pipeline_42` | 969 | 966 |
+| `GenericsStress_0` from the `end_to_end` benchmarks | 4688 | 4683 |
+
+Twelve more `end_to_end` programs, 9 runs each, moved between -2.6% and +0.5%. They were run as
+whole processes, not through Criterion.
+
 ## Probe source
 
 ```csharp

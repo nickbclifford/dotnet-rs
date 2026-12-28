@@ -186,6 +186,33 @@ slice 1, read that path and report:
 
 Slice 2 does not start until the maintainer has picked one.
 
+Findings from reading the call path in slice 1:
+
+- **Recognition.** The reference's parent is syntactically an array type, even inside `G<T>`, so no
+  generic substitution is needed to recognise an accessor. Every path resolves through
+  `find_generic_method` (`crates/dotnet-runtime-resolver/src/methods.rs`, nine callers), which owns
+  the method-token cache. A check before the cache costs every call: a throwaway version in `call`
+  and `dispatch_callvirt` added 170 to 190 instructions per call (1.3% to 1.9% of a call loop), most
+  likely from building the execution context a second time. A second kind of cache entry should cost
+  an ordinary call one discriminant test after the hit, and lets an accessor reuse its resolved
+  array type. That cost is inferred, not measured.
+- **Sentinels.** Ordinary calls pay nothing, but a stub method has one fixed signature.
+  `dispatch_callvirt` and `unified_dispatch_common` count the arguments from it,
+  `dispatch_resolved_method` finds the operand base from it, and `complete_immediate_dispatch`
+  checks the stack against it, so each needs an override by rank. The method also loses the array
+  type: `find_generic_method` clears the type arguments because `System.Array` has none, so rank and
+  element type would have to be carried in the lookup by a special case.
+- **Reflection.** The runtime method table and `CanonicalKey::Method` hold a `MethodDescription` and
+  a `GenericLookup`. An accessor value needs a second variant there. A sentinel fits the table as
+  it is, but its name, parameters, return type and declaring type are wrong and need overrides
+  wherever they are read.
+- **A third form.** A generated generic stub type per rank (`MdArray2<T>`, up to rank 32) gives real
+  signatures, so dispatch, `ldftn` and reflection work unchanged apart from the declaring type and
+  constructor names. It costs up to 160 generated methods in the support assembly.
+
+The slice 1 recommendation is the `ArrayAccessor` value as a second kind of cache entry. The third
+form becomes the better choice if delegates over accessors have to work.
+
 ### Reflection over array-type members
 
 `GetConstructors`, `GetMethods`, `GetMethod` and `GetConstructor` on an array `RuntimeType` of a
