@@ -4,7 +4,8 @@
 
 Working tree: `main` at `0a75a62d` plus the uncommitted slice 4 and `System.Array` fallback changes.
 The probe below was built for `net10.0` and run once per case (`CASE=<name>`), on `dotnet` 10.0.16
-with `DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1` and on `target/debug/dotnet-rs`. 8 of 40 cases match.
+with `DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1` and on `target/debug/dotnet-rs`. 7 of 40 cases match
+(an earlier version of this file said 8, a miscount of the table below).
 VM lines are the last line of output, cut at 230 characters.
 
 ```text
@@ -86,6 +87,83 @@ DIFF clr: Double 3
 `NegLen` panics the VM: "attempt to multiply with overflow" in the `dims.iter().product()` of
 `new_object` (`crates/dotnet-vm/src/instructions/objects/mod.rs`), after a negative length was cast to
 `usize`.
+
+## After slice 1, 2026-12-28
+
+Same probe and `dotnet`, on the slice 1 branch from `main` at `840063cb`. The baseline on `840063cb`
+itself was identical to the table above. 13 of 40 cases match; `New`, `NegLen`, `IsCheck`,
+`CastFail`, `Covariant` and `Clone` are new. `Foreach`, `Jagged`, `GetValue` and `SetValue` still
+differ, with a different VM result. No case that matched before differs now.
+
+```text
+OK   New 2 6 3 2 0 6
+DIFF clr: Set ok
+     vm:  Internal VM error: Type resolution failed: Method not found: could not find void Set(int, int, int) in type DotnetRs.Array
+DIFF clr: Get 0
+     vm:  Internal VM error: Type resolution failed: Method not found: could not find int Get(int, int) in type DotnetRs.Array
+OK   Init 6
+DIFF clr: InitGet 5
+     vm:  Internal VM error: Type resolution failed: Method not found: could not find int Get(int, int) in type DotnetRs.Array
+DIFF clr: Addr 6
+     vm:  Internal VM error: Type resolution failed: Method not found: could not find ref int Address(int, int) in type DotnetRs.Array
+DIFF clr: RefElem xTrue
+     vm:  Internal VM error: Type resolution failed: Method not found: could not find void Set(int, int, string) in type DotnetRs.Array
+DIFF clr: StructElem (4, 4)
+     vm:  Internal VM error: Type resolution failed: Method not found: could not find void Set(int, int, valuetype [System.Runtime]System.ValueTuple`2<int, long>) in type DotnetRs.Array
+DIFF clr: OOB IndexOutOfRangeException
+     vm:  Internal VM error: Type resolution failed: Method not found: could not find int Get(int, int) in type DotnetRs.Array
+DIFF clr: OOB2 IndexOutOfRangeException
+     vm:  Internal VM error: Type resolution failed: Method not found: could not find int Get(int, int) in type DotnetRs.Array
+OK   NegLen OverflowException
+DIFF clr: Foreach 1234
+     vm:  Internal VM error: Type resolution failed: Method not found: could not find int Get(int, int) in type DotnetRs.Array
+DIFF clr: Rank3 9 24
+     vm:  Internal VM error: Type resolution failed: Method not found: could not find void Set(int, int, int, int) in type DotnetRs.Array
+OK   TypeName System.Int32[,] 2 System.Int32 True
+OK   IsCheck True False True True False
+OK   CastFail InvalidCastException
+OK   Covariant True
+DIFF clr: Jagged 4
+     vm:  Internal VM error: Type resolution failed: Method not found: could not find void Set(int, int, int) in type DotnetRs.Array
+DIFF clr: GetValue 6 2
+     vm:  GetValue IndexOutOfRangeException
+DIFF clr: SetValue 8
+     vm:  SetValue IndexOutOfRangeException
+DIFF clr: GetValue1 ArgumentException
+     vm:  GetValue1 0
+OK   Clear 0
+OK   ClearRange 1,0,0,4
+OK   Copy 1,2,3,4
+DIFF clr: CopyTo1D RankException
+     vm:  CopyTo1D 1,2,3,4
+OK   Clone 2 2 System.Int32[,]
+DIFF clr: IndexOf RankException
+     vm:  IndexOf 0
+OK   Enumerator 2
+DIFF clr: Create2 2 6 System.Int32[,]
+     vm:  Internal VM error: Method execution failed: Not implemented: System.RuntimeType.m_handle is not modeled by support stub DotnetRs.RuntimeType (accessed from System.RuntimeType.GetUnderlyingNativeHandle); implement that method on th
+DIFF clr: CreateBounds 5 1 4 System.Int32[,]
+     vm:  Internal VM error: Method execution failed: Not implemented: System.RuntimeType.m_handle is not modeled by support stub DotnetRs.RuntimeType (accessed from System.RuntimeType.GetUnderlyingNativeHandle); implement that method on th
+DIFF clr: CreateBounds1 5 4 System.Int32[*] False
+     vm:  Internal VM error: Method execution failed: Not implemented: System.RuntimeType.m_handle is not modeled by support stub DotnetRs.RuntimeType (accessed from System.RuntimeType.GetUnderlyingNativeHandle); implement that method on th
+OK   MakeArrayType System.Int32[,] System.Int32[*] System.Int32[] False
+DIFF clr: CreateFromArrayType 6 System.Int32[,]
+     vm:  Internal VM error: Method execution failed: Not implemented: System.RuntimeType.m_handle is not modeled by support stub DotnetRs.RuntimeType (accessed from System.RuntimeType.GetUnderlyingNativeHandle); implement that method on th
+DIFF clr: Static 16
+     vm:  Internal VM error: Method execution failed: Not implemented: no body in executing method: System.Array.GetCorElementTypeOfElementType
+DIFF clr: Equals True
+     vm:  Equals NotImplementedException
+DIFF clr: Generic System.String[,]
+     vm:  Internal VM error: Type resolution failed: Method not found: could not find void Set(int, int, T0) in type DotnetRs.Array
+DIFF clr: Ctor2 2 Get|Set|Address
+     vm:  Ctor2 0 
+DIFF clr: Span 4
+     vm:  Internal VM error: Type resolution failed: Method not found: could not find ref int Address(int, int) in type DotnetRs.Array
+DIFF clr: Bool True False
+     vm:  Internal VM error: Type resolution failed: Method not found: could not find void Set(int, int, bool) in type DotnetRs.Array
+DIFF clr: Double 3
+     vm:  Internal VM error: Type resolution failed: Method not found: could not find void Set(int, int, double) in type DotnetRs.Array
+```
 
 ## Probe source
 

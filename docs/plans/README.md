@@ -10,7 +10,7 @@ Newest first. Each plan's own `Status:` line is the only record of its status.
 
 | ID | Plan | Note |
 |---|---|---|
-| 41 | [Arrays with rank and lower bounds](41-array-shapes.md) | Proposed; array objects record vector or general shape with lower bounds, the VES-supplied `Get`/`Set`/`Address` and both array constructors run, casts respect rank, `System.Array` members handle general arrays, and reflection lists the array-type members; five slices, accessor representation to be decided before slice 2 |
+| 41 | [Arrays with rank and lower bounds](41-array-shapes.md) | In progress; slice 1 of 5 is done: array objects record a vector or general shape, and casts and store checks respect rank. Remaining: the VES-supplied `Get`/`Set`/`Address` and the lower-bound constructor, `System.Array` members for general arrays, and reflection over the array-type members. The accessor representation must be decided before slice 2 |
 | 40 | [Execute runtime-async methods](40-runtime-async.md) | In progress, slices 1 to 4 of 5 done; suspend and resume interpreter frames for impl flag 0x2000, with `AsyncHelpers` replaced at its public surface; [observations](evidence/40-runtime-async.md) |
 | 39 | [Reflection objects shaped like the runtimes' own](39-reflection-object-model.md) | Complete; reflection overrides, events, attributes, method bodies and string members |
 | 38 | [Check the intrinsic registry against the class library](38-intrinsic-registry-boundary.md) | Complete; boundary audits, .NET 11 metadata in CI, and Enum formatting/parsing seam with an accepted direct `ToString()` handler; from the [boundary survey](evidence/bcl-boundary-survey.md) |
@@ -142,6 +142,11 @@ Evidence and IDs (p01…, R01…) are defined in the
     `ArrayTypeMismatchException`.
   - `typeof(T[]).GetConstructors()` returns no constructors (the CLR reports one per rank
     overload), and `typeof(Array)` prints as `DotnetRs.Array`.
+  - An array of references does not implement the invariant generic interfaces of its element's base
+    types: `new string[1] is IList<object>` is false, and the CLR says true.
+  - `Type.IsAssignableFrom` (`crates/dotnet-assemblies/src/support/RuntimeType.cs`) knows no array
+    covariance, so `typeof(object[]).IsAssignableFrom(typeof(string[]))` is false. The
+    cast instructions and the store check do apply it.
 - **String storage interning:** `CLRString::new` (`crates/dotnet-value/src/string.rs`) looks every
   new string up in a content-keyed table, process-wide and behind one mutex in multithreaded
   builds, and shares the buffer on a hit. `String.FastAllocateString` and `new string(char, int)`

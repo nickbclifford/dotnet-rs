@@ -1,6 +1,7 @@
 # Arrays with rank and lower bounds
 
-**Status:** Proposed
+**Status:** In progress. Slice 1 is done; slice 2 waits for the maintainer's choice of accessor
+representation ("Open before slice 2").
 **Outcome:** An array object knows whether it is a vector (`T[]`) or a general array (`T[,]`, `T[*]`)
 and, for a general array, the lower bound and length of every dimension. Element access through the
 `Get`, `Set` and `Address` methods the VES supplies for array types works, casts and store checks
@@ -19,8 +20,8 @@ before slice 1.
 Internal VM error: Type resolution failed: Method not found: could not find void Set(int, int, int) in type DotnetRs.Array
 ```
 
-A 40-case probe run on `dotnet` 10.0.16 and on the VM matches in 8 cases
-([evidence](evidence/41-array-shapes.md)). The 32 differences have four causes.
+A 40-case probe run on `dotnet` 10.0.16 and on the VM matches in 7 cases
+([evidence](evidence/41-array-shapes.md)). The 33 differences have four causes.
 
 1. **The array object records lengths only.** `Vector::dims` (`crates/dotnet-value/src/object/types.rs`)
    is a `Box<[usize]>` of lengths. There is no lower bound, and "is this a vector" is inferred from
@@ -123,9 +124,10 @@ and `StoreCheckMemo::slot` in `instructions/objects/arrays.rs`, `runtime_type_of
 ### Type checks take the shape
 
 `vector_matches_array_type(loader, element, target)` becomes a function of the source shape as well.
-A vector matches `BaseType::Vector` targets only; a general array of rank r matches `BaseType::Array`
-targets of rank r; element compatibility is the existing array-element-compatible-with test in both
-cases. `System.Array`, `object`, `ICloneable`, `IList`, `IStructuralComparable` and
+A general array of rank r matches `BaseType::Array` targets of rank r. A vector matches
+`BaseType::Vector` targets and also `T[*]`, which is what `dotnet` answers; `T[*]` does not match
+`T[]`. Element compatibility is the existing array-element-compatible-with test in every case, and
+it applies the same rules again when the elements are arrays (`string[][,]` is an `object[][,]`). `System.Array`, `object`, `ICloneable`, `IList`, `IStructuralComparable` and
 `IStructuralEquatable` accept both kinds. The generic `IList<T>` family accepts vectors only (the
 probe's `a is IList<int>` is false for `int[,]` on the CLR and true on the VM today).
 
@@ -160,7 +162,9 @@ flattened index through `ArrayShape` (throwing `IndexOutOfRangeException` per di
 lower bounds), then share the element read, write and address code with `ldelem`, `stelem` and
 `ldelema`. `Set` runs the same store check as `stelem`; `Address` runs the same exact-type check as
 `ldelema` and honours a `readonly.` prefix the same way. The constructors throw `OverflowException`
-for a negative length and for a total that overflows.
+for a negative length and `OutOfMemoryException` ("Array dimensions exceeded supported range.") for
+a length or a total that is too large; `dotnet` throws the latter for `new int[65536, 65536]` and
+for `new byte[int.MaxValue, 0]`.
 
 `ldftn` or a delegate over an array accessor is not supported by this plan and fails with a named
 "not implemented" error. The C# compiler never emits one.
@@ -224,13 +228,17 @@ element size and a primitive-element check, which the array layout already holds
 Each slice ends with the probe cases it names moved into `crates/dotnet-cli/tests/fixtures/arrays/`
 as differential fixtures, and the full check matrix green.
 
-1. **Shape.** Introduce `ArrayShape`, convert every constructor and reader of `Vector::dims`, make
-   `get_Rank`, `GetLength`, `GetLowerBound`, `GetUpperBound` read it, and pass the shape to the
-   cast and store checks. No new way to create a general array yet, so `T[*]` is unreachable.
-   Probe cases fixed: `New`, `Foreach`, `IsCheck`, `CastFail`, `Covariant`, `Jagged`, `Clone`.
+1. **Shape. Done.** Introduce `ArrayShape`, convert every constructor and reader of `Vector::dims`,
+   make `get_Rank`, `GetLength`, `GetLowerBound`, `GetUpperBound` read it, and pass the shape to the
+   cast and store checks. No new way to create a general array yet, so C# cannot reach `T[*]`; IL
+   that calls `int32[*]::.ctor(int32)` now gets one.
+   Probe cases fixed: `New`, `IsCheck`, `CastFail`, `Covariant`, `Clone`, and `NegLen` from slice 2.
+   `Foreach` and `Jagged` still stop, now at the missing `Get` and `Set`: their bounds reads and
+   array store match `dotnet`, and slice 2 finishes them. See "What slice 1 found".
 2. **Accessors.** `ArrayAccessor`, its classification, and execution in `newobj`, `call` and
    `callvirt`; remove `CtorArraySentinel`. Probe cases fixed: `Set`, `Get`, `InitGet`, `Addr`,
-   `RefElem`, `StructElem`, `OOB`, `OOB2`, `NegLen`, `Rank3`, `Generic`, `Span`, `Bool`, `Double`.
+   `RefElem`, `StructElem`, `OOB`, `OOB2`, `Foreach`, `Jagged`, `Rank3`, `Generic`, `Span`, `Bool`,
+   `Double`.
    Adds one IL-authored fixture for the pair constructor, which C# cannot express.
 3. **`System.Array` members.** `GetFlat`/`SetFlat`, the `GetValue`/`SetValue` overloads, rank
    checks, `Buffer`, structural comparison. Probe cases fixed: `GetValue`, `SetValue`, `GetValue1`,
@@ -246,6 +254,26 @@ as differential fixtures, and the full check matrix green.
 
 Slices 1 and 2 are the ones user code hits. All five are committed to.
 
+### What slice 1 found
+
+- **The type comparer ignored rank too.** `int[,]` and `int[,,]` parameters were one signature, so an
+  override of one replaced the other. Conversely, `ConcreteType` equality included the lower bounds
+  C# writes in signatures, so `G<int[,]>` and the same type built with `MakeArrayType(2)` had
+  separate statics. Both now compare the element type and rank.
+- **Two-index `GetValue` and `SetValue` fail differently until slice 3.** `Rank` is now right, so
+  CoreLib's bodies pass their rank check and go on to read the array's bounds from the object's
+  memory, where the VM keeps elements. The accesses are checked and the call always ends in an
+  exception, but which one depends on the element values: `IndexOutOfRangeException`,
+  `NotSupportedException` or `AccessViolationException`, where it was `ArgumentException`. Slice 3
+  declares these overloads on the stub.
+- **`Sort`, `Reverse`, `BinarySearch` and `CopyTo` throw `RankException` for general arrays already.**
+  Their rank checks were in the stub or CoreLib and only needed a correct `Rank`. `Copy` and
+  `IndexOf` still need theirs in slice 3; `Copy` compares neither rank nor shape.
+- **Left as they were, for vectors and general arrays alike:** `Type.IsAssignableFrom` knows no array
+  covariance, and `string[]` is not an `IList<object>`. See "Not yet planned" in the
+  [plans index](README.md#not-yet-planned).
+- The Miri test in "Verification" writes through `Address`, so it belongs to slice 2.
+
 ## Verification
 
 - The 40 probe cases match `dotnet` on `net10.0`, and the same sources match when built for
@@ -253,7 +281,7 @@ Slices 1 and 2 are the ones user code hits. All five are committed to.
 - Existing fixtures and the three nextest lanes pass unchanged; `arrays/multidim_array_4.cs` stays.
 - A unit test on `ArrayShape` covers flattened-index computation with non-zero lower bounds, the
   per-dimension bounds failure, and length overflow.
-- Miri: one test that allocates a rank-2 array of object references, writes through `Address`, and
+- Miri, with slice 2: one test that allocates a rank-2 array of object references, writes through `Address`, and
   collects, in the existing heap shard. The storage layout does not change, so this checks the new
   index arithmetic and nothing else.
 - Interleaved wall time on the `end_to_end` benchmarks before and after slice 1, since the store
