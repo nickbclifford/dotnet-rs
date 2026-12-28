@@ -6,6 +6,7 @@ use std::{
     fmt::{Debug, Formatter},
     hash::Hash,
     ops::Deref,
+    path::PathBuf,
     ptr::{self, NonNull},
     sync::{
         Arc,
@@ -36,6 +37,8 @@ type RawMethodBodies = HashMap<(TypeIndex, MethodMemberIndex), Option<Arc<RawMet
 /// Original IL and physical header and exception sections of a method body.
 pub struct RawMethodBody {
     pub il: Vec<u8>,
+    /// The byte offset in `il` of each decoded instruction.
+    pub instruction_offsets: Vec<usize>,
     pub local_signature_token: u32,
     pub clauses: Vec<dotnetdll::binary::method::Exception>,
 }
@@ -70,6 +73,8 @@ type RawAttributeBlobs = HashMap<AttributeOwner, Vec<&'static [u8]>>;
 /// be read on demand. Only reflection asks for it, so loading an assembly does no work for it:
 /// each table is built on its first query and kept for the arena's lifetime.
 struct MetadataSource {
+    /// The absolute path of the file, or `None` for an image built into the VM.
+    path: Option<PathBuf>,
     bytes: &'static [u8],
     options: ReadOptions,
     method_metadata: Option<RawMethodMetadata>,
@@ -402,16 +407,18 @@ impl MetadataArena {
         self.u64_slices.lock().push(slice);
     }
 
-    /// Retains the PE image `resolution` was read from, for metadata reflection reads on demand.
+    /// Retains the PE image `resolution` was read from, and its absolute path if it is a file, for metadata reflection reads on demand.
     pub fn set_metadata_source(
         &self,
         resolution: *const Resolution<'static>,
+        path: Option<PathBuf>,
         bytes: &'static [u8],
         options: ReadOptions,
     ) {
         self.sources.lock().insert(
             resolution.addr(),
             MetadataSource {
+                path,
                 bytes,
                 options,
                 method_metadata: None,
@@ -851,6 +858,16 @@ impl ResolutionS {
             let size = u32::try_from(size)
                 .map_err(|_| ParseError::BadStructure("method body size overflow"))?;
             let il = dll.at_rva(&RVASize { rva, size })?.to_vec();
+            let mut next_offset = 0;
+            let instruction_offsets = raw
+                .body
+                .iter()
+                .map(|instruction| {
+                    let offset = next_offset;
+                    next_offset += instruction.bytesize();
+                    offset
+                })
+                .collect();
             let clauses = raw
                 .data_sections
                 .into_iter()
@@ -861,6 +878,7 @@ impl ResolutionS {
                 .collect();
             Ok(Some(Arc::new(RawMethodBody {
                 il,
+                instruction_offsets,
                 local_signature_token: token,
                 clauses,
             })))
@@ -872,6 +890,14 @@ impl ResolutionS {
                 .insert(key, body.clone());
         }
         Some(body)
+    }
+
+    /// The absolute path of the file this was read from, if it was read from one.
+    pub fn image_path(&self) -> Option<PathBuf> {
+        let arena = self.arena()?;
+        let sources = arena.sources.lock();
+        let source = sources.get(&ptr::from_ref(self.definition()).addr())?;
+        source.path.clone()
     }
 
     /// Returns the original zero-based MethodDef row for a method, if available.

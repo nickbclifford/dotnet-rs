@@ -87,6 +87,20 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
         }
         result
     }
+
+    /// Raises the exception a native method ended with. One that the native method let through
+    /// from managed code it called keeps its stack trace; one it created has none yet.
+    pub(crate) fn throw_from_native(&mut self, exception: ObjectRef<'gc>) -> StepResult {
+        self.throw_continuing(exception)
+    }
+
+    fn throw_continuing(&mut self, exception: ObjectRef<'gc>) -> StepResult {
+        if let ExceptionState::ExecutingHandler(state) = *self.exception_mode {
+            self.push_handler_unwind(state);
+        }
+        *self.exception_mode = ExceptionState::Throwing(exception, true);
+        self.handle_exception()
+    }
 }
 
 impl<'a, 'gc> ExceptionOps<'gc> for VesContext<'a, 'gc> {
@@ -184,11 +198,7 @@ impl<'a, 'gc> ExceptionOps<'gc> for VesContext<'a, 'gc> {
                 "rethrow without active exception".into(),
             )));
         };
-        if let ExceptionState::ExecutingHandler(state) = *self.exception_mode {
-            self.push_handler_unwind(state);
-        }
-        *self.exception_mode = ExceptionState::Throwing(exception, true);
-        self.handle_exception()
+        self.throw_continuing(exception)
     }
 
     #[inline]

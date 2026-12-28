@@ -30,6 +30,8 @@ use dotnet_vm_ops::ops::{ExceptionContext, ResolutionOps};
 use dotnetdll::prelude::*;
 use std::{cmp::Reverse, collections::HashMap, ops::Range};
 
+pub mod trace;
+
 fn read_exception_string_field<'gc>(
     obj: &Object<'gc>,
     _gc: &GCHandle<'gc>,
@@ -232,6 +234,8 @@ impl ExceptionHandlingSystem {
             Err(e) => return StepResult::Error(e.into()),
         };
 
+        trace::begin(ctx, gc, exception, exception_type, preserve_stack_trace);
+
         let mut existing_trace = None;
         if preserve_stack_trace {
             exception.as_object(|obj| {
@@ -379,6 +383,7 @@ impl ExceptionHandlingSystem {
             if filter_frame == Some(frame_index) {
                 break;
             }
+            trace::visit(ctx, exception, frame_index);
             let frame = &ctx.frame_stack().frames[frame_index];
             if matches!(
                 frame.sync_entry,

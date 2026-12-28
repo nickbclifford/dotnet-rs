@@ -63,9 +63,18 @@ pub fn runtime_parameter_info_intrinsic_call<'gc, T: ReflectionIntrinsicHost<'gc
     match method_name {
         "GetName" => {
             let obj = ctx.pop_obj();
-            let (_m_desc, _lookup, position) =
+            let (m_desc, _lookup, position) =
                 dotnet_vm_ops::vm_try!(resolve_runtime_parameter(ctx, obj));
-            ctx.push_string(format!("p{}", position).into());
+            // Null if the metadata names no parameter there, as for a delegate built at run time.
+            match m_desc
+                .method()
+                .parameter_metadata
+                .get(position)
+                .and_then(|metadata| metadata.as_ref()?.name.as_deref())
+            {
+                Some(name) => ctx.push_string(name.into()),
+                None => ctx.push_obj(dotnet_value::object::ObjectRef(None)),
+            }
             StepResult::Continue
         }
         "GetParameterType" => {

@@ -2059,3 +2059,11 @@ diff_test!(
     thread_interrupt_matches_dotnet,
     "tests/fixtures/threading/thread_interrupt_42.cs"
 );
+diff_test!(
+    stack_trace_matches_dotnet,
+    "tests/fixtures/exceptions/stack_trace_42.cs"
+);
+diff_test!(
+    exception_stack_trace_matches_dotnet,
+    "tests/fixtures/exceptions/exception_stack_trace_42.cs"
+);

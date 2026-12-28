@@ -4469,7 +4469,7 @@ impl<'gc> VesContext<'_, 'gc> {
                     };
                     let result = match fetched {
                         Ok(StackValue::ObjectRef(exception @ ObjectRef(Some(_)))) => {
-                            self.throw(exception)
+                            self.throw_from_native(exception)
                         }
                         Ok(_) => StepResult::internal_error("invalid native exception"),
                         Err(error) => StepResult::Error(error),

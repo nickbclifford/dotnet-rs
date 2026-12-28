@@ -198,7 +198,7 @@ impl AssemblyLoader {
         // which outlives every dereference of the handles it hands out.
         let res_s = unsafe { self.metadata.adopt_resolution(support_res_raw) };
         self.metadata
-            .set_metadata_source(res_s.as_raw(), byte_slice, support_options);
+            .set_metadata_source(res_s.as_raw(), None, byte_slice, support_options);
         let support_res = res_s.definition();
         {
             let mut external = self.external.write();

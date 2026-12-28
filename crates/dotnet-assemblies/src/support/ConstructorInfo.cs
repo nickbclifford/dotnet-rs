@@ -35,6 +35,7 @@ public class ConstructorInfo : System.Reflection.ConstructorInfo
 
     public override extern Type? DeclaringType { [MethodImpl(MethodImplOptions.InternalCall)] get; }
     public override Type? ReflectedType => DeclaringType;
+    public override System.Reflection.Module Module => DeclaringType!.Module;
 
     public override extern string Name { [MethodImpl(MethodImplOptions.InternalCall)] get; }
 

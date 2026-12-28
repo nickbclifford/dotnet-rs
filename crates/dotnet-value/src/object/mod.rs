@@ -933,6 +933,15 @@ impl<'gc> ObjectRef<'gc> {
         index
     }
 
+    /// The record of a [`HeapStorage::Opaque`] object that holds a `T`.
+    pub fn opaque_record<T: std::any::Any + Send + Sync>(&self) -> Option<std::sync::Arc<T>> {
+        self.0?;
+        self.as_heap_storage(|storage| match storage {
+            HeapStorage::Opaque(Some(state)) => state.record.clone().downcast().ok(),
+            _ => None,
+        })
+    }
+
     /// Takes the VM state out of a [`HeapStorage::Opaque`] object, leaving it empty. `None` for
     /// a null reference, any other kind of object, or state that was already taken.
     pub fn take_opaque(&self, gc: GCHandle<'gc>) -> Option<Box<heap_storage::OpaqueState<'gc>>> {

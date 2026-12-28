@@ -656,6 +656,8 @@ impl AssemblyLoader {
                 // - `System.Runtime.CompilerServices.AsyncHelpers` members the stub implements.
                 //   CoreLib's own runtime-async methods await through these, and CoreLib's
                 //   bodies are CoreCLR's continuation protocol, which the VM does not run.
+                // - `System.Diagnostics.StackFrameHelper`, through which CoreLib's `StackTrace`
+                //   and `StackFrame` constructors read the stack. The stub declares every member.
                 // - `System.Runtime.DependentHandle`, which `ConditionalWeakTable` uses. The stub
                 //   declares every member and has the same single field.
                 let parent_type_name = parent_type.type_name();
@@ -670,6 +672,7 @@ impl AssemblyLoader {
                     canonical_parent,
                     "System.RuntimeType"
                         | "System.Runtime.CompilerServices.AsyncHelpers"
+                        | "System.Diagnostics.StackFrameHelper"
                         | "System.Runtime.DependentHandle"
                 );
 
@@ -988,6 +991,11 @@ pub(crate) fn load_resolution_core(
     // SAFETY: F9.MetadataArenaOutlivesDescriptors. `arena` is the loader's own arena (callers pass
     // `AssemblyLoader::metadata`), and the loader outlives every dereference of its handles.
     let resolution = unsafe { arena.adopt_resolution(res) };
-    arena.set_metadata_source(resolution.as_raw(), byte_slice, options);
+    arena.set_metadata_source(
+        resolution.as_raw(),
+        std::path::absolute(path_ref).ok(),
+        byte_slice,
+        options,
+    );
     Ok(resolution)
 }

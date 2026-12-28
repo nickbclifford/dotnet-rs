@@ -1074,12 +1074,6 @@ const KNOWN_CLUSTERS: &[(Provider, &str, Option<Major>, &str)] = &[
     ),
     (
         RUNTIME,
-        "System.Diagnostics.StackTrace",
-        None,
-        "StackTrace and StackFrame constructors: build StackFrame objects from VM frames",
-    ),
-    (
-        RUNTIME,
         "System.Diagnostics.Tracing.EventPipeInternal",
         None,
         "the public EventSource and EventListener members; what sits behind the hooked EventSource.IsSupported counts here but does not run",
@@ -1096,7 +1090,6 @@ const KNOWN_CLUSTERS: &[(Provider, &str, Option<Major>, &str)] = &[
         None,
         "EventSource.Write; XplatEventLogger is created only if the hooked IsEventSourceLoggingEnabled says so",
     ),
-    (RUNTIME, "System.Exception", None, "Exception.TargetSite"),
     (
         RUNTIME,
         "System.GC",
