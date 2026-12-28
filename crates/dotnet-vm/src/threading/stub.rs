@@ -7,11 +7,6 @@ use dotnet_tracer::Tracer;
 use dotnet_utils::ArenaId;
 use dotnet_utils::sync::Arc;
 
-/// The single-threaded backend cannot host a fresh executor for managed ThreadStart.
-pub(crate) const fn managed_thread_workers_supported() -> bool {
-    false
-}
-
 pub struct ThreadManager {
     wake_source: Arc<WakeSource>,
 }

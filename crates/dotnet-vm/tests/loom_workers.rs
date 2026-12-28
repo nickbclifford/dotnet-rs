@@ -13,6 +13,9 @@ use loom::{
 };
 
 #[allow(dead_code)]
+#[path = "../src/threading/control.rs"]
+mod control;
+#[allow(dead_code)]
 #[path = "../src/threading/workers.rs"]
 mod workers;
 use workers::WorkerRegistry;
@@ -80,12 +83,11 @@ fn managed_join_subscription_covers_token_gap_and_terminal_completion() {
             thread_key,
             ManagedThreadMetadata {
                 id: 1,
-                delegate: None,
-                parameterized: false,
                 started: true,
                 background: false,
                 completion_index: None,
                 retained: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                control: Default::default(),
             },
         );
         let endpoint = std::sync::Arc::new(dotnet_vm::wake::WakeEndpoint::new());

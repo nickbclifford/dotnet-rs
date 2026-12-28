@@ -10691,12 +10691,11 @@ fn managed_join_returns_before_native_worker_exits() {
                     ptr,
                     crate::threading::workers::ManagedThreadMetadata {
                         id: 1,
-                        delegate: None,
-                        parameterized: false,
                         started: true,
                         background: false,
                         completion_index: Some(completion.index()),
                         retained: StdArc::new(AtomicBool::new(true)),
+                        control: Default::default(),
                     },
                 );
                 let mut ctx = engine.ves_context(gc);
@@ -10738,12 +10737,11 @@ fn managed_join_resolves_completion_published_after_start() {
     let shared = executor.shared.clone();
     let metadata = |completion_index| crate::threading::workers::ManagedThreadMetadata {
         id: 1,
-        delegate: None,
-        parameterized: false,
         started: true,
         background: false,
         completion_index,
         retained: StdArc::new(AtomicBool::new(true)),
+        control: Default::default(),
     };
     let (first, ptr) = executor
         .with_arena(|arena| {

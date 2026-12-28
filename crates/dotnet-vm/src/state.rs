@@ -1008,13 +1008,13 @@ impl<'gc> ArenaLocalState<'gc> {
 
     pub(crate) fn with_wake(wake: Arc<crate::wake::WakeEndpoint>) -> Self {
         Self {
+            managed_threads: ManagedThreadLocalState::new(&wake),
             wake,
             heap: HeapManager::new(),
             reflection: ReflectionLocalState::new(),
             enum_infos: RefCell::new(HashMap::new()),
             active_borrows: Cell::new(0),
             pinvoke_last_error: 0,
-            managed_threads: ManagedThreadLocalState::new(),
         }
     }
 }

@@ -25,7 +25,7 @@ use dotnet_vm_data::FrameReturnDestination;
 use dotnet_vm_ops::MemoryOps;
 use dotnet_vm_ops::SupportSlotOps;
 use dotnet_vm_ops::effects::{
-    NativeBackend, NativeCall, NativeControl, NativeDispatchMode, NativeFailure,
+    MonitorOperation, NativeBackend, NativeCall, NativeControl, NativeDispatchMode, NativeFailure,
     NativeFamilyOperation, NativeFuture, NativeInitClaim, NativeInitProbe, NativeIntrinsicHost,
     NativeInvocation, NativeOperandView, NativeOperationRoots, NativePoll, NativePrepareError,
     NativeRegion, NativeRequest, NativeResult, NativeSelection, NativeSelector, NativeSyncHandler,
@@ -298,6 +298,17 @@ impl PendingWait {
         }
     }
 
+    /// Whether the guest asked for this wait, so that `ThreadState` reports it and
+    /// `Thread.Interrupt` ends it.
+    fn is_guest_wait(&self) -> bool {
+        match self {
+            Self::Monitor(wait) => wait.interruptible,
+            Self::MonitorWait(_) | Self::Event(_) | Self::Sleep(..) => true,
+            Self::Finalizers(..) => false,
+            Self::Initializer(_, wait, _) => wait.is_guest_wait(),
+        }
+    }
+
     fn identity(&self) -> ParkWaitIdentity {
         match self {
             Self::Monitor(wait) => ParkWaitIdentity::Monitor(wait.generation),
@@ -476,6 +487,7 @@ pub(crate) struct PendingEvent {
 pub(crate) struct PendingMonitor {
     pub(crate) block: crate::sync::Arc<crate::sync::SyncBlock>,
     pub(crate) deadline: Option<std::time::Instant>,
+    interruptible: bool,
     generation: u64,
     subscription: Option<crate::wake::WakeSubscription>,
     // INVARIANT: F1.GcHandleRooted — the activation's traced root set retains this object while its monitor is pending.
@@ -2413,6 +2425,9 @@ impl<'gc> VesContext<'_, 'gc> {
         let ticket = self.call_state.native.last().and_then(|work| {
             let wait = work.wait.as_ref()?;
             let plan = wait.park_plan(|| finalizers_active)?;
+            if wait.is_guest_wait() {
+                self.local.managed_threads.control().set_waiting(true);
+            }
             Some(ParkTicket::new(work, wait, plan))
         });
         ticket.map_or(
@@ -3751,6 +3766,12 @@ impl<'gc> VesContext<'_, 'gc> {
                 result = Some(false);
             }
         }
+        if result.is_none()
+            && wait.interruptible
+            && self.local.managed_threads.control().take_interrupt()
+        {
+            return self.interrupt_wait(work, wait.generation);
+        }
         if let Some(acquired) = result {
             if acquired
                 && work.synchronized_entry
@@ -3784,6 +3805,35 @@ impl<'gc> VesContext<'_, 'gc> {
         }
     }
 
+    /// Resume the activation with `ThreadInterruptedException` in place of the wait's reply.
+    fn interrupt_wait(&mut self, work: NativeActivation<'gc>, generation: u64) -> DriverTransition {
+        if let Err(error) = work.owner.control.interrupt(generation) {
+            self.cleanup_native_activation(work);
+            return DriverTransition::Step(StepResult::Error(error));
+        }
+        self.call_state.native.push(work);
+        DriverTransition::Step(StepResult::Continue)
+    }
+
+    fn finish_monitor_wait(
+        &mut self,
+        work: NativeActivation<'gc>,
+        generation: u64,
+        end: crate::sync::WaitEnd,
+    ) -> DriverTransition {
+        use crate::sync::WaitEnd;
+        let pulsed = match end {
+            WaitEnd::Pulsed => true,
+            WaitEnd::TimedOut => false,
+            WaitEnd::Interrupted => return self.interrupt_wait(work, generation),
+        };
+        if let Err(error) = work.owner.control.reply_monitor(generation, pulsed) {
+            return DriverTransition::Step(StepResult::Error(error));
+        }
+        self.call_state.native.push(work);
+        DriverTransition::Step(StepResult::Continue)
+    }
+
     fn advance_monitor_wait(
         &mut self,
         mut work: NativeActivation<'gc>,
@@ -3791,12 +3841,12 @@ impl<'gc> VesContext<'_, 'gc> {
     ) -> DriverTransition {
         let stopped = self.native_collection_pressure();
         if !stopped {
-            if let Some(pulsed) = pending.wait.poll(self.thread_id()) {
-                if let Err(error) = work.owner.control.reply_monitor(pending.generation, pulsed) {
-                    return DriverTransition::Step(StepResult::Error(error));
-                }
-                self.call_state.native.push(work);
-                return DriverTransition::Step(StepResult::Continue);
+            let control = self.local.managed_threads.control();
+            if control.is_interrupt_pending() {
+                pending.wait.interrupt_with(|| control.take_interrupt());
+            }
+            if let Some(end) = pending.wait.poll(self.thread_id()) {
+                return self.finish_monitor_wait(work, pending.generation, end);
             }
             #[cfg(test)]
             wait_test_hook(WaitTestPoint::Probed);
@@ -3805,12 +3855,8 @@ impl<'gc> VesContext<'_, 'gc> {
             }
             #[cfg(test)]
             wait_test_hook(WaitTestPoint::Registered);
-            if let Some(pulsed) = pending.wait.poll(self.thread_id()) {
-                if let Err(error) = work.owner.control.reply_monitor(pending.generation, pulsed) {
-                    return DriverTransition::Step(StepResult::Error(error));
-                }
-                self.call_state.native.push(work);
-                return DriverTransition::Step(StepResult::Continue);
+            if let Some(end) = pending.wait.poll(self.thread_id()) {
+                return self.finish_monitor_wait(work, pending.generation, end);
             }
         }
         work.wait = Some(PendingWait::MonitorWait(pending));
@@ -3829,6 +3875,13 @@ impl<'gc> VesContext<'_, 'gc> {
     ) -> DriverTransition {
         let stopped = self.native_collection_pressure();
         if !stopped {
+            // Even a wait that could end at once receives a pending interrupt. Dropping the
+            // registration hands back anything it was granted.
+            if self.local.managed_threads.control().take_interrupt() {
+                let generation = pending.generation;
+                drop(pending);
+                return self.interrupt_wait(work, generation);
+            }
             let mut result = pending.wait.poll();
             if result.is_none() {
                 #[cfg(test)]
@@ -3918,6 +3971,9 @@ impl<'gc> VesContext<'_, 'gc> {
         deadline: Option<std::time::Instant>,
     ) -> DriverTransition {
         let stopped = self.native_collection_pressure();
+        if !stopped && self.local.managed_threads.control().take_interrupt() {
+            return self.interrupt_wait(work, generation);
+        }
         if !stopped && deadline.is_some_and(|d| std::time::Instant::now() >= d) {
             if let Err(error) = work.owner.control.reply_sleep(generation) {
                 return DriverTransition::Step(StepResult::Error(error));
@@ -3942,6 +3998,11 @@ impl<'gc> VesContext<'_, 'gc> {
         mut subscription: Option<Box<dyn dotnet_vm_ops::effects::NativeInitRegistration>>,
     ) -> DriverTransition {
         let stopped = self.native_collection_pressure();
+        if !stopped && wait.is_guest_wait() && self.local.managed_threads.control().take_interrupt()
+        {
+            drop(subscription);
+            return self.interrupt_wait(work, generation);
+        }
         if !stopped && !wait.ready() {
             #[cfg(test)]
             wait_test_hook(WaitTestPoint::Probed);
@@ -4007,7 +4068,7 @@ impl<'gc> VesContext<'_, 'gc> {
             return DriverTransition::Step(StepResult::internal_error("native caller changed"));
         }
         if let Some(wait) = work.wait.take() {
-            return match wait {
+            let transition = match wait {
                 PendingWait::Monitor(wait) => self.advance_monitor(work, wait),
                 PendingWait::MonitorWait(wait) => self.advance_monitor_wait(work, wait),
                 PendingWait::Event(wait) => self.advance_event_wait(work, wait),
@@ -4021,6 +4082,15 @@ impl<'gc> VesContext<'_, 'gc> {
                     self.advance_initializer(work, generation, wait, subscription)
                 }
             };
+            let still_waiting = self
+                .call_state
+                .native
+                .last()
+                .is_some_and(|work| work.wait.is_some());
+            if !still_waiting {
+                self.local.managed_threads.control().set_waiting(false);
+            }
+            return transition;
         }
         if work.pending.is_some() {
             if self.native_collection_pressure() {
@@ -4105,7 +4175,7 @@ impl<'gc> VesContext<'_, 'gc> {
                         },
                     )
                 }
-                NativeRequest::Monitor(generation, object, deadline, is_wait)
+                NativeRequest::Monitor(generation, object, deadline, operation)
                     if work.operands.is_empty() =>
                 {
                     let value = {
@@ -4134,7 +4204,7 @@ impl<'gc> VesContext<'_, 'gc> {
                     {
                         return DriverTransition::Step(StepResult::Error(error));
                     }
-                    if is_wait {
+                    if operation == MonitorOperation::Wait {
                         #[cfg(not(feature = "multithreading"))]
                         if deadline.is_none() {
                             return DriverTransition::Step(StepResult::internal_error(
@@ -4163,6 +4233,7 @@ impl<'gc> VesContext<'_, 'gc> {
                         PendingMonitor {
                             block,
                             deadline,
+                            interruptible: operation == MonitorOperation::Enter,
                             generation,
                             subscription: None,
                             _object: object,

@@ -2,15 +2,17 @@
 //!
 //! This deliberately lives apart from [`super::ThreadManager`]: the manager is shared between
 //! arenas and must never retain arena-branded GC references. These records belong to the parent
-//! executor arenas and keep thread objects, delegates and start arguments alive while a worker
-//! may use them. A completion flag removes these roots during the next trace or record edit.
+//! executor arenas and keep thread objects and their start helpers alive while a worker may use
+//! them. A completion flag removes these roots during the next trace or record edit.
 //! Unstarted thread records remain rooted until arena teardown.
 
+use super::control::ThreadControl;
+use crate::wake::WakeEndpoint;
 use dotnet_utils::sync::AtomicI32;
 use dotnet_value::object::ObjectRef;
 use gc_arena::{Collect, collect::Trace};
 use std::{
-    cell::{Cell, RefCell, RefMut},
+    cell::{Cell, RefCell},
     collections::HashMap,
     sync::{
         Arc,
@@ -39,25 +41,27 @@ fn allocate_managed_id(counter: &AtomicI32) -> i32 {
 #[cfg(feature = "multithreading")]
 pub(crate) struct WorkerStart {
     pub(crate) thread: dotnet_value::object::ObjectPtr,
-    pub(crate) delegate: dotnet_value::object::ObjectPtr,
-    pub(crate) argument: Option<dotnet_value::object::ObjectPtr>,
+    /// CoreLib's `Thread.StartHelper`, which holds the delegate, its argument and the captured
+    /// `ExecutionContext`.
+    pub(crate) start_helper: dotnet_value::object::ObjectPtr,
     pub(crate) id: i32,
     pub(crate) retained: Arc<AtomicBool>,
+    pub(crate) control: Arc<ThreadControl>,
 }
 
 /// Per-managed-Thread roots retained by a creating or starting executor arena.
 pub(crate) struct ManagedThreadRecord<'gc> {
-    /// The managed delegate supplied to `Thread(ThreadStart)`.
-    pub(crate) thread_start: ObjectRef<'gc>,
-    pub(crate) start_argument: ObjectRef<'gc>,
+    /// The `Thread.StartHelper` a starting thread hands to its worker. Null before that, while
+    /// the Thread object itself still refers to it.
+    pub(crate) start_helper: ObjectRef<'gc>,
     pub(crate) retained: Arc<AtomicBool>,
 }
 
+#[cfg(any(feature = "multithreading", test))]
 impl<'gc> ManagedThreadRecord<'gc> {
-    pub(crate) fn new(thread_start: ObjectRef<'gc>, retained: Arc<AtomicBool>) -> Self {
+    pub(crate) fn new(start_helper: ObjectRef<'gc>, retained: Arc<AtomicBool>) -> Self {
         Self {
-            thread_start,
-            start_argument: ObjectRef(None),
+            start_helper,
             retained,
         }
     }
@@ -66,11 +70,12 @@ impl<'gc> ManagedThreadRecord<'gc> {
 /// GC-bearing managed-Thread records owned by one executor arena.
 ///
 /// The keys are allocated managed `System.Threading.Thread` objects. The values retain their
-/// associated delegates and start arguments while the worker is running.
+/// start helpers while the worker is running.
 pub(crate) struct ManagedThreadLocalState<'gc> {
     records: RefCell<HashMap<ObjectRef<'gc>, ManagedThreadRecord<'gc>>>,
     current: RefCell<Option<ObjectRef<'gc>>>,
     current_id: Cell<i32>,
+    control: RefCell<Arc<ThreadControl>>,
     #[cfg(not(feature = "multithreading"))]
     background: Cell<bool>,
     #[cfg(not(feature = "multithreading"))]
@@ -81,14 +86,30 @@ pub(crate) struct ManagedThreadLocalState<'gc> {
     finalizer_id: Cell<i32>,
     #[cfg(not(feature = "multithreading"))]
     finalizer_background: Cell<bool>,
+    #[cfg(not(feature = "multithreading"))]
+    finalizer_control: Arc<ThreadControl>,
 }
 
 impl<'gc> ManagedThreadLocalState<'gc> {
-    pub(crate) fn new() -> Self {
+    /// State for a thread that sleeps on `wake`.
+    pub(crate) fn new(wake: &Arc<WakeEndpoint>) -> Self {
+        let control = || {
+            let control = ThreadControl::default();
+            control.attach(wake);
+            #[cfg_attr(
+                not(feature = "multithreading"),
+                expect(
+                    clippy::arc_with_non_send_sync,
+                    reason = "single-threaded builds use compat locks"
+                )
+            )]
+            Arc::new(control)
+        };
         Self {
             records: RefCell::new(HashMap::new()),
             current: RefCell::new(None),
             current_id: Cell::new(next_managed_id()),
+            control: RefCell::new(control()),
             #[cfg(not(feature = "multithreading"))]
             background: Cell::new(false),
             #[cfg(not(feature = "multithreading"))]
@@ -99,6 +120,8 @@ impl<'gc> ManagedThreadLocalState<'gc> {
             finalizer_id: Cell::new(next_managed_id()),
             #[cfg(not(feature = "multithreading"))]
             finalizer_background: Cell::new(true),
+            #[cfg(not(feature = "multithreading"))]
+            finalizer_control: control(),
         }
     }
 
@@ -132,9 +155,28 @@ impl<'gc> ManagedThreadLocalState<'gc> {
         self.current_id.get()
     }
 
+    /// The running thread's control.
+    pub(crate) fn control(&self) -> Arc<ThreadControl> {
+        #[cfg(not(feature = "multithreading"))]
+        if self.finalizer_active.get() {
+            return self.finalizer_control.clone();
+        }
+        self.control.borrow().clone()
+    }
+
+    /// Takes on the identity the thread was given when its Thread object was created.
     #[cfg(feature = "multithreading")]
-    pub(crate) fn set_current_id(&self, id: i32) {
+    pub(crate) fn adopt(
+        &self,
+        thread: ObjectRef<'gc>,
+        id: i32,
+        control: Arc<ThreadControl>,
+        wake: &Arc<WakeEndpoint>,
+    ) {
+        self.set_current(thread);
         self.current_id.set(id);
+        control.attach(wake);
+        *self.control.borrow_mut() = control;
     }
 
     #[cfg(not(feature = "multithreading"))]
@@ -148,6 +190,17 @@ impl<'gc> ManagedThreadLocalState<'gc> {
             Some(self.current_id.get())
         } else if *self.finalizer_current.borrow() == Some(thread) {
             Some(self.finalizer_id.get())
+        } else {
+            None
+        }
+    }
+
+    #[cfg(not(feature = "multithreading"))]
+    pub(crate) fn control_for(&self, thread: ObjectRef<'gc>) -> Option<Arc<ThreadControl>> {
+        if *self.current.borrow() == Some(thread) {
+            Some(self.control.borrow().clone())
+        } else if *self.finalizer_current.borrow() == Some(thread) {
+            Some(self.finalizer_control.clone())
         } else {
             None
         }
@@ -172,24 +225,19 @@ impl<'gc> ManagedThreadLocalState<'gc> {
         Some(flag.get())
     }
 
+    #[cfg(any(feature = "multithreading", test))]
     pub(crate) fn records_write(
         &self,
-    ) -> RefMut<'_, HashMap<ObjectRef<'gc>, ManagedThreadRecord<'gc>>> {
+    ) -> std::cell::RefMut<'_, HashMap<ObjectRef<'gc>, ManagedThreadRecord<'gc>>> {
         let mut records = self.records.borrow_mut();
         records.retain(|_, record| record.retained.load(Ordering::Acquire));
         records
     }
 }
 
-impl<'gc> Default for ManagedThreadLocalState<'gc> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-// SAFETY: F5.TracesEveryGcRef — both segment Threads and every retained record's Thread key,
-// delegate and start argument are traced. Completed records are removed before tracing so no
-// untraced `Gc` remains in this root. IDs and retention flags contain no GC-managed references.
+// SAFETY: F5.TracesEveryGcRef — both segment Threads and every retained record's Thread key and
+// start helper are traced. Completed records are removed before tracing so no untraced `Gc`
+// remains in this root. IDs, controls and retention flags contain no GC-managed references.
 unsafe impl<'gc> Collect<'gc> for ManagedThreadLocalState<'gc> {
     fn trace<Tr: Trace<'gc>>(&self, cc: &mut Tr) {
         self.current.borrow().trace(cc);
@@ -199,8 +247,7 @@ unsafe impl<'gc> Collect<'gc> for ManagedThreadLocalState<'gc> {
         records.retain(|_, record| record.retained.load(Ordering::Acquire));
         for (thread, record) in records.iter() {
             thread.trace(cc);
-            record.thread_start.trace(cc);
-            record.start_argument.trace(cc);
+            record.start_helper.trace(cc);
         }
     }
 }
@@ -262,22 +309,14 @@ mod tests {
                 handle,
                 HeapStorage::Str(CLRString::from("unstarted thread")),
             );
-            let unstarted_delegate = ObjectRef::new(
-                handle,
-                HeapStorage::Str(CLRString::from("unstarted delegate")),
-            );
             let thread = ObjectRef::new(handle, HeapStorage::Str(CLRString::from("parent thread")));
-            let delegate =
-                ObjectRef::new(handle, HeapStorage::Str(CLRString::from("parent delegate")));
-            let argument =
-                ObjectRef::new(handle, HeapStorage::Str(CLRString::from("parent argument")));
+            let helper = ObjectRef::new(handle, HeapStorage::Str(CLRString::from("parent helper")));
             let state = &engine.stack.local.managed_threads;
             state.records_write().insert(
                 unstarted_thread,
-                ManagedThreadRecord::new(unstarted_delegate, unstarted_retained.clone()),
+                ManagedThreadRecord::new(ObjectRef(None), unstarted_retained.clone()),
             );
-            let mut record = ManagedThreadRecord::new(delegate, parent_retained.clone());
-            record.start_argument = argument;
+            let record = ManagedThreadRecord::new(helper, parent_retained.clone());
             state.records_write().insert(thread, record);
 
             let records = state.records.borrow();
@@ -285,19 +324,13 @@ mod tests {
             let unstarted = records
                 .get(&unstarted_thread)
                 .expect("unstarted Thread record");
-            assert_ne!(unstarted.thread_start, ObjectRef(None));
-            assert_eq!(unstarted.start_argument, ObjectRef(None));
+            assert_eq!(unstarted.start_helper, ObjectRef(None));
             let record = records.get(&thread).expect("parent Thread record");
             assert_ne!(thread, ObjectRef(None));
-            assert_ne!(record.thread_start, ObjectRef(None));
-            assert_ne!(record.start_argument, ObjectRef(None));
+            assert_ne!(record.start_helper, ObjectRef(None));
             assert!(matches!(
-                record.thread_start.0.unwrap().borrow().storage,
-                HeapStorage::Str(ref text) if text.as_string() == "parent delegate"
-            ));
-            assert!(matches!(
-                record.start_argument.0.unwrap().borrow().storage,
-                HeapStorage::Str(ref text) if text.as_string() == "parent argument"
+                record.start_helper.0.unwrap().borrow().storage,
+                HeapStorage::Str(ref text) if text.as_string() == "parent helper"
             ));
         });
 
@@ -305,13 +338,9 @@ mod tests {
             // SAFETY: F1.GcHandleRooted — the engine is this arena's live root for the whole mutation.
             let handle = unsafe { test_gc_handle(gc, engine) };
             let thread = ObjectRef::new(handle, HeapStorage::Str(CLRString::from("other thread")));
-            let delegate =
-                ObjectRef::new(handle, HeapStorage::Str(CLRString::from("other delegate")));
-            let argument =
-                ObjectRef::new(handle, HeapStorage::Str(CLRString::from("other argument")));
+            let helper = ObjectRef::new(handle, HeapStorage::Str(CLRString::from("other helper")));
             let state = &engine.stack.local.managed_threads;
-            let mut record = ManagedThreadRecord::new(delegate, other_retained.clone());
-            record.start_argument = argument;
+            let record = ManagedThreadRecord::new(helper, other_retained.clone());
             state.records_write().insert(thread, record);
             assert_eq!(state.records.borrow().len(), 1);
 
@@ -334,8 +363,7 @@ mod tests {
                 .next()
                 .expect("unstarted Thread record remains");
             assert_ne!(*thread, ObjectRef(None));
-            assert_ne!(record.thread_start, ObjectRef(None));
-            assert_eq!(record.start_argument, ObjectRef(None));
+            assert_eq!(record.start_helper, ObjectRef(None));
             assert!(
                 record.retained.load(Ordering::Acquire),
                 "unstarted Thread roots remain until arena teardown"

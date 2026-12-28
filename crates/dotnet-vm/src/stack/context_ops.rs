@@ -23,10 +23,9 @@ use dotnet_value::{
 use dotnet_vm_ops::MemoryOps;
 use dotnet_vm_ops::ops::StackOps;
 use dotnetdll::prelude::{MethodMemberIndex, MethodType};
-use std::{
-    ptr::NonNull,
-    sync::{Arc as StdArc, atomic::AtomicBool},
-};
+#[cfg(feature = "multithreading")]
+use std::sync::atomic::AtomicBool;
+use std::{ptr::NonNull, sync::Arc as StdArc};
 
 impl<'a, 'gc> VesContext<'a, 'gc> {
     /// Save the executing handler before starting nested exception control flow.
@@ -521,6 +520,55 @@ impl<'a, 'gc> dotnet_intrinsics_threading::StackSlotWriteHost<'gc> for VesContex
     }
 }
 
+const THREAD_NOT_STARTABLE: &str = "Thread is running or terminated; it cannot restart.";
+
+/// Writes a field that CoreLib's `System.Threading.Thread` declares. A `bool` field is a `u8`.
+pub(crate) fn write_thread_field<'gc, V: dotnet_value::layout::FieldType>(
+    thread: ObjectRef<'gc>,
+    field: &str,
+    value: V,
+) {
+    thread.as_object(|object| {
+        object
+            .instance_storage
+            .field::<V>(object.description, field)
+            .expect("System.Threading.Thread field")
+            .write(value);
+    });
+}
+
+fn read_thread_flag(thread: ObjectRef<'_>, field: &str) -> bool {
+    thread.as_object(|object| {
+        object
+            .instance_storage
+            .field::<u8>(object.description, field)
+            .expect("System.Threading.Thread field")
+            .read()
+            != 0
+    })
+}
+
+/// What the CLR fills in on a new Thread object.
+fn initialize_thread_fields(thread: ObjectRef<'_>, id: i32) {
+    const NORMAL_PRIORITY: i32 = 2;
+    write_thread_field(thread, "_managedThreadId", id);
+    write_thread_field(thread, "_priority", NORMAL_PRIORITY);
+}
+
+/// Moves the `StartHelper` out of a Thread that is being started.
+#[cfg(feature = "multithreading")]
+fn take_start_helper<'gc>(thread: ObjectRef<'gc>) -> ObjectRef<'gc> {
+    thread.as_object(|object| {
+        let field = object
+            .instance_storage
+            .field::<ObjectRef<'gc>>(object.description, "_startHelper")
+            .expect("System.Threading.Thread field");
+        let helper = field.read();
+        field.write(ObjectRef(None));
+        helper
+    })
+}
+
 impl<'a, 'gc> dotnet_intrinsics_threading::ManagedThreadHost<'gc> for VesContext<'a, 'gc> {
     fn threading_current_thread(&mut self, thread_type: TypeDescription) -> StepResult {
         let thread = match self.local.managed_threads.current() {
@@ -535,14 +583,14 @@ impl<'a, 'gc> dotnet_intrinsics_threading::ManagedThreadHost<'gc> for VesContext
                     thread.as_ptr().unwrap(),
                     crate::threading::workers::ManagedThreadMetadata {
                         id: self.local.managed_threads.current_id(),
-                        delegate: None,
-                        parameterized: false,
                         started: true,
                         background: self.parked_finalizer_caller.is_some(),
                         completion_index: None,
                         retained: StdArc::new(AtomicBool::new(true)),
+                        control: self.local.managed_threads.control(),
                     },
                 );
+                initialize_thread_fields(thread, self.local.managed_threads.current_id());
                 thread
             }
         };
@@ -550,155 +598,217 @@ impl<'a, 'gc> dotnet_intrinsics_threading::ManagedThreadHost<'gc> for VesContext
         StepResult::Continue
     }
 
-    fn threading_new_managed_thread(
-        &mut self,
-        thread_type: TypeDescription,
-        thread_start: ObjectRef<'gc>,
-        parameterized: bool,
-    ) -> StepResult {
-        if !crate::threading::managed_thread_workers_supported() {
-            return self.throw_by_name_with_message(
+    fn threading_initialize_thread(&mut self, thread: ObjectRef<'gc>) -> StepResult {
+        #[cfg(not(feature = "multithreading"))]
+        {
+            let _ = thread;
+            self.throw_by_name_with_message(
                 "System.PlatformNotSupportedException",
                 "Managed Thread(ThreadStart) requires the multithreading feature.",
-            );
+            )
         }
-
-        let thread = dotnet_vm_ops::vm_try!(self.new_object(thread_type));
-        let thread = ObjectRef::new(self.gc, HeapStorage::Obj(Box::new(thread)));
-        self.register_new_object(&thread);
-        let retained = StdArc::new(AtomicBool::new(true));
-        self.local.managed_threads.records_write().insert(
-            thread,
-            crate::threading::local::ManagedThreadRecord::new(thread_start, retained.clone()),
-        );
         #[cfg(feature = "multithreading")]
-        self.shared.workers.register_managed_thread(
-            thread.as_ptr().unwrap(),
-            crate::threading::workers::ManagedThreadMetadata {
-                id: crate::threading::local::next_managed_id(),
-                delegate: thread_start.as_ptr(),
-                parameterized,
-                started: false,
-                background: false,
-                completion_index: None,
-                retained,
-            },
-        );
-        #[cfg(not(feature = "multithreading"))]
-        let _ = parameterized;
-        self.push_obj(thread);
-        StepResult::Continue
+        {
+            let retained = StdArc::new(AtomicBool::new(true));
+            self.local.managed_threads.records_write().insert(
+                thread,
+                crate::threading::local::ManagedThreadRecord::new(
+                    ObjectRef(None),
+                    retained.clone(),
+                ),
+            );
+            let id = crate::threading::local::next_managed_id();
+            self.shared.workers.register_managed_thread(
+                thread.as_ptr().expect("Thread constructor receiver"),
+                crate::threading::workers::ManagedThreadMetadata {
+                    id,
+                    started: false,
+                    background: false,
+                    completion_index: None,
+                    retained,
+                    control: Default::default(),
+                },
+            );
+            initialize_thread_fields(thread, id);
+            StepResult::Continue
+        }
     }
 
-    fn threading_start_managed_thread(
-        &mut self,
-        thread: ObjectRef<'gc>,
-        argument: ObjectRef<'gc>,
-        has_argument: bool,
-    ) -> StepResult {
+    fn threading_start_managed_thread(&mut self, thread: ObjectRef<'gc>) -> StepResult {
+        #[cfg(not(feature = "multithreading"))]
+        {
+            // Only the entry and finalizer threads have Thread objects here.
+            let _ = thread;
+            self.throw_by_name_with_message(
+                "System.Threading.ThreadStateException",
+                THREAD_NOT_STARTABLE,
+            )
+        }
+        #[cfg(feature = "multithreading")]
+        {
+            let ptr = thread.as_ptr().expect("Thread.StartCore receiver");
+            let Some(metadata) = self.shared.workers.begin_managed_thread(ptr) else {
+                return self.throw_by_name_with_message(
+                    "System.Threading.ThreadStateException",
+                    THREAD_NOT_STARTABLE,
+                );
+            };
+            let helper_type = dotnet_vm_ops::vm_try!(
+                self.loader()
+                    .corlib_type("System.Threading.Thread+StartHelper")
+            );
+            let run = helper_type
+                .definition()
+                .methods
+                .iter()
+                .position(|method| method.name == "Run")
+                .expect("Thread.StartHelper.Run");
+            let run = MethodDescription::new(
+                helper_type,
+                GenericLookup::default(),
+                MethodMemberIndex::Method(run),
+            );
+            // From here on the helper is the worker's: a later call must find none, as on the
+            // CLR. This arena's record roots it until the worker completes.
+            let start_helper = take_start_helper(thread);
+            self.local
+                .managed_threads
+                .records_write()
+                .entry(thread)
+                .or_insert_with(|| {
+                    crate::threading::local::ManagedThreadRecord::new(
+                        ObjectRef(None),
+                        metadata.retained.clone(),
+                    )
+                })
+                .start_helper = start_helper;
+            crate::threading::spawn_thread_start(
+                self.shared.clone(),
+                run,
+                GenericLookup::default(),
+                crate::threading::local::WorkerStart {
+                    thread: ptr,
+                    start_helper: start_helper.as_ptr().expect("unstarted Thread's helper"),
+                    id: metadata.id,
+                    retained: metadata.retained,
+                    control: metadata.control,
+                },
+            )
+            .expect("multithreaded worker spawn");
+            StepResult::Continue
+        }
+    }
+
+    fn threading_state(&mut self, thread: ObjectRef<'gc>) -> StepResult {
         if thread.0.is_none() {
             return self.throw_by_name_with_message(
                 "System.NullReferenceException",
                 dotnet_vm_ops::NULL_REF_MSG,
             );
         }
-
-        if !crate::threading::managed_thread_workers_supported() {
-            return self.throw_by_name_with_message(
-                "System.PlatformNotSupportedException",
-                "Managed Thread(ThreadStart) requires the multithreading feature.",
-            );
-        }
-
+        // System.Threading.ThreadState
+        const BACKGROUND: i32 = 4;
+        const UNSTARTED: i32 = 8;
+        const STOPPED: i32 = 16;
+        const WAIT_SLEEP_JOIN: i32 = 32;
         #[cfg(feature = "multithreading")]
-        {
-            let ptr = thread.as_ptr().expect("non-null thread");
-            let Some(metadata) = self.shared.workers.managed_thread(ptr) else {
-                return self.throw_by_name_with_message(
-                    "System.Threading.ThreadStateException",
-                    "Thread is not startable.",
-                );
-            };
-            if metadata.started {
-                return self.throw_by_name_with_message(
-                    "System.Threading.ThreadStateException",
-                    "Thread has already started.",
-                );
-            }
-            if has_argument && !metadata.parameterized {
-                return self.throw_by_name_with_message(
-                    "System.InvalidOperationException",
-                    "Thread was not created with a ParameterizedThreadStart.",
-                );
-            }
-            let support = self
-                .loader()
-                .get_assembly(dotnet_assemblies::SUPPORT_ASSEMBLY)
-                .expect("support assembly");
-            let (index, _) = support
-                .definition()
-                .enumerate_type_definitions()
-                .find(|(_, ty)| ty.type_name() == "DotnetRs.ThreadStartRunner")
-                .expect("thread start runner type");
-            let ty = TypeDescription::new(support, index);
-            let method_name = if metadata.parameterized {
-                "RunParameterized"
-            } else {
-                "Run"
-            };
-            let index = ty
-                .definition()
-                .methods
-                .iter()
-                .position(|method| method.name == method_name)
-                .expect("thread start runner method");
-            let runner = MethodDescription::new(
-                ty,
-                GenericLookup::default(),
-                MethodMemberIndex::Method(index),
-            );
-            if self.shared.workers.begin_managed_thread(ptr).is_none() {
-                return self.throw_by_name_with_message(
-                    "System.Threading.ThreadStateException",
-                    "Thread has already started.",
-                );
-            }
-            let delegate_ptr = metadata.delegate.expect("start delegate");
-            // SAFETY: F1.GcHandleRooted — the creating arena roots the delegate until this worker
-            // completes.
-            let delegate =
-                unsafe { ObjectRef::from_storage_ptr(delegate_ptr.as_ptr().cast_mut().cast()) };
-            {
-                let mut records = self.local.managed_threads.records_write();
-                let record = records.entry(thread).or_insert_with(|| {
-                    crate::threading::local::ManagedThreadRecord::new(
-                        delegate,
-                        metadata.retained.clone(),
-                    )
-                });
-                record.start_argument = argument;
-            }
-            let start = crate::threading::local::WorkerStart {
-                thread: ptr,
-                delegate: delegate_ptr,
-                argument: argument.as_ptr(),
-                id: metadata.id,
-                retained: metadata.retained.clone(),
-            };
-            crate::threading::spawn_thread_start(
-                self.shared.clone(),
-                runner,
-                GenericLookup::default(),
-                start,
-            )
-            .expect("multithreaded worker spawn");
-            StepResult::Continue
-        }
+        let state = {
+            use crate::threading::workers::ThreadPhase;
+            let workers = &self.shared.workers;
+            let ptr = thread.as_ptr().unwrap();
+            workers
+                .managed_thread(ptr)
+                .zip(workers.thread_phase(ptr))
+                .map(|(metadata, phase)| {
+                    let background = if metadata.background { BACKGROUND } else { 0 };
+                    match phase {
+                        ThreadPhase::Unstarted => UNSTARTED | background,
+                        ThreadPhase::Running if metadata.control.is_waiting() => {
+                            WAIT_SLEEP_JOIN | background
+                        }
+                        ThreadPhase::Running => background,
+                        ThreadPhase::Stopped => STOPPED,
+                    }
+                })
+        };
         #[cfg(not(feature = "multithreading"))]
-        {
-            let _ = (argument, has_argument);
-            unreachable!("single-threaded workers are not supported")
+        let state = {
+            let _ = (UNSTARTED, STOPPED);
+            let threads = &self.local.managed_threads;
+            threads
+                .control_for(thread)
+                .zip(threads.background_for(thread, None))
+                .map(|(control, background)| {
+                    (if control.is_waiting() {
+                        WAIT_SLEEP_JOIN
+                    } else {
+                        0
+                    }) | if background { BACKGROUND } else { 0 }
+                })
+        };
+        match state {
+            Some(state) => {
+                self.push_i32(state);
+                StepResult::Continue
+            }
+            None => self.throw_by_name_with_message(
+                "System.Threading.ThreadStateException",
+                "Unknown managed thread.",
+            ),
         }
+    }
+
+    fn threading_interrupt(&mut self, thread: ObjectRef<'gc>) -> StepResult {
+        if thread.0.is_none() {
+            return self.throw_by_name_with_message(
+                "System.NullReferenceException",
+                dotnet_vm_ops::NULL_REF_MSG,
+            );
+        }
+        #[cfg(feature = "multithreading")]
+        let control = self
+            .shared
+            .workers
+            .managed_thread(thread.as_ptr().unwrap())
+            .map(|metadata| metadata.control);
+        #[cfg(not(feature = "multithreading"))]
+        let control = self.local.managed_threads.control_for(thread);
+        match control {
+            Some(control) => {
+                control.interrupt();
+                StepResult::Continue
+            }
+            None => self.throw_by_name_with_message(
+                "System.Threading.ThreadStateException",
+                "Unknown managed thread.",
+            ),
+        }
+    }
+
+    fn threading_set_priority(&mut self, thread: ObjectRef<'gc>, priority: i32) -> StepResult {
+        if thread.0.is_none() {
+            return self.throw_by_name_with_message(
+                "System.NullReferenceException",
+                dotnet_vm_ops::NULL_REF_MSG,
+            );
+        }
+        if read_thread_flag(thread, "_isDead") {
+            return self.throw_by_name_with_message(
+                "System.Threading.ThreadStateException",
+                "Thread is dead; priority cannot be accessed.",
+            );
+        }
+        // Lowest to Highest.
+        if !(0..=4).contains(&priority) {
+            return self.throw_by_name_with_message(
+                "System.ArgumentOutOfRangeException",
+                "Value of flags is invalid.",
+            );
+        }
+        // The CLR does not pass it to the OS on Linux either; the getter reads it back.
+        write_thread_field(thread, "_priority", priority);
+        write_thread_field(thread, "_mayNeedResetForThreadPool", 1_u8);
+        StepResult::Continue
     }
 
     fn threading_managed_id(&mut self, thread: ObjectRef<'gc>) -> StepResult {
@@ -734,6 +844,15 @@ impl<'a, 'gc> dotnet_intrinsics_threading::ManagedThreadHost<'gc> for VesContext
                 "System.NullReferenceException",
                 dotnet_vm_ops::NULL_REF_MSG,
             );
+        }
+        if read_thread_flag(thread, "_isDead") {
+            return self.throw_by_name_with_message(
+                "System.Threading.ThreadStateException",
+                "Thread is dead; state cannot be accessed.",
+            );
+        }
+        if value == Some(false) {
+            write_thread_field(thread, "_mayNeedResetForThreadPool", 1_u8);
         }
         #[cfg(feature = "multithreading")]
         {

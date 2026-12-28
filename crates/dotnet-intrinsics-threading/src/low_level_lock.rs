@@ -45,9 +45,10 @@ pub fn low_level_lock_try_acquire<'gc, T: ThreadingIntrinsicHost<'gc>>(
 
 #[dotnet_intrinsic("void System.Threading.LowLevelLock::Acquire()")]
 pub async fn low_level_lock_acquire(
-    fx: dotnet_vm_ops::effects::VmEffects,
+    mut fx: dotnet_vm_ops::effects::VmEffects,
 ) -> dotnet_vm_ops::effects::NativeResult {
-    crate::monitor::enter_effect(fx, false, false, false).await
+    let lock = fx.vm().await?.pop_object()?;
+    fx.monitor_enter_uninterruptible(lock).await
 }
 
 #[dotnet_intrinsic("void System.Threading.LowLevelLock::Release()")]

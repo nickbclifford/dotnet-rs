@@ -106,18 +106,25 @@ pub trait ManagedThreadHost<'gc> {
         thread_type: TypeDescription,
     ) -> dotnet_vm_data::StepResult;
 
-    fn threading_new_managed_thread(
-        &mut self,
-        thread_type: TypeDescription,
-        thread_start: ObjectRef<'gc>,
-        parameterized: bool,
-    ) -> dotnet_vm_data::StepResult;
+    /// Registers an unstarted thread for a `Thread` object whose constructor is running.
+    fn threading_initialize_thread(&mut self, thread: ObjectRef<'gc>)
+    -> dotnet_vm_data::StepResult;
 
+    /// Runs the thread's `StartHelper` on a new worker.
     fn threading_start_managed_thread(
         &mut self,
         thread: ObjectRef<'gc>,
-        argument: ObjectRef<'gc>,
-        has_argument: bool,
+    ) -> dotnet_vm_data::StepResult;
+
+    /// Pushes the thread's `ThreadState` flags.
+    fn threading_state(&mut self, thread: ObjectRef<'gc>) -> dotnet_vm_data::StepResult;
+
+    fn threading_interrupt(&mut self, thread: ObjectRef<'gc>) -> dotnet_vm_data::StepResult;
+
+    fn threading_set_priority(
+        &mut self,
+        thread: ObjectRef<'gc>,
+        priority: i32,
     ) -> dotnet_vm_data::StepResult;
 
     fn threading_managed_id(&mut self, thread: ObjectRef<'gc>) -> dotnet_vm_data::StepResult;

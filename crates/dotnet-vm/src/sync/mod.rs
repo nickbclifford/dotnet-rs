@@ -37,13 +37,22 @@ pub trait SyncBlockOps {
     fn pulse(&self, thread_id: ArenaId, all: bool) -> bool;
 }
 
+/// Why a `Monitor.Wait` ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WaitEnd {
+    Pulsed,
+    TimedOut,
+    Interrupted,
+}
+
 /// Owns the queue entry until a pulse, timeout, or cancellation. No GC references.
 pub(crate) struct MonitorWait {
     pub(crate) block: Arc<SyncBlock>,
     id: Option<u64>,
     recursion: usize,
     pub(crate) deadline: Option<std::time::Instant>,
-    result: Option<bool>,
+    /// Set once the wait has left the queue; the monitor may still have to be acquired again.
+    end: Option<WaitEnd>,
 }
 
 impl MonitorWait {
@@ -58,21 +67,40 @@ impl MonitorWait {
             id: Some(id),
             recursion,
             deadline,
-            result: None,
+            end: None,
         })
     }
-    pub(crate) fn poll(&mut self, thread: ArenaId) -> Option<bool> {
+    /// `Some` once the wait has ended and `thread` owns the monitor again.
+    pub(crate) fn poll(&mut self, thread: ArenaId) -> Option<WaitEnd> {
         if let Some(id) = self.id {
-            self.result = self.block.poll_wait(id, self.deadline);
-            self.result?;
-            self.id = None;
+            let pulsed = self.block.poll_wait(id, self.deadline)?;
+            self.finish(if pulsed {
+                WaitEnd::Pulsed
+            } else {
+                WaitEnd::TimedOut
+            });
         }
-        if self.block.restore_wait(thread, self.recursion) {
-            self.result
-        } else {
-            None
+        self.end
+            .filter(|_| self.block.restore_wait(thread, self.recursion))
+    }
+
+    /// Ends the wait early if `take_interrupt` yields an interrupt. A pulse this waiter already
+    /// received wins, and then the interrupt is not taken.
+    pub(crate) fn interrupt_with(&mut self, take_interrupt: impl FnOnce() -> bool) {
+        let Some(id) = self.id else { return };
+        if self.block.poll_wait(id, None).is_some() {
+            self.finish(WaitEnd::Pulsed);
+        } else if take_interrupt() {
+            self.block.cancel_wait(id);
+            self.finish(WaitEnd::Interrupted);
         }
     }
+
+    fn finish(&mut self, end: WaitEnd) {
+        self.id = None;
+        self.end = Some(end);
+    }
+
     #[cfg(all(test, feature = "multithreading"))]
     pub(crate) fn expire_for_test(&mut self) {
         use std::time::{Duration, Instant};

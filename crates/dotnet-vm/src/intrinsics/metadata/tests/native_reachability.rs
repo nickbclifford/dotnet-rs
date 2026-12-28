@@ -1341,7 +1341,7 @@ const KNOWN_CLUSTERS: &[(Provider, &str, Option<Major>, &str)] = &[
         RUNTIME,
         "System.Threading.Thread",
         None,
-        "Thread's public members beside the hooked ones: UnsafeStart(object), constructors with maxStackSize, Priority, ThreadState and Interrupt",
+        "SpinWait.SpinOnce, which reads OptimalMaxSpinWaitsPerSpinIteration unless ProcessorCount is 1, as the VM answers, and EventWrittenEventArgs.OSThreadId",
     ),
     (
         RUNTIME,
@@ -1573,7 +1573,7 @@ const KNOWN_CLUSTERS: &[(Provider, &str, Option<Major>, &str)] = &[
         SYSTEM,
         "System.Threading.LowLevelMonitor",
         None,
-        "WaitHandle, Mutex, Semaphore, EventWaitHandle and Thread.Interrupt: .NET 11's WaitSubsystem blocks in this monitor, where the VM sees no safepoint. .NET 10 reaches only its Dispose",
+        "EventWaitHandle constructors: .NET 11's WaitSubsystem takes this monitor to create and delete handles. .NET 10 reaches only its Dispose",
     ),
     (
         SYSTEM,

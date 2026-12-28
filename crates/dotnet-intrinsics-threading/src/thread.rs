@@ -9,68 +9,61 @@ use dotnet_vm_ops::effects::{
 use std::time::{Duration, Instant};
 
 const PROCESSOR_ID_FALLBACK: i32 = 0;
-const NULL_THREAD_START_MSG: &str = "Thread(ThreadStart) requires a non-null ThreadStart delegate.";
 
-/// System.Threading.Thread::.ctor(System.Threading.ThreadStart)
-///
-/// This direct intercept bypasses CoreLib's QCall initialization.
-#[dotnet_intrinsic("void System.Threading.Thread::.ctor(System.Threading.ThreadStart)")]
-#[dotnet_intrinsic(
-    "void System.Threading.Thread::.ctor(System.Threading.ParameterizedThreadStart)"
-)]
-pub fn intrinsic_thread_ctor_thread_start<'gc, T: ThreadingIntrinsicHost<'gc>>(
-    ctx: &mut T,
-    method: MethodDescription,
-    _generics: &GenericLookup,
-) -> StepResult {
-    let thread_start = ctx.pop_obj();
-    if thread_start.0.is_none() {
-        return ctx
-            .throw_by_name_with_message("System.ArgumentNullException", NULL_THREAD_START_MSG);
-    }
-
-    // Both overloads have non-primitive parameters, which intrinsic filters do not distinguish.
-    let parameterized = thread_start.as_heap_storage(|storage| match storage {
-        dotnet_value::object::HeapStorage::Obj(object) => {
-            object.description.definition().type_name()
-                == "System.Threading.ParameterizedThreadStart"
-        }
-        _ => false,
-    });
-    ctx.threading_new_managed_thread(method.parent, thread_start, parameterized)
-}
-
-/// System.Threading.Thread::Start()
-#[dotnet_intrinsic("void System.Threading.Thread::Start()")]
-pub fn intrinsic_thread_start<'gc, T: ThreadingIntrinsicHost<'gc>>(
+/// What every constructor calls once it has stored the delegate, its argument type and the stack
+/// size, which the VM does not use: a guest frame takes no native stack.
+#[dotnet_intrinsic("void System.Threading.Thread::Initialize()")]
+pub fn intrinsic_thread_initialize<'gc, T: ThreadingIntrinsicHost<'gc>>(
     ctx: &mut T,
     _method: MethodDescription,
     _generics: &GenericLookup,
 ) -> StepResult {
     let thread = ctx.pop_obj();
-    ctx.threading_start_managed_thread(thread, dotnet_value::object::ObjectRef(None), false)
+    ctx.threading_initialize_thread(thread)
 }
 
-/// TimerQueue uses UnsafeStart so its background thread does not capture an ExecutionContext.
-#[dotnet_intrinsic("void System.Threading.Thread::UnsafeStart()")]
-pub fn intrinsic_thread_unsafe_start<'gc, T: ThreadingIntrinsicHost<'gc>>(
+/// What every Start and UnsafeStart overload calls once it has stored the argument and captured
+/// the ExecutionContext.
+#[dotnet_intrinsic("void System.Threading.Thread::StartCore()")]
+pub fn intrinsic_thread_start_core<'gc, T: ThreadingIntrinsicHost<'gc>>(
     ctx: &mut T,
     _method: MethodDescription,
     _generics: &GenericLookup,
 ) -> StepResult {
     let thread = ctx.pop_obj();
-    ctx.threading_start_managed_thread(thread, dotnet_value::object::ObjectRef(None), false)
+    ctx.threading_start_managed_thread(thread)
 }
 
-#[dotnet_intrinsic("void System.Threading.Thread::Start(object)")]
-pub fn intrinsic_thread_start_with_argument<'gc, T: ThreadingIntrinsicHost<'gc>>(
+#[dotnet_intrinsic("System.Threading.ThreadState System.Threading.Thread::get_ThreadState()")]
+pub fn intrinsic_thread_get_state<'gc, T: ThreadingIntrinsicHost<'gc>>(
     ctx: &mut T,
     _method: MethodDescription,
     _generics: &GenericLookup,
 ) -> StepResult {
-    let argument = ctx.pop_obj();
     let thread = ctx.pop_obj();
-    ctx.threading_start_managed_thread(thread, argument, true)
+    ctx.threading_state(thread)
+}
+
+#[dotnet_intrinsic("void System.Threading.Thread::Interrupt()")]
+pub fn intrinsic_thread_interrupt<'gc, T: ThreadingIntrinsicHost<'gc>>(
+    ctx: &mut T,
+    _method: MethodDescription,
+    _generics: &GenericLookup,
+) -> StepResult {
+    let thread = ctx.pop_obj();
+    ctx.threading_interrupt(thread)
+}
+
+/// The getter is CoreLib's: it reads the field this sets.
+#[dotnet_intrinsic("void System.Threading.Thread::set_Priority(System.Threading.ThreadPriority)")]
+pub fn intrinsic_thread_set_priority<'gc, T: ThreadingIntrinsicHost<'gc>>(
+    ctx: &mut T,
+    _method: MethodDescription,
+    _generics: &GenericLookup,
+) -> StepResult {
+    let priority = ctx.pop_i32();
+    let thread = ctx.pop_obj();
+    ctx.threading_set_priority(thread, priority)
 }
 
 #[dotnet_intrinsic("int System.Threading.Thread::get_ManagedThreadId()")]
@@ -215,7 +208,9 @@ pub async fn thread_sleep(mut fx: VmEffects) -> NativeResult {
     drop(vm);
     if ms == 0 {
         std::thread::yield_now();
-        fx.yield_now().await
+        fx.yield_now().await?;
+        // Even a zero sleep receives a pending interrupt.
+        fx.sleep_until(Some(Instant::now())).await
     } else {
         fx.sleep_until(deadline).await
     }

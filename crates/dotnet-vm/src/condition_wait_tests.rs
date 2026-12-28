@@ -3388,6 +3388,32 @@ fn monitor_pulse_schedules_preserve_wake_and_recursion() {
 
 #[cfg(feature = "multithreading")]
 #[test]
+fn monitor_wait_interrupt_reacquires_and_loses_to_a_pulse() {
+    use crate::sync::{MonitorWait, SyncBlockOps, SyncManagerOps, WaitEnd};
+    let (_, block) = crate::sync::SyncBlockManager::new().create_sync_block();
+    let waiter = ArenaId::new(100);
+    let other = ArenaId::new(101);
+
+    assert!(block.try_enter(waiter));
+    let mut interrupted = MonitorWait::begin(block.clone(), waiter, None).unwrap();
+    interrupted.interrupt_with(|| false);
+    assert!(block.try_enter(other));
+    interrupted.interrupt_with(|| true);
+    assert_eq!(interrupted.poll(waiter), None, "another thread owns it");
+    assert!(block.exit(other));
+    assert_eq!(interrupted.poll(waiter), Some(WaitEnd::Interrupted));
+    assert!(block.is_owned(waiter));
+
+    let mut pulsed = MonitorWait::begin(block.clone(), waiter, None).unwrap();
+    assert!(block.try_enter(other));
+    assert!(block.pulse(other, false));
+    assert!(block.exit(other));
+    pulsed.interrupt_with(|| panic!("a pulsed waiter leaves the interrupt pending"));
+    assert_eq!(pulsed.poll(waiter), Some(WaitEnd::Pulsed));
+}
+
+#[cfg(feature = "multithreading")]
+#[test]
 fn monitor_timeout_and_pulse_are_serialized_and_cancel_removes_waiter() {
     use crate::sync::{MonitorWait, SyncBlockOps, SyncManagerOps};
     use std::time::{Duration, Instant};
@@ -3408,9 +3434,9 @@ fn monitor_timeout_and_pulse_are_serialized_and_cancel_removes_waiter() {
     assert!(block.try_enter(c));
     assert!(block.pulse(c, false)); // The expired waiter is skipped.
     assert!(block.exit(c));
-    assert_eq!(expired.poll(a), Some(false));
+    assert_eq!(expired.poll(a), Some(crate::sync::WaitEnd::TimedOut));
     assert!(block.exit(a));
-    assert_eq!(live.poll(b), Some(true));
+    assert_eq!(live.poll(b), Some(crate::sync::WaitEnd::Pulsed));
     assert!(block.exit(b));
     assert!(block.try_enter(a));
     let mut pulsed_before_deadline = MonitorWait::begin(
@@ -3423,7 +3449,10 @@ fn monitor_timeout_and_pulse_are_serialized_and_cancel_removes_waiter() {
     assert!(block.pulse(b, false));
     assert!(block.exit(b));
     pulsed_before_deadline.expire_for_test();
-    assert_eq!(pulsed_before_deadline.poll(a), Some(true));
+    assert_eq!(
+        pulsed_before_deadline.poll(a),
+        Some(crate::sync::WaitEnd::Pulsed)
+    );
     assert!(block.exit(a));
     assert!(block.try_enter(a));
     let cancelled = MonitorWait::begin(block.clone(), a, None).unwrap();
@@ -4174,6 +4203,17 @@ fn pool_worker_parks_participates_in_gc_reuses_executor_and_shuts_down() {
     executor.shared.loader.register_owned_assembly(corlib);
     let (mut res, _, type_idx) = make_test_assembly!("PoolWorker.dll", "PoolWorker", "Worker");
     res[type_idx].extends = None;
+    // The worker's current-thread object is one of these, and the VM fills in its Thread fields.
+    for field in ["_managedThreadId", "_priority"] {
+        res.push_field(
+            type_idx,
+            dotnetdll::prelude::Field::instance(
+                Accessibility::Private,
+                field,
+                MemberType::Base(Box::new(BaseType::Int32)),
+            ),
+        );
+    }
     let mut setter_sig = parameterless_i32_signature();
     setter_sig.instance = true;
     setter_sig.parameters.push(Parameter(
@@ -4974,12 +5014,11 @@ fn join_timeout_survives_collection() {
                     thread.as_ptr().unwrap(),
                     crate::threading::workers::ManagedThreadMetadata {
                         id: 1,
-                        delegate: None,
-                        parameterized: false,
                         started: true,
                         background: false,
                         completion_index: Some(completion.index()),
                         retained: StdArc::new(AtomicBool::new(true)),
+                        control: Default::default(),
                     },
                 );
                 let mut ctx = engine.ves_context(gc);

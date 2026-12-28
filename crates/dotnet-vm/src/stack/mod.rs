@@ -79,6 +79,8 @@ mod stack_ops_impl;
 pub(crate) mod synchronized;
 
 pub use context::{BasePointer, PinnedLocals, ThreadContext, VesContext};
+#[cfg(feature = "multithreading")]
+pub(crate) use context_ops::write_thread_field;
 pub use dotnet_vm_data::{EvaluationStack, ExceptionState, FrameStack, StackFrame};
 pub use managed_ptr_decode_cache::{HeapManagedPtrDecodeCache, HeapManagedPtrDecodeCacheStats};
 pub use ops::{

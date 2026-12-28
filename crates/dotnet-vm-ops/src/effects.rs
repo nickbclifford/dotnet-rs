@@ -280,6 +280,11 @@ pub trait NativeInitWait {
     fn kind(&self) -> &'static str {
         "native wait"
     }
+    /// Whether this is a wait of the guest's own: `ThreadState` reports it and
+    /// `Thread.Interrupt` ends it. An initializer or canonicalization wait is the VM's.
+    fn is_guest_wait(&self) -> bool {
+        false
+    }
 }
 
 /// A thread completion token contains no arena-branded references.
@@ -304,6 +309,9 @@ struct ThreadJoinWait {
 impl NativeInitWait for ThreadJoinWait {
     fn kind(&self) -> &'static str {
         "thread join"
+    }
+    fn is_guest_wait(&self) -> bool {
+        true
     }
     fn ready(&self) -> bool {
         self.completion.finished()
@@ -1500,10 +1508,21 @@ pub struct NativeCall {
     pub arguments: Vec<RootedValue>,
 }
 
+/// What a monitor request does with the object's monitor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MonitorOperation {
+    /// Acquire it. `Thread.Interrupt` ends the wait for a contended one.
+    Enter,
+    /// Acquire it for CoreLib's `LowLevelLock`, which `Thread.Interrupt` does not affect.
+    EnterUninterruptible,
+    /// Release it, wait for a pulse, and acquire it again.
+    Wait,
+}
+
 enum Request {
     Yield,
     Call(NativeCall, bool),
-    Monitor(RootedValue, Option<std::time::Instant>, bool),
+    Monitor(RootedValue, Option<std::time::Instant>, MonitorOperation),
     Event(NativeWaitTarget, Option<std::time::Instant>),
     Finalizers,
     Sleep(Option<std::time::Instant>),
@@ -1529,10 +1548,13 @@ enum Reply {
     Finalizers,
     Sleep,
     Initializer,
+    /// `Thread.Interrupt` ended the wait for this effect.
+    Interrupted(NativeEffect),
 }
 impl Reply {
     fn effect(&self, generation: u64) -> NativeEffect {
         match self {
+            Self::Interrupted(effect) => *effect,
             Self::Call(..) => NativeEffect::Call(generation),
             Self::Monitor(..) => NativeEffect::Monitor(generation),
             Self::Event(..) => NativeEffect::Event(generation),
@@ -1555,6 +1577,7 @@ enum ControlEvent {
     Access,
     Register(Request),
     Reply(u64, Reply),
+    Interrupt(u64),
     Consume(NativeEffect),
     BeforePoll,
     AfterPoll(bool),
@@ -1582,7 +1605,12 @@ enum NativeEffect {
 pub enum NativeRequest {
     Yield,
     Call(u64, NativeCall, bool),
-    Monitor(u64, RootedValue, Option<std::time::Instant>, bool),
+    Monitor(
+        u64,
+        RootedValue,
+        Option<std::time::Instant>,
+        MonitorOperation,
+    ),
     Event(u64, NativeWaitTarget, Option<std::time::Instant>),
     Finalizers(u64),
     Sleep(u64, Option<std::time::Instant>),
@@ -1594,8 +1622,8 @@ impl NativeRequest {
         match request {
             Request::Yield => Self::Yield,
             Request::Call(call, capture) => Self::Call(generation, call, capture),
-            Request::Monitor(object, deadline, wait) => {
-                Self::Monitor(generation, object, deadline, wait)
+            Request::Monitor(object, deadline, operation) => {
+                Self::Monitor(generation, object, deadline, operation)
             }
             Request::Event(target, deadline) => Self::Event(generation, target, deadline),
             Request::Finalizers => Self::Finalizers(generation),
@@ -1676,6 +1704,15 @@ impl NativeControl {
             {
                 (S::ReplyReady { generation, reply }, Transition::Unit)
             }
+            (S::Awaiting(effect), E::Interrupt(generation))
+                if effect == NativeEffect::Monitor(generation)
+                    || effect == NativeEffect::Event(generation)
+                    || effect == NativeEffect::Sleep(generation)
+                    || effect == NativeEffect::Initializer(generation) =>
+            {
+                let reply = Reply::Interrupted(effect);
+                (S::ReplyReady { generation, reply }, Transition::Unit)
+            }
             (S::ReplyReady { generation, reply }, E::Consume(effect))
                 if reply.effect(generation) == effect =>
             {
@@ -1724,6 +1761,11 @@ impl NativeControl {
     }
     pub fn reply_initializer(&self, generation: u64) -> Result<(), VmError> {
         self.transition(ControlEvent::Reply(generation, Reply::Initializer))?;
+        Ok(())
+    }
+    /// End the awaited wait with a `ThreadInterruptedException` instead of its reply.
+    pub fn interrupt(&self, generation: u64) -> Result<(), VmError> {
+        self.transition(ControlEvent::Interrupt(generation))?;
         Ok(())
     }
     /// Permanently revoke this activation's access before dropping its future.
@@ -1939,7 +1981,7 @@ impl VmEffects {
     async fn request(&mut self, request: Request) -> Result<Reply, NativeFailure> {
         let mut request = Some(request);
         let mut effect = None;
-        std::future::poll_fn(|_| {
+        let reply = std::future::poll_fn(|_| {
             if let Some(effect) = effect {
                 return Poll::Ready(
                     match self.control.transition(ControlEvent::Consume(effect)) {
@@ -1963,10 +2005,17 @@ impl VmEffects {
                     });
                     Poll::Pending
                 }
-                Err(error) => Poll::Ready(Err(error.into())),
+                Err(error) => Poll::Ready(Err(NativeFailure::from(error))),
             }
         })
-        .await
+        .await?;
+        if let Reply::Interrupted(_) = reply {
+            return Err(self.vm().await?.exception(
+                "System.Threading.ThreadInterruptedException",
+                "Thread was interrupted from a waiting state.",
+            )?);
+        }
+        Ok(reply)
     }
     async fn wait_initializer(&mut self, wait: Box<dyn NativeInitWait>) -> NativeResult {
         self.request(Request::Initializer(wait)).await?;
@@ -2010,12 +2059,22 @@ impl VmEffects {
         deadline: Option<std::time::Instant>,
     ) -> Result<bool, NativeFailure> {
         match self
-            .request(Request::Monitor(object, deadline, false))
+            .request(Request::Monitor(object, deadline, MonitorOperation::Enter))
             .await?
         {
             Reply::Monitor(acquired) => Ok(acquired),
             _ => unreachable!(),
         }
+    }
+    /// Wait for monitor ownership on behalf of `LowLevelLock`.
+    pub async fn monitor_enter_uninterruptible(&mut self, object: RootedValue) -> NativeResult {
+        self.request(Request::Monitor(
+            object,
+            None,
+            MonitorOperation::EnterUninterruptible,
+        ))
+        .await?;
+        Ok(())
     }
     /// Release an owned monitor, wait for a pulse or deadline, and restore ownership.
     pub async fn monitor_wait(
@@ -2024,7 +2083,7 @@ impl VmEffects {
         deadline: Option<std::time::Instant>,
     ) -> Result<bool, NativeFailure> {
         match self
-            .request(Request::Monitor(object, deadline, true))
+            .request(Request::Monitor(object, deadline, MonitorOperation::Wait))
             .await?
         {
             Reply::Monitor(pulsed) => Ok(pulsed),
@@ -2783,7 +2842,11 @@ mod tests {
             match kind {
                 0 => Request::Yield,
                 1 => Request::Call(test_call(), true),
-                2 => Request::Monitor(RootedValue(RootedValueInner::Null), None, true),
+                2 => Request::Monitor(
+                    RootedValue(RootedValueInner::Null),
+                    None,
+                    MonitorOperation::Wait,
+                ),
                 3 => Request::Event(NativeWaitTarget::Any(vec![42]), None),
                 4 => Request::Finalizers,
                 5 => Request::Sleep(None),
@@ -3156,13 +3219,13 @@ mod tests {
             let mut backend = mock();
             let mut region = NativeRegion::new(mc, *roots, &mut backend);
             assert!(matches!(poll_native(&control, future.as_mut(), &mut region),
-                Ok(NativePoll::Pending(NativeRequest::Monitor(1, RootedValue(RootedValueInner::Null), Some(d), false))) if d == deadline));
+                Ok(NativePoll::Pending(NativeRequest::Monitor(1, RootedValue(RootedValueInner::Null), Some(d), MonitorOperation::Enter))) if d == deadline));
             assert!(control.reply_event(1, Some(0)).is_err());
             assert!(control.reply_monitor(2, true).is_err());
             control.reply_monitor(1, true).unwrap();
             assert!(control.reply_monitor(1, true).is_err());
             assert!(matches!(poll_native(&control, future.as_mut(), &mut region),
-                Ok(NativePoll::Pending(NativeRequest::Monitor(2, RootedValue(RootedValueInner::Null), Some(d), true))) if d == deadline));
+                Ok(NativePoll::Pending(NativeRequest::Monitor(2, RootedValue(RootedValueInner::Null), Some(d), MonitorOperation::Wait))) if d == deadline));
             assert!(control.reply_monitor(1, false).is_err());
             control.reply_monitor(2, false).unwrap();
             assert!(matches!(poll_native(&control, future.as_mut(), &mut region), Ok(NativePoll::Ready(Ok(())))));

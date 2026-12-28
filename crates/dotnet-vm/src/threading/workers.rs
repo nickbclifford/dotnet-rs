@@ -1,5 +1,7 @@
 //! VM-owned native workers and their managed completion states.
 
+#[cfg(feature = "multithreading")]
+use super::control::ThreadControl;
 use crate::ExecutorResult;
 #[cfg(feature = "multithreading")]
 use crate::wake::{WakeEndpoint, WakeSource, WakeSubscription, WakeTicket};
@@ -49,8 +51,8 @@ struct RegistryState {
     #[cfg(test)]
     joins_completed: usize,
     wake_source: Arc<WakeSource>,
-    // Keys and delegate pointers are inert: their allocations remain rooted by arena-local
-    // records while the worker can use them, and the registry never dereferences them.
+    // Keys are inert: their allocations remain rooted by arena-local records while the worker
+    // can use them, and the registry never dereferences them.
     // Completed entries may outlive their allocations and are replaced on address reuse.
     threads: HashMap<ObjectPtr, ManagedThreadMetadata>,
 }
@@ -59,12 +61,20 @@ struct RegistryState {
 #[derive(Clone)]
 pub(crate) struct ManagedThreadMetadata {
     pub(crate) id: i32,
-    pub(crate) delegate: Option<ObjectPtr>,
-    pub(crate) parameterized: bool,
     pub(crate) started: bool,
     pub(crate) background: bool,
     pub(crate) completion_index: Option<usize>,
     pub(crate) retained: StdArc<AtomicBool>,
+    pub(crate) control: StdArc<ThreadControl>,
+}
+
+/// Where a managed thread is in its life.
+#[cfg(feature = "multithreading")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ThreadPhase {
+    Unstarted,
+    Running,
+    Stopped,
 }
 
 /// The completion and the handle share one lifecycle lock, but only the registry owns handles.
@@ -167,6 +177,19 @@ impl WorkerRegistry {
 
     pub(crate) fn managed_thread(&self, thread: ObjectPtr) -> Option<ManagedThreadMetadata> {
         self.state.lock().threads.get(&thread).cloned()
+    }
+
+    pub(crate) fn thread_phase(&self, thread: ObjectPtr) -> Option<ThreadPhase> {
+        let state = self.state.lock();
+        let metadata = state.threads.get(&thread)?;
+        Some(match metadata.completion_index {
+            _ if !metadata.started => ThreadPhase::Unstarted,
+            Some(index) if !matches!(state.entries[index].lifecycle, Lifecycle::Running) => {
+                ThreadPhase::Stopped
+            }
+            // The entry thread has no worker, and a thread being started has none yet.
+            Some(_) | None => ThreadPhase::Running,
+        })
     }
 
     pub(crate) fn begin_managed_thread(&self, thread: ObjectPtr) -> Option<ManagedThreadMetadata> {

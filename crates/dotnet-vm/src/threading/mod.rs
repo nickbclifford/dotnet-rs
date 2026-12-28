@@ -67,6 +67,7 @@ use dotnet_tracer::Tracer;
 mod basic;
 #[cfg(feature = "multithreading")]
 pub(crate) mod canonical;
+pub(crate) mod control;
 pub(crate) mod local;
 pub(crate) mod pool;
 #[cfg(not(feature = "multithreading"))]

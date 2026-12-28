@@ -551,7 +551,13 @@ impl Executor {
                 c.abandon_execution();
                 c.stack.execution = crate::stack::context::ThreadContext::default();
                 if retained.is_some() {
-                    c.stack.local.managed_threads.clear_current();
+                    let threads = &c.stack.local.managed_threads;
+                    if let Some(thread) = threads.current() {
+                        // CoreLib's own members check this field. Set it before a Join can
+                        // return, which is when the completion is published.
+                        crate::stack::write_thread_field(thread, "_isDead", 1_u8);
+                    }
+                    threads.clear_current();
                 }
             });
         });
@@ -906,17 +912,12 @@ impl Executor {
                         ObjectRef::from_storage_ptr(ptr.as_ptr().cast_mut().cast())
                     };
                     let thread = decode(start.thread);
-                    let delegate = decode(start.delegate);
-                    let argument = start
-                        .argument
-                        .map(decode)
-                        .unwrap_or(dotnet_value::object::ObjectRef(None));
-                    c.stack.local.managed_threads.set_current(thread);
-                    c.stack.local.managed_threads.set_current_id(start.id);
-                    vec![
-                        StackValue::ObjectRef(delegate),
-                        StackValue::ObjectRef(argument),
-                    ]
+                    let start_helper = decode(start.start_helper);
+                    let local = &c.stack.local;
+                    local
+                        .managed_threads
+                        .adopt(thread, start.id, start.control, &local.wake);
+                    vec![StackValue::ObjectRef(start_helper)]
                 } else {
                     vec![]
                 };

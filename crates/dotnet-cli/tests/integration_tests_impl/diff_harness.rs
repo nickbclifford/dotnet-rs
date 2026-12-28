@@ -2040,3 +2040,22 @@ diff_test!(
     environment_exit_worker_matches_dotnet,
     "tests/fixtures/threading/environment_exit_worker_42.cs"
 );
+diff_test!(
+    thread_current_state_matches_dotnet,
+    "tests/fixtures/threading/thread_current_state_42.cs"
+);
+#[cfg(feature = "multithreading")]
+diff_test!(
+    thread_start_members_matches_dotnet,
+    "tests/fixtures/threading/thread_start_members_42.cs"
+);
+#[cfg(feature = "multithreading")]
+diff_test!(
+    thread_state_matches_dotnet,
+    "tests/fixtures/threading/thread_state_42.cs"
+);
+#[cfg(feature = "multithreading")]
+diff_test!(
+    thread_interrupt_matches_dotnet,
+    "tests/fixtures/threading/thread_interrupt_42.cs"
+);
