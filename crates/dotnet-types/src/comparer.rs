@@ -418,7 +418,9 @@ impl<'a, R: TypeResolver> TypeComparer<'a, R> {
             | (BaseType::Object, BaseType::Object)
             | (BaseType::String, BaseType::String) => Ok(true),
             (BaseType::Vector(_, l), BaseType::Vector(_, r)) => child_equal(l, r),
-            (BaseType::Array(l, _), BaseType::Array(r, _)) => child_equal(l, r),
+            (BaseType::Array(l, l_shape), BaseType::Array(r, r_shape)) => {
+                Ok(l_shape.rank == r_shape.rank && child_equal(l, r)?)
+            }
             (BaseType::ValuePointer(_, l), BaseType::ValuePointer(_, r)) => {
                 match (l.as_ref(), r.as_ref()) {
                     (None, None) => Ok(true),
@@ -788,6 +790,16 @@ impl<'a, R: TypeResolver> TypeComparer<'a, R> {
     ) -> Result<bool, TypeResolutionError> {
         let mut curr = source.clone();
         let mut seen = HashSet::new();
+
+        // An array type has no metadata row; `find_concrete_type` answers with its base class,
+        // `System.Array`.
+        if source.as_array().is_some() {
+            let base = self.loader.find_concrete_type(source.clone())?.into();
+            if self.concrete_types_equal(&base, target)? {
+                return Ok(true);
+            }
+            curr = base;
+        }
 
         while seen.insert(curr.clone()) {
             let td = self.loader.find_concrete_type(curr.clone())?;
@@ -1280,6 +1292,58 @@ mod tests {
 
         assert!(comparer.types_equal(&res, &t1, None, &res, &t2, None));
         assert!(!comparer.types_equal(&res, &t1, None, &res, &t3, None));
+    }
+
+    #[test]
+    fn array_identity_is_rank_and_element_without_signature_bounds() {
+        use crate::generics::ArrayKind;
+        use dotnetdll::binary::signature::encoded::ArrayShape;
+        use std::hash::{DefaultHasher, Hash, Hasher};
+
+        let loader = MockResolver;
+        let comparer = TypeComparer::new(&loader);
+        let array = |rank, lower_bounds: Vec<isize>| {
+            ConcreteType::new(
+                ResolutionS::NULL,
+                BaseType::Array(
+                    ConcreteType::new(ResolutionS::NULL, BaseType::Int32),
+                    ArrayShape {
+                        rank,
+                        sizes: vec![],
+                        lower_bounds,
+                    },
+                ),
+            )
+        };
+        let hash = |ty: &ConcreteType| {
+            let mut hasher = DefaultHasher::new();
+            ty.hash(&mut hasher);
+            hasher.finish()
+        };
+
+        // C# writes `int[,]` with lower bounds; `MakeArrayType(2)` builds it without.
+        let written = array(2, vec![0, 0]);
+        let made = array(2, vec![]);
+        assert_eq!(written, made);
+        assert_eq!(hash(&written), hash(&made));
+
+        let rank_3 = array(3, vec![]);
+        assert_ne!(made, rank_3);
+        assert_eq!(comparer.concrete_types_equal(&made, &rank_3), Ok(false));
+        assert_eq!(comparer.concrete_types_equal(&written, &made), Ok(true));
+        assert_eq!(
+            made.as_array().map(|(kind, _)| kind),
+            Some(ArrayKind::General { rank: 2 })
+        );
+        assert_eq!(
+            [
+                ArrayKind::Vector,
+                ArrayKind::General { rank: 1 },
+                ArrayKind::General { rank: 3 }
+            ]
+            .map(|kind| kind.to_string()),
+            ["[]", "[*]", "[,,]"]
+        );
     }
 
     #[test]

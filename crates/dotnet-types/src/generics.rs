@@ -12,7 +12,7 @@ use lru::LruCache;
 use std::{
     cell::RefCell,
     collections::{HashSet, hash_map::DefaultHasher},
-    fmt::{Debug, Formatter},
+    fmt::{Debug, Display, Formatter},
     hash::{Hash, Hasher},
     num::NonZeroUsize,
     sync::Arc,
@@ -94,6 +94,17 @@ impl ConcreteType {
 
     pub fn get(&self) -> &BaseType<Self> {
         &self.base
+    }
+
+    /// The kind and element type of an array type, or `None` for any other type.
+    pub fn as_array(&self) -> Option<(ArrayKind, &Self)> {
+        match self.get() {
+            BaseType::Vector(_, element) => Some((ArrayKind::Vector, element)),
+            BaseType::Array(element, shape) => {
+                Some((ArrayKind::General { rank: shape.rank }, element))
+            }
+            _ => None,
+        }
     }
 
     pub fn is_class(&self, loader: &impl TypeResolver) -> bool {
@@ -249,6 +260,37 @@ impl ConcreteType {
     }
 }
 
+/// Which array type an array has, apart from its element type (ECMA-335 I.8.9.1).
+///
+/// `General { rank: 1 }` is `T[*]`, a different type from the vector `T[]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ArrayKind {
+    /// `T[]`: one dimension with lower bound 0.
+    Vector,
+    /// `T[*]`, `T[,]`, `T[,,]`: `rank` dimensions, each with its own lower bound.
+    General { rank: usize },
+}
+
+impl ArrayKind {
+    /// Whether an array of this kind can be an instance of an array type of kind `target`, given
+    /// compatible element types. The ranks must be equal, and a vector is also an instance of the
+    /// one-dimensional `T[*]`; the converse does not hold.
+    pub fn is_compatible_with(self, target: Self) -> bool {
+        self == target || (self == Self::Vector && target == Self::General { rank: 1 })
+    }
+}
+
+impl Display for ArrayKind {
+    /// The suffix `Type.ToString()` puts after the element type.
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Vector => f.write_str("[]"),
+            Self::General { rank: 1 } => f.write_str("[*]"),
+            Self::General { rank } => write!(f, "[{}]", ",".repeat(rank.saturating_sub(1))),
+        }
+    }
+}
+
 impl PartialEq for ConcreteType {
     fn eq(&self, other: &Self) -> bool {
         self.source == other.source
@@ -293,7 +335,10 @@ fn base_type_eq_without_value_kind(
             left_modifiers == right_modifiers && left_type == right_type
         }
         (Array(left_type, left_shape), Array(right_type, right_shape)) => {
-            left_type == right_type && left_shape == right_shape
+            // Only the rank identifies an array type. Metadata can also carry sizes and lower
+            // bounds, which the CLR ignores: C# writes `int[,]` as `int32[0..., 0...]`, and
+            // `MakeArrayType(2)` builds it without bounds.
+            left_type == right_type && left_shape.rank == right_shape.rank
         }
         (ValuePointer(left_modifiers, left_type), ValuePointer(right_modifiers, right_type)) => {
             left_modifiers == right_modifiers && left_type == right_type
@@ -337,7 +382,7 @@ fn hash_base_type_without_value_kind<H: Hasher>(base: &BaseType<ConcreteType>, s
         Array(inner, shape) => {
             18u8.hash(state);
             inner.hash(state);
-            shape.hash(state);
+            shape.rank.hash(state);
         }
         ValuePointer(modifiers, inner) => {
             19u8.hash(state);
