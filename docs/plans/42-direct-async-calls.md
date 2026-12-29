@@ -1,6 +1,6 @@
 # Direct async-to-async calls
 
-**Status:** Not started
+**Status:** In progress; slice 1 done
 **Outcome:** A runtime-async method that calls another one and awaits it at once runs it as an ordinary
 callee, with no activation and no task, whether or not it suspends. Every other way to reach the method
 still produces a task. Results, exceptions, stack traces, context flow and the thread or context each
@@ -218,16 +218,28 @@ Plan 40's rules for what survives a suspension apply to each frame unchanged.
 `StartValueTaskOf<T>` gets an activation over `AsyncValueTaskMethodBuilder<T>`, and `StartValueTask` one
 over the non-generic builder. A method that completes synchronously then returns its value in the
 `ValueTask<T>`, or `default` for `ValueTask`, as CoreCLR does. The activations differ only in the
-builder, so the loop above belongs in one type that they hold.
+builder, so the loop above belongs in one type that they hold. That type has to be cheap to allocate:
+in slice 1 a struct field that held only the frames added about 5,700 instructions to every activation
+([evidence](evidence/42-direct-async-calls.md#a-shared-struct-in-the-activations-costs-more-than-it-saves)),
+so the four activations still repeat `MoveNext`. Slice 3 decides again, when there is a loop to share.
 
 ## Slices
 
-1. **`ValueTask<T>` results and hidden support frames.** Support library only. Mark `RuntimeAsync` and
-   the activations `[StackTraceHidden]`. A throwaway version of both on `cb84a643` took `syncvt` from
-   473,038 to 334,555 instructions (−29%; state machines take 304,353) and made the three-callee stack
-   trace equal to `dotnet`'s, before any direct call exists.
-   Fixtures: value-task results from synchronous, suspended, faulted and canceled methods; the text of
-   `new StackTrace(e, false)` with and without a suspension.
+1. **`ValueTask<T>` results and hidden support frames.** Done, in the support library only.
+   `StartValueTaskOf<T>` and `StartValueTask` run `AsyncValueTaskActivation<T>` and
+   `AsyncValueTaskActivation`, over the two `AsyncValueTaskMethodBuilder` types. `syncvt` went from
+   474,100 to 334,056 instructions (−30%; state machines take 304,353) and the other nine cases stayed
+   within 0.4% ([evidence](evidence/42-direct-async-calls.md#slice-1)).
+
+   `RuntimeAsync`, the four activations and the awaiter adapters are `[StackTraceHidden]`. CoreLib prints
+   the last frame of a trace even if it is hidden, and a trace read from a faulted task ends in an
+   activation, so `DotnetRs.StackFrameHelper` also leaves hidden support frames at the end out of the
+   count. `new StackTrace(e)` then names the same methods as `dotnet`, except for the CoreCLR method that
+   ends the trace of a task that faulted after a suspension. Traces of a running async method still show
+   the builders' frames ("Not yet planned" in the [plans queue](README.md)).
+
+   Fixtures: `async/value_task_results_42.cs` (synchronous, suspended, faulted and canceled methods, with
+   and without a result) and `async/stack_trace_text_42.cs`.
 2. **Direct calls to methods that cannot suspend.** Recognition of the first shape, `AsyncEntry`,
    `Leave<T>` and the unwinder step, for callees whose IL never calls an `AsyncHelpers` member. Such a
    callee can never be on the stack at a `Suspend`, so the slice is complete without the next one.
@@ -261,7 +273,7 @@ From plan 40's evidence unless marked. None is a prediction.
 |---|---:|---:|---|
 | Direct callee, no suspension (`sync`) | 395,626 | 9,524 | reading and comparing the two contexts |
 | The same with contexts saved by a public API | 395,626 | about 97,000 (measured 2026-12-29) | the frame of the direct call |
-| `ValueTask<int>` callee, no suspension (`syncvt`) | 473,575 | 334,555 (throwaway, slice 1); 9,524 (slice 2) | as for `sync` |
+| `ValueTask<int>` callee, no suspension (`syncvt`) | 473,575 | 334,056 (measured, slice 1); 9,524 (slice 2) | as for `sync` |
 | Each further suspended callee | 1.66 million | not measured | saving and rebuilding one frame, and one turn of the loop |
 
 The second row is why decision 1 matters. On the VM, running a call inside `AsyncTaskMethodBuilder.Start`
@@ -271,7 +283,7 @@ costs 87,000 instructions more than the bare call, and `ExecutionContext.Capture
 ## Verification
 
 - Fixtures go in `crates/dotnet-cli/tests/fixtures_net11/async/`, or `pool/` where a thread pool is
-  needed, and compare exit code and output with `dotnet`. The existing 18 pass unchanged.
+  needed, and compare exit code and output with `dotnet`. The 18 from plan 40 pass unchanged.
 - A fixture could pass on the task path, so each slice also asserts in `runtime_async_tests.rs`, with a
   test-only counter like `ABSTRACT_REDIRECTS`, that the shapes it claims ran directly and that the
   excluded ones did not.

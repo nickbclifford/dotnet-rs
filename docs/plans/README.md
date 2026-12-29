@@ -10,7 +10,7 @@ Newest first. Each plan's own `Status:` line is the only record of its status.
 
 | ID | Plan | Note |
 |---|---|---|
-| 42 | [Direct async-to-async calls](42-direct-async-calls.md) | Not started; run a runtime-async callee that is awaited at once as an ordinary callee and suspend it with its callers, return `ValueTask<T>` results without a task, then measure whether deferred activation is still worth a plan |
+| 42 | [Direct async-to-async calls](42-direct-async-calls.md) | In progress; slice 1 done (`ValueTask<T>` results without a task, support frames hidden from stack traces; [measurements](evidence/42-direct-async-calls.md)). Remaining: run a runtime-async callee that is awaited at once as an ordinary callee and suspend it with its callers, then measure whether deferred activation is still worth a plan |
 | 41 | [Arrays with rank and lower bounds](41-array-shapes.md) | Complete; array objects record a vector or general shape, casts and store checks respect rank, the VES-supplied `Get`, `Set`, `Address` and constructors run, the `System.Array` and `Buffer` members work for any rank, `Array.CreateInstance` creates every shape, and reflection reports and invokes the array-type members |
 | 40 | [Execute runtime-async methods](40-runtime-async.md) | Complete; suspend and resume interpreter frames for impl flag 0x2000, with `AsyncHelpers` replaced at its public surface; costs more than compiler state machines per async call (see Not yet planned); [observations](evidence/40-runtime-async.md) |
 | 39 | [Reflection objects shaped like the runtimes' own](39-reflection-object-model.md) | Complete; reflection overrides, events, attributes, method bodies and string members |
@@ -200,6 +200,14 @@ Evidence and IDs (p01…, R01…) are defined in the
 - **Stack trace frames the CLR has and the VM does not:** a method the VM implements in Rust
   has no frame when it throws, so `ArgumentNullException.ThrowIfNull(null)` reports its caller as
   `TargetSite`. `StackFrame.GetNativeOffset()` returns `OFFSET_UNKNOWN`: there is no native code.
+- **Stack traces of a running async method:** `new StackTrace()` inside a runtime-async method shows
+  CoreLib's `AsyncMethodBuilderCore.Start` between nested async methods and, after a suspension, the
+  `AsyncStateMachineBox` and `ExecutionContext.RunInternal` frames that resumed it, where CoreCLR shows
+  only the program's methods. `StackTrace.FrameCount` of an exception counts such frames too. The trace
+  of an exception that faulted a task after a suspension lacks CoreCLR's last line,
+  `AsyncHelpers.RuntimeAsyncTask`1.DispatchContinuations()`
+  ([evidence](evidence/42-direct-async-calls.md#stack-traces)). Direct calls
+  ([plan 42](42-direct-async-calls.md)) remove the frames between methods that are awaited at once.
 - **Reflection members on the way to a stack trace:** `MemberInfo.MetadataToken` throws
   `InvalidOperationException` and `Assembly.Location` fails with `DllNotFoundException` for `QCall`.
 - **`AppDomain.ProcessExit` when `Main` returns:** the event is raised by `Environment.Exit`

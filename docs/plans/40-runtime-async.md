@@ -102,8 +102,9 @@ does for a compiler state machine.
 `RuntimeAsync.StartTaskOf<T>(object frames)`, `StartTask`, `StartValueTaskOf<T>` and `StartValueTask`
 create the activation, call `Builder.Start(ref activation)` (which saves and restores the execution and
 synchronization contexts around the first `MoveNext`, as CoreCLR's entry thunk does) and return
-`Builder.Task`, wrapped in a `ValueTask` for the two `ValueTask` shapes. The four have distinct names so
-the VM finds each by name; it caches them once per VM (`SharedGlobalState::async_start_methods`).
+`Builder.Task`. The two `ValueTask` shapes wrapped that task until
+[plan 42](42-direct-async-calls.md) gave them activations over the `ValueTask` builders. The four have
+distinct names so the VM finds each by name; it caches them once per VM (`SharedGlobalState::async_start_methods`).
 
 `DotnetRs.AsyncHelpers` is written against public API only:
 
