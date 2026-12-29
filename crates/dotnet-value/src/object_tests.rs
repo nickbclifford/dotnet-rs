@@ -376,6 +376,39 @@ mod tests {
         });
     }
 
+    /// A value of held VM state can be replaced; nothing is written past the values, into an
+    /// object without state, or through null.
+    #[test]
+    fn opaque_value_is_replaced_in_place() {
+        use crate::{StackValue, object::OpaqueState};
+        with_test_gc_context(|gc_handle| {
+            let text = |text: &str| {
+                ObjectRef::new(
+                    gc_handle,
+                    HeapStorage::Str(crate::string::CLRString::from(text)),
+                )
+            };
+            let holder = ObjectRef::new(
+                gc_handle,
+                HeapStorage::Opaque(Some(Box::new(OpaqueState {
+                    values: vec![StackValue::Int32(5), StackValue::null()],
+                    record: StdArc::new(()),
+                }))),
+            );
+            let value = text("new");
+            assert!(holder.set_opaque_value(gc_handle, 1, StackValue::ObjectRef(value)));
+            assert!(!holder.set_opaque_value(gc_handle, 2, StackValue::Int32(0)));
+            let state = holder.take_opaque(gc_handle).expect("state is present");
+            assert_eq!(
+                state.values,
+                [StackValue::Int32(5), StackValue::ObjectRef(value)]
+            );
+            for object in [holder, value, ObjectRef(None)] {
+                assert!(!object.set_opaque_value(gc_handle, 0, StackValue::Int32(0)));
+            }
+        });
+    }
+
     #[test]
     fn test_read_valid_object() {
         with_test_gc_context(|gc_handle| {

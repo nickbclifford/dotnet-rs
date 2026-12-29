@@ -455,6 +455,15 @@ fn async_methods_run_to_a_completed_or_faulted_task() {
 ///     return sum + n;
 /// }
 ///
+/// // The same with 10 on the evaluation stack, and Suspends(t) awaited at once.
+/// static async Task<int> Chain(Task<int> t) { ... }
+/// // And ThroughDelegate(t).
+/// static async Task<int> DelegateChain(Task<int> t) { ... }
+///
+/// // Not an await to the VM, which sees only a call of Invoke.
+/// static async Task<int> ThroughDelegate(Task<int> t) =>
+///     new Func<Task<int>, int>(AsyncHelpers.Await<int>)(t);
+///
 /// static async Task<int> ByrefAcross(Task<int> t)
 /// {
 ///     int n = 0;
@@ -494,9 +503,11 @@ fn async_methods_run_to_a_completed_or_faulted_task() {
 ///     var source = new TaskCompletionSource<int>();
 ///     Task<int> task = Suspends(source.Task);
 ///     int completedEarly = task.IsCompleted ? 1 : 0;
+///     GC.Collect();
 ///     source.SetResult(41);
 ///     return completedEarly + task.Result;
 /// }
+/// // MainChain and MainDelegateChain are the same for the other two.
 ///
 /// // MainByrefAcross, MainInCatch, MainInFinally, each for its method and exception type:
 /// static int MainFaults()
@@ -548,6 +559,8 @@ fn run_suspension_program(main: &str) -> crate::ExecutorResult {
     let invalid_program = external("System", "InvalidProgramException");
     let invalid_operation = external("System", "InvalidOperationException");
     let null_reference = external("System", "NullReferenceException");
+    let garbage_collector = external("System", "GC");
+    let func = external("System", "Func`2");
 
     let int32 = || MethodType::Base(Box::new(BaseType::Int32));
     let user = |ty: UserType| class(TypeSource::User(ty));
@@ -628,6 +641,38 @@ fn run_suspension_program(main: &str) -> crate::ExecutorResult {
         },
     );
 
+    let func_of_task = || {
+        class(TypeSource::Generic {
+            base: func,
+            parameters: vec![task_of_int(), int32()],
+        })
+    };
+    let func_ctor = reference(
+        func_of_task(),
+        ".ctor",
+        signature(
+            true,
+            vec![
+                by_value(MethodType::Base(Box::new(BaseType::Object))),
+                by_value(MethodType::Base(Box::new(BaseType::IntPtr))),
+            ],
+            void(),
+        ),
+    );
+    let func_invoke = reference(
+        func_of_task(),
+        "Invoke",
+        signature(
+            true,
+            vec![by_value(MethodType::TypeGeneric(0))],
+            value(MethodType::TypeGeneric(1)),
+        ),
+    );
+    let collect = reference(
+        user(garbage_collector),
+        "Collect",
+        signature(false, vec![], void()),
+    );
     let await_task = reference(
         user(helpers),
         "Await",
@@ -654,12 +699,15 @@ fn run_suspension_program(main: &str) -> crate::ExecutorResult {
         param0: MethodSource::User(UserMethod::Reference(method)),
     };
     let new_object = |method| Instruction::NewObject(UserMethod::Reference(method));
-    let await_int = || Instruction::Call {
-        tail_call: false,
-        param0: MethodSource::Generic(GenericMethodInstantiation::new(
+    let await_int_method = || {
+        MethodSource::Generic(GenericMethodInstantiation::new(
             UserMethod::Reference(await_task_of),
             vec![int32()],
-        )),
+        ))
+    };
+    let await_int = || Instruction::Call {
+        tail_call: false,
+        param0: await_int_method(),
     };
     let handler = |kind, try_length, handler_length| {
         vec![body::DataSection::ExceptionHandlers(vec![
@@ -723,28 +771,53 @@ fn run_suspension_program(main: &str) -> crate::ExecutorResult {
         method.runtime_async = runtime_async;
         resolution.push_method(type_index, method)
     };
-    let suspends = awaiting_method(
-        "Suspends",
+    // `Suspends` and `Chain`: what is awaited is the argument or a call on it.
+    let homed_and_operand = |operand, awaited: Option<Instruction>| {
+        let mut instructions = vec![
+            Instruction::LoadConstantInt32(5),
+            Instruction::StoreLocal(0),
+            Instruction::LoadLocalAddress(0),
+            call(bump),
+            Instruction::LoadConstantInt32(operand),
+            Instruction::LoadArgument(0),
+        ];
+        instructions.extend(awaited);
+        instructions.extend([
+            await_int(),
+            Instruction::Add,
+            Instruction::LoadLocalAddress(0),
+            call(bump),
+            Instruction::LoadLocal(0),
+            Instruction::Add,
+            Instruction::Return,
+        ]);
+        make_test_method!(
+            max_stack: 2,
+            instructions: instructions,
+            locals: vec![local(false, int32())]
+        )
+    };
+    let suspends = awaiting_method("Suspends", true, homed_and_operand(100, None));
+    let chain = awaiting_method("Chain", true, homed_and_operand(10, Some(call(suspends))));
+    let through_delegate = awaiting_method(
+        "ThroughDelegate",
         true,
         make_test_method!(
             max_stack: 2,
             instructions: vec![
-                Instruction::LoadConstantInt32(5),
-                Instruction::StoreLocal(0),
-                Instruction::LoadLocalAddress(0),
-                call(bump),
-                Instruction::LoadConstantInt32(100),
+                Instruction::LoadNull,
+                Instruction::LoadMethodPointer(await_int_method()),
+                new_object(func_ctor),
                 Instruction::LoadArgument(0),
-                await_int(),
-                Instruction::Add,
-                Instruction::LoadLocalAddress(0),
-                call(bump),
-                Instruction::LoadLocal(0),
-                Instruction::Add,
+                call_virtual(func_invoke),
                 Instruction::Return,
-            ],
-            locals: vec![local(false, int32())]
+            ]
         ),
+    );
+    let delegate_chain = awaiting_method(
+        "DelegateChain",
+        true,
+        homed_and_operand(10, Some(call(through_delegate))),
     );
     let byref_across = awaiting_method(
         "ByrefAcross",
@@ -876,30 +949,40 @@ fn run_suspension_program(main: &str) -> crate::ExecutorResult {
             ),
         );
     };
-    push_main(
-        "MainSuspends",
-        make_test_method!(
-            max_stack: 2,
-            instructions: vec![
-                new_object(source_ctor),
-                Instruction::StoreLocal(0),
-                Instruction::LoadLocal(0),
-                call_virtual(get_task),
-                call(suspends),
-                Instruction::StoreLocal(1),
-                Instruction::LoadLocal(1),
-                call_virtual(get_is_completed),
-                Instruction::LoadLocal(0),
-                Instruction::LoadConstantInt32(41),
-                call_virtual(set_result),
-                Instruction::LoadLocal(1),
-                call_virtual(get_result),
-                Instruction::Add,
-                Instruction::Return,
-            ],
-            locals: main_locals()
-        ),
-    );
+    for (name, method) in [
+        ("MainSuspends", suspends),
+        ("MainChain", chain),
+        ("MainDelegateChain", delegate_chain),
+    ] {
+        push_main(
+            name,
+            make_test_method!(
+                max_stack: 2,
+                instructions: vec![
+                    new_object(source_ctor),
+                    Instruction::StoreLocal(0),
+                    Instruction::LoadLocal(0),
+                    call_virtual(get_task),
+                    call(method),
+                    Instruction::StoreLocal(1),
+                    Instruction::LoadLocal(1),
+                    call_virtual(get_is_completed),
+                    Instruction::Call {
+                        tail_call: false,
+                        param0: MethodSource::User(UserMethod::Reference(collect)),
+                    },
+                    Instruction::LoadLocal(0),
+                    Instruction::LoadConstantInt32(41),
+                    call_virtual(set_result),
+                    Instruction::LoadLocal(1),
+                    call_virtual(get_result),
+                    Instruction::Add,
+                    Instruction::Return,
+                ],
+                locals: main_locals()
+            ),
+        );
+    }
     for (name, method, thrown) in [
         ("MainByrefAcross", byref_across, null_reference),
         ("MainInCatch", in_catch, invalid_program),
@@ -1008,6 +1091,18 @@ fn assert_suspension_program_exits(main: &str, code: i32) {
 #[test]
 fn suspended_method_resumes_with_its_locals_and_operands() {
     assert_suspension_program_exits("MainSuspends", 148);
+}
+
+/// The same in each of two methods that suspend together: 10 + 148 + 7.
+#[test]
+fn suspended_chain_resumes_each_method_with_its_locals_and_operands() {
+    assert_suspension_program_exits("MainChain", 165);
+}
+
+/// The method that suspends has no await site of its own: 10 + 41 + 7.
+#[test]
+fn await_through_a_delegate_suspends_the_chain() {
+    assert_suspension_program_exits("MainDelegateChain", 58);
 }
 
 #[test]
