@@ -200,16 +200,25 @@ fn fixtures_build_net11(args: &[String]) -> Result<(), String> {
     build_net11_lane(&repo_root, &output_abs)
 }
 
-fn build_net11_lane(repo_root: &Path, output_abs: &Path) -> Result<(), String> {
+/// Hash of the inputs of the net11.0 lane, as `build.rs` computes it.
+fn compute_net11_lane_hash(repo_root: &Path) -> Result<u64, String> {
     let lane = NET11_FIXTURE_LANE;
     let tests_dir = repo_root.join("crates/dotnet-cli/tests");
     let shared_inputs = shared_msbuild_input_candidates(&tests_dir, repo_root);
     let fixtures = lane
         .fixtures(&tests_dir)
         .map_err(|error| format!("failed to collect {} files: {error}", lane.source_dir))?;
-    let hash = lane
-        .cache_hash(&fixtures, &tests_dir, &shared_inputs)
-        .map_err(|error| format!("failed to hash the {} fixtures: {error}", lane.source_dir))?;
+    lane.cache_hash(&fixtures, &tests_dir, &shared_inputs)
+        .map_err(|error| format!("failed to hash the {} fixtures: {error}", lane.source_dir))
+}
+
+fn build_net11_lane(repo_root: &Path, output_abs: &Path) -> Result<(), String> {
+    let lane = NET11_FIXTURE_LANE;
+    let tests_dir = repo_root.join("crates/dotnet-cli/tests");
+    let fixtures = lane
+        .fixtures(&tests_dir)
+        .map_err(|error| format!("failed to collect {} files: {error}", lane.source_dir))?;
+    let hash = compute_net11_lane_hash(repo_root)?;
 
     println!(
         "Building {} {} fixtures...",
@@ -246,10 +255,15 @@ fn fixtures_cache_key(args: &[String]) -> Result<(), String> {
     let repo_root = repo_root()?;
     let options = parse_fixtures_options(args)?;
     let content_hash = compute_fixture_content_hash(&repo_root)?;
+    // `fixtures build` also builds this lane where a .NET 11 SDK is installed, so the cached
+    // directory can hold its output: a key that ignored its sources would restore stale
+    // assemblies, which prebuilt mode rejects.
+    let net11_hash = compute_net11_lane_hash(&repo_root)?;
     let output_path = resolve_fixture_output_dir(&repo_root, &options)?;
     let key_input = format!(
-        "{}:{}",
+        "{}:{}:{}",
         content_hash,
+        net11_hash,
         display_repo_relative_path(&repo_root, &output_path)
     );
     let key = hash_value_u64(&key_input);
