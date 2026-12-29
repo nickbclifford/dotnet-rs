@@ -10,7 +10,7 @@ Newest first. Each plan's own `Status:` line is the only record of its status.
 
 | ID | Plan | Note |
 |---|---|---|
-| 42 | [Direct async-to-async calls](42-direct-async-calls.md) | In progress; slices 1 and 2 done (`ValueTask<T>` results without a task; support frames hidden from stack traces; a callee that contains no await and is awaited at once runs as an ordinary callee; [measurements](evidence/42-direct-async-calls.md)). Remaining: the same for callees that can suspend, together with their callers, and for `ConfigureAwait(bool)`, then measure whether deferred activation is still worth a plan |
+| 42 | [Direct async-to-async calls](42-direct-async-calls.md) | In progress; slices 1 to 3 done (`ValueTask<T>` results without a task; support frames hidden from stack traces; a callee that is awaited at once runs as an ordinary callee, and suspends and resumes together with its callers; [measurements](evidence/42-direct-async-calls.md)). Remaining: the same for `ConfigureAwait(bool)`, then measure whether deferred activation is still worth a plan |
 | 41 | [Arrays with rank and lower bounds](41-array-shapes.md) | Complete; array objects record a vector or general shape, casts and store checks respect rank, the VES-supplied `Get`, `Set`, `Address` and constructors run, the `System.Array` and `Buffer` members work for any rank, `Array.CreateInstance` creates every shape, and reflection reports and invokes the array-type members |
 | 40 | [Execute runtime-async methods](40-runtime-async.md) | Complete; suspend and resume interpreter frames for impl flag 0x2000, with `AsyncHelpers` replaced at its public surface; costs more than compiler state machines per async call (see Not yet planned); [observations](evidence/40-runtime-async.md) |
 | 39 | [Reflection objects shaped like the runtimes' own](39-reflection-object-model.md) | Complete; reflection overrides, events, attributes, method bodies and string members |
@@ -204,18 +204,14 @@ Evidence and IDs (p01…, R01…) are defined in the
   has no frame when it throws, so `ArgumentNullException.ThrowIfNull(null)` reports its caller as
   `TargetSite`. `StackFrame.GetNativeOffset()` returns `OFFSET_UNKNOWN`: there is no native code.
 - **Stack traces of a running async method:** `new StackTrace()` inside a runtime-async method shows
-  CoreLib's `AsyncMethodBuilderCore.Start` between nested async methods and, after a suspension, the
+  CoreLib's `AsyncMethodBuilderCore.Start` below an async method that has a task and, after a suspension, the
   `AsyncStateMachineBox` and `ExecutionContext.RunInternal` frames that resumed it, where CoreCLR shows
   only the program's methods. `StackTrace.FrameCount` of an exception counts such frames too. The trace
   of an exception that faulted a task after a suspension lacks CoreCLR's last line,
   `AsyncHelpers.RuntimeAsyncTask`1.DispatchContinuations()`
   ([evidence](evidence/42-direct-async-calls.md#stack-traces)). Direct calls
-  ([plan 42](42-direct-async-calls.md)) remove the frames between methods that are awaited at once; so
-  far only for callees that contain no await.
-- **A delegate to `AsyncHelpers.Await`:** invoked on an incomplete task by a runtime-async method that
-  has no await of its own and that another one awaits at once, it throws `InvalidOperationException`.
-  CoreCLR 11.0.1 goes on without waiting and returns a meaningless value. A program has to create the delegate itself.
-  [Plan 42](42-direct-async-calls.md) slice 3 makes it suspend.
+  ([plan 42](42-direct-async-calls.md)) remove the frames between methods that are awaited at once,
+  except with `ConfigureAwait`.
 - **`Task t = M(); await t;` where the runtime-async `M` returns `Task<int>`:** CoreCLR 11.0.1 throws
   `InvalidProgramException` and the VM runs it. This is deliberate: the C# is valid, and the failure looks
   like a CoreCLR defect ([plan 42](42-direct-async-calls.md#decisions-for-the-maintainer), decision 4).
@@ -391,9 +387,8 @@ Evidence and IDs (p01…, R01…) are defined in the
   `AsyncActivation<T>` at the call, where creating it at the first suspension would do. Awaiting an
   async callee through a task costs 395,626 instructions when it completes synchronously and could cost
   about 215,815 ([plan 40 evidence](evidence/40-runtime-async.md#slice-5)).
-  [Plan 42](42-direct-async-calls.md) removes the activation from calls that are awaited at once, so far
-  for callees that contain no await; its
-  last slice measures what is left and decides whether this needs a plan.
+  [Plan 42](42-direct-async-calls.md) removes the activation from calls that are awaited at once,
+  so far without `ConfigureAwait`; its last slice measures what is left and decides whether this needs a plan.
 - **Byrefs survive an await that does not suspend:** the runtime-async draft clears byref and
   byref-like locals after every suspension point, "even if the method continued executing
   synchronously". The VM zeroes them only when frames are detached

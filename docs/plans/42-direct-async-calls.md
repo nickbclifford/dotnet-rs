@@ -1,6 +1,6 @@
 # Direct async-to-async calls
 
-**Status:** In progress; slices 1 and 2 done
+**Status:** In progress; slices 1, 2 and 3 done
 **Outcome:** A runtime-async method that calls another one and awaits it at once runs it as an ordinary
 callee, with no activation and no task, whether or not it suspends. Every other way to reach the method
 still produces a task. Results, exceptions, stack traces, context flow and the thread or context each
@@ -80,7 +80,7 @@ caches per method instantiation:
 struct AsyncBody {
     returns: AsyncReturn,
     await_sites: Box<[AwaitSite]>, // ordered by call
-    runs_directly: bool,           // until slice 3: the IL names no AsyncHelpers member
+    runs_directly: bool,           // the IL contains no jmp
 }
 /// A call whose task the next instructions await and nothing else can see.
 struct AwaitSite {
@@ -92,8 +92,8 @@ struct AwaitSite {
 enum ContinueOn { CapturedContext, AnyContext }
 ```
 
-`runs_directly` is also false for a body that contains `jmp`, which replaces the frame that holds the
-contexts. A `tail.` call from a direct callee runs as an ordinary call for the same reason.
+`runs_directly` is false for a body that contains `jmp`, which replaces the frame that holds the contexts.
+In slice 2 it was also false for a body that names an `AsyncHelpers` member. A `tail.` call from a direct callee runs as an ordinary call for the same reason.
 
 `Await` and `ConfigureAwait` are identified by resolving their tokens, after a check on the member name.
 `locate_method` already sends every reference to `AsyncHelpers` to the replacement type, so there is one
@@ -137,6 +137,7 @@ enum AsyncEntry<'gc> {
     /// Not a runtime-async body, or one that `RuntimeAsync.Resume` runs. The activation owns the contexts.
     None,
     /// Called directly by the frame below, with the contexts the thread had at the call.
+    /// Slice 3 renamed it and gave it a second case; see "Suspension".
     Direct(Box<ThreadContexts<'gc>>),
 }
 struct ThreadContexts<'gc> { execution: ObjectRef<'gc>, synchronization: ObjectRef<'gc> }
@@ -169,10 +170,10 @@ the same in 10.0.16 and 11.0.1. See decision 1.
 
 ### Suspension
 
-`Suspend` walks down from the `AsyncHelpers` frame while each body's entry is `Direct`, ending at the
-body that `Resume` runs. Direct frames are contiguous by construction: anything between two async bodies
-means the inner one was started as a task. The existing checks (`suspension_base`) apply to every frame
-in the range.
+`Suspend` walks down from the `AsyncHelpers` frame while each body was called directly by the frame
+below it, ending at the body that `Resume` runs. Those frames are contiguous by construction: anything
+between two async bodies means the inner one was started as a task. The existing checks
+(`suspension_base`) apply to every frame in the range.
 
 Each method becomes its own holder. The chain is not saved as one block:
 
@@ -180,11 +181,13 @@ Each method becomes its own holder. The chain is not saved as one block:
 enum AsyncRecord {
     Start { method, generics },
     /// The innermost method and its AsyncHelpers frame, waiting for an `Awaiting`.
-    Awaiting { frames: [SavedFrame; 2] },
-    /// A caller waiting for the method above it. Its values start with the contexts it had at the call.
-    AwaitingCallee { frame: SavedFrame, site: AwaitSite },
-    /// What a finished callee returned, on its way to the caller that awaits it.
+    Awaiting { frames: Box<[SavedFrame; 2]> },
+    /// A caller waiting for the method it called, with the contexts it had at the call.
+    AwaitingCallee { frame: SavedFrame },
+    /// A caller that can go on, with what its callee returned.
     Returned,
+    /// A caller that can go on, with the exception that ended its callee.
+    Threw,
 }
 ```
 
@@ -194,26 +197,41 @@ and needs managed code. Rebuilding the whole stack at once would hide the point 
 would copy every caller at each suspension of a loop in the leaf. With separate holders a caller is saved
 once and rebuilt once, however often its callee suspends. CoreCLR's dispatcher works the same way.
 
-A caller's contexts are its callee's `Direct` entry, so nothing new is captured. `Suspend` leaves the
+The holders form a list. An `Awaiting` or `AwaitingCallee` refers to the holder of the method that awaits
+it, so an activation keeps one reference, to the innermost, and there is no stack of callers to keep in
+step with it. When a body runs whose caller is suspended, its frame says so:
+
+```rust
+enum AsyncEntry<'gc> { None, Awaited(Box<AwaitingCaller<'gc>>) }
+enum AwaitingCaller<'gc> {
+    Running(ThreadContexts<'gc>), // the frame below; `Direct` in slice 2
+    Suspended(ObjectRef<'gc>),    // the holder of an `AwaitingCallee`
+}
+```
+
+`return_frame` puts the result of a body with a `Suspended` caller in a `Returned` holder, so managed code
+never names its type. If that body suspends again, its new holder refers to the same caller.
+
+A caller's contexts are its callee's `Running` entry, so nothing new is captured. `Suspend` leaves the
 thread's contexts alone. The innermost method's contexts are still current while the awaited operation is
 registered, and `Builder.Start` or `ExecutionContext.Run` then restores the root's in one step, which
 gives the CLR's notifications.
 
-The activation stays the managed half and becomes a loop. It holds the invocation to run and a stack of
-suspended callers:
+The activation stays the managed half and becomes a loop (`RuntimeAsync.RunCallees` and the four
+`MoveNext` methods):
 
-1. Run the innermost invocation. A callee other than the outermost runs through `RunCallee`, which has
-   the shape of `Run`; its value stays in a `Returned` holder, so managed code never names its type.
-2. If it suspended, push the callers it brought with it, register the activation with the `Awaiting`,
-   and return.
-3. If it returned or threw and a caller is waiting, pop that caller and decide where it continues. Here:
-   restore its execution context and go to 1 with the value or the exception. Elsewhere: schedule the
-   activation there and return.
+1. Run the invocation. If another method awaits it, `Run` does nothing and `RunCallees` runs it with
+   `ResumeCallee`; the outermost method is run by `Run`, which knows the result type.
+2. If it suspended, register the activation with the `Awaiting` and return.
+3. If it returned or threw and a caller is waiting, decide where that caller continues. Here: restore its
+   execution context and go to 1. Elsewhere: schedule the activation there and return.
 4. If no caller is waiting, complete the builder.
 
 The value is pushed as the result of the caller's `Await`. An exception is raised at that instruction as
 a continuing throw (`throw_continuing`), so the trace grows by one frame per caller without a boundary
-marker.
+marker. A caller whose await is not inside a protected region is not resumed for an exception: `ThrowInto`
+adds it to the trace and goes on to the next. This is CoreCLR's behaviour and a program can see it,
+because a caller that is passed over is never posted to its context.
 
 **Where a caller continues** follows CoreCLR's `QueueContinuationFollowUpActionIfNecessary`:
 
@@ -223,12 +241,21 @@ marker.
 | A non-default `TaskScheduler` | never decided here | the scheduler, which may run it inline |
 | Neither, or `AnyContext` | no derived context and no scheduler is current | the thread pool, local queue |
 
-For the scheduler row the activation registers with a `TaskCompletionSource` when it captures, and
-completes it to continue. CoreLib's own awaiter then makes the choice, including the `TryExecuteTaskInline`
-call that the probe observed. `Task.RunSynchronously` would block and `StartNew` would skip that call.
+For the scheduler row the activation registers with a `TaskCompletionSource` when it suspends
+(`SchedulerReturn`), and completes it to continue. CoreLib's own awaiter then makes the choice, including
+the `TryExecuteTaskInline` call that the probe observed. `Task.RunSynchronously` would block and
+`StartNew` would skip that call.
+
+Going elsewhere passes through the builder's `AwaitUnsafeOnCompleted`, which captures the thread's
+execution context for the continuation. That has to be the caller's, and making it current in the ordinary
+way would notify `AsyncLocal` handlers of changes that the CLR does not make. `ContinuingElsewhere`
+therefore exchanges `Thread._executionContext` without notification and puts it back before anything else
+runs. This is the one place that writes the field.
 
 **Suppressed flow.** A caller whose saved context has flow suppressed is resumed without restoring it.
-This needs `ExecutionContext.m_isFlowSuppressed`, read by name.
+This needs `ExecutionContext.m_isFlowSuppressed`, read by name. The builder captures no context for a
+method that suspends with flow suppressed, and then resumes it without saving the contexts of the thread
+that completes the operation. `UnflowedAwaiting` saves and restores them, as the CLR does.
 
 Plan 40's rules for what survives a suspension apply to each frame unchanged.
 
@@ -240,7 +267,9 @@ over the non-generic builder. A method that completes synchronously then returns
 builder, so the loop above belongs in one type that they hold. That type has to be cheap to allocate:
 in slice 1 a struct field that held only the frames added about 5,700 instructions to every activation
 ([evidence](evidence/42-direct-async-calls.md#a-shared-struct-in-the-activations-costs-more-than-it-saves)),
-so the four activations still repeat `MoveNext`. Slice 3 decides again, when there is a loop to share.
+so the four activations repeat `MoveNext`. Slice 3 shares the loop over suspended callees, which is in
+`RunCallees`, and measured the rest again: moving the two branches after `Run` into a shared method made
+every suspension 1.3% slower, so they are repeated too.
 
 ## Slices
 
@@ -279,12 +308,28 @@ so the four activations still repeat `MoveNext`. Slice 3 decides again, when the
    delegate and as a stored task; recursion 1,500 deep, which takes the task path at every level but the
    last). `direct_async_tests.rs` asserts which shapes ran directly and `async_body_tests.rs` covers the
    recogniser.
-3. **Suspended chains.** Remove the restriction: the walk in `Suspend`, one holder per method, the
-   activation loop. Fixtures: a leaf that suspends repeatedly under three callers; a resumed caller that
-   makes a new direct call; exceptions caught at each level; operands and homed locals in every frame; a
-   value-type result; notification order; continuation on a custom context and scheduler; suppressed
-   flow; cancellation; an abandoned chain that is collected. In `pool/`: a chain that resumes on another
-   thread at each step.
+3. **Suspended chains.** Done, as described under "Suspension". `syncdeep` went from 796,042 to 29,533
+   instructions, `suspendcall` from 2,446,366 to 1,082,812 and `suspenddeep` from 5,769,842 to 1,381,720.
+   A suspension without a caller (`suspend`) costs 2.1% more
+   ([evidence](evidence/42-direct-async-calls.md#slice-3)).
+
+   Differences from the first version of this design: the suspended callers are a list of holders and not a
+   stack in the activation; `AsyncEntry::Direct` became `Awaited` with two cases; an exception has a record
+   of its own, `Threw`; `AwaitingCallee` has no `site`, because the saved instruction index is the `Await`
+   call; and callers without a handler are passed over.
+
+   A delegate to `AsyncHelpers.Await` now suspends the chain it is invoked in. CoreCLR 11.0.1 goes on with
+   a meaningless value there.
+
+   Fixtures: `async/chain_suspends_42.cs` (repeated suspensions, new direct calls after a resumption,
+   operands and homed locals in each frame, value-type and generic results, 200 callers, a completion
+   inside `OnCompleted`), `async/chain_exceptions_42.cs` (handlers, filters and `finally` at each level,
+   replaced exceptions, cancellation, traces), `async/chain_contexts_42.cs` (notification order,
+   synchronization contexts, schedulers, suppressed flow), `async/chain_dispatch_42.cs` (each kind of
+   dispatch, and chains split by a stored task, a state machine, reflection and a non-async method),
+   `async/abandoned_chain_collected_42.cs` and `pool/chain_changes_threads_42.cs`. `direct_async_tests.rs`
+   asserts that a callee with an await runs directly, and `stack/runtime_async_tests.rs` suspends, collects
+   and resumes a two-method chain without a framework, so that Miri can run it.
 4. **`ConfigureAwait(bool)`.** The other two shapes and `ContinueOn::AnyContext`. The local that the
    value-task shape writes is left at its default, as on CoreCLR (decision 3).
 5. **Measure and decide deferred activation.** Rerun [`40-async-cost.cs`](evidence/40-async-cost.cs)
@@ -305,7 +350,7 @@ From plan 40's evidence unless marked. None is a prediction.
 | Direct callee, no suspension (`sync`) | 395,626 | 12,716 (measured, slice 2); bound 9,524 | reading and comparing the two contexts |
 | The same with contexts saved by a public API | 395,626 | about 97,000 (measured 2026-12-29) | the frame of the direct call |
 | `ValueTask<int>` callee, no suspension (`syncvt`) | 473,575 | 334,056 (measured, slice 1); 13,022 (measured, slice 2) | as for `sync` |
-| Each further suspended callee | 1.66 million | not measured | saving and rebuilding one frame, and one turn of the loop |
+| Each further suspended callee | 1.66 million | about 149,000 (measured, slice 3) | |
 
 The second row is why decision 1 matters. On the VM, running a call inside `AsyncTaskMethodBuilder.Start`
 costs 87,000 instructions more than the bare call, and `ExecutionContext.Capture` with
@@ -350,7 +395,8 @@ The maintainer accepted all four recommendations on 2026-12-29.
 
 ## Not determined
 
-- The cost of a suspended direct callee. Slice 3 gives the first number.
+- Whether reading the two `Thread` fields by name at each direct call is worth caching. Slice 3 left it as
+  it was; slice 5 can measure it.
 
 Slice 2 answered two questions that were open:
 

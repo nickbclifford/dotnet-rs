@@ -175,6 +175,10 @@ Detaching before registering is what makes the multithreaded case safe: the cont
 another thread as soon as `MoveNext` registers it, and by then the frames are already in the holder
 and `MoveNext` has stored the holder in the activation.
 
+[Plan 42](42-direct-async-calls.md#suspension) extended this. `Suspend` now also detaches the callers
+that awaited the body directly, each into an object of its own, and `AsyncRecord::Suspended` became
+`Awaiting` for the innermost method and `AwaitingCallee` for each caller.
+
 ### Activation state
 
 The detached state lives in a heap object of its own, `HeapStorage::Opaque(Option<Box<OpaqueState>>)`

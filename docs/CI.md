@@ -86,7 +86,7 @@ observations, not runtime guarantees.
 | `build-script-regression` | 20 min | Several clean builds |
 | `clippy-release` | 20 min | Release-profile workspace build per configuration |
 | `provenance-lints` | 30 min | Whole-workspace builds per configuration |
-| `test-net11` | 30 min | Two `dotnet-cli` test builds and 18 short fixtures |
+| `test-net11` | 30 min | Two `dotnet-cli` test builds and 29 short fixtures |
 | `test` | 45 min, test step 30 min | Whole-workspace build per configuration; multithreading test steps took 8–20 min on hosted runners for the same code (2026-12-17) |
 | `miri-cross-arena` | 30 min library, 45 min VM and native bridge | Exact guarded singletons, 1800 s per VM or bridge invocation |
 | `miri-pointer-controls` | 45 min | One VM Miri process per control |

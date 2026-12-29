@@ -223,3 +223,92 @@ They guard against a direct call where a task is needed.
 - `new StackTrace()` taken in an `AsyncLocal` handler while a callee's contexts are being restored. The
   callee's frame is already gone, so the trace should lack it; `dotnet` was not asked.
 - The cost of a direct callee that changes the contexts or throws.
+
+## Slice 3
+
+A runtime-async callee that suspends no longer needs a task of its own. Each further method in a
+suspended chain costs about 149,000 instructions, down from 1.66 million. A suspension that has no
+callers costs 2.1% more than before.
+
+### Instructions
+
+Method as for slice 1, with builds of `460d9d4f` and of this slice. Two runs each, 2026-12-29.
+
+| Case | Before | After | Change | Spread |
+|---|---:|---:|---:|---:|
+| `plain` | 9,557 | 9,590 | +0.35% | 0.07% |
+| `completed` | 107,913 | 108,386 | +0.44% | 0.22% |
+| `taskleaf` | 216,328 | 216,859 | +0.25% | 0.07% |
+| `vtleaf` | 126,687 | 126,854 | +0.13% | 0.46% |
+| `sync` | 12,931 | 12,884 | −0.36% | 1.91% |
+| `syncvt` | 12,692 | 12,870 | +1.40% | 2.39% |
+| `syncdeep` | 796,042 | 29,533 | −96.29% | 1.13% |
+| `suspend` | 777,333 | 793,683 | +2.10% | 0.08% |
+| `suspendcall` | 2,446,366 | 1,082,812 | −55.74% | 0.13% |
+| `suspenddeep` | 5,769,842 | 1,381,720 | −76.05% | 0.15% |
+
+`suspenddeep` has two suspended callees more than `suspendcall`, and (1,381,720 − 1,082,812) / 2 is
+149,454. The first callee costs more, 289,129 over `suspend`; the profile was not taken.
+
+The increase of `suspend` is what a suspension without callers pays for the ones with them: the new shape
+of `MoveNext`, and asking the VM whether there is a caller or a suppressed flow. The first version ran
+`RunCallees` before `Run` and cost 837,811. Letting `Run` hand back an invocation that has a caller
+brought it to 792,574. With the two branches after `Run` in a shared method instead of repeated in the
+four activations it was 802,806.
+
+### Other programs
+
+The benchmark fixtures and two host programs, run directly with the two builds in alternating order.
+Seven runs of each build, three for the last three rows; load average 2 to 3. Medians:
+
+| Program | Instructions | Cycles | Wall time | Wall time before → after (ms) |
+|---|---:|---:|---:|---:|
+| `arithmetic` | +0.01% | +0.17% | +0.3% | 178.7 → 179.2 |
+| `dispatch` | +0.13% | +1.27% | +0.8% | 257.1 → 259.2 |
+| `stack` | +0.08% | −0.59% | −0.8% | 356.2 → 353.4 |
+| `alloc_throughput` | +0.13% | +0.36% | −0.4% | 210.9 → 210.1 |
+| `json` | +0.23% | +1.46% | −5.5% | 120.3 → 113.7 |
+| `json_dom` | +0.25% | −1.72% | −1.6% | 193.7 → 190.5 |
+| `linq_pipeline` | +0.28% | +0.78% | −0.6% | 276.8 → 275.1 |
+| `reflection` | +0.17% | −0.10% | −0.7% | 264.6 → 262.8 |
+| `async_await` (state machines) | +0.18% | −2.67% | −0.3% | 79.5 → 79.2 |
+| `exception_messages` | +0.17% | +0.22% | +1.0% | 80.9 → 81.7 |
+| `generics` | +1.45% | −0.07% | +0.2% | 4990.9 → 5001.7 |
+| `EfInMemory.dll` | +0.23% | −2.43% | −1.2% | 1389.3 → 1372.5 |
+| `NewtonsoftRoundtrip.dll` | +0.17% | −0.27% | −0.3% | 228.4 → 227.7 |
+
+Wall time shows no regression. Every program executes slightly more instructions, about 0.2%. The likely
+cause is the second case that `return_frame` looks for; it was not isolated. `generics` varies by 1% to
+2% between runs of one build: three more pairs gave 83.9, 84.6 and 84.0 billion before and 85.7, 84.4
+and 84.4 billion after.
+
+### Behaviour that changed
+
+Differences that `async/chain_contexts_42.cs` shows between `dotnet` and `460d9d4f`, all of which are gone:
+
+| Observation | `dotnet` and VM after | VM before |
+|---|---|---|
+| `AsyncLocal` notifications when three nested methods that set 1, 3 and 7 suspend | `7->0` | `7->3`, `3->1`, `1->0` |
+| The same when the chain finishes | `1->0` at the end | `1->3`, `3->107`, `107->0` |
+| An exception passes a caller without a handler that captured context B | nothing is posted to B | posted to B, then to the context of the caller that handles it |
+| The thread that completes an operation awaited with suppressed flow | keeps its own `AsyncLocal` values | has the resumed method's |
+
+The fourth was a defect of the activation and not of nested calls.
+
+`async/chain_exceptions_42.cs` differed on `460d9d4f` in the order of filters and `finally` blocks for
+callees that did not suspend but contain an await, as slice 2 had fixed for the others. The output of
+`async/chain_suspends_42.cs` did not change.
+
+### A delegate to `AsyncHelpers.Await`
+
+A method that awaits an incomplete `Task<int>` by invoking a `Func<Task<int>, int>` over
+`AsyncHelpers.Await`, itself awaited at once, suspends on the VM and returns the task's result. On
+`dotnet` 11.0.1 the caller's task was complete at once and its result was −1866452694.
+
+### Not measured or tested
+
+- A cache for the two `Thread` fields that each direct call reads by name.
+- The `end_to_end` Criterion benchmarks. Their fixtures were run directly, as described above, except for
+  those that are not in the table.
+- Miri does not run a chain that is resumed in another arena. `suspended_chain_survives_collection` passed
+  under Miri with tree borrows, with and without `multithreading`, in one arena.

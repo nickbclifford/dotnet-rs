@@ -80,6 +80,10 @@ flowchart LR
 
 ## Non-Obvious Connections
 
+### Exceptions in a suspended runtime-async chain
+- Methods that awaited each other directly and were suspended have no frames, so an exception that ends one of them after it was resumed cannot unwind into its caller. `RuntimeAsync.ThrowInto` (`throw_into_caller`, `crates/dotnet-vm/src/stack/runtime_async.rs`) finds the first suspended caller whose await is inside a protected region, adds a trace frame for each one it passes, and rebuilds only that caller, with the exception thrown at its await. Callers that are passed are not resumed, on their own context or any other, as on CoreCLR. If there is none, the exception faults the task ([plan 42](plans/42-direct-async-calls.md#suspension)).
+- As a result a `catch when` filter runs before the `finally` blocks of a callee that did not suspend and after those of one that did.
+
 ### Integration with Dispatch Loop (`dispatch/mod.rs`)
 - `ExecutionEngine::step` (`crates/dotnet-vm/src/dispatch/mod.rs`) first resumes a runnable native activation, then checks `ExceptionState` before normal instruction dispatch. If an exception is in `Throwing`, `Searching` or `Unwinding`, it routes to `VesContext::handle_exception()` (see [Dispatch Flow](DELEGATES_AND_DISPATCH.md#executionenginestep)).
 - Instruction handlers signal exceptions with `StepResult::Exception` (not `StepResult::Throw`). The throw/rethrow opcodes in `crates/dotnet-vm/src/instructions/exceptions.rs` call `ExceptionOps`, and `VesContext` updates `ExceptionState::Throwing` in `crates/dotnet-vm/src/stack/exception_ops_impl.rs`.
