@@ -311,6 +311,8 @@ mod tests {
     use super::*;
 
     #[cfg(not(miri))]
+    mod async_helpers;
+    #[cfg(not(miri))]
     mod native_reachability;
 
     #[cfg(not(miri))]
