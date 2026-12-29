@@ -731,7 +731,8 @@ impl<'a, R: TypeResolver> TypeComparer<'a, R> {
         }
 
         if self.is_system_value_type(target) {
-            return source.try_is_value_type(self.loader);
+            // `System.Enum` derives from it and is itself a class.
+            return Ok(self.is_system_enum(source) || source.try_is_value_type(self.loader)?);
         }
 
         if let BaseType::Type { .. } = target.get() {
@@ -1090,25 +1091,21 @@ impl<'a, R: TypeResolver> TypeComparer<'a, R> {
                 let def = td1.definition();
                 for (i, (g1, g2)) in generics1.iter().zip(generics2.iter()).enumerate() {
                     let param = &def.generic_parameters[i];
-                    // variance is likely an enum with None, Covariant, Contravariant
-                    match param.variance {
-                        generic::Variance::Invariant => {
-                            if !self.concrete_types_equal(g1, g2)? {
-                                return Ok(false);
-                            }
-                        }
-                        generic::Variance::Covariant => {
-                            // Covariant: source must be assignable to target
-                            if !self.is_assignable_to(g1, g2)? {
-                                return Ok(false);
-                            }
-                        }
-                        generic::Variance::Contravariant => {
-                            // Contravariant: target must be assignable to source
-                            if !self.is_assignable_to(g2, g1)? {
-                                return Ok(false);
-                            }
-                        }
+                    if self.concrete_types_equal(g1, g2)? {
+                        continue;
+                    }
+                    let (from, to) = match param.variance {
+                        generic::Variance::Invariant => return Ok(false),
+                        generic::Variance::Covariant => (g1, g2),
+                        generic::Variance::Contravariant => (g2, g1),
+                    };
+                    // Variance converts references only: boxing would change the representation, so
+                    // an `IEnumerable<int>` is not an `IEnumerable<object>` (ECMA-335 I.8.7.1).
+                    if from.try_is_value_type(self.loader)?
+                        || to.try_is_value_type(self.loader)?
+                        || !self.is_assignable_to(from, to)?
+                    {
+                        return Ok(false);
                     }
                 }
                 Ok(true)
