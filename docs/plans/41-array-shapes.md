@@ -1,6 +1,6 @@
 # Arrays with rank and lower bounds
 
-**Status:** In progress. Slices 1 and 2 are done; slice 3 is next.
+**Status:** In progress. Slices 1 to 3 are done; slice 4 is next.
 **Outcome:** An array object knows whether it is a vector (`T[]`) or a general array (`T[,]`, `T[*]`)
 and, for a general array, the lower bound and length of every dimension. Element access through the
 `Get`, `Set` and `Address` methods the VES supplies for array types works, casts and store checks
@@ -232,32 +232,38 @@ five have no metadata row, so the method identity those objects hold needs a sec
 array accessor on a given array type. Vectors keep what the CLR reports for `typeof(int[])`, which
 slice 5 probes first: the baseline probe covers `int[,]` only.
 
-### `System.Array` members are written once, in the stub, over two primitives
+### `System.Array` members are written once, in the stub, over primitives
 
-CoreLib implements `GetValue`, `SetValue`, `CreateInstance` and `Clone` over private natives
-(`InternalGetValue`, `InternalSetValue`, `InternalCreate`, `GetCorElementTypeOfElementType`). Those
-are not handled. The public members are declared on the `DotnetRs.Array` stub in C#, where argument
-validation and exception types can follow CoreLib's source line for line, over a small set of VM
-primitives on `DotnetRs.ArrayOps` next to the existing `TryBlit`:
+CoreLib implements `GetValue`, `SetValue`, `Copy`, `CreateInstance` and `Clone` over private natives
+and code that reads the array's `MethodTable` (`InternalGetValue`, `InternalSetValue`,
+`GetFlattenedIndex`, `CanAssignArrayType`, `InternalCreate`, `GetCorElementTypeOfElementType`). None
+of those is handled. The public members are declared on the `DotnetRs.Array` stub in C#, where
+argument checks and exception types follow CoreLib's source, over VM primitives on
+`DotnetRs.ArrayOps`. The primitives take a position in the array's storage, so they do not depend on
+rank or bounds, and each one either completes or throws:
 
-| Primitive | Replaces |
+| Primitive | Used by |
 |---|---|
-| `object? GetFlat(Array, nint flatIndex)` | the three `GetValue` intrinsics |
-| `void SetFlat(Array, nint flatIndex, object?)` (store check and unboxing with CLR widening rules) | the three `SetValue` intrinsics |
-| `Array Create(Type elementType, int[] lengths, int[]? lowerBounds)` | the `CreateInstance(Type, int)` intrinsic |
-| `int GetLowerBound(Array, int)`, `int GetLength(Array, int)`, `int Rank(Array)` | the existing rank/bound intrinsics, now reading the shape |
+| `int FlatIndex(object, int)` and `int FlatIndex(object, int[])` | `GetValue`, `SetValue` |
+| `object? GetFlat(object, int)` | `GetValue`, the enumerators, boxing copies, `IndexOf` and friends |
+| `void SetFlat(object, int, object?)`, with the store check and the conversions of `SetValue` | `SetValue`, unboxing and casting copies |
+| `void ClearFlat(object, int, int)` | `Clear` |
+| `int ClassifyCopy(object, object)`, an `ArrayCopyKind` | `Copy`, `ConstrainedCopy` |
+| `void CopyFlat(...)` and `void WidenFlat(...)` | copies of kind `Unchanged` and `Widen` |
+| `Array Create(Type elementType, int[] lengths, int[]? lowerBounds)` (slice 4) | the `CreateInstance` overloads |
 
-`GetUpperBound`, the eight `GetValue` and eight `SetValue` overloads, the six `CreateInstance`
-overloads, `CreateInstanceFromArrayType` (three overloads) and the rank checks in `Copy`, `IndexOf`
-and friends are C# over these. `Create` returns a vector when `lowerBounds` is null or `{0}` and
-rank is 1, a general array otherwise. `CreateInstanceFromArrayType` takes its rank and element type
-from the `Type` (`GetArrayRank`, `GetElementType`), which already work.
+`Rank`, `Length`, `GetLength` and `GetLowerBound` stay intrinsics that read the shape. In slice 4 the
+six `CreateInstance` overloads and `CreateInstanceFromArrayType` (three overloads) become C# over
+`Create`, which returns a vector when `lowerBounds` is null or `{0}` and rank is 1, and a general
+array otherwise. `CreateInstanceFromArrayType` takes its rank and element type from the `Type`
+(`GetArrayRank`, `GetElementType`), which already work.
 
-`Buffer.ByteLength` and `Buffer.BlockCopy` are hooked at those public members; they need the
-element size and a primitive-element check, which the array layout already holds.
+`Buffer.ByteLength` and `Buffer.BlockCopy` are intrinsics at those public members. The other members
+of `System.Buffer` run CoreLib's IL.
 
 `IStructuralEquatable` and `IStructuralComparable` are ported from CoreLib's `Array.cs`; they use
-`GetValue` and `Length` only.
+`GetValue` and `Length` only, so two different arrays of rank 2 throw `ArgumentException`, as on
+`dotnet`.
 
 ## Slices
 
@@ -279,9 +285,10 @@ as differential fixtures, and the full check matrix green.
    (`crates/dotnet-cli/tests/integration_tests_impl/array_constructors.rs`).
    `readonly.` on `call Address` came after the slice, with dotnetdll 0.6.0. See "What slice 2
    found".
-3. **`System.Array` members.** `GetFlat`/`SetFlat`, the `GetValue`/`SetValue` overloads, rank
+3. **`System.Array` members. Done.** `GetFlat`/`SetFlat`, the `GetValue`/`SetValue` overloads, rank
    checks, `Buffer`, structural comparison. Probe cases fixed: `GetValue`, `SetValue`, `GetValue1`,
-   `CopyTo1D`, `IndexOf`, `Static`, `Equals`.
+   `CopyTo1D`, `IndexOf`, `Static`, `Equals`. 35 of 40 match. Arrays with lower bounds are covered by
+   IL in `array_constructors.rs` until slice 4 lets C# create them. See "What slice 3 found".
 4. **Creation by type.** `ArrayOps.Create`, the `CreateInstance` overloads,
    `CreateInstanceFromArrayType`, lower bounds end to end. Probe cases fixed: `Create2`,
    `CreateBounds`, `CreateBounds1`, `CreateFromArrayType`, and the seven creation cases of the
@@ -299,15 +306,15 @@ Slices 1 and 2 are the ones user code hits most. All five are committed to.
   override of one replaced the other. Conversely, `ConcreteType` equality included the lower bounds
   C# writes in signatures, so `G<int[,]>` and the same type built with `MakeArrayType(2)` had
   separate statics. Both now compare the element type and rank.
-- **Two-index `GetValue` and `SetValue` fail differently until slice 3.** `Rank` is now right, so
+- **Two-index `GetValue` and `SetValue` failed differently until slice 3.** `Rank` is now right, so
   CoreLib's bodies pass their rank check and go on to read the array's bounds from the object's
   memory, where the VM keeps elements. The accesses are checked and the call always ends in an
   exception, but which one depends on the element values: `IndexOutOfRangeException`,
   `NotSupportedException` or `AccessViolationException`, where it was `ArgumentException`. Slice 3
-  declares these overloads on the stub.
+  declared these overloads on the stub.
 - **`Sort`, `Reverse`, `BinarySearch` and `CopyTo` throw `RankException` for general arrays already.**
   Their rank checks were in the stub or CoreLib and only needed a correct `Rank`. `Copy` and
-  `IndexOf` still need theirs in slice 3; `Copy` compares neither rank nor shape.
+  `IndexOf` got theirs in slice 3.
 - **Left as they were, for vectors and general arrays alike:** `Type.IsAssignableFrom` knows no array
   covariance, and `string[]` is not an `IList<object>`. See "Not yet planned" in the
   [plans index](README.md#not-yet-planned).
@@ -330,8 +337,34 @@ Slices 1 and 2 are the ones user code hits most. All five are committed to.
 - **Arrays the VM refuses.** The VM allocates at most 0x40000000 elements and 0x7FFFFFFF bytes for one
   array. Above that a general array throws `OutOfMemoryException`, where `dotnet` may allocate it.
   `newarr` still stops the VM with "Massive allocation" where `dotnet` throws for `new int[int.MaxValue]`.
-- **`GetValue` and `SetValue` with several indices are unchanged:** both probe cases end in
+- **`GetValue` and `SetValue` with several indices were unchanged:** both probe cases ended in
   `IndexOutOfRangeException` until slice 3.
+
+### What slice 3 found
+
+- **Declaring a member on the stub is not enough.** CoreLib's own IL calls these members through
+  their definitions, which skips the stub. `locate_method` already redirected `Array.Copy`; it now
+  redirects every non-generic `System.Array` member the stub implements in IL. The generic members
+  (`IndexOf<T>`, `Resize<T>`) work on a `T[]` and keep CoreLib's bodies.
+- **`Buffer` is not a stub.** A `DotnetRs.Buffer` type was tried first. It made `typeof(Buffer)` print
+  the stub's name and list only the stub's members, so the two members became intrinsics.
+- **`Array.Copy` decides from the types before it copies.** `ClassifyCopy` gives one of six kinds.
+  A copy that can never succeed throws `ArrayTypeMismatchException` even for length 0; one that fails
+  on an element throws `InvalidCastException` and keeps what it had copied. `ConstrainedCopy` accepts
+  only `Unchanged`. References and structs are now copied as a block, where they were boxed one by
+  one.
+- **`SetValue` stored references unchecked.** An `int` could be put in a `string[]`. The old
+  intrinsic also wrote the bytes directly, without recording a reference to an object of another
+  arena. `SetFlat` checks the type and writes through `RawMemoryOps::write_bytes`.
+- **Three differences outside `System.Array`, fixed:** `ArgumentNullException.ThrowIfNull` left
+  `ParamName` null; reflection did not widen `ushort` to `char`; the `IList<T>` indexer of a vector
+  threw `NotSupportedException` on a store and `IndexOutOfRangeException` for a bad index.
+- **Some calls cost more.** C# bodies run in the interpreter. `GetValue`, `SetValue` and `Clear` on a
+  small vector take about 2 to 6 times the instructions they did, and a copy of 100 references takes
+  about a sixteenth. See the [evidence](evidence/41-array-shapes.md#after-slice-3-2026-12-28).
+- **Not fixed:** exception messages that name types, `ActualValue` of `Buffer.BlockCopy`'s sign
+  errors, and `Array.Initialize`. See "Not yet planned" in the
+  [plans index](README.md#not-yet-planned).
 
 ## Verification
 
@@ -343,7 +376,10 @@ Slices 1 and 2 are the ones user code hits most. All five are committed to.
 - Miri: `reference_written_through_address_reads_back_through_get` in
   `crates/dotnet-vm/src/array_accessor_tests.rs` allocates a rank-2 array of object references with
   lower bounds, writes through `Address`, collects, and reads back through `Get`. No CI shard
-  selects it: the shards list tests by exact name.
+  selects it: the shards list tests by exact name. The same holds for
+  `references_written_by_set_flat_and_copy_flat_are_traced` in
+  `crates/dotnet-vm/src/array_ops_tests.rs`, which collects after `SetFlat` and `CopyFlat` have
+  stored the only reference to an object.
 - Interleaved wall time on the `end_to_end` benchmarks before and after slice 1, since the store
   check memo and every `Vector` allocation change shape. A regression above noise blocks the slice.
 

@@ -271,6 +271,85 @@ a few percent; the instruction counts above are the better comparison. Medians i
 
 `dotnet` runs the last program in 28 ms wall, 19 ms CPU.
 
+## After slice 3, 2026-12-28
+
+Same probe and `dotnet`, on the slice 3 branch from `main` at `50dfaa78`. 35 of 40 cases match; the
+seven new ones are `GetValue`, `SetValue`, `GetValue1`, `CopyTo1D`, `IndexOf`, `Static` and `Equals`.
+No case that matched before differs now.
+
+```text
+OK   New 2 6 3 2 0 6
+OK   Set ok
+OK   Get 0
+OK   Init 6
+OK   InitGet 5
+OK   Addr 6
+OK   RefElem xTrue
+OK   StructElem (4, 4)
+OK   OOB IndexOutOfRangeException
+OK   OOB2 IndexOutOfRangeException
+OK   NegLen OverflowException
+OK   Foreach 1234
+OK   Rank3 9 24
+OK   TypeName System.Int32[,] 2 System.Int32 True
+OK   IsCheck True False True True False
+OK   CastFail InvalidCastException
+OK   Covariant True
+OK   Jagged 4
+OK   GetValue 6 2
+OK   SetValue 8
+OK   GetValue1 ArgumentException
+OK   Clear 0
+OK   ClearRange 1,0,0,4
+OK   Copy 1,2,3,4
+OK   CopyTo1D RankException
+OK   Clone 2 2 System.Int32[,]
+OK   IndexOf RankException
+OK   Enumerator 2
+DIFF clr: Create2 2 6 System.Int32[,]
+     vm:  Internal VM error: Method execution failed: Not implemented: System.RuntimeType.m_handle is not modeled by support stub DotnetRs.RuntimeType (accessed from System.RuntimeType.GetUnderlyingNativeHandle); impleme
+DIFF clr: CreateBounds 5 1 4 System.Int32[,]
+     vm:  Internal VM error: Method execution failed: Not implemented: System.RuntimeType.m_handle is not modeled by support stub DotnetRs.RuntimeType (accessed from System.RuntimeType.GetUnderlyingNativeHandle); impleme
+DIFF clr: CreateBounds1 5 4 System.Int32[*] False
+     vm:  Internal VM error: Method execution failed: Not implemented: System.RuntimeType.m_handle is not modeled by support stub DotnetRs.RuntimeType (accessed from System.RuntimeType.GetUnderlyingNativeHandle); impleme
+OK   MakeArrayType System.Int32[,] System.Int32[*] System.Int32[] False
+DIFF clr: CreateFromArrayType 6 System.Int32[,]
+     vm:  Internal VM error: Method execution failed: Not implemented: System.RuntimeType.m_handle is not modeled by support stub DotnetRs.RuntimeType (accessed from System.RuntimeType.GetUnderlyingNativeHandle); impleme
+OK   Static 16
+OK   Equals True
+OK   Generic System.String[,]
+DIFF clr: Ctor2 2 Get|Set|Address
+     vm:  Ctor2 0
+OK   Span 4
+OK   Bool True False
+OK   Double 3
+```
+
+A second program printed 370 results of the `System.Array` and `System.Buffer` members, with
+exception type, message, `ParamName` and inner exception, on `dotnet` 10 and 11 and on the VM. 364
+are identical. The other six differ in the message only: three `InvalidCastException` messages, which
+name the two types on the CLR, and the "Actual value was -1." line of three `Buffer.BlockCopy`
+errors. The program does not start on the VM for `net8.0`, before this slice either.
+
+### Instructions
+
+User-mode instructions of the whole process (`perf stat -e instructions:u`), release builds, one run
+each, in millions. "Before" is `50dfaa78`. An empty program takes 382.
+
+| Program | Before | After |
+|---|---:|---:|
+| 20,000 `Array.GetValue(int)` on `int[100]` | 741 | 1088 |
+| 20,000 `Array.SetValue(object, int)` on `int[100]` | 573 | 945 |
+| 20,000 `Array.Clear(array, 0, 100)` on `int[100]` | 505 | 1093 |
+| 20,000 `Array.Copy` of `int[100]` | 3002 | 2697 |
+| 2,000 `Array.Copy` of `C[100]`, a class | 4663 | 645 |
+| 20,000 `Array.Copy` of `C[4]` | 4695 | 2616 |
+| 200 `foreach` over an `int[100]` typed `Array` | 1580 | 1648 |
+| 200 `foreach` over an `int[100]` typed `IEnumerable<int>` | 1714 | 1745 |
+| 200 `List<C>`, each grown to 100 | 1817 | 1374 |
+| 200 `Array.IndexOf(Array, object)` over 100 elements | 1155 | 1204 |
+| 200 `Array.Sort(Array)` of 100 elements | 13717 | 13717 |
+
 ## Probe source
 
 ```csharp
