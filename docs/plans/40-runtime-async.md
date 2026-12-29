@@ -1,6 +1,6 @@
 # Execute runtime-async methods
 
-**Status:** In progress; slices 1 to 4 done
+**Status:** Complete; direct async-to-async calls and deferred activation are measured and not planned
 **Outcome:** A method with `MethodImplAttributes.Async` (0x2000) runs correctly however it is reached, by
 suspending and resuming its interpreter frames; framework async methods on .NET 11 and user code built
 with `runtime-async=on` match `dotnet` in differential fixtures; and no CoreCLR continuation internals
@@ -232,11 +232,11 @@ owner's barrier because it only removes children (`F1.GcHandleRooted`, `F11.Opaq
   entry without allocating a task. Here M always produces a task, as compiler state machines do on .NET
   10. Because `Suspend` already detaches a range of frames, the fused form can be added later (the body
   of M runs as a plain callee and is captured with its caller) without changing the model. It is a
-  performance item and waits for a measurement.
+  performance item; slice 5 measured what it could save.
 - **Deferred activation.** Every invocation of an async method allocates the activation and the frame
   payload, including methods that never suspend; a compiler state machine allocates nothing on that
   path. Running the body in place and materialising the activation at the first `Suspend` removes the
-  cost and is likewise deferred to a measurement (slice 5).
+  cost; slice 5 measured what it could save.
 
 ## Scope
 
@@ -341,9 +341,28 @@ semantics; making the .NET 11 framework the default (README ".NET 11 class libra
    `Task.Delay`; `SemaphoreSlim.WaitAsync`; and `File.ReadAllTextAsync` with the other `File` and
    `FileStream` async reads. What decides the split is recorded in the
    [evidence](evidence/40-runtime-async.md#slice-4).
-5. **Measure.** Compare an await-heavy fixture built both ways on the same framework (state machines
-   against runtime-async), split by completes-synchronously and suspends. Decide from the numbers
-   whether deferred activation or direct async-to-async calls are worth a follow-up plan.
+5. **Measure.** Done. One net11.0 program built with and without `runtime-async=on` and run on the
+   release VM, in user-mode instructions per loop iteration (method and all ten cases in the
+   [evidence](evidence/40-runtime-async.md#slice-5)):
+
+   | Case | State machines | Runtime-async | Change |
+   |---|---:|---:|---:|
+   | Await a task that is already complete | 122,323 | 107,613 | −12% |
+   | Async callee returning `Task<int>`, no suspension | 369,006 | 395,626 | +7% |
+   | Async callee returning `ValueTask<int>`, no suspension | 304,353 | 473,575 | +56% |
+   | Three nested async callees, no suspension | 1,066,000 | 1,176,980 | +10% |
+   | Suspend on a custom awaiter | 546,092 | 777,667 | +42% |
+   | Suspend inside one async callee | 1,882,611 | 2,442,639 | +30% |
+   | Suspend inside three nested async callees | 4,438,219 | 5,764,364 | +30% |
+
+   Runtime-async costs the VM more than the compiler's state machine wherever an async method is
+   called, and less only where an existing task is awaited. Neither follow-up has a plan yet; both
+   are under "Not yet planned" in the [plans queue](README.md) with the bounds these numbers put on
+   them. Direct async-to-async calls have the larger bound: a callee that is called and awaited in
+   one step would cost about what a plain call does (9,500 instructions here) when it does not
+   suspend, and one frame in a shared capture when it does, where each suspended callee now adds
+   about 1.66 million instructions. Deferred activation alone is bounded by the non-async callee
+   that returns a finished task (215,815 for `Task<int>`, 126,748 for `ValueTask<int>`).
 
 Each slice runs the five clippy lanes, the three nextest lanes, `scripts/check_doc_drift.sh` and
 `scripts/check_provenance_lints.sh`. Slice 3 added no `unsafe`; saving and rebuilding frames goes
@@ -353,11 +372,14 @@ through `get_local`/`set_local` and the frame-home code that the `frame_homes::`
 
 - Differential fixtures from slice 4 match `dotnet` on 11.x; the existing net10.0 fixtures are unchanged
   on 10.x.
-- `native_reachability` (`crates/dotnet-vm/src/intrinsics/metadata/tests/`) shows no `AsyncHelpers`,
-  `Continuation` or `RuntimeAsyncTask` native as reachable on the .NET 11 metadata.
-- A metadata test lists every `AsyncHelpers` member referenced from the framework assemblies of both
-  majors and asserts the replacement defines it, so a later CoreLib that calls a new member fails in CI
-  instead of at run time.
+- `reachable_natives_are_known` (`crates/dotnet-vm/src/intrinsics/metadata/tests/native_reachability.rs`)
+  has no entry for an `AsyncHelpers`, `Continuation` or `RuntimeAsyncTask` native, so it fails if one
+  becomes reachable on the .NET 11 metadata.
+- `async_helpers_members_the_frameworks_call_are_replaced` (`tests/async_helpers.rs`, same directory)
+  reads every assembly of each major's shared framework and asserts that each `AsyncHelpers` member
+  called from outside CoreCLR's continuation types resolves to the replacement, so a later CoreLib
+  that calls a new member fails in CI instead of at run time. On 11.0.1 that is `UnsafeAwaitAwaiter`
+  and seven `Await` overloads; 10.0.16 calls none.
 - Unit tests for `Resume` on each `ActivationState` and for each `Suspend` rejection.
 
 ## Decisions for the maintainer

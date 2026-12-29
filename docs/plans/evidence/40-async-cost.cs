@@ -1,0 +1,66 @@
+using System;
+using System.Runtime.CompilerServices;
+using System.Threading.Tasks;
+
+static class P
+{
+    static Action pending;
+
+    struct Yielder : INotifyCompletion
+    {
+        public Yielder GetAwaiter() => this;
+        public bool IsCompleted => false;
+        public void OnCompleted(Action a) { pending = a; }
+        public void GetResult() { }
+    }
+
+#pragma warning disable CS1998
+    static async Task<int> Leaf(int x) { return x + 1; }
+    static async ValueTask<int> LeafVT(int x) { return x + 1; }
+#pragma warning restore CS1998
+    static async Task<int> SyncMid(int x) { return await Leaf(x) + 1; }
+    static async Task<int> SyncTop(int x) { return await SyncMid(x) + 1; }
+
+    static async Task<int> SyncLoop(int n) { int s = 0; for (int i = 0; i < n; i++) s += await Leaf(i); return s; }
+    static async Task<int> SyncVTLoop(int n) { int s = 0; for (int i = 0; i < n; i++) s += await LeafVT(i); return s; }
+    static async Task<int> SyncDeepLoop(int n) { int s = 0; for (int i = 0; i < n; i++) s += await SyncTop(i); return s; }
+    static async Task<int> CompletedLoop(int n) { var t = Task.FromResult(1); int s = 0; for (int i = 0; i < n; i++) s += await t; return s; }
+
+    static async Task<int> SuspendLoop(int n) { int s = 0; for (int i = 0; i < n; i++) { await new Yielder(); s += i; } return s; }
+    static async Task<int> SuspendLeaf(int x) { await new Yielder(); return x + 1; }
+    static async Task<int> SuspendMid(int x) { return await SuspendLeaf(x) + 1; }
+    static async Task<int> SuspendTop(int x) { return await SuspendMid(x) + 1; }
+    static async Task<int> SuspendCallLoop(int n) { int s = 0; for (int i = 0; i < n; i++) s += await SuspendLeaf(i); return s; }
+    static async Task<int> SuspendDeepLoop(int n) { int s = 0; for (int i = 0; i < n; i++) s += await SuspendTop(i); return s; }
+
+    static Task<int> TaskLeaf(int x) { return Task.FromResult(x + 1); }
+    static ValueTask<int> VTLeaf(int x) { return new ValueTask<int>(x + 1); }
+    static async Task<int> TaskLeafLoop(int n) { int s = 0; for (int i = 0; i < n; i++) s += await TaskLeaf(i); return s; }
+    static async Task<int> VTLeafLoop(int n) { int s = 0; for (int i = 0; i < n; i++) s += await VTLeaf(i); return s; }
+    static int PlainLeaf(int x) { return x + 1; }
+    static int PlainLoop(int n) { int s = 0; for (int i = 0; i < n; i++) s += PlainLeaf(i); return s; }
+
+    static int Main()
+    {
+        string c = Environment.GetEnvironmentVariable("CASE") ?? "none";
+        int n = int.Parse(Environment.GetEnvironmentVariable("N") ?? "0");
+        Task<int> t;
+        switch (c)
+        {
+            case "plain": t = Task.FromResult(PlainLoop(n)); break;
+            case "taskleaf": t = TaskLeafLoop(n); break;
+            case "vtleaf": t = VTLeafLoop(n); break;
+            case "sync": t = SyncLoop(n); break;
+            case "syncvt": t = SyncVTLoop(n); break;
+            case "syncdeep": t = SyncDeepLoop(n); break;
+            case "completed": t = CompletedLoop(n); break;
+            case "suspend": t = SuspendLoop(n); break;
+            case "suspendcall": t = SuspendCallLoop(n); break;
+            case "suspenddeep": t = SuspendDeepLoop(n); break;
+            default: return 2;
+        }
+        while (!t.IsCompleted) { var a = pending; pending = null; a(); }
+        Console.WriteLine(t.Result);
+        return 0;
+    }
+}

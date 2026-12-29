@@ -307,3 +307,61 @@ Found on the way, unrelated to async:
   (`System.Globalization.Invariant` in `SharedGlobalState::new`), and `dotnet` with
   `DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1` prints the VM's line. The differential tests now start
   `dotnet` in that mode (`clr_command` in `diff_harness.rs`).
+
+
+## Slice 5
+
+One program, [`40-async-cost.cs`](40-async-cost.cs), built twice for net11.0 in Release: with the
+properties `SingleFileNet11.csproj` sets (`EnablePreviewFeatures`, `runtime-async=on`; no `d__`
+state-machine type in the assembly) and without them (28 such types). The environment variable
+`CASE` selects a loop and `N` its iteration count, and `Main` pumps a static `Action` that a
+hand-written awaiter (`IsCompleted => false`, `INotifyCompletion`) stores, so no case uses the
+thread pool. Both builds print the same results under `dotnet` 11.0.1 and under the VM.
+
+Measured with `perf stat -e instructions:u` on `target/release/dotnet-rs` at `cbf9516e`, framework
+11.0.1. Instructions per iteration are (count at `N=20000` − count at `N=0`) / 20,000; an empty
+run is about 458 million. For `plain`, `sync` and `suspend` the per-iteration figure at `N` of
+2,000, 8,000 and 32,000 stayed within 1%. One run per figure; repeat runs of other programs on this
+binary differ by under 0.1%.
+
+| Case | What an iteration does | State machines | Runtime-async | Change |
+|---|---|---:|---:|---:|
+| `plain` | calls a non-async method | 9,507 | 9,524 | 0% |
+| `completed` | awaits one already-completed `Task` | 122,323 | 107,613 | −12% |
+| `taskleaf` | awaits a non-async callee returning `Task.FromResult` | 227,279 | 215,815 | −5% |
+| `vtleaf` | awaits a non-async callee returning `new ValueTask<int>` | 137,875 | 126,748 | −8% |
+| `sync` | awaits an async `Task<int>` callee with no await in it | 369,006 | 395,626 | +7% |
+| `syncvt` | the same with `ValueTask<int>` | 304,353 | 473,575 | +56% |
+| `syncdeep` | three nested async callees, none suspends | 1,066,000 | 1,176,980 | +10% |
+| `suspend` | awaits the pending awaiter in the loop | 546,092 | 777,667 | +42% |
+| `suspendcall` | awaits an async callee that awaits the pending awaiter | 1,882,611 | 2,442,639 | +30% |
+| `suspenddeep` | the pending await is under three nested async callees | 4,438,219 | 5,764,364 | +30% |
+
+What the numbers bound:
+
+- **Deferred activation.** A callee that completes without suspending could cost at best what a
+  non-async callee returning a finished task costs: `sync` 395,626 → about 215,815 (−45%), `syncvt`
+  473,575 → about 126,748 (−73%). The caller still awaits a task.
+- **Direct async-to-async calls.** With the callee run as a plain callee of an awaiting caller, the
+  no-suspension cost approaches `plain`, 9,524. For suspension, `suspenddeep` − `suspendcall`
+  over two frames gives 1.66 million instructions for each additional suspended callee (1.28
+  million with state machines); a shared capture would replace that with the cost of saving and
+  rebuilding one more frame, which was not measured.
+- **`ValueTask<T>` results.** `RuntimeAsync.StartValueTaskOf<T>` wraps the `Task<T>` from
+  `StartTaskOf<T>`, so a runtime-async `ValueTask<int>` method that completes synchronously
+  allocates a task through `Task.FromResult` (16% of samples in the `syncvt` profile), where
+  `AsyncValueTaskMethodBuilder<T>` stores the result in the `ValueTask<T>`. This is why `syncvt` is
+  slower than `sync` under runtime-async and faster under state machines.
+
+VM profiler captures (`--features profiler`, 1 kHz, 460 to 710 samples each, so shares are
+coarse) of the runtime-async builds:
+
+- `sync`: `AsyncMethodBuilderCore.Start<AsyncActivation<int>>` 10.8% self,
+  `RuntimeAsync.StartTaskOf` 7.2% self, the `AsyncActivation` constructor 7.2%,
+  `AsyncTaskMethodBuilder<int>.SetResult` into `Task.FromResult` about 20% inclusive,
+  `AsyncHelpers.Await` 22% inclusive.
+- `suspend`: `AsyncTaskMethodBuilder<int>.AwaitUnsafeOnCompleted` 30.5% inclusive and 19.5% self,
+  `ExecutionContext.RunInternal` 64% inclusive, `AsyncInstrumentation.get_IsActive` about 10%.
+
+Not measured: wall time, allocation counts, the thread-pool path (`Task.Yield`, `Task.Delay`),
+and any framework method.

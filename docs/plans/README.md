@@ -11,7 +11,7 @@ Newest first. Each plan's own `Status:` line is the only record of its status.
 | ID | Plan | Note |
 |---|---|---|
 | 41 | [Arrays with rank and lower bounds](41-array-shapes.md) | Complete; array objects record a vector or general shape, casts and store checks respect rank, the VES-supplied `Get`, `Set`, `Address` and constructors run, the `System.Array` and `Buffer` members work for any rank, `Array.CreateInstance` creates every shape, and reflection reports and invokes the array-type members |
-| 40 | [Execute runtime-async methods](40-runtime-async.md) | In progress, slices 1 to 4 of 5 done; suspend and resume interpreter frames for impl flag 0x2000, with `AsyncHelpers` replaced at its public surface; [observations](evidence/40-runtime-async.md) |
+| 40 | [Execute runtime-async methods](40-runtime-async.md) | Complete; suspend and resume interpreter frames for impl flag 0x2000, with `AsyncHelpers` replaced at its public surface; costs more than compiler state machines per async call (see Not yet planned); [observations](evidence/40-runtime-async.md) |
 | 39 | [Reflection objects shaped like the runtimes' own](39-reflection-object-model.md) | Complete; reflection overrides, events, attributes, method bodies and string members |
 | 38 | [Check the intrinsic registry against the class library](38-intrinsic-registry-boundary.md) | Complete; boundary audits, .NET 11 metadata in CI, and Enum formatting/parsing seam with an accepted direct `ToString()` handler; from the [boundary survey](evidence/bcl-boundary-survey.md) |
 | 37 | [Compact benchmark and profiling artifacts](37-compact-artifacts.md) | Complete; streamed and compressed perf post-processing, run directories packed by rule with an integrity manifest; build-tree options left to the maintainer |
@@ -341,7 +341,7 @@ Evidence and IDs (p01…, R01…) are defined in the
   (6.11 against 5.83 ms) while every other row is within ±2.4%. Unbisected; the A/B of b3891846
   against HEAD needs a quiet host ([lead 11](evidence/36-closeout-review.md#11-event_handoff-is-47-slower-than-at-plan-34)).
 - **.NET 11 class library:** runtime-async methods, which most of the .NET 11 framework's `async`
-  code now uses, are [plan 40](40-runtime-async.md); the rest of this entry is everything else.
+  code now uses, run since [plan 40](40-runtime-async.md); this entry is everything else.
   The VM implements net10.0's (`support.csproj`'s `TargetFramework`), and
   `find_dotnet_app_path` (`crates/dotnet-assemblies/src/host.rs`), which the test and benchmark
   harnesses use, resolves `Microsoft.NETCore.App` 10.x with the CLR's default roll-forward. It used
@@ -367,6 +367,16 @@ Evidence and IDs (p01…, R01…) are defined in the
   `SystemNative_LowLevelFutex_*`). CI checks registry keys and non-runnable public intrinsic
   metadata against the .NET 11.0.0 runtime pack in its no-features lane, but all fixture execution
   stays on .NET 10; CI does not run second-major fixtures.
+- **Runtime-async calls cost more than state machines:** on the VM a runtime-async method costs 7%
+  to 56% more instructions per call than the same method compiled to a state machine when it
+  completes synchronously, and 30% to 42% more when it suspends
+  ([plan 40 evidence](evidence/40-runtime-async.md#slice-5)). Every call allocates an
+  `AsyncActivation<T>` and a task and runs through `AsyncMethodBuilderCore.Start`, and each
+  suspended callee is captured and resumed separately. Three changes are open, largest bound
+  first: call an async callee that is awaited at once as a plain callee and capture it with its
+  caller, which is what CoreCLR does for `call M; call Await`; create the activation at the first
+  suspension instead of at the call; and return a `ValueTask<T>` that holds its result instead of
+  wrapping a `Task<T>` (`RuntimeAsync.StartValueTaskOf`).
 - **Byrefs survive an await that does not suspend:** the runtime-async draft clears byref and
   byref-like locals after every suspension point, "even if the method continued executing
   synchronously". The VM zeroes them only when frames are detached
