@@ -651,7 +651,15 @@ pub trait VesInternals<'gc> {
     ) -> Result<(), VmError>;
     /// Retire native calls whose call site is in the specified active frame.
     fn unwind_native_at(&mut self, caller: dotnet_vm_data::FrameAddress);
-    fn unwind_frame(&mut self);
+    /// Remove the top frame. Returns the contexts to restore if it was the body of a directly
+    /// called runtime-async method and the thread's contexts are no longer its caller's.
+    fn unwind_frame(&mut self) -> Option<dotnet_vm_data::ThreadContexts<'gc>>;
+    /// Install a frame that makes `contexts` current. Its return continues the unwind saved in
+    /// the [`dotnet_vm_data::ExceptionState::ExecutingHandler`] state the caller has set.
+    fn restore_contexts_for_unwind(
+        &mut self,
+        contexts: dotnet_vm_data::ThreadContexts<'gc>,
+    ) -> Result<(), VmError>;
     /// Detach the frames, operands and native calls above the frame that owns `filter`, so its
     /// filter block runs as the top of the stack.
     fn suspend_for_filter(&mut self, filter: dotnet_vm_data::FilterState<'gc>);

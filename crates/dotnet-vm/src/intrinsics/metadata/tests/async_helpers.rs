@@ -2,8 +2,15 @@
 //! continuation protocol. `locate_method` redirects only the members the replacement defines, so a
 //! framework that calls a member it lacks would run CoreLib's body and fail at run time.
 use super::{Major, boundary_metadata_sets, declared_method_indices, outermost_type_name};
+use crate::{
+    async_body::named_method,
+    intrinsics::runtime_async::RESTORE_EXECUTION_CONTEXT,
+    stack::runtime_async::{EXECUTION_CONTEXT_FIELD, SYNCHRONIZATION_CONTEXT_FIELD},
+};
 use dotnet_types::{TypeDescription, generics::GenericLookup, members::MethodDescription};
-use dotnetdll::prelude::{Instruction, MethodSource, ResolvedDebug};
+use dotnetdll::prelude::{
+    BaseType, MemberType, MethodSource, MethodType, ParameterType, ResolvedDebug, TypeSource,
+};
 use std::collections::BTreeSet;
 
 const ASYNC_HELPERS: &str = "System.Runtime.CompilerServices.AsyncHelpers";
@@ -16,26 +23,6 @@ const CONTINUATION_PROTOCOL: [&str; 3] = [
     "System.Runtime.CompilerServices.Continuation",
     "System.Runtime.CompilerServices.RuntimeAsyncTaskContinuation",
 ];
-
-/// The method an instruction names, for every instruction that names one.
-fn named_method(instruction: &Instruction) -> Option<&MethodSource> {
-    match instruction {
-        Instruction::Call { param0, .. }
-        | Instruction::CallReadonly(param0)
-        | Instruction::CallVirtual { param0, .. }
-        | Instruction::CallVirtualTail(param0)
-        | Instruction::CallVirtualReadonly(param0)
-        | Instruction::CallConstrained(_, param0)
-        | Instruction::CallConstrainedTail(_, param0)
-        | Instruction::CallVirtualConstrained(_, param0)
-        | Instruction::CallVirtualConstrainedTail(_, param0)
-        | Instruction::LoadMethodPointer(param0)
-        | Instruction::LoadVirtualMethodPointer { param0, .. }
-        | Instruction::LoadTokenMethod(param0)
-        | Instruction::Jump(param0) => Some(param0),
-        _ => None,
-    }
-}
 
 #[test]
 fn async_helpers_members_the_frameworks_call_are_replaced() {
@@ -126,6 +113,81 @@ fn async_helpers_members_the_frameworks_call_are_replaced() {
             ".NET {} calls AsyncHelpers members that DotnetRs.AsyncHelpers does not define:\n{}",
             set.major.name(),
             missing.into_iter().collect::<Vec<_>>().join("\n")
+        );
+    }
+}
+
+/// A directly called runtime-async body gives its caller's contexts back by reading two fields of
+/// `Thread` and calling `ExecutionContext.RestoreInternal`, all of them private to CoreLib.
+#[test]
+fn context_members_exist_in_every_corelib() {
+    for set in boundary_metadata_sets() {
+        let major = set.major.name();
+        let context = set
+            .loader
+            .corlib_type("System.Threading.ExecutionContext")
+            .unwrap();
+        let synchronization = set
+            .loader
+            .corlib_type("System.Threading.SynchronizationContext")
+            .unwrap();
+        let thread = set.loader.corlib_type("System.Threading.Thread").unwrap();
+        for (name, ty) in [
+            (EXECUTION_CONTEXT_FIELD, context),
+            (SYNCHRONIZATION_CONTEXT_FIELD, synchronization),
+        ] {
+            let field = thread
+                .definition()
+                .fields
+                .iter()
+                .find(|field| field.name == name)
+                .unwrap_or_else(|| panic!(".NET {major}: Thread has no field {name}"));
+            let MemberType::Base(base) = &field.return_type else {
+                panic!(".NET {major}: {name} has a generic type");
+            };
+            let BaseType::Type {
+                source: TypeSource::User(user),
+                ..
+            } = &**base
+            else {
+                panic!(".NET {major}: {name} is not of a class type");
+            };
+            assert_eq!(
+                set.loader.locate_type(thread.resolution, *user).unwrap(),
+                ty,
+                ".NET {major}: {name}"
+            );
+            assert!(!field.static_member, ".NET {major}: {name} is static");
+        }
+
+        let (type_name, method_name) = RESTORE_EXECUTION_CONTEXT;
+        let restore = set
+            .loader
+            .corlib_type(type_name)
+            .unwrap()
+            .definition()
+            .methods
+            .iter()
+            .filter(|method| method.name == method_name)
+            .collect::<Vec<_>>();
+        let [restore] = restore.as_slice() else {
+            panic!(
+                ".NET {major}: {} methods named {method_name}",
+                restore.len()
+            );
+        };
+        assert!(!restore.signature.instance, ".NET {major}");
+        assert!(restore.signature.return_type.1.is_none(), ".NET {major}");
+        let [parameter] = restore.signature.parameters.as_slice() else {
+            panic!(".NET {major}: {method_name} does not take one argument");
+        };
+        let ParameterType::Value(MethodType::Base(base)) = &parameter.1 else {
+            panic!(".NET {major}: {method_name} does not take an object");
+        };
+        assert!(
+            matches!(&**base, BaseType::Type { source: TypeSource::User(user), .. }
+                if set.loader.locate_type(context.resolution, *user).unwrap() == context),
+            ".NET {major}: {method_name} does not take an ExecutionContext"
         );
     }
 }

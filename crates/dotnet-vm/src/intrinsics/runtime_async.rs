@@ -1,6 +1,7 @@
 use crate::{
     StepResult,
-    stack::ops::{TypedStackOps, VmCallOps},
+    intrinsics::environment::redirect_to,
+    stack::ops::{TypedStackOps, VmCallOps, VmLoaderOps},
 };
 use dotnet_macros::dotnet_intrinsic;
 use dotnet_types::{generics::GenericLookup, members::MethodDescription};
@@ -28,6 +29,28 @@ pub fn intrinsic_runtime_async_suspend<'gc, T: TypedStackOps<'gc> + VmCallOps<'g
 ) -> StepResult {
     let awaiting = ctx.pop_obj();
     ctx.suspend_async_frames(awaiting)
+}
+
+/// The CoreLib method behind `RuntimeAsync.RestoreExecutionContext`. `ExecutionContext.Restore`
+/// rejects null, which is how CoreLib stores the default context.
+pub(crate) const RESTORE_EXECUTION_CONTEXT: (&str, &str) =
+    ("System.Threading.ExecutionContext", "RestoreInternal");
+
+/// DotnetRs.RuntimeAsync::RestoreExecutionContext(ExecutionContext). Runs CoreLib's own restore,
+/// which calls the change handlers of `AsyncLocal` values.
+#[dotnet_intrinsic(
+    "static void DotnetRs.RuntimeAsync::RestoreExecutionContext(System.Threading.ExecutionContext)"
+)]
+pub fn intrinsic_runtime_async_restore_execution_context<
+    'gc,
+    T: TypedStackOps<'gc> + VmCallOps<'gc> + VmLoaderOps,
+>(
+    ctx: &mut T,
+    _method: MethodDescription,
+    _generics: &GenericLookup,
+) -> StepResult {
+    let (type_name, method_name) = RESTORE_EXECUTION_CONTEXT;
+    redirect_to(ctx, type_name, method_name, 1)
 }
 
 #[dotnet_intrinsic("static DotnetRs.Awaiting DotnetRs.RuntimeAsync::AwaitingOf(object)")]

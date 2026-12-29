@@ -98,6 +98,9 @@ pub enum FrameReturnDestination {
     SegmentRoot(SegmentId),
     /// Deliver the completed result to a native operation activation.
     Native(NativeReturnDestination),
+    /// Continue the exception unwind that called the frame. The frame returns nothing.
+    /// `caller` is the frame the unwind has reached, which sits directly below.
+    Unwind { caller: FrameAddress },
 }
 
 /// Identity and completion obligation installed with one managed frame.
@@ -114,6 +117,28 @@ pub struct FrameInstallation {
 pub enum FrameConstruction<'gc> {
     Reference(ObjectRef<'gc>),
     Value(#[collect(require_static)] Box<crate::frame_homes::ConstructorResult>),
+}
+
+/// The `ExecutionContext` and `SynchronizationContext` that CoreLib's `Thread` holds. Null is
+/// the default context.
+#[derive(Clone, Copy, PartialEq, Collect)]
+#[collect(no_drop)]
+pub struct ThreadContexts<'gc> {
+    pub execution: ObjectRef<'gc>,
+    pub synchronization: ObjectRef<'gc>,
+}
+
+/// Who gives a runtime-async method's caller its contexts back when the frame goes.
+#[derive(Collect, Default)]
+#[collect(no_drop)]
+pub enum AsyncEntry<'gc> {
+    /// Not this frame. It is not the body of a runtime-async method, or it is one that
+    /// `RuntimeAsync.Resume` runs, and the activation's method builder restores them.
+    #[default]
+    None,
+    /// The frame below called the body directly, with these contexts current. They are restored
+    /// when the frame returns or unwinds.
+    Direct(Box<ThreadContexts<'gc>>),
 }
 
 #[derive(Collect, Default)]
@@ -146,6 +171,7 @@ pub struct StackFrame<'gc> {
     /// Ownership progress for synchronized method entry. A pending frame owns no monitor level;
     /// successful acquisition publishes `Entered` before the monitor service can suspend again.
     pub sync_entry: SynchronizedEntryState<'gc>,
+    pub async_entry: AsyncEntry<'gc>,
 }
 
 impl<'gc> StackFrame<'gc> {
@@ -171,20 +197,22 @@ impl<'gc> StackFrame<'gc> {
             homes: FrameHomes::default(),
             constructor_result: None,
             sync_entry: SynchronizedEntryState::NotEntered,
+            async_entry: AsyncEntry::None,
         }
     }
 }
 
 // SAFETY: F5.TracesEveryGcRef — `StackFrame` traces all GC-managed fields it can contain:
-// `exception_stack` entries, the synchronized-method entry state, and references serialized in
-// local `homes`. Frame identities and return destinations contain only static IDs and stack
-// coordinates. Construction traces the reference directly or the value through its caller home.
+// `exception_stack` entries, the synchronized-method and async entry states, and references
+// serialized in local `homes`. Frame identities and return destinations contain only static IDs
+// and stack coordinates. Construction traces the reference directly or the value through its caller home.
 unsafe impl<'gc> Collect<'gc> for StackFrame<'gc> {
     fn trace<Tr: Trace<'gc>>(&self, cc: &mut Tr) {
         for exception in &self.exception_stack {
             exception.trace(cc);
         }
         self.sync_entry.trace(cc);
+        self.async_entry.trace(cc);
         self.constructor_result.trace(cc);
         self.homes.trace(cc);
     }

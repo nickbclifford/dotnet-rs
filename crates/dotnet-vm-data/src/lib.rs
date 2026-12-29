@@ -30,12 +30,12 @@ mod stack_identity_tests;
 
 pub use exceptions::{
     ExceptionState, FilterState, HandlerAddress, ManagedException, ProtectedSection,
-    SavedHandlerUnwind, SearchState, UnwindState, UnwindTarget,
+    SavedHandlerUnwind, SearchState, UnwindState, UnwindStep, UnwindTarget,
 };
 pub use stack::{
-    BasePointer, EvaluationStack, FrameAddress, FrameId, FrameInstallation, FrameReturnDestination,
-    FrameStack, NativeId, NativeReturnDestination, PinnedLocals, SegmentId, StackFrame,
-    SuspendedFilter, SynchronizedEntryState,
+    AsyncEntry, BasePointer, EvaluationStack, FrameAddress, FrameId, FrameInstallation,
+    FrameReturnDestination, FrameStack, NativeId, NativeReturnDestination, PinnedLocals, SegmentId,
+    StackFrame, SuspendedFilter, SynchronizedEntryState, ThreadContexts,
 };
 
 /// Per-frame execution state for a single active method invocation.
@@ -79,6 +79,39 @@ pub enum AsyncReturn {
     ValueTaskOf,
 }
 
+/// A call whose task goes straight to an `AsyncHelpers.Await` call, so nothing else can see it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AwaitSite {
+    /// Index of the call that produces the task.
+    pub call: usize,
+    /// Index of the `Await` call.
+    pub awaited: usize,
+    /// The task type the `Await` overload takes.
+    pub expects: AsyncReturn,
+}
+
+/// What the VM knows about the body of a runtime-async method.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AsyncBody {
+    pub returns: AsyncReturn,
+    /// Ordered by `call`.
+    pub await_sites: Box<[AwaitSite]>,
+    /// Whether a runtime-async caller that awaits the method at once can run the body as an
+    /// ordinary callee. Not if the IL names an `AsyncHelpers` member, because a suspension would
+    /// have to detach the caller too, and not if it contains `jmp`, which replaces the frame.
+    pub runs_directly: bool,
+}
+
+impl AsyncBody {
+    /// The await site whose call is the instruction at `ip`.
+    pub fn await_site_at(&self, ip: usize) -> Option<&AwaitSite> {
+        self.await_sites
+            .binary_search_by_key(&ip, |site| site.call)
+            .ok()
+            .map(|index| &self.await_sites[index])
+    }
+}
+
 /// Fully parsed, cache-ready view of a resolved managed method.
 ///
 /// `MethodInfo` bundles the decoded method signature, locals, exception metadata,
@@ -107,7 +140,7 @@ pub struct MethodInfo<'a> {
     pub synchronized: bool,
     /// `Some` when the method is a runtime-async method: a CIL method definition that carries
     /// `MethodImplAttributes.Async` and declares one of the four task return types.
-    pub async_return: Option<AsyncReturn>,
+    pub async_body: Option<Arc<AsyncBody>>,
     /// Home block layout for the locals and arguments this method addresses with `ldloca`
     /// and `ldarga`, if any.
     pub homes: Option<Arc<frame_homes::FrameHomeLayout>>,
@@ -120,7 +153,7 @@ impl MethodInfo<'_> {
     /// Whether the method's IL leaves a value on the stack at `ret`. A runtime-async method's
     /// IL returns the task's result, or nothing, where its signature names the task type.
     pub fn body_returns_value(&self) -> bool {
-        match self.async_return {
+        match self.async_body.as_ref().map(|body| body.returns) {
             Some(AsyncReturn::Task | AsyncReturn::ValueTask) => false,
             Some(AsyncReturn::TaskOf | AsyncReturn::ValueTaskOf) => true,
             None => self.signature.return_type.1.is_some(),

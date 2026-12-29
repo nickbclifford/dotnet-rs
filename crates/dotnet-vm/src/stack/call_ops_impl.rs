@@ -11,6 +11,7 @@ use crate::{
             LoaderOps, ThreadOps, UnifiedDispatchTarget, VmCallOps, VmLoaderOps, VmResolutionOps,
         },
         receiver_object_generics,
+        runtime_async::AsyncInvocation,
     },
 };
 use dotnet_runtime_resolver::MethodTokenTarget;
@@ -514,7 +515,8 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
     /// Behaviour that must apply to both belongs here.
     ///
     /// Invoking a runtime-async method installs the frame of its `RuntimeAsync.Start*` method
-    /// instead; the method's own frame is installed with [`FrameEntry::Resumed`].
+    /// instead, and the method's own frame later with [`FrameEntry::Resumed`], unless
+    /// [`AsyncInvocation::Direct`] applies.
     pub(super) fn install_invocation_frame(
         &mut self,
         method: MethodInfo<'static>,
@@ -533,17 +535,22 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
         if entry.takes_caller_form_of_this() && method.signature.instance {
             self.canonicalize_boxed_value_type_this(&method, argument_base)?;
         }
-        if let (Some(kind), FrameEntry::Call | FrameEntry::EntryPoint) =
-            (method.async_return, entry)
+        let mut direct_call = None;
+        if let (Some(body), FrameEntry::Call | FrameEntry::EntryPoint) = (&method.async_body, entry)
         {
-            return self.start_async_invocation(
-                method,
-                generic_inst,
-                kind,
-                argument_base,
-                return_destination,
-                entry,
-            );
+            match self.async_invocation(body, return_destination, entry) {
+                AsyncInvocation::Direct(site) => direct_call = Some(site),
+                AsyncInvocation::Task(kind) => {
+                    return self.start_async_invocation(
+                        method,
+                        generic_inst,
+                        kind,
+                        argument_base,
+                        return_destination,
+                        entry,
+                    );
+                }
+            }
         }
         let resolution_context = ResolutionContext {
             generics: &generic_inst,
@@ -601,6 +608,9 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
             pinned_locals,
             Some(return_destination),
         );
+        if let Some(site) = direct_call {
+            self.enter_direct_async_body(site);
+        }
         Ok(self.install_frame_homes(homes)?)
     }
 
@@ -1030,6 +1040,11 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
                 if segment != self.frame_stack.segment_id() =>
             {
                 return StepResult::internal_error("synchronous root destination changed");
+            }
+            Some(dotnet_vm_data::FrameReturnDestination::Unwind { .. }) => {
+                return StepResult::internal_error(
+                    "synchronous invocation cannot return to an unwind",
+                );
             }
             Some(dotnet_vm_data::FrameReturnDestination::SegmentRoot(_)) => {}
             None => {}
@@ -1475,6 +1490,7 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
                 Some(dotnet_vm_data::FrameReturnDestination::Native(_))
             )
             || frame.constructor_result.is_some()
+            || matches!(frame.async_entry, dotnet_vm_data::AsyncEntry::Direct(_))
         {
             return false;
         }

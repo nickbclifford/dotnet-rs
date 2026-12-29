@@ -55,12 +55,34 @@ pub struct UnwindState<'gc> {
     pub nested_filter: Option<FilterState<'gc>>,
 }
 
-/// An unwind suspended while its finally or fault handler runs nested control flow.
+/// The managed code an unwind is running while its state is [`ExceptionState::ExecutingHandler`].
+#[derive(Clone, Copy, PartialEq, Eq, Collect, Debug)]
+#[collect(require_static)]
+pub enum UnwindStep {
+    /// A `finally` or `fault` handler.
+    Handler(HandlerAddress),
+    /// The frame above `frame_index`, whose return destination is
+    /// [`crate::FrameReturnDestination::Unwind`].
+    Call { frame_index: usize },
+}
+
+impl UnwindStep {
+    /// The frame the unwind has reached. The step ends when control leaves the code it runs
+    /// for this frame.
+    pub fn frame_index(self) -> usize {
+        match self {
+            Self::Handler(handler) => handler.frame_index,
+            Self::Call { frame_index } => frame_index,
+        }
+    }
+}
+
+/// An unwind suspended while the code it runs starts nested control flow.
 #[derive(Clone, Copy, PartialEq, Collect, Debug)]
 #[collect(no_drop)]
 pub struct SavedHandlerUnwind<'gc> {
     pub state: UnwindState<'gc>,
-    pub handler: HandlerAddress,
+    pub step: UnwindStep,
 }
 
 /// The destination of the current unwind operation.
@@ -108,7 +130,8 @@ pub enum ExceptionState<'gc> {
     Filtering(FilterState<'gc>),
     /// Currently in the unwind phase, executing `finally` and `fault` blocks.
     Unwinding(UnwindState<'gc>),
-    /// A `finally`, `fault`, or `catch` handler is currently executing.
+    /// The unwind is running managed code: a `finally` or `fault` handler, or a frame that
+    /// returns to it. See [`UnwindStep`].
     ExecutingHandler(UnwindState<'gc>),
 }
 

@@ -23,6 +23,7 @@ mod macros;
 mod array_accessor_tests;
 #[cfg(test)]
 mod array_ops_tests;
+mod async_body;
 pub(crate) mod branch_hint;
 pub(crate) mod cache;
 pub mod context;
@@ -87,71 +88,6 @@ use state::SharedGlobalState;
 #[cfg(feature = "multithreading")]
 mod finalizers;
 
-/// Classifies a method that has a CIL body under the runtime-async rules (draft ECMA-335
-/// I.8.4.5, `docs/design/specs/runtime-async.md` in dotnet/runtime).
-///
-/// The flag has no effect unless the declared return type is `Task`, `Task<T>`, `ValueTask` or
-/// `ValueTask<T>`; the type is judged as written, before generic substitution. Combined with
-/// `Synchronized` or a vararg signature the flag is invalid.
-fn classify_async_return(
-    method: &MethodDescription,
-    ctx: &ResolutionContext<'_>,
-) -> Result<Option<dotnet_vm_data::AsyncReturn>, error::TypeResolutionError> {
-    use dotnet_vm_data::AsyncReturn;
-    use dotnetdll::prelude::{BaseType, CallingConvention, MethodType, ParameterType, TypeSource};
-
-    let definition = method.method();
-    if !definition.runtime_async {
-        return Ok(None);
-    }
-    let signature = method.signature();
-    let invalid = if definition.synchronized {
-        Some("Async cannot be combined with Synchronized")
-    } else if matches!(signature.calling_convention, CallingConvention::Vararg) {
-        Some("Async cannot be applied to a vararg method")
-    } else {
-        None
-    };
-    if let Some(reason) = invalid {
-        return Err(error::TypeResolutionError::InvalidAsyncMethod(
-            format!("{method:?}: {reason}").into(),
-        ));
-    }
-
-    let Some(ParameterType::Value(MethodType::Base(base))) = &signature.return_type.1 else {
-        return Ok(None);
-    };
-    let BaseType::Type { source, .. } = &**base else {
-        return Ok(None);
-    };
-    let (user_type, candidates) = match source {
-        TypeSource::User(user_type) => (
-            *user_type,
-            [
-                ("System.Threading.Tasks.Task", AsyncReturn::Task),
-                ("System.Threading.Tasks.ValueTask", AsyncReturn::ValueTask),
-            ],
-        ),
-        TypeSource::Generic { base, .. } => (
-            *base,
-            [
-                ("System.Threading.Tasks.Task`1", AsyncReturn::TaskOf),
-                (
-                    "System.Threading.Tasks.ValueTask`1",
-                    AsyncReturn::ValueTaskOf,
-                ),
-            ],
-        ),
-    };
-    let returned = ctx.locate_type(user_type)?;
-    for (name, kind) in candidates {
-        if returned == ctx.state.loader.corlib_type(name)? {
-            return Ok(Some(kind));
-        }
-    }
-    Ok(None)
-}
-
 /// Constructs a [`MethodInfo`] from a resolved method descriptor.
 ///
 /// This factory function lives in `dotnet-vm` rather than `dotnet-vm-ops` because it
@@ -189,26 +125,27 @@ pub fn build_method_info(
 
         let sig = method.signature();
         let synchronized = method.method().synchronized;
-        let async_return = classify_async_return(&method, &ctx)?;
         // Synchronized entry is a frame transition, not synthetic IL. Keep the body's original
         // instruction indices and exception ranges intact for dispatch, debugging and EH.
         let instructions = body.instructions.as_slice();
         let max_stack = body.header.maximum_stack_size;
         let profile_id = profiler_method(&method, generics);
+        let exceptions: Vec<_> = dotnet_exceptions::parse(exceptions, &ctx)?
+            .into_iter()
+            .map(Arc::new)
+            .collect();
+        let async_body = async_body::build(&method, instructions, &exceptions, &ctx)?.map(Arc::new);
         Ok(MethodInfo {
             is_cctor: method.method().runtime_special_name
                 && method.method().name == ".cctor"
                 && !sig.instance
                 && sig.parameters.is_empty(),
             synchronized,
-            async_return,
+            async_body,
             signature: sig,
             locals: &body.header.local_variables,
             max_stack,
-            exceptions: dotnet_exceptions::parse(exceptions, &ctx)?
-                .into_iter()
-                .map(Arc::new)
-                .collect(),
+            exceptions,
             instructions,
             homes: frame_homes::build_frame_homes(
                 &method,
@@ -223,7 +160,7 @@ pub fn build_method_info(
         Ok(MethodInfo {
             is_cctor: false,
             synchronized: false,
-            async_return: None,
+            async_body: None,
             signature: method.signature(),
             locals: &[],
             max_stack: 0,

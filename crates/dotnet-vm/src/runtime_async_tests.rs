@@ -44,7 +44,11 @@ impl Fixture {
     }
 
     fn async_return(&self, name: &str) -> Option<AsyncReturn> {
-        self.info(name).unwrap().async_return
+        self.info(name)
+            .unwrap()
+            .async_body
+            .as_ref()
+            .map(|body| body.returns)
     }
 }
 

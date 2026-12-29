@@ -94,6 +94,12 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
         self.throw_continuing(exception)
     }
 
+    /// Goes on with an unwind when the managed code it ran has finished.
+    pub(super) fn continue_unwind(&mut self, state: UnwindState<'gc>) -> StepResult {
+        *self.exception_mode = ExceptionState::Unwinding(state);
+        self.handle_exception()
+    }
+
     fn throw_continuing(&mut self, exception: ObjectRef<'gc>) -> StepResult {
         if let ExceptionState::ExecutingHandler(state) = *self.exception_mode {
             self.push_handler_unwind(state);
@@ -250,11 +256,8 @@ impl<'a, 'gc> ExceptionOps<'gc> for VesContext<'a, 'gc> {
 
     #[inline]
     fn endfinally(&mut self) -> StepResult {
-        match self.exception_mode {
-            ExceptionState::ExecutingHandler(state) => {
-                *self.exception_mode = ExceptionState::Unwinding(*state);
-                self.handle_exception()
-            }
+        match *self.exception_mode {
+            ExceptionState::ExecutingHandler(state) => self.continue_unwind(state),
             _ => StepResult::Error(VmError::Execution(ExecutionError::InvalidCil(
                 format!(
                     "endfinally called outside of handler, state: {:?}",

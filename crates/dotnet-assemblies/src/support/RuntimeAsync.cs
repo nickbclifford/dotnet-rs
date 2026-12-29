@@ -14,6 +14,9 @@ namespace DotnetRs;
 // returns; when the operation completes, the builder calls MoveNext again, which runs the
 // detached frames from the instruction after the Suspend call.
 //
+// A method that cannot suspend and is awaited at once by another async method has none of this:
+// the VM runs its IL as an ordinary callee and calls Leave if it changed the thread's contexts.
+//
 // The CLR has none of these frames, so every type here that can have one is hidden from stack
 // traces. StackFrameHelper drops the ones at the end of a trace, which CoreLib would show.
 [StackTraceHidden]
@@ -51,6 +54,28 @@ internal static class RuntimeAsync
     // The operation a suspended invocation is waiting for.
     [MethodImpl(MethodImplOptions.InternalCall)]
     internal static extern Awaiting AwaitingOf(object suspended);
+
+    // Ends a directly called method that left the thread with other contexts than its caller had:
+    // makes the caller's current again and returns the method's result in its place.
+    private static T Leave<T>(
+        T result, ExecutionContext? execution, SynchronizationContext? synchronization)
+    {
+        LeaveVoid(execution, synchronization);
+        return result;
+    }
+
+    // The same without a result, for a method that returns nothing or ends with an exception.
+    // The order is that of AsyncMethodBuilderCore.Start.
+    private static void LeaveVoid(
+        ExecutionContext? execution, SynchronizationContext? synchronization)
+    {
+        SynchronizationContext.SetSynchronizationContext(synchronization);
+        RestoreExecutionContext(execution);
+    }
+
+    // Runs CoreLib's ExecutionContext.RestoreInternal.
+    [MethodImpl(MethodImplOptions.InternalCall)]
+    private static extern void RestoreExecutionContext(ExecutionContext? execution);
 
     internal static Task<T> StartTaskOf<T>(object frames)
     {

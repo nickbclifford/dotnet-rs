@@ -28,12 +28,32 @@ use std::sync::atomic::AtomicBool;
 use std::{ptr::NonNull, sync::Arc as StdArc};
 
 impl<'a, 'gc> VesContext<'a, 'gc> {
-    /// Save the executing handler before starting nested exception control flow.
+    /// Save the unwind that is running managed code before starting nested exception control
+    /// flow.
     pub fn push_handler_unwind(&mut self, state: dotnet_vm_data::UnwindState<'gc>) {
-        let frame_index = state.cursor.frame_index;
+        let step = self.running_unwind_step(state.cursor.frame_index);
+        self.handler_unwinds
+            .push(dotnet_vm_data::SavedHandlerUnwind { state, step });
+    }
+
+    /// The code that the unwind which has reached `frame_index` is running.
+    fn running_unwind_step(&self, frame_index: usize) -> dotnet_vm_data::UnwindStep {
+        let called_by_unwind = self
+            .frame_stack
+            .frames
+            .get(frame_index + 1)
+            .is_some_and(|frame| {
+                matches!(
+                    frame.return_destination,
+                    Some(dotnet_vm_data::FrameReturnDestination::Unwind { .. })
+                )
+            });
+        if called_by_unwind {
+            return dotnet_vm_data::UnwindStep::Call { frame_index };
+        }
         let frame = &self.frame_stack.frames[frame_index];
         let ip = frame.state.ip;
-        let handler = frame
+        frame
             .state
             .info_handle
             .exceptions
@@ -61,35 +81,36 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
                     handler_index,
                 },
             )
-            .expect("executing handler must contain its frame instruction pointer");
-        let saved = dotnet_vm_data::SavedHandlerUnwind { state, handler };
-        self.handler_unwinds.push(saved);
+            .map(dotnet_vm_data::UnwindStep::Handler)
+            .expect("executing handler must contain its frame instruction pointer")
     }
 
-    /// Discard suspended handlers in frames being removed.
+    /// Discard suspended unwinds that have reached frames being removed.
     pub fn discard_handler_unwinds_from(&mut self, frame_index: usize) {
         self.handler_unwinds
-            .retain(|saved| saved.handler.frame_index < frame_index);
+            .retain(|saved| saved.step.frame_index() < frame_index);
     }
 
-    /// Discard exited handlers and resume the innermost handler containing the destination.
+    /// Discard the unwinds whose code control has left and resume the innermost one whose code
+    /// contains the destination.
     pub fn resume_handler_unwind(
         &mut self,
         destination: Option<(usize, usize)>,
     ) -> Option<dotnet_vm_data::UnwindState<'gc>> {
         let unwinds = &mut *self.handler_unwinds;
         while let Some(saved) = unwinds.last() {
-            let h = saved.handler;
+            let step = saved.step;
             let contains = destination.is_some_and(|(frame, ip)| {
-                h.frame_index < frame
-                    || (h.frame_index == frame
+                step.frame_index() < frame
+                    || (matches!(step, dotnet_vm_data::UnwindStep::Handler(h)
+                        if h.frame_index == frame
                         && self
                             .frame_stack
                             .frames
                             .get(frame)
                             .and_then(|f| f.state.info_handle.exceptions.get(h.section_index))
                             .and_then(|s| s.handlers.get(h.handler_index))
-                            .is_some_and(|handler| handler.instructions.contains(&ip)))
+                            .is_some_and(|handler| handler.instructions.contains(&ip))))
             });
             if contains {
                 break;
@@ -544,6 +565,17 @@ pub(crate) fn write_thread_field<'gc, V: dotnet_value::layout::FieldType>(
             .expect("System.Threading.Thread field")
             .write(value);
     });
+}
+
+/// Reads a reference that CoreLib's `System.Threading.Thread` declares.
+pub(crate) fn read_thread_reference<'gc>(thread: ObjectRef<'gc>, field: &str) -> ObjectRef<'gc> {
+    thread.as_object(|object| {
+        object
+            .instance_storage
+            .field::<ObjectRef<'gc>>(object.description, field)
+            .expect("System.Threading.Thread field")
+            .read()
+    })
 }
 
 fn read_thread_flag(thread: ObjectRef<'_>, field: &str) -> bool {
@@ -1223,8 +1255,15 @@ impl<'a, 'gc> VesInternals<'gc> for VesContext<'a, 'gc> {
     }
 
     #[inline]
-    fn unwind_frame(&mut self) {
+    fn unwind_frame(&mut self) -> Option<dotnet_vm_data::ThreadContexts<'gc>> {
         self.unwind_frame()
+    }
+
+    fn restore_contexts_for_unwind(
+        &mut self,
+        contexts: dotnet_vm_data::ThreadContexts<'gc>,
+    ) -> Result<(), dotnet_types::error::VmError> {
+        self.restore_contexts_for_unwind(contexts)
     }
 
     #[inline]

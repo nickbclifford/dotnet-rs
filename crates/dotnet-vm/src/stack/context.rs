@@ -856,6 +856,12 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
                 }
                 return StepResult::Return;
             }
+            Some(dotnet_vm_data::FrameReturnDestination::Unwind { .. }) => {
+                return match *self.exception_mode {
+                    ExceptionState::ExecutingHandler(state) => self.continue_unwind(state),
+                    _ => StepResult::internal_error("the unwind that called a frame is gone"),
+                };
+            }
             Some(dotnet_vm_data::FrameReturnDestination::Caller { .. }) | None => {}
         }
 
@@ -918,6 +924,12 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
             || expected_top != Some(self.evaluation_stack.top_of_stack().as_usize())
         {
             return StepResult::internal_error("managed return result shape mismatch");
+        }
+        if let dotnet_vm_data::AsyncEntry::Direct(contexts) = &active.async_entry
+            && self.thread_contexts() != **contexts
+        {
+            let contexts = **contexts;
+            return self.return_through_context_restore(contexts);
         }
         let mut frame = self
             .frame_stack
@@ -1001,6 +1013,12 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
                         && self.frame_stack.is_empty()
                 }
                 dotnet_vm_data::FrameReturnDestination::Native(_) => true,
+                dotnet_vm_data::FrameReturnDestination::Unwind { caller } => {
+                    return_value.is_none()
+                        && self.frame_stack.frames.last().is_some_and(|frame| {
+                            frame.segment == caller.segment && frame.identity == caller.frame
+                        })
+                }
             };
             if !valid {
                 drop(frame);
@@ -1050,7 +1068,9 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
         }
     }
 
-    pub(crate) fn unwind_frame(&mut self) {
+    /// Removes the top frame. Returns the contexts to restore if it was the body of a directly
+    /// called runtime-async method and the thread's contexts are no longer its caller's.
+    pub(crate) fn unwind_frame(&mut self) -> Option<dotnet_vm_data::ThreadContexts<'gc>> {
         // An inline native body can throw without pushing a child frame. Retire only work
         // installed on this exact frame before recycling it; a later frame at this depth is
         // never its continuation.
@@ -1081,7 +1101,14 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
             self.local.heap.processing_finalizer.set(false);
         }
         self.clear_evaluation_stack_from(frame.base.arguments);
+        let entry = std::mem::take(&mut frame.async_entry);
         drop(frame);
+        match entry {
+            dotnet_vm_data::AsyncEntry::Direct(contexts) => {
+                (self.thread_contexts() != *contexts).then_some(*contexts)
+            }
+            dotnet_vm_data::AsyncEntry::None => None,
+        }
     }
 
     #[inline]

@@ -732,12 +732,31 @@ impl ExceptionHandlingSystem {
             // we pop it and continue unwinding in the caller.
             if frame_index > target_frame || matches!(target, UnwindTarget::Native { .. }) {
                 ctx.discard_handler_unwinds_from(frame_index);
-                ctx.unwind_frame();
+                let changed_contexts = ctx.unwind_frame();
 
                 // If unwinding the frame triggered a new exception (e.g. wrapping a .cctor failure),
                 // we must stop unwinding and start processing the new exception.
                 if matches!(ctx.exception_mode(), ExceptionState::Throwing(_, _)) {
                     return self.handle_exception(ctx, gc);
+                }
+
+                // Restoring the caller's contexts can run `AsyncLocal` handlers, so it is a
+                // managed call. The unwind goes on in the caller when it returns.
+                if let Some(contexts) = changed_contexts {
+                    *ctx.exception_mode_mut() = ExceptionState::ExecutingHandler(UnwindState {
+                        exception,
+                        target,
+                        cursor: HandlerAddress {
+                            frame_index: frame_index - 1,
+                            section_index: 0,
+                            handler_index: 0,
+                        },
+                        nested_filter,
+                    });
+                    return match ctx.restore_contexts_for_unwind(contexts) {
+                        Ok(()) => StepResult::Exception,
+                        Err(error) => StepResult::Error(error),
+                    };
                 }
             }
         }

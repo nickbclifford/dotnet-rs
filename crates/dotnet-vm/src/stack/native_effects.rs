@@ -2895,6 +2895,11 @@ impl<'gc> VesContext<'_, 'gc> {
                             "synchronous invocation segment destination changed",
                         );
                     }
+                    Some(FrameReturnDestination::Unwind { .. }) => {
+                        return StepResult::internal_error(
+                            "synchronous invocation cannot return to an unwind",
+                        );
+                    }
                     Some(FrameReturnDestination::SegmentRoot(_)) | None => {}
                 }
                 self.complete_retained_invocation(
@@ -2955,6 +2960,9 @@ impl<'gc> VesContext<'_, 'gc> {
                 StepResult::NativeSuspended(destination.id)
             }
             Some(FrameReturnDestination::SegmentRoot(_)) => StepResult::Return,
+            Some(FrameReturnDestination::Unwind { .. }) => {
+                StepResult::internal_error("retained invocation cannot return to an unwind")
+            }
             None => StepResult::Continue,
         }
     }
@@ -3570,6 +3578,7 @@ impl<'gc> VesContext<'_, 'gc> {
             dotnet_vm_data::FrameReturnDestination::SegmentRoot(segment) => {
                 segment == invocation.caller.segment
             }
+            dotnet_vm_data::FrameReturnDestination::Unwind { .. } => false,
         };
         if !destination_matches {
             return StepResult::internal_error("queued invocation return destination changed");

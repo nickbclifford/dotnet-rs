@@ -21,7 +21,7 @@ fn pop_text<'gc, T: TypedStackOps<'gc>>(ctx: &mut T) -> Option<String> {
 }
 
 /// Replaces the current call with a CoreLib or support method of that name and parameter count.
-fn redirect_to<'gc, T: VmCallOps<'gc> + VmLoaderOps>(
+pub(crate) fn redirect_to<'gc, T: VmCallOps<'gc> + VmLoaderOps>(
     ctx: &mut T,
     type_name: &str,
     method_name: &str,

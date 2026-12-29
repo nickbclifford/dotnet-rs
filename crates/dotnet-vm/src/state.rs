@@ -454,8 +454,8 @@ pub struct SharedGlobalState {
     #[cfg(feature = "multithreading")]
     pub reflection_registry: SharedReflectionRegistry,
     pub resolution_shared_cache: OnceLock<Arc<crate::context::ResolutionShared>>,
-    /// The support assembly's `RuntimeAsync.Start*` methods, found on first use.
-    pub(crate) async_start_methods: OnceLock<crate::stack::runtime_async::StartMethods>,
+    /// The support assembly's `RuntimeAsync` methods that the VM calls, found on first use.
+    pub(crate) runtime_async_methods: OnceLock<crate::stack::runtime_async::RuntimeAsyncMethods>,
     pub app_context_switches: DashMap<String, bool>,
 }
 
@@ -632,7 +632,7 @@ impl SharedGlobalState {
             #[cfg(feature = "multithreading")]
             reflection_registry: SharedReflectionRegistry::new(),
             resolution_shared_cache: OnceLock::new(),
-            async_start_methods: OnceLock::new(),
+            runtime_async_methods: OnceLock::new(),
             app_context_switches: {
                 let switches = DashMap::new();
                 switches.insert("System.Globalization.Invariant".to_string(), true);
