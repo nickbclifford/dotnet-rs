@@ -373,6 +373,11 @@ impl RuntimeType {
     /// The CLR's Type.AssemblyQualifiedName representation.
     pub fn assembly_qualified_name(&self, loader: &impl TypeResolver) -> Option<String> {
         let name = self.full_name(loader)?;
+        Some(format!("{name}, {}", self.assembly_display_name(loader)?))
+    }
+
+    /// The display name of the assembly that defines the type, or its element type.
+    pub fn assembly_display_name(&self, loader: &impl TypeResolver) -> Option<String> {
         let assembly = self
             .assembly_resolution(loader)
             .definition()
@@ -385,7 +390,7 @@ impl RuntimeType {
             .map(public_key_token)
             .unwrap_or_else(|| "null".into());
         Some(format!(
-            "{name}, {}, Version={}.{}.{}.{}, Culture={}, PublicKeyToken={token}",
+            "{}, Version={}.{}.{}.{}, Culture={}, PublicKeyToken={token}",
             assembly.name,
             version.major,
             version.minor,

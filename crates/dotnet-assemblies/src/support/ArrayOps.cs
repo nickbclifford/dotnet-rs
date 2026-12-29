@@ -37,6 +37,15 @@ internal enum ArrayCopyKind
 internal static class ArrayOps
 {
     /// <summary>
+    /// A zeroed array with one dimension per length, counted from the lower bounds or from 0. One
+    /// dimension from 0 is a vector. Throws the CLR's exceptions for an element type that arrays
+    /// cannot have, then for too many dimensions, then for dimensions that are too large.
+    /// </summary>
+    /// <param name="elementType">A <see cref="RuntimeType"/>.</param>
+    [MethodImpl(MethodImplOptions.InternalCall)]
+    public static extern System.Array Create(Type elementType, int[] lengths, int[]? lowerBounds);
+
+    /// <summary>
     /// The position of the element at <paramref name="index"/> of an array of rank 1. Throws
     /// IndexOutOfRangeException when there is none.
     /// </summary>

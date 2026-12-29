@@ -1052,12 +1052,6 @@ const KNOWN_CLUSTERS: &[(Provider, &str, Option<Major>, &str)] = &[
     ),
     (
         RUNTIME,
-        "System.Array",
-        None,
-        "Array.CreateInstance (all overloads) and the typed fast paths of Array.BinarySearch/IndexOf/LastIndexOf/Reverse/Sort",
-    ),
-    (
-        RUNTIME,
         "System.Buffer",
         None,
         "RuntimeHelpers.Box and Buffer.BulkMoveWithWriteBarrier",

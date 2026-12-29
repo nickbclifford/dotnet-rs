@@ -10,9 +10,10 @@ use dotnet_types::{
 };
 use dotnet_value::{
     StackValue,
-    object::{HeapStorage, ObjectRef},
+    object::{ArrayShape, HeapStorage, ObjectRef, Vector},
 };
 use dotnet_vm_data::StepResult;
+use dotnet_vm_ops::array_allocation::new_array;
 use dotnet_vm_ops::effects::{
     NativeInvocation, NativeOperandView, NativeResult, NativeSelection, VmEffects,
 };
@@ -29,40 +30,89 @@ pub async fn intrinsic_runtime_helpers_run_class_constructor(mut fx: VmEffects) 
     fx.ensure_initialized(description, generics).await
 }
 
-#[dotnet_intrinsic("static System.Array System.Array::CreateInstance(System.Type, int)")]
-pub fn intrinsic_array_create_instance<'gc, T: ReflectionIntrinsicHost<'gc>>(
+/// Why the CLR refuses to make an array of `element`, as the message of its `NotSupportedException`.
+fn unsupported_element<'gc, T: ReflectionIntrinsicHost<'gc>>(
+    ctx: &T,
+    element: &RuntimeType,
+) -> Option<&'static str> {
+    let byref_like = match element {
+        RuntimeType::ByRef(_)
+        | RuntimeType::TypeParameter { .. }
+        | RuntimeType::MethodParameter { .. } => return Some("Type is not supported."),
+        RuntimeType::Void => return Some("Arrays of System.Void are not supported."),
+        // An array of pointers is allowed whatever they point to.
+        RuntimeType::Pointer(_)
+        | RuntimeType::ValuePointer(..)
+        | RuntimeType::FunctionPointer(_) => return None,
+        RuntimeType::TypedReference => true,
+        RuntimeType::Type(td) | RuntimeType::Generic(td, _) => {
+            crate::invoke_args::is_byref_like(ctx, td)
+        }
+        // Arrays, primitives, `object` and `string`.
+        _ => false,
+    };
+    if byref_like {
+        Some("Cannot create arrays of ByRef-like values.")
+    } else {
+        contains_generic_parameters(element).then_some("Cannot create arrays of open type.")
+    }
+}
+
+/// The CLR's `TypeLoadException` for an array type with more than [`ArrayShape::MAX_RANK`]
+/// dimensions.
+fn throw_rank_too_large<'gc, T: ReflectionIntrinsicHost<'gc>>(
+    ctx: &mut T,
+    element: RuntimeType,
+    rank: usize,
+) -> StepResult {
+    let array = RuntimeType::Array(Box::new(element), rank as u32);
+    let loader = ctx.loader().as_ref();
+    let message = format!(
+        "'{}' from assembly '{}' has too many dimensions.",
+        array.display_name(loader),
+        array.assembly_display_name(loader).unwrap_or_default(),
+    );
+    ctx.throw_by_name_with_message("System.TypeLoadException", &message)
+}
+
+/// Every `Array.CreateInstance` and `Array.CreateInstanceFromArrayType` overload ends here. The
+/// support library checks the arguments first; what depends on the type is checked here, before
+/// the dimensions, as in the CLR.
+#[dotnet_intrinsic("static System.Array DotnetRs.ArrayOps::Create(System.Type, int[], int[])")]
+pub fn intrinsic_array_create<'gc, T: ReflectionIntrinsicHost<'gc>>(
     ctx: &mut T,
     _method: MethodDescription,
     _generics: &GenericLookup,
 ) -> StepResult {
-    let length = ctx.pop_i32();
-    let element_type = ctx.pop_obj();
-
-    if element_type.0.is_none() {
-        return ctx.throw_by_name_with_message(
-            "System.ArgumentNullException",
-            "Value cannot be null. (Parameter 'elementType')",
-        );
+    let int32s = |array: ObjectRef<'gc>| {
+        array.try_as_vector(|v: &Vector<'gc>| v.int32_elements().collect::<Vec<_>>())
+    };
+    let lower_bounds = ctx.pop_obj();
+    let lengths = ctx.pop_obj();
+    let element = ctx.pop_obj();
+    let lengths = dotnet_vm_ops::vm_try!(int32s(lengths));
+    let lower_bounds = if lower_bounds.0.is_some() {
+        dotnet_vm_ops::vm_try!(int32s(lower_bounds))
+    } else {
+        vec![0; lengths.len()]
+    };
+    if lengths.is_empty() || lengths.len() != lower_bounds.len() {
+        return StepResult::internal_error("ArrayOps.Create needs one length per dimension");
     }
 
-    if length < 0 {
-        return ctx.throw_by_name_with_message(
-            "System.ArgumentOutOfRangeException",
-            "length must be non-negative.",
-        );
+    let element = dotnet_vm_ops::vm_try!(crate::common::resolve_runtime_type(ctx, element));
+    if let Some(message) = unsupported_element(ctx, &element) {
+        return ctx.throw_by_name_with_message("System.NotSupportedException", message);
     }
-
-    let element_runtime_type =
-        dotnet_vm_ops::vm_try!(crate::common::resolve_runtime_type(ctx, element_type));
-    let vector = dotnet_vm_ops::vm_try!(ctx.new_vector(
-        element_runtime_type.to_concrete(ctx.loader().as_ref()),
-        length as usize,
-    ));
-
+    if lengths.len() > ArrayShape::MAX_RANK {
+        return throw_rank_too_large(ctx, element, lengths.len());
+    }
+    let bounds: Vec<_> = lower_bounds.into_iter().zip(lengths).collect();
+    let element = element.to_concrete(ctx.loader().as_ref());
+    let array = dotnet_vm_ops::step_try!(new_array(ctx, element, ArrayShape::from_bounds(&bounds)));
     let gc = ctx.gc_with_token(&ctx.no_active_borrows_token());
-    let array_ref = ObjectRef::new(gc, HeapStorage::Vec(Box::new(vector)));
-    ctx.register_new_object(&array_ref);
-    ctx.push_obj(array_ref);
+    let array = ctx.alloc_vec_ref(gc, array);
+    ctx.push_obj(array);
     StepResult::Continue
 }
 

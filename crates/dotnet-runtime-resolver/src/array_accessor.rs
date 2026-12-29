@@ -4,10 +4,8 @@ use dotnet_types::{
     generics::{ArrayKind, ConcreteType, GenericLookup},
     members::MethodDescription,
 };
+use dotnet_value::object::ArrayShape;
 use dotnetdll::{prelude::*, resolved::signature::ManagedMethod};
-
-/// The largest rank an array type can have on the CLR.
-pub const MAX_ARRAY_RANK: usize = 32;
 
 /// A member of an array type that has no metadata row: the VES implements it.
 ///
@@ -40,7 +38,7 @@ impl ArrayAccessor {
         element: &ConcreteType,
     ) -> Option<Self> {
         let rank = kind.rank();
-        if !signature.instance || !(1..=MAX_ARRAY_RANK).contains(&rank) {
+        if !signature.instance || !(1..=ArrayShape::MAX_RANK).contains(&rank) {
             return None;
         }
         let count = signature.parameters.len();

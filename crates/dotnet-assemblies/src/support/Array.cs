@@ -10,6 +10,13 @@ public class Array : ICloneable, IList, IStructuralComparable, IStructuralEquata
     private const string Need1DArray = "Array was not a one-dimensional array.";
     private const string Need2DArray = "Array was not a two-dimensional array.";
     private const string Need3DArray = "Array was not a three-dimensional array.";
+    private const string NeedAtLeast1Rank = "Must provide at least one rank.";
+    private const string RanksAndBounds = "Number of lengths and lowerBounds must match.";
+    private const string NonZeroLowerBound = "The lower bound of target array must be zero.";
+    private const string MustBeRuntimeType = "Type must be a type provided by the runtime.";
+    private const string MustBeArrayType = "Must be an array type.";
+    private const string OpenType = "Cannot create arrays of open type.";
+    private const string SingleDimensionRequired = "Only single dimensional arrays are supported for the requested action.";
     private const string RankIndices = "Indices length does not match the array rank.";
     private const string HugeArrayNotSupported = "Arrays larger than 2GB are not supported.";
     private const string RankMultiDimNotSupported = "Only single dimension arrays are supported here.";
@@ -141,8 +148,130 @@ public class Array : ICloneable, IList, IStructuralComparable, IStructuralEquata
         return narrowed;
     }
 
-    [MethodImpl(MethodImplOptions.InternalCall)]
-    public static extern System.Array CreateInstance(Type elementType, int length);
+    // Creation by type. The checks are in CoreLib's order: null, then the counts, then whether the
+    // type is the runtime's, then the signs. ArrayOps.Create checks the element type after them.
+
+    public static System.Array CreateInstance(Type elementType, int length)
+    {
+        ThrowIfNull(elementType, nameof(elementType));
+        if (length < 0) ArgumentOutOfRangeException.ThrowIfNegative(length);
+        return ArrayOps.Create(RequireElementType(elementType), [length], null);
+    }
+
+    public static System.Array CreateInstance(Type elementType, int length1, int length2)
+    {
+        ThrowIfNull(elementType, nameof(elementType));
+        if (length1 < 0) ArgumentOutOfRangeException.ThrowIfNegative(length1);
+        if (length2 < 0) ArgumentOutOfRangeException.ThrowIfNegative(length2);
+        return ArrayOps.Create(RequireElementType(elementType), [length1, length2], null);
+    }
+
+    public static System.Array CreateInstance(Type elementType, int length1, int length2, int length3)
+    {
+        ThrowIfNull(elementType, nameof(elementType));
+        if (length1 < 0) ArgumentOutOfRangeException.ThrowIfNegative(length1);
+        if (length2 < 0) ArgumentOutOfRangeException.ThrowIfNegative(length2);
+        if (length3 < 0) ArgumentOutOfRangeException.ThrowIfNegative(length3);
+        return ArrayOps.Create(RequireElementType(elementType), [length1, length2, length3], null);
+    }
+
+    public static System.Array CreateInstance(Type elementType, params int[] lengths)
+    {
+        ThrowIfNull(elementType, nameof(elementType));
+        ThrowIfNull(lengths, nameof(lengths));
+        if (lengths.Length == 0) throw new ArgumentException(NeedAtLeast1Rank);
+        RuntimeType element = RequireElementType(elementType);
+        CheckLengths(lengths);
+        return ArrayOps.Create(element, lengths, null);
+    }
+
+    public static System.Array CreateInstance(Type elementType, int[] lengths, int[] lowerBounds)
+    {
+        ThrowIfNull(elementType, nameof(elementType));
+        ThrowIfNull(lengths, nameof(lengths));
+        ThrowIfNull(lowerBounds, nameof(lowerBounds));
+        if (lengths.Length != lowerBounds.Length) throw new ArgumentException(RanksAndBounds);
+        if (lengths.Length == 0) throw new ArgumentException(NeedAtLeast1Rank);
+        RuntimeType element = RequireElementType(elementType);
+        CheckLengths(lengths);
+        return ArrayOps.Create(element, lengths, lowerBounds);
+    }
+
+    public static System.Array CreateInstance(Type elementType, params long[] lengths)
+    {
+        ThrowIfNull(lengths, nameof(lengths));
+        int[] narrowed = new int[lengths.Length];
+        for (int i = 0; i < lengths.Length; i++) narrowed[i] = ToInt32(lengths[i], "len");
+        return CreateInstance(elementType, narrowed);
+    }
+
+    // .NET 8 does not have CreateInstanceFromArrayType.
+
+    public static System.Array CreateInstanceFromArrayType(Type arrayType, int length)
+    {
+        ThrowIfNull(arrayType, nameof(arrayType));
+        if (length < 0) ArgumentOutOfRangeException.ThrowIfNegative(length);
+        RuntimeType type = RequireArrayType(arrayType);
+        if (type.GetArrayRank() != 1) throw new ArgumentException(SingleDimensionRequired, nameof(arrayType));
+        return CreateFromArrayType(type, [length], null);
+    }
+
+    public static System.Array CreateInstanceFromArrayType(Type arrayType, params int[] lengths)
+    {
+        ThrowIfNull(arrayType, nameof(arrayType));
+        ThrowIfNull(lengths, nameof(lengths));
+        RuntimeType type = RequireArrayType(arrayType);
+        if (type.GetArrayRank() != lengths.Length) throw new ArgumentException(RankIndices);
+        CheckLengths(lengths);
+        return CreateFromArrayType(type, lengths, null);
+    }
+
+    public static System.Array CreateInstanceFromArrayType(Type arrayType, int[] lengths, int[] lowerBounds)
+    {
+        ThrowIfNull(arrayType, nameof(arrayType));
+        ThrowIfNull(lengths, nameof(lengths));
+        ThrowIfNull(lowerBounds, nameof(lowerBounds));
+        if (lengths.Length != lowerBounds.Length) throw new ArgumentException(RanksAndBounds);
+        RuntimeType type = RequireArrayType(arrayType);
+        if (type.GetArrayRank() != lengths.Length) throw new ArgumentException(RankIndices);
+        if (lowerBounds[0] != 0 && type.IsSZArray) throw new ArgumentException(NonZeroLowerBound);
+        CheckLengths(lengths);
+        return CreateFromArrayType(type, lengths, lowerBounds);
+    }
+
+    // The rank and the lower bounds already fit `arrayType`, and one dimension from 0 is a vector
+    // even for T[*], so its element type is all that is left to use.
+    private static System.Array CreateFromArrayType(RuntimeType arrayType, int[] lengths, int[]? lowerBounds)
+    {
+        Type element = arrayType.GetElementType()!;
+        // Create reports a T that is itself the element type in other words, and accepts T*.
+        if (element.ContainsGenericParameters) throw new NotSupportedException(OpenType);
+        return ArrayOps.Create(element, lengths, lowerBounds);
+    }
+
+    private static void ThrowIfNull(object? argument, string parameter)
+    {
+        if (argument is null) throw new ArgumentNullException(parameter);
+    }
+
+    private static RuntimeType RequireElementType(Type elementType) =>
+        elementType.UnderlyingSystemType as RuntimeType
+            ?? throw new ArgumentException(MustBeRuntimeType, nameof(elementType));
+
+    private static RuntimeType RequireArrayType(Type arrayType)
+    {
+        if (arrayType is not RuntimeType type) throw new ArgumentException(MustBeRuntimeType, nameof(arrayType));
+        if (!type.IsArray) throw new ArgumentException(MustBeArrayType, nameof(arrayType));
+        return type;
+    }
+
+    private static void CheckLengths(int[] lengths)
+    {
+        for (int i = 0; i < lengths.Length; i++)
+        {
+            if (lengths[i] < 0) throw new ArgumentOutOfRangeException($"lengths[{i}]", NeedNonNegNum);
+        }
+    }
 
     public object Clone() => MemberwiseClone();
 
@@ -173,7 +302,7 @@ public class Array : ICloneable, IList, IStructuralComparable, IStructuralEquata
     {
         if (array != null && array.Rank != 1)
         {
-            throw new ArgumentException("Only single dimensional arrays are supported for the requested action.");
+            throw new ArgumentException(SingleDimensionRequired);
         }
         Copy(this, GetLowerBound(0), (Array)(object)array!, index, Length);
     }

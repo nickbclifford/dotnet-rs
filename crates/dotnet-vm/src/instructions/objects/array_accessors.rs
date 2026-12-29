@@ -6,32 +6,22 @@ use super::arrays::{
     load_element, store_element, store_is_compatible,
 };
 use crate::{
-    StepResult,
-    error::ExecutionError,
-    instructions::NULL_REF_MSG,
-    layout::{create_array_layout, type_layout},
+    StepResult, error::ExecutionError, instructions::NULL_REF_MSG, layout::type_layout,
     stack::ops::VesOps,
 };
-use dotnet_runtime_resolver::{ArrayAccessor, ArrayAccessorTarget, MAX_ARRAY_RANK};
+use dotnet_runtime_resolver::{ArrayAccessor, ArrayAccessorTarget};
 use dotnet_types::{
     TypeDescription,
     comparer::TypeComparer,
-    error::TypeResolutionError,
     generics::{ArrayKind, ConcreteType},
 };
 use dotnet_value::{
     StackValue,
-    layout::{HasLayout, LayoutManager, Scalar},
-    object::{ArrayShape, ArrayShapeError, HeapStorage, ObjectRef, Vector},
+    layout::{LayoutManager, Scalar},
+    object::{ArrayShape, HeapStorage, ObjectRef, Vector},
 };
+use dotnet_vm_ops::array_allocation::new_array;
 use std::sync::Arc;
-
-const OVERFLOW_MSG: &str = "Arithmetic operation resulted in an overflow.";
-const ARRAY_DIMENSIONS_MSG: &str = "Array dimensions exceeded supported range.";
-const UPPER_BOUND_MSG: &str =
-    "Higher indices will exceed Int32.MaxValue because of large lower bound and/or length.";
-/// The largest element storage the VM allocates for one array.
-const MAX_STORAGE_BYTES: usize = 0x7FFF_FFFF;
 
 /// The error for an instruction that takes a method token and cannot take an array accessor.
 #[cold]
@@ -102,16 +92,12 @@ fn construct<'gc, T: VesOps<'gc>>(
             return Err(unsupported_accessor("newobj", target));
         }
     };
-    match (target.kind, bounds.as_slice()) {
-        (ArrayKind::Vector, _) => allocate_vectors(ctx, &target.element, &bounds),
-        // The CLR has no `T[*]` object with lower bound 0; it allocates a vector.
-        (ArrayKind::General { rank: 1 }, [(0, length)]) => {
-            let shape = checked_shape(ctx, ArrayShape::vector(*length))?;
-            allocate(ctx, target.element.clone(), shape, &[])
-        }
-        (ArrayKind::General { .. }, bounds) => {
-            let shape = checked_shape(ctx, ArrayShape::general(bounds))?;
-            allocate(ctx, target.element.clone(), shape, &[])
+    match target.kind {
+        ArrayKind::Vector => allocate_vectors(ctx, &target.element, &bounds),
+        ArrayKind::General { .. } => {
+            let shape = ArrayShape::from_bounds(&bounds);
+            let array = new_array(ctx, target.element.clone(), shape)?;
+            Ok(allocate(ctx, array))
         }
     }
 }
@@ -128,8 +114,8 @@ fn allocate_vectors<'gc, T: VesOps<'gc>>(
             "array constructor without a length",
         ));
     };
-    let shape = checked_shape(ctx, ArrayShape::vector(length))?;
-    let mut elements = Vec::new();
+    // The dimensions are checked before anything is allocated inside the array.
+    let mut array = new_array(ctx, element.clone(), ArrayShape::vector(length))?;
     if !nested.is_empty()
         && let Some((_, nested_element)) = element.as_array()
     {
@@ -137,62 +123,17 @@ fn allocate_vectors<'gc, T: VesOps<'gc>>(
             .current_context()
             .normalize_type(nested_element.clone())
             .map_err(|error| StepResult::Error(error.into()))?;
-        for _ in 0..length {
-            elements.push(allocate_vectors(ctx, &nested_element, nested)?);
-        }
+        let elements = (0..length)
+            .map(|_| allocate_vectors(ctx, &nested_element, nested))
+            .collect::<Result<Vec<_>, _>>()?;
+        array.write_object_ref_elements_mut(&elements);
     }
-    allocate(ctx, element.clone(), shape, &elements)
+    Ok(allocate(ctx, array))
 }
 
-fn checked_shape<'gc, T: VesOps<'gc>>(
-    ctx: &mut T,
-    shape: Result<ArrayShape, ArrayShapeError>,
-) -> Result<ArrayShape, StepResult> {
-    shape.map_err(|error| {
-        let (exception, message) = match error {
-            ArrayShapeError::NegativeLength => ("System.OverflowException", OVERFLOW_MSG),
-            ArrayShapeError::UpperBoundOverflow => {
-                ("System.ArgumentOutOfRangeException", UPPER_BOUND_MSG)
-            }
-            ArrayShapeError::TooLarge => ("System.OutOfMemoryException", ARRAY_DIMENSIONS_MSG),
-        };
-        ctx.throw_by_name_with_message(exception, message)
-    })
-}
-
-/// Allocates a zeroed array of `shape`, with `elements` as its first elements if there are any.
-fn allocate<'gc, T: VesOps<'gc>>(
-    ctx: &mut T,
-    element: ConcreteType,
-    shape: ArrayShape,
-    elements: &[ObjectRef<'gc>],
-) -> Result<ObjectRef<'gc>, StepResult> {
-    let layout = match shape.total_length() {
-        Some(length) => create_array_layout(element.clone(), length, &ctx.current_context()),
-        None => Err(TypeResolutionError::MassiveAllocation(
-            ARRAY_DIMENSIONS_MSG.into(),
-        )),
-    };
-    let layout = match layout {
-        Ok(layout) if layout.size().as_usize() <= MAX_STORAGE_BYTES => layout,
-        Ok(_) | Err(TypeResolutionError::MassiveAllocation(_)) => {
-            return Err(
-                ctx.throw_by_name_with_message("System.OutOfMemoryException", ARRAY_DIMENSIONS_MSG)
-            );
-        }
-        Err(error) => return Err(StepResult::Error(error.into())),
-    };
-    let storage = vec![0; layout.size().as_usize()];
-    let mut array = Vector::with_shape(element, layout, storage, shape);
-    if !elements.is_empty() {
-        array.write_object_ref_elements_mut(elements);
-    }
-    let array = ObjectRef::new(
-        ctx.gc_with_token(&ctx.no_active_borrows_token()),
-        HeapStorage::Vec(Box::new(array)),
-    );
-    ctx.register_new_object(&array);
-    Ok(array)
+fn allocate<'gc, T: VesOps<'gc>>(ctx: &T, array: Vector<'gc>) -> ObjectRef<'gc> {
+    let gc = ctx.gc_with_token(&ctx.no_active_borrows_token());
+    ctx.alloc_vec_ref(gc, array)
 }
 
 /// Whether `Address` checks that the array's element type is exactly the one the call names.
@@ -282,7 +223,7 @@ fn pop_element<'gc, T: VesOps<'gc>>(
     ctx: &mut T,
     kind: ArrayKind,
 ) -> Result<(ObjectRef<'gc>, Option<usize>), StepResult> {
-    let mut indices = [0; MAX_ARRAY_RANK];
+    let mut indices = [0; ArrayShape::MAX_RANK];
     let indices = &mut indices[..kind.rank()];
     pop_int32s(ctx, indices)?;
     let array = match pop(ctx)? {

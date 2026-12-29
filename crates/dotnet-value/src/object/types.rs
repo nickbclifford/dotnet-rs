@@ -198,6 +198,20 @@ impl ArrayShape {
     /// The longest any one dimension can be: `Array.MaxLength`.
     pub const MAX_LENGTH: i32 = 0x7FFF_FFC7;
 
+    /// The most dimensions an array type can have.
+    pub const MAX_RANK: usize = 32;
+
+    /// The shape of an array created with these `(lower bound, length)` pairs, one per dimension.
+    ///
+    /// The CLR has no `T[*]` object with lower bound 0: one dimension from 0 is a vector, even
+    /// when the type asked for is `T[*]`.
+    pub fn from_bounds(bounds: &[(i32, i32)]) -> Result<Self, ArrayShapeError> {
+        match *bounds {
+            [(0, length)] => Self::vector(length),
+            _ => Self::general(bounds),
+        }
+    }
+
     /// The shape of a vector of `length` elements.
     pub fn vector(length: i32) -> Result<Self, ArrayShapeError> {
         match usize::try_from(length) {
@@ -423,6 +437,15 @@ impl<'gc> Vector<'gc> {
 
     pub fn shape(&self) -> &ArrayShape {
         &self.shape
+    }
+
+    /// The elements of an array whose element type is stored as an `int32`.
+    pub fn int32_elements(&self) -> impl Iterator<Item = i32> + '_ {
+        self.get()
+            .as_chunks()
+            .0
+            .iter()
+            .map(|&element| i32::from_ne_bytes(element))
     }
 
     pub fn size_bytes(&self) -> usize {
@@ -862,6 +885,23 @@ mod vector_object_ref_tests {
         assert_eq!(
             ArrayShape::vector(ArrayShape::MAX_LENGTH + 1),
             Err(ArrayShapeError::TooLarge)
+        );
+    }
+
+    #[test]
+    fn one_dimension_from_zero_is_a_vector() {
+        assert_eq!(
+            ArrayShape::from_bounds(&[(0, 3)]),
+            Ok(ArrayShape::Vector { length: 3 })
+        );
+        assert_eq!(ArrayShape::from_bounds(&[(2, 3)]), Ok(general(&[(2, 3)])));
+        assert_eq!(
+            ArrayShape::from_bounds(&[(0, 3), (0, 1)]),
+            Ok(general(&[(0, 3), (0, 1)]))
+        );
+        assert_eq!(
+            ArrayShape::from_bounds(&[(0, -1)]),
+            Err(ArrayShapeError::NegativeLength)
         );
     }
 

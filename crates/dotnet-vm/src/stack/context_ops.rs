@@ -16,7 +16,7 @@ use dotnet_types::{
 use dotnet_utils::{BorrowScopeOps, gc::GCHandle};
 use dotnet_value::{
     StackValue,
-    layout::LayoutManager,
+    layout::{ArrayLayoutManager, LayoutManager},
     object::{HeapStorage, Object, ObjectRef},
     pointer::{ManagedPtrResolver, StaticMetadata},
 };
@@ -363,6 +363,15 @@ impl<'a, 'gc> dotnet_vm_ops::ops::TypeLayoutOps for VesContext<'a, 'gc> {
     #[inline]
     fn type_layout(&self, t: ConcreteType) -> Result<StdArc<LayoutManager>, TypeResolutionError> {
         crate::layout::type_layout(t, &self.current_context())
+    }
+
+    #[inline]
+    fn array_layout(
+        &self,
+        element: ConcreteType,
+        length: usize,
+    ) -> Result<ArrayLayoutManager, TypeResolutionError> {
+        crate::layout::create_array_layout(element, length, &self.current_context())
     }
 }
 

@@ -20,7 +20,7 @@ use dotnet_utils::{
 };
 use dotnet_value::{
     CLRString, StackValue,
-    layout::LayoutManager,
+    layout::{ArrayLayoutManager, LayoutManager},
     object::{CTSValue, HeapStorage, Object, ObjectRef, ValueType, Vector},
     pointer::{ManagedPtr, PointerOrigin, RetainedPtr},
 };
@@ -606,6 +606,14 @@ pub trait TypeLayoutOps {
         &self,
         t: dotnet_types::generics::ConcreteType,
     ) -> Result<Arc<LayoutManager>, TypeResolutionError>;
+
+    /// The storage layout of an array of `length` elements, counted over all dimensions. Fails
+    /// with `MassiveAllocation` for more elements than the VM allocates.
+    fn array_layout(
+        &self,
+        element: dotnet_types::generics::ConcreteType,
+        length: usize,
+    ) -> Result<ArrayLayoutManager, TypeResolutionError>;
 }
 
 pub trait VesInternals<'gc> {

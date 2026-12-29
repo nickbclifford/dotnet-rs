@@ -34,7 +34,7 @@ mod methods;
 pub mod resolution;
 mod types;
 
-pub use array_accessor::{ArrayAccessor, ArrayAccessorTarget, MAX_ARRAY_RANK, MethodTokenTarget};
+pub use array_accessor::{ArrayAccessor, ArrayAccessorTarget, MethodTokenTarget};
 pub use layout::LayoutFactory;
 
 #[cfg(feature = "multithreading")]

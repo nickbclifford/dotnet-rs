@@ -227,14 +227,7 @@ pub fn intrinsic_array_flat_index_of_indices<'gc, T: TypedStackOps<'gc> + Except
     _generics: &GenericLookup,
 ) -> StepResult {
     let indices = dotnet_vm_ops::step_try!(pop_array(ctx));
-    let indices = with_vector(indices, |v| {
-        v.get()
-            .as_chunks()
-            .0
-            .iter()
-            .map(|&index| i32::from_ne_bytes(index))
-            .collect::<Vec<_>>()
-    });
+    let indices = with_vector(indices, |v| v.int32_elements().collect::<Vec<_>>());
     push_flat_index(ctx, &indices)
 }
 
