@@ -1,6 +1,6 @@
 # Direct async-to-async calls
 
-**Status:** In progress; slice 1 done
+**Status:** In progress; slices 1 and 2 done
 **Outcome:** A runtime-async method that calls another one and awaits it at once runs it as an ordinary
 callee, with no activation and no task, whether or not it suspends. Every other way to reach the method
 still produces a task. Results, exceptions, stack traces, context flow and the thread or context each
@@ -72,19 +72,28 @@ the stack, which stays valid because the `Await` instruction is not changed.
 
 CoreCLR's JIT matches the same three shapes (`impMatchTaskAwaitPattern`, `jit/importer.cpp`).
 
-**When.** `build_method_info` scans the instructions of a method whose `async_return` is `Some` and
-stores the result in `MethodInfo`, which the VM caches per method instantiation:
+**When.** `build_method_info` scans the instructions of a runtime-async method
+(`crates/dotnet-vm/src/async_body.rs`) and stores the result in `MethodInfo::async_body`, which the VM
+caches per method instantiation:
 
 ```rust
+struct AsyncBody {
+    returns: AsyncReturn,
+    await_sites: Box<[AwaitSite]>, // ordered by call
+    runs_directly: bool,           // until slice 3: the IL names no AsyncHelpers member
+}
 /// A call whose task the next instructions await and nothing else can see.
 struct AwaitSite {
-    call: usize,          // index of M
-    awaited: usize,       // index of the Await call
-    expects: AsyncReturn, // the task kind that the Await overload takes
-    continue_on: ContinueOn,
+    call: usize,            // index of M
+    awaited: usize,         // index of the Await call
+    expects: AsyncReturn,   // the task kind that the Await overload takes
+    continue_on: ContinueOn, // added by slice 4
 }
 enum ContinueOn { CapturedContext, AnyContext }
 ```
+
+`runs_directly` is also false for a body that contains `jmp`, which replaces the frame that holds the
+contexts. A `tail.` call from a direct callee runs as an ordinary call for the same reason.
 
 `Await` and `ConfigureAwait` are identified by resolving their tokens, after a check on the member name.
 `locate_method` already sends every reference to `AsyncHelpers` to the replacement type, so there is one
@@ -95,12 +104,12 @@ suspension is invalid there, and the task path reports it from the right method.
 method is sent to its `Start*` method today. The decision becomes a value:
 
 ```rust
-enum AsyncInvocation<'a> { Direct(&'a AwaitSite), Task(AsyncReturn) }
+enum AsyncInvocation { Direct(AwaitSite), Task(AsyncReturn) }
 ```
 
 It is `Direct` when the entry is `FrameEntry::Call`, the return destination is `Caller` naming the
 current frame at its current instruction, that instruction is an `AwaitSite`, and the resolved method's
-`async_return` equals `expects`. Everything else is `Task`: `MethodInfo.Invoke`, a non-async caller, a
+return kind equals `expects`. Everything else is `Task`: `MethodInfo.Invoke`, a non-async caller, a
 stored task, `Task.WhenAll(M(), N())`, a segment entry point, and each target of a multicast delegate,
 whose destination is `Native`. The test sees the method chosen by virtual dispatch, so an override that
 is a state machine or not async runs unchanged. The lookup happens only for a runtime-async callee;
@@ -128,19 +137,29 @@ enum AsyncEntry<'gc> {
     /// Not a runtime-async body, or one that `RuntimeAsync.Resume` runs. The activation owns the contexts.
     None,
     /// Called directly by the frame below, with the contexts the thread had at the call.
-    Direct { execution: ObjectRef<'gc>, synchronization: ObjectRef<'gc> },
+    Direct(Box<ThreadContexts<'gc>>),
 }
+struct ThreadContexts<'gc> { execution: ObjectRef<'gc>, synchronization: ObjectRef<'gc> }
 ```
+
+The contexts are boxed so that every other frame grows by one word instead of three.
 
 - **Return.** `return_frame` compares the two references with the thread's current ones. If they are the
   same, as in the common case, it returns. If not, it installs a support method
   `RuntimeAsync.Leave<T>(T result, ExecutionContext, SynchronizationContext)` with the callee's return
   destination; that method restores the contexts and returns `result`. A `Task` or `ValueTask` callee
   uses a form without a result.
-- **Exception.** The unwinder restores after the callee's own handlers have run and before the frame is
-  popped, which is where the CLR's `fault` block does it. Restoring can call `AsyncLocal` handlers, so it
-  is a managed call made during the unwind. `ExecutingHandler` already lets managed code run there. The
-  injected frame gets a new `FrameReturnDestination::Unwind`, whose delivery does what `endfinally` does.
+- **Exception.** The unwinder pops the callee's frame after the callee's own handlers have run, then
+  restores before it looks at the caller's handlers. Restoring can call `AsyncLocal` handlers, so it is a
+  managed call made during the unwind: `RuntimeAsync.LeaveVoid`, in a frame above the caller whose return
+  destination is the new `FrameReturnDestination::Unwind`. Its delivery does what `endfinally` does, and
+  `ExecutingHandler` is the state while it runs. The CLR restores in a `fault` block, with the callee's
+  frame still there. Popping first needs no mark for "already restored", and an exception inside the
+  restore cannot be matched against the callee's handlers. An `AsyncLocal` handler can tell only by taking
+  a stack trace, which lacks the callee.
+
+  `leave` and `throw` inside the restore save the interrupted unwind in `handler_unwinds`. An entry there
+  named the handler it was running; it now holds an `UnwindStep`, either `Handler` or `Call`.
 
 The VM reads `_executionContext` and `_synchronizationContext` of CoreLib's `Thread` by name, as it does
 five other fields of that type (`write_thread_field`, `stack/context_ops.rs`). `RuntimeAsync` restores
@@ -240,14 +259,26 @@ so the four activations still repeat `MoveNext`. Slice 3 decides again, when the
 
    Fixtures: `async/value_task_results_42.cs` (synchronous, suspended, faulted and canceled methods, with
    and without a result) and `async/stack_trace_text_42.cs`.
-2. **Direct calls to methods that cannot suspend.** Recognition of the first shape, `AsyncEntry`,
-   `Leave<T>` and the unwinder step, for callees whose IL never calls an `AsyncHelpers` member. Such a
-   callee can never be on the stack at a `Suspend`, so the slice is complete without the next one.
-   Fixtures: every kind of dispatch in the shapes table; an override that is a state machine or not
-   async; a covariant override; a discarded `Task<int>`; filter and `finally` order with an `AsyncLocal`;
-   context changes undone after a return and after a throw; the same method reached directly, by
-   reflection, by a multicast delegate and as a stored task; a callee whose type initializer has not
-   run; recursion 1,500 deep.
+2. **Direct calls to methods that cannot suspend.** Done, for callees whose IL never names an
+   `AsyncHelpers` member. Such a callee is never on the stack at a `Suspend`. Recognition of the first
+   shape, `AsyncEntry`, `RuntimeAsync.Leave<T>` and `LeaveVoid`, and the unwinder step are as designed
+   above. `sync` went from 395,686 to 12,716 instructions and `syncvt` from 333,722 to 13,022. `syncdeep`
+   went from 1,176,972 to 796,090: only its leaf qualifies, because a method that awaits anything names
+   `AsyncHelpers` ([evidence](evidence/42-direct-async-calls.md#slice-2)).
+
+   `suspension_base` rejects a directly called body. Its IL cannot reach `Suspend`, but a delegate to an
+   `AsyncHelpers` member can; that now throws `InvalidOperationException` if the operation is not
+   complete, where the VM suspended before. CoreCLR 11.0.1 does not suspend there either: a probe that
+   awaited an incomplete `Task<int>` this way got a completed task with a meaningless value. Slice 3
+   removes the case.
+
+   Fixtures: `async/direct_dispatch_42.cs` (each kind of dispatch, overrides that are a state machine or
+   not async, a covariant override, a discarded `Task<int>`), `async/direct_context_restore_42.cs` (filter
+   and `finally` order, contexts after a return and a throw, nested filters, a type initializer) and
+   `async/direct_and_task_calls_42.cs` (one method reached directly, by reflection, by a multicast
+   delegate and as a stored task; recursion 1,500 deep, which takes the task path at every level but the
+   last). `direct_async_tests.rs` asserts which shapes ran directly and `async_body_tests.rs` covers the
+   recogniser.
 3. **Suspended chains.** Remove the restriction: the walk in `Suspend`, one holder per method, the
    activation loop. Fixtures: a leaf that suspends repeatedly under three callers; a resumed caller that
    makes a new direct call; exceptions caught at each level; operands and homed locals in every frame; a
@@ -271,9 +302,9 @@ From plan 40's evidence unless marked. None is a prediction.
 
 | Case | Now | Bound | What the bound leaves out |
 |---|---:|---:|---|
-| Direct callee, no suspension (`sync`) | 395,626 | 9,524 | reading and comparing the two contexts |
+| Direct callee, no suspension (`sync`) | 395,626 | 12,716 (measured, slice 2); bound 9,524 | reading and comparing the two contexts |
 | The same with contexts saved by a public API | 395,626 | about 97,000 (measured 2026-12-29) | the frame of the direct call |
-| `ValueTask<int>` callee, no suspension (`syncvt`) | 473,575 | 334,056 (measured, slice 1); 9,524 (slice 2) | as for `sync` |
+| `ValueTask<int>` callee, no suspension (`syncvt`) | 473,575 | 334,056 (measured, slice 1); 13,022 (measured, slice 2) | as for `sync` |
 | Each further suspended callee | 1.66 million | not measured | saving and rebuilding one frame, and one turn of the loop |
 
 The second row is why decision 1 matters. On the VM, running a call inside `AsyncTaskMethodBuilder.Start`
@@ -284,7 +315,7 @@ costs 87,000 instructions more than the bare call, and `ExecutionContext.Capture
 
 - Fixtures go in `crates/dotnet-cli/tests/fixtures_net11/async/`, or `pool/` where a thread pool is
   needed, and compare exit code and output with `dotnet`. The 18 from plan 40 pass unchanged.
-- A fixture could pass on the task path, so each slice also asserts in `runtime_async_tests.rs`, with a
+- A fixture could pass on the task path, so each slice also asserts in `direct_async_tests.rs`, with a
   test-only counter like `ABSTRACT_REDIRECTS`, that the shapes it claims ran directly and that the
   excluded ones did not.
 - Unit tests for the recogniser: each shape, a mismatched local, a site in a handler, a mismatched task
@@ -320,9 +351,15 @@ The maintainer accepted all four recommendations on 2026-12-29.
 ## Not determined
 
 - The cost of a suspended direct callee. Slice 3 gives the first number.
-- Whether `FrameReturnDestination::Unwind` meets the nested-filter unwind state (`nested_filter` in
-  `UnwindState`) anywhere the existing `endfinally` path does not. Slice 2 needs a test in which a filter
-  calls code that makes a direct call that throws.
-- Whether a single-target delegate reaches `install_invocation_frame` with the caller's destination in
-  every form. `try_delegate_dispatch` receives it, but closed, open and virtual targets were not traced.
-  Any form that does not takes the task path and stays correct.
+
+Slice 2 answered two questions that were open:
+
+- **Nested filters.** `FrameReturnDestination::Unwind` needs nothing that `endfinally` does not.
+  `nested_filter` is part of the `UnwindState` that `ExecutingHandler` holds during the restore, so it
+  comes back with the unwind. The frame that owns the filter is always below the caller of the direct
+  call. `direct_context_restore_42.cs` runs filters whose code makes direct calls that throw, one caught
+  inside the filter and one escaping it, and matches `dotnet`.
+- **Delegates.** A delegate with one target passes the caller's destination on, so the target runs
+  directly. `direct_async_tests.rs` asserts it for an open static and a closed virtual target; the fixture
+  runs a target closed over its first argument, a lambda and an open instance target too, without
+  asserting the path. A multicast delegate's targets return to native code and produce tasks.

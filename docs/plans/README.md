@@ -10,7 +10,7 @@ Newest first. Each plan's own `Status:` line is the only record of its status.
 
 | ID | Plan | Note |
 |---|---|---|
-| 42 | [Direct async-to-async calls](42-direct-async-calls.md) | In progress; slice 1 done (`ValueTask<T>` results without a task, support frames hidden from stack traces; [measurements](evidence/42-direct-async-calls.md)). Remaining: run a runtime-async callee that is awaited at once as an ordinary callee and suspend it with its callers, then measure whether deferred activation is still worth a plan |
+| 42 | [Direct async-to-async calls](42-direct-async-calls.md) | In progress; slices 1 and 2 done (`ValueTask<T>` results without a task; support frames hidden from stack traces; a callee that contains no await and is awaited at once runs as an ordinary callee; [measurements](evidence/42-direct-async-calls.md)). Remaining: the same for callees that can suspend, together with their callers, and for `ConfigureAwait(bool)`, then measure whether deferred activation is still worth a plan |
 | 41 | [Arrays with rank and lower bounds](41-array-shapes.md) | Complete; array objects record a vector or general shape, casts and store checks respect rank, the VES-supplied `Get`, `Set`, `Address` and constructors run, the `System.Array` and `Buffer` members work for any rank, `Array.CreateInstance` creates every shape, and reflection reports and invokes the array-type members |
 | 40 | [Execute runtime-async methods](40-runtime-async.md) | Complete; suspend and resume interpreter frames for impl flag 0x2000, with `AsyncHelpers` replaced at its public surface; costs more than compiler state machines per async call (see Not yet planned); [observations](evidence/40-runtime-async.md) |
 | 39 | [Reflection objects shaped like the runtimes' own](39-reflection-object-model.md) | Complete; reflection overrides, events, attributes, method bodies and string members |
@@ -168,6 +168,9 @@ Evidence and IDs (p01…, R01…) are defined in the
     `MethodBase.GetMethodFromHandle(handle)` returns the exact method for code shared between
     reference types; the CLR returns the shared one.
   - `ConstructorInvoker.Create` and `MethodInvoker.Create` reject the VM's reflection objects.
+  - A delegate with an open receiver, such as `typeof(Animal).GetMethod("Name")` as a
+    `Func<Animal, string>`, calls the method it was created from and ignores overrides; the CLR calls
+    the receiver's override. Found by plan 42.
   - `Delegate.CreateDelegate(Type, object, string)` and `(Type, Type, string)` stop the VM with
     "m_handle is not modeled".
   - `Type.DeclaringType` of a nested type is null, so `IsNested` is false.
@@ -207,7 +210,15 @@ Evidence and IDs (p01…, R01…) are defined in the
   of an exception that faulted a task after a suspension lacks CoreCLR's last line,
   `AsyncHelpers.RuntimeAsyncTask`1.DispatchContinuations()`
   ([evidence](evidence/42-direct-async-calls.md#stack-traces)). Direct calls
-  ([plan 42](42-direct-async-calls.md)) remove the frames between methods that are awaited at once.
+  ([plan 42](42-direct-async-calls.md)) remove the frames between methods that are awaited at once; so
+  far only for callees that contain no await.
+- **A delegate to `AsyncHelpers.Await`:** invoked on an incomplete task by a runtime-async method that
+  has no await of its own and that another one awaits at once, it throws `InvalidOperationException`.
+  CoreCLR 11.0.1 goes on without waiting and returns a meaningless value. A program has to create the delegate itself.
+  [Plan 42](42-direct-async-calls.md) slice 3 makes it suspend.
+- **`Task t = M(); await t;` where the runtime-async `M` returns `Task<int>`:** CoreCLR 11.0.1 throws
+  `InvalidProgramException` and the VM runs it. This is deliberate: the C# is valid, and the failure looks
+  like a CoreCLR defect ([plan 42](42-direct-async-calls.md#decisions-for-the-maintainer), decision 4).
 - **Reflection members on the way to a stack trace:** `MemberInfo.MetadataToken` throws
   `InvalidOperationException` and `Assembly.Location` fails with `DllNotFoundException` for `QCall`.
 - **`AppDomain.ProcessExit` when `Main` returns:** the event is raised by `Environment.Exit`
@@ -378,9 +389,10 @@ Evidence and IDs (p01…, R01…) are defined in the
   stays on .NET 10; CI does not run second-major fixtures.
 - **Deferred activation of runtime-async methods:** every call that produces a task allocates its
   `AsyncActivation<T>` at the call, where creating it at the first suspension would do. Awaiting an
-  async callee that completes synchronously costs 395,626 instructions and could cost about 215,815
-  ([plan 40 evidence](evidence/40-runtime-async.md#slice-5)).
-  [Plan 42](42-direct-async-calls.md) removes the activation from calls that are awaited at once; its
+  async callee through a task costs 395,626 instructions when it completes synchronously and could cost
+  about 215,815 ([plan 40 evidence](evidence/40-runtime-async.md#slice-5)).
+  [Plan 42](42-direct-async-calls.md) removes the activation from calls that are awaited at once, so far
+  for callees that contain no await; its
   last slice measures what is left and decides whether this needs a plan.
 - **Byrefs survive an await that does not suspend:** the runtime-async draft clears byref and
   byref-like locals after every suspension point, "even if the method continued executing

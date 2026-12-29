@@ -114,3 +114,112 @@ canceled methods already matched and still do.
 ### Not measured
 
 Wall time, allocation counts, and the cost of a `ValueTask` method that suspends or throws.
+
+## Slice 2
+
+A runtime-async callee that contains no await and is awaited at once now costs about 3,200 instructions
+more than a non-async call, down from 386,000 more. Every other case is within 0.5%.
+
+### Instructions
+
+Method as for slice 1, with builds of `bfcd7414` and of this slice. Two runs each, 2026-12-29.
+
+| Case | Before | After | Change | Spread |
+|---|---:|---:|---:|---:|
+| `plain` | 9,512 | 9,558 | +0.49% | 0.18% |
+| `completed` | 107,548 | 107,944 | +0.37% | 0.07% |
+| `taskleaf` | 215,744 | 216,192 | +0.21% | 0.21% |
+| `vtleaf` | 126,422 | 126,308 | −0.09% | 0.58% |
+| `sync` | 395,686 | 12,716 | −96.79% | 1.58% |
+| `syncvt` | 333,722 | 13,022 | −96.10% | 0.61% |
+| `syncdeep` | 1,176,972 | 796,090 | −32.36% | 0.21% |
+| `suspend` | 776,796 | 778,462 | +0.21% | 0.03% |
+| `suspendcall` | 2,443,046 | 2,443,446 | +0.02% | 0.04% |
+| `suspenddeep` | 5,762,052 | 5,775,108 | +0.23% | 0.10% |
+
+`plain` and `completed` rose by more than their spread: about 46 and 400 instructions an iteration. The
+likely cause is the wider `StackFrame` and the check of its entry at each return; the profile does not
+separate them. `syncdeep` has three async callees in a chain and only the innermost contains no await.
+
+Holding the two contexts in the frame, instead of the committed `Box`, made the entry 24 bytes instead
+of 8 and the whole `StackFrame` 576. In three interleaved runs `plain` cost 9,653 to 9,668
+unboxed and 9,504 to 9,556 boxed, against 9,504 to 9,517 before the slice; `sync` was the same for both
+(12,713 to 13,133).
+
+Host programs, whole run, three runs each:
+
+| Program | Before | After | Change |
+|---|---:|---:|---:|
+| `NewtonsoftRoundtrip.dll` | 1,921,957,889 | 1,921,632,917 | −0.02% |
+| `EfInMemory.dll` | 13,937,405,817 | 13,952,109,930 | +0.11% |
+
+### Wall time
+
+`StackFrame` grew for every call, so the `end_to_end` benchmarks were run with both builds: five rounds,
+the two builds one after the other for each benchmark and in alternating order, 10 samples each. No
+regression was found, but the timings alone could not show a small one: CI jobs and another session were
+using the machine (load average up to 18). Medians of five in milliseconds, with the range of the change
+within a pair:
+
+| Benchmark | Before | After | Change | Range |
+|---|---:|---:|---:|---:|
+| `json` | 58.10 | 58.31 | +0.4% | −31.8% to +10.5% |
+| `arithmetic` | 132.62 | 129.05 | −2.7% | −7.4% to +0.2% |
+| `gc` | 138.99 | 149.28 | +7.4% | −2.0% to +45.0% |
+| `alloc_throughput` | 195.70 | 172.06 | −12.1% | −24.7% to +11.9% |
+| `gc_cross_arena` | 53.58 | 55.19 | +3.0% | −2.5% to +7.7% |
+| `gc_handle_ops` | 204.79 | 205.60 | +0.4% | −7.0% to +1.6% |
+| `weak_reference_get` | 39.04 | 39.85 | +2.1% | −5.5% to +5.4% |
+| `conditional_weak_table_ops` | 786.92 | 779.87 | −0.9% | −7.8% to +2.9% |
+| `dispatch` | 201.32 | 200.54 | −0.4% | −2.3% to +2.6% |
+| `generics` | 5053.90 | 5322.00 | +5.3% | −1.3% to +24.0% |
+| `stack` | 315.78 | 307.42 | −2.6% | −7.6% to +4.5% |
+| `span` | 108.00 | 109.91 | +1.8% | −3.6% to +2.4% |
+| `span_equality` | 126.22 | 127.27 | +0.8% | −0.4% to +25.8% |
+| `memory` | 193.11 | 194.53 | +0.7% | −1.1% to +0.7% |
+| `heap_access` | 286.97 | 247.18 | −13.9% | −16.4% to −0.5% |
+| `unsafe_buffer` | 158.71 | 164.12 | +3.4% | −2.5% to +60.4% |
+| `string` | 287.53 | 284.07 | −1.2% | −3.1% to +1.3% |
+| `reflection` | 198.64 | 196.59 | −1.0% | −17.5% to +6.8% |
+| `json_dom` | 125.72 | 131.08 | +4.3% | +0.0% to +16.0% |
+| `linq_pipeline` | 227.35 | 219.34 | −3.5% | −25.1% to +0.8% |
+| `ef_inmemory` | 1704.30 | 1511.20 | −11.3% | −35.0% to +9.2% |
+| `async_await` | 20.25 | 19.62 | −3.1% | −35.5% to +15.3% |
+| `event_ready` | 7.67 | 7.32 | −4.5% | −8.9% to +3.7% |
+| `canonical_objects` | 2.18 | 2.05 | −5.7% | −25.2% to +11.8% |
+| `event_handoff` | 6.57 | 6.45 | −1.8% | −12.3% to +1.7% |
+| `worker_join` | 10.16 | 10.05 | −1.0% | −4.8% to +60.2% |
+| `exception_messages` | 21.97 | 20.28 | −7.7% | −17.7% to +5.4% |
+| `resource_cold_load` | 6.57 | 6.63 | +0.9% | −12.4% to +2.9% |
+| `resource_warm_lookup` | 12.95 | 12.86 | −0.7% | −28.2% to +14.3% |
+
+The geometric mean of the changes is −1.6%, which is noise. `json_dom` was not faster in any pair, and
+`gc`, `generics` and `unsafe_buffer` had higher medians, so their fixtures were also run directly,
+alternating the builds, 15 runs each (5 for `generics`):
+
+| Fixture | Instructions, median | Cycles, best run | Cycles, median |
+|---|---:|---:|---:|
+| `json_dom` | +0.08% | −0.06% | −1.72% |
+| `gc` | +0.05% | −1.85% | −3.82% |
+| `generics` | −0.04% | +0.64% | −1.11% |
+| `unsafe_buffer` | 0.00% | +0.08% | −0.65% |
+
+### Behaviour that changed
+
+`async/direct_context_restore_42.cs` on `bfcd7414` ended with the right exit code but printed other lines
+than `dotnet`:
+
+| Observation | `dotnet` and VM after | VM before |
+|---|---|---|
+| `catch when` in the caller of a callee that set an `AsyncLocal` and threw | sees the callee's value | sees the caller's value |
+| Order of that filter and the callee's `finally` | filter first | `finally` first |
+| `AsyncLocal` notifications of an async call made inside such a filter | start from and go back to the callee's value | start from and go back to the caller's value |
+
+`async/direct_dispatch_42.cs` and `async/direct_and_task_calls_42.cs` printed the same before and after.
+They guard against a direct call where a task is needed.
+
+### Not measured or tested
+
+- `new StackTrace()` taken in an `AsyncLocal` handler while a callee's contexts are being restored. The
+  callee's frame is already gone, so the trace should lack it; `dotnet` was not asked.
+- The cost of a direct callee that changes the contexts or throws.
