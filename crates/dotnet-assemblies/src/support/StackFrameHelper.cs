@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 
@@ -8,16 +9,34 @@ namespace DotnetRs;
 internal sealed class StackFrameHelper
 {
     private object? _frames;
+    private int _count;
     private SourceLocation[]? _locations;
 
     // Reads the frames `exception` passed through, or those of the calling thread if it is null.
     internal void InitializeSourceInfo(bool fNeedFileInfo, Exception? exception)
     {
         _frames = exception == null ? StackFrames.OfCaller() : StackFrames.OfException(exception);
-        if (fNeedFileInfo && _frames != null) _locations = SourceLocation.Find(_frames);
+        if (_frames == null) return;
+        _count = CountWithoutTrailingSupport(_frames);
+        if (fNeedFileInfo) _locations = SourceLocation.Find(_frames);
     }
 
-    public int GetNumberOfFrames() => _frames == null ? 0 : StackFrames.Count(_frames);
+    // The trace of an exception that faulted a runtime-async method's task ends in the activation
+    // that caught it. CoreLib prints the last frame of a trace even if it is StackTraceHidden, so
+    // hidden support frames at the end are left out of the count.
+    private static int CountWithoutTrailingSupport(object frames)
+    {
+        var count = StackFrames.Count(frames);
+        while (count > 0 && IsHiddenSupport(StackFrames.Method(frames, count - 1).DeclaringType))
+            count--;
+        return count;
+    }
+
+    private static bool IsHiddenSupport(Type? type) =>
+        type != null && type.Assembly == typeof(StackFrameHelper).Assembly
+            && type.IsDefined(typeof(StackTraceHiddenAttribute), inherit: false);
+
+    public int GetNumberOfFrames() => _count;
 
     public MethodBase? GetMethodBase(int i) => StackFrames.Method(_frames!, i);
 

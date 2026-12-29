@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Runtime.CompilerServices;
 
 namespace DotnetRs;
@@ -12,6 +13,10 @@ namespace DotnetRs;
 // them returns that object. The activation registers itself with the awaited operation and
 // returns; when the operation completes, the builder calls MoveNext again, which runs the
 // detached frames from the instruction after the Suspend call.
+//
+// The CLR has none of these frames, so every type here that can have one is hidden from stack
+// traces. StackFrameHelper drops the ones at the end of a trace, which CoreLib would show.
+[StackTraceHidden]
 internal static class RuntimeAsync
 {
     // Runs the invocation held by `frames`. The call returns what the method's IL returns, and
@@ -61,9 +66,21 @@ internal static class RuntimeAsync
         return activation.Builder.Task;
     }
 
-    internal static ValueTask<T> StartValueTaskOf<T>(object frames) => new(StartTaskOf<T>(frames));
+    // The value task holds the result of a method that returned without suspending; the builder
+    // creates a task only for a suspension or an exception.
+    internal static ValueTask<T> StartValueTaskOf<T>(object frames)
+    {
+        var activation = new AsyncValueTaskActivation<T>(frames);
+        activation.Builder.Start(ref activation);
+        return activation.Builder.Task;
+    }
 
-    internal static ValueTask StartValueTask(object frames) => new(StartTask(frames));
+    internal static ValueTask StartValueTask(object frames)
+    {
+        var activation = new AsyncValueTaskActivation(frames);
+        activation.Builder.Start(ref activation);
+        return activation.Builder.Task;
+    }
 }
 
 // An awaited operation that has not completed, with the awaiter's own way of scheduling a
@@ -79,6 +96,7 @@ internal abstract class Awaiting
         where TAwaiter : ICriticalNotifyCompletion => new CriticalAwaiting<TAwaiter>(awaiter);
 }
 
+[StackTraceHidden]
 internal sealed class NotifyAwaiting<TAwaiter>(TAwaiter awaiter) : Awaiting
     where TAwaiter : INotifyCompletion
 {
@@ -87,6 +105,7 @@ internal sealed class NotifyAwaiting<TAwaiter>(TAwaiter awaiter) : Awaiting
     internal override void OnCompleted(Action continuation) => _awaiter.OnCompleted(continuation);
 }
 
+[StackTraceHidden]
 internal sealed class CriticalAwaiting<TAwaiter>(TAwaiter awaiter) : Awaiting
     where TAwaiter : ICriticalNotifyCompletion
 {
@@ -99,13 +118,21 @@ internal sealed class CriticalAwaiting<TAwaiter>(TAwaiter awaiter) : Awaiting
 // Presents an Awaiting to a method builder, which then schedules the activation exactly as it
 // schedules a compiler-generated state machine: the builder captures the execution context and
 // the continuation it passes here runs MoveNext under it.
+// The attribute is on the methods because on this struct it made each suspension 2% slower.
 internal readonly struct AwaitingAwaiter(Awaiting awaiting) : ICriticalNotifyCompletion
 {
+    [StackTraceHidden]
     public void OnCompleted(Action continuation) => awaiting.OnCompleted(continuation);
 
+    [StackTraceHidden]
     public void UnsafeOnCompleted(Action continuation) => awaiting.OnCompleted(continuation);
 }
 
+// The activations differ only in the builder they complete. The builders share no interface, and
+// this runs for every async call, so what the four have in common is repeated: a struct field
+// for it made each activation measurably more expensive to allocate, and an adapter over the
+// builders would add a call to every step.
+[StackTraceHidden]
 internal sealed class AsyncActivation<T>(object frames) : IAsyncStateMachine
 {
     internal AsyncTaskMethodBuilder<T> Builder = AsyncTaskMethodBuilder<T>.Create();
@@ -141,9 +168,79 @@ internal sealed class AsyncActivation<T>(object frames) : IAsyncStateMachine
     public void SetStateMachine(IAsyncStateMachine stateMachine) { }
 }
 
+[StackTraceHidden]
 internal sealed class AsyncActivation(object frames) : IAsyncStateMachine
 {
     internal AsyncTaskMethodBuilder Builder = AsyncTaskMethodBuilder.Create();
+
+    private object _frames = frames;
+
+    public void MoveNext()
+    {
+        try
+        {
+            var suspended = RuntimeAsync.RunVoid(_frames);
+            if (suspended != null)
+            {
+                _frames = suspended;
+                var awaiter = new AwaitingAwaiter(RuntimeAsync.AwaitingOf(suspended));
+                var self = this;
+                Builder.AwaitUnsafeOnCompleted(ref awaiter, ref self);
+                return;
+            }
+        }
+        catch (Exception e)
+        {
+            Builder.SetException(e);
+            return;
+        }
+
+        Builder.SetResult();
+    }
+
+    public void SetStateMachine(IAsyncStateMachine stateMachine) { }
+}
+
+[StackTraceHidden]
+internal sealed class AsyncValueTaskActivation<T>(object frames) : IAsyncStateMachine
+{
+    internal AsyncValueTaskMethodBuilder<T> Builder = AsyncValueTaskMethodBuilder<T>.Create();
+
+    // The invocation to run next: the one the method was started with, then the one each
+    // suspension produced. Written before the awaited operation can call MoveNext again.
+    private object _frames = frames;
+
+    public void MoveNext()
+    {
+        T result;
+        try
+        {
+            var suspended = RuntimeAsync.Run(_frames, out result);
+            if (suspended != null)
+            {
+                _frames = suspended;
+                var awaiter = new AwaitingAwaiter(RuntimeAsync.AwaitingOf(suspended));
+                var self = this;
+                Builder.AwaitUnsafeOnCompleted(ref awaiter, ref self);
+                return;
+            }
+        }
+        catch (Exception e)
+        {
+            Builder.SetException(e);
+            return;
+        }
+
+        Builder.SetResult(result);
+    }
+
+    public void SetStateMachine(IAsyncStateMachine stateMachine) { }
+}
+
+[StackTraceHidden]
+internal sealed class AsyncValueTaskActivation(object frames) : IAsyncStateMachine
+{
+    internal AsyncValueTaskMethodBuilder Builder = AsyncValueTaskMethodBuilder.Create();
 
     private object _frames = frames;
 
