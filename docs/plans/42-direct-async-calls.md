@@ -287,6 +287,8 @@ costs 87,000 instructions more than the bare call, and `ExecutionContext.Capture
 
 ## Decisions for the maintainer
 
+The maintainer accepted all four recommendations on 2026-12-29.
+
 1. **Who saves the contexts of a direct call.** Recommended: the VM, in the frame, reading two private
    `Thread` fields and one of `ExecutionContext`. The alternative is a managed wrapper per call over
    public API. It depends on no private layout and leaves the unwinder alone, but costs at least 74,000

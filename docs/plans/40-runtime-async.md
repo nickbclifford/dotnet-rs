@@ -1,6 +1,6 @@
 # Execute runtime-async methods
 
-**Status:** Complete; direct async-to-async calls and deferred activation are measured and not planned
+**Status:** Complete; direct async-to-async calls are [plan 42](42-direct-async-calls.md), which also decides deferred activation
 **Outcome:** A method with `MethodImplAttributes.Async` (0x2000) runs correctly however it is reached, by
 suspending and resuming its interpreter frames; framework async methods on .NET 11 and user code built
 with `runtime-async=on` match `dotnet` in differential fixtures; and no CoreCLR continuation internals
@@ -356,9 +356,9 @@ semantics; making the .NET 11 framework the default (README ".NET 11 class libra
    | Suspend inside three nested async callees | 4,438,219 | 5,764,364 | +30% |
 
    Runtime-async costs the VM more than the compiler's state machine wherever an async method is
-   called, and less only where an existing task is awaited. Neither follow-up has a plan yet; both
-   are under "Not yet planned" in the [plans queue](README.md) with the bounds these numbers put on
-   them. Direct async-to-async calls have the larger bound: a callee that is called and awaited in
+   called, and less only where an existing task is awaited. [Plan 42](42-direct-async-calls.md) takes up direct calls, and deferred activation is under
+   "Not yet planned" in the [plans queue](README.md) until that plan has measured what is left for
+   it. Direct async-to-async calls have the larger bound: a callee that is called and awaited in
    one step would cost about what a plain call does (9,500 instructions here) when it does not
    suspend, and one frame in a shared capture when it does, where each suspended callee now adds
    about 1.66 million instructions. Deferred activation alone is bounded by the non-async callee
