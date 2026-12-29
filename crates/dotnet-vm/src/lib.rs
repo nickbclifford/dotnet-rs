@@ -24,11 +24,15 @@ mod array_accessor_tests;
 #[cfg(test)]
 mod array_ops_tests;
 mod async_body;
+#[cfg(test)]
+mod async_body_tests;
 pub(crate) mod branch_hint;
 pub(crate) mod cache;
 pub mod context;
 #[cfg(test)]
 mod conversion_regression_tests;
+#[cfg(test)]
+mod direct_async_tests;
 pub mod dispatch;
 pub mod error;
 mod executor;

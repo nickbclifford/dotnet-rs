@@ -1,0 +1,453 @@
+//! Which calls of a runtime-async method run its body directly, and which produce a task.
+use crate::{
+    Executor, ExecutorResult, stack::runtime_async::DIRECT_ASYNC_CALLS, state::SharedGlobalState,
+    sync::Arc,
+};
+use dotnet_assemblies::AssemblyLoader;
+use dotnet_types::{TypeDescription, generics::GenericLookup, members::MethodDescription};
+use dotnetdll::prelude::*;
+
+/// Runs `Main` of the program below, whose `M` has the body `build` returns, against the
+/// installed framework. Returns the bodies that `M`'s awaits ran directly.
+///
+/// ```text
+/// interface I { Task<int> Virtual(); }
+/// class Base : I { public virtual async Task<int> Virtual() => 1; }
+/// class Derived : Base { public override async Task<int> Virtual() => 42; }
+/// class NotAsync : Base { public override Task<int> Virtual() => Static(); }
+/// class Target {
+///     static async Task<int> Static() => 42;
+///     static async ValueTask Nothing() { }
+///     static async Task<int> Awaits() => await Static();
+///     static Task<int> NotAsync() => Static();
+///     static async Task<int> M() { ... }
+///     static int Main() => M().Result;
+/// }
+/// ```
+fn direct_calls(build: impl FnOnce(&Program) -> body::Method) -> Vec<String> {
+    let loader = AssemblyLoader::new(
+        dotnet_assemblies::find_dotnet_app_path()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned(),
+    )
+    .unwrap();
+    let (mut resolution, system_runtime, target) =
+        make_test_assembly!("DirectAsync.dll", "DirectAsync", "Target");
+    let Some(TypeSource::User(object)) = resolution[target].extends else {
+        unreachable!("the test type extends Object");
+    };
+    let mut external = |namespace: &'static str, name: &'static str| {
+        resolution.push_type_reference(ExternalTypeReference::new(
+            Some(namespace.into()),
+            name,
+            ResolutionScope::Assembly(system_runtime),
+        ))
+    };
+    let class = |ty: UserType| -> MethodType { BaseType::class(ty).into() };
+    let of = |ty: TypeRefIndex, argument: MethodType| -> MethodType {
+        BaseType::class(TypeSource::generic(ty, vec![argument])).into()
+    };
+    let task = class(external("System.Threading.Tasks", "Task").into());
+    let task_of = external("System.Threading.Tasks", "Task`1");
+    let value_task: MethodType =
+        BaseType::valuetype(external("System.Threading.Tasks", "ValueTask")).into();
+    let helpers = class(external("System.Runtime.CompilerServices", "AsyncHelpers").into());
+    let func = external("System", "Func`1");
+    let delegate = class(external("System", "Delegate").into());
+    let ty = class(external("System", "Type").into());
+    let method_info = class(external("System.Reflection", "MethodInfo").into());
+    let method_base = class(external("System.Reflection", "MethodBase").into());
+    let type_handle: MethodType =
+        BaseType::valuetype(external("System", "RuntimeTypeHandle")).into();
+    let task_of_int = of(task_of, ctype! { int });
+    let task_of_t = of(task_of, ctype! { M0 });
+    let func = of(func, task_of_int.clone());
+
+    let object_ctor = {
+        let object = class(object);
+        resolution.push_method_reference(method_ref! { void @object::.ctor() })
+    };
+    let await_task =
+        resolution.push_method_reference(method_ref! { static void @helpers::Await(@task) });
+    let await_value_task =
+        resolution.push_method_reference(method_ref! { static void @helpers::Await(@value_task) });
+    let await_of =
+        resolution.push_method_reference(method_ref! { static M0 @helpers::Await<1>(@task_of_t) });
+    let await_int = GenericMethodInstantiation::new(await_of, vec![ctype! { int }]);
+    let get_result =
+        resolution.push_method_reference(method_ref! { T0 @task_of_int::get_Result() });
+
+    let mut push = |ty: TypeIndex, name: &'static str, signature, runtime_async, instructions| {
+        let mut method = Method::new(
+            Accessibility::Public,
+            signature,
+            name,
+            Some(make_test_method!(max_stack: 3, instructions: instructions)),
+        );
+        method.runtime_async = runtime_async;
+        resolution.push_method(ty, method)
+    };
+    let static_method = push(
+        target,
+        "Static",
+        msig! { static @task_of_int () },
+        true,
+        asm! { LoadConstantInt32 42; Return; },
+    );
+    let nothing = push(
+        target,
+        "Nothing",
+        msig! { static @value_task () },
+        true,
+        asm! { Return; },
+    );
+    let awaits = push(
+        target,
+        "Awaits",
+        msig! { static @task_of_int () },
+        true,
+        asm! { call static_method; call await_int.clone(); Return; },
+    );
+    let not_async = push(
+        target,
+        "NotAsync",
+        msig! { static @task_of_int () },
+        false,
+        asm! { call static_method; Return; },
+    );
+
+    let interface = resolution.push_type_definition(TypeDefinition::new(None, "I"));
+    resolution[interface].flags.kind = Kind::Interface;
+    resolution[interface].flags.abstract_type = true;
+    let interface_method = resolution.push_method(
+        interface,
+        Method {
+            virtual_member: true,
+            abstract_member: true,
+            ..Method::new(
+                Accessibility::Public,
+                msig! { @task_of_int () },
+                "Virtual",
+                None,
+            )
+        },
+    );
+    let mut push_class = |name: &'static str, extends: UserType, base_ctor: UserMethod| {
+        let ty = resolution.push_type_definition(TypeDefinition::new(None, name));
+        resolution[ty].extends = Some(TypeSource::User(extends));
+        let mut ctor = Method::new(
+            Accessibility::Public,
+            msig! { void () },
+            ".ctor",
+            Some(make_test_method!(
+                max_stack: 1,
+                instructions: asm! { LoadArgument 0; call base_ctor; Return; }
+            )),
+        );
+        ctor.special_name = true;
+        ctor.runtime_special_name = true;
+        (ty, resolution.push_method(ty, ctor))
+    };
+    let (base, base_ctor) = push_class("Base", object, object_ctor.into());
+    let (derived, derived_ctor) = push_class("Derived", base.into(), base_ctor.into());
+    let (plain, plain_ctor) = push_class("NotAsync", base.into(), base_ctor.into());
+    resolution[base].add_implementation(interface);
+    let mut push_virtual = |ty: TypeIndex, runtime_async, instructions| {
+        let mut method = Method::new(
+            Accessibility::Public,
+            msig! { @task_of_int () },
+            "Virtual",
+            Some(make_test_method!(max_stack: 1, instructions: instructions)),
+        );
+        method.virtual_member = true;
+        method.runtime_async = runtime_async;
+        resolution.push_method(ty, method)
+    };
+    let virtual_method = push_virtual(base, true, asm! { LoadConstantInt32 1; Return; });
+    push_virtual(derived, true, asm! { LoadConstantInt32 42; Return; });
+    push_virtual(plain, false, asm! { call static_method; Return; });
+
+    let mut reference = |reference| resolution.push_method_reference(reference);
+    let program = Program {
+        await_task,
+        await_value_task,
+        await_int,
+        static_method,
+        nothing,
+        awaits,
+        not_async,
+        interface_method,
+        virtual_method,
+        derived_ctor,
+        plain_ctor,
+        func_ctor: reference(method_ref! { void @func::.ctor(object, nint) }),
+        func_invoke: reference(method_ref! { T0 @func::Invoke() }),
+        combine: reference(
+            method_ref! { static @delegate @delegate::Combine(@delegate, @delegate) },
+        ),
+        get_type: reference(method_ref! { static @ty @ty::GetTypeFromHandle(@type_handle) }),
+        get_method: reference(method_ref! { @method_info @ty::GetMethod(string) }),
+        invoke: reference(method_ref! { object @method_base::Invoke(object, object[]) }),
+        target: class(target.into()),
+        derived: class(derived.into()),
+        func,
+        task_of_int: task_of_int.clone(),
+    };
+
+    let mut method = Method::new(
+        Accessibility::Public,
+        msig! { static @task_of_int () },
+        "M",
+        Some(build(&program)),
+    );
+    method.runtime_async = true;
+    let method = resolution.push_method(target, method);
+    resolution.push_method(
+        target,
+        Method::new(
+            Accessibility::Public,
+            msig! { static int () },
+            "Main",
+            Some(make_test_method!(
+                max_stack: 1,
+                instructions: asm! { call method; call_virtual get_result; Return; }
+            )),
+        ),
+    );
+
+    let resolution = loader.register_owned_assembly(resolution);
+    let target = TypeDescription::new(resolution, target);
+    let main = MethodDescription::new(
+        target,
+        GenericLookup::default(),
+        MethodMemberIndex::Method(target.definition().methods.len() - 1),
+    );
+    #[allow(
+        clippy::arc_with_non_send_sync,
+        reason = "the single-thread configuration keeps shared state on its Executor's thread"
+    )]
+    let shared = Arc::new(SharedGlobalState::new(Arc::new(loader)));
+    let mut executor = Executor::new(shared.clone());
+    executor.entrypoint(main).unwrap();
+    DIRECT_ASYNC_CALLS.with(|calls| calls.borrow_mut().clear());
+    let result = executor.run_entrypoint();
+    executor.wait_for_foreground_workers();
+    shared.shutdown_workers();
+    assert!(matches!(result, ExecutorResult::Exited(42)), "{result:?}");
+    // The framework's own methods are runtime-async from .NET 11 on.
+    let ours = ["Target.", "Base.", "Derived.", "NotAsync."];
+    DIRECT_ASYNC_CALLS.with(|calls| {
+        let calls = calls.take();
+        calls
+            .into_iter()
+            .filter(|call| ours.iter().any(|ty| call.starts_with(ty)))
+            .collect()
+    })
+}
+
+struct Program {
+    await_task: MethodRefIndex,
+    await_value_task: MethodRefIndex,
+    await_int: GenericMethodInstantiation,
+    static_method: MethodIndex,
+    nothing: MethodIndex,
+    awaits: MethodIndex,
+    not_async: MethodIndex,
+    interface_method: MethodIndex,
+    virtual_method: MethodIndex,
+    derived_ctor: MethodIndex,
+    plain_ctor: MethodIndex,
+    func_ctor: MethodRefIndex,
+    func_invoke: MethodRefIndex,
+    combine: MethodRefIndex,
+    get_type: MethodRefIndex,
+    get_method: MethodRefIndex,
+    invoke: MethodRefIndex,
+    target: MethodType,
+    derived: MethodType,
+    func: MethodType,
+    task_of_int: MethodType,
+}
+
+fn instructions(build: impl FnOnce(&Program) -> Vec<Instruction>) -> Vec<String> {
+    direct_calls(|p| make_test_method!(max_stack: 4, instructions: build(p)))
+}
+
+#[test]
+fn a_static_call_runs_directly() {
+    let calls = instructions(|p| {
+        asm! {
+            call p.nothing;
+            call p.await_value_task;
+            call p.static_method;
+            call p.await_int.clone();
+            Return;
+        }
+    });
+    assert_eq!(calls, ["Target.Nothing", "Target.Static"]);
+}
+
+#[test]
+fn virtual_and_interface_calls_run_the_override_directly() {
+    for method in [
+        |p: &Program| p.virtual_method,
+        |p: &Program| p.interface_method,
+    ] {
+        let calls = instructions(|p| {
+            asm! {
+                new_object p.derived_ctor;
+                call_virtual method(p);
+                call p.await_int.clone();
+                Return;
+            }
+        });
+        assert_eq!(calls, ["Derived.Virtual"]);
+    }
+}
+
+#[test]
+fn a_constrained_call_runs_directly() {
+    let calls = direct_calls(|p| {
+        make_test_method!(
+            max_stack: 1,
+            instructions: asm! {
+                new_object p.derived_ctor;
+                StoreLocal 0;
+                LoadLocalAddress 0;
+                call_virtual_constrained p.derived.clone(), p.interface_method;
+                call p.await_int.clone();
+                Return;
+            },
+            locals: vec![LocalVariable::new(p.derived.clone())]
+        )
+    });
+    assert_eq!(calls, ["Derived.Virtual"]);
+}
+
+#[test]
+fn a_delegate_with_one_target_runs_it_directly() {
+    let open_static = instructions(|p| {
+        asm! {
+            LoadNull;
+            load_method_pointer p.static_method;
+            new_object p.func_ctor;
+            call_virtual p.func_invoke;
+            call p.await_int.clone();
+            Return;
+        }
+    });
+    assert_eq!(open_static, ["Target.Static"]);
+    let closed_virtual = instructions(|p| {
+        asm! {
+            new_object p.derived_ctor;
+            Duplicate;
+            load_virtual_method_pointer p.virtual_method;
+            new_object p.func_ctor;
+            call_virtual p.func_invoke;
+            call p.await_int.clone();
+            Return;
+        }
+    });
+    assert_eq!(closed_virtual, ["Derived.Virtual"]);
+}
+
+/// The results of a multicast delegate's targets go to the VM's loop over them.
+#[test]
+fn a_multicast_delegate_produces_tasks() {
+    let calls = instructions(|p| {
+        asm! {
+            LoadNull;
+            load_method_pointer p.static_method;
+            new_object p.func_ctor;
+            Duplicate;
+            call p.combine;
+            cast_class p.func.clone();
+            call_virtual p.func_invoke;
+            call p.await_int.clone();
+            Return;
+        }
+    });
+    assert_eq!(calls, [""; 0]);
+}
+
+#[test]
+fn a_reflection_call_produces_a_task() {
+    let calls = instructions(|p| {
+        asm! {
+            LoadTokenType p.target.clone();
+            call p.get_type;
+            load_string "Static";
+            call p.get_method;
+            LoadNull;
+            LoadNull;
+            call_virtual p.invoke;
+            cast_class p.task_of_int.clone();
+            call p.await_int.clone();
+            Return;
+        }
+    });
+    assert_eq!(calls, [""; 0]);
+}
+
+#[test]
+fn a_stored_task_is_produced() {
+    let calls = direct_calls(|p| {
+        make_test_method!(
+            max_stack: 1,
+            instructions: asm! {
+                call p.static_method;
+                StoreLocal 0;
+                LoadLocal 0;
+                call p.await_int.clone();
+                Return;
+            },
+            locals: vec![LocalVariable::new(p.task_of_int.clone())]
+        )
+    });
+    assert_eq!(calls, [""; 0]);
+}
+
+/// `Task t = Static(); await t;`: the `Await` overload takes `Task`, the method returns
+/// `Task<int>`. CoreCLR 11.0.1 throws `InvalidProgramException` here; the VM keeps the task.
+#[test]
+fn a_discarded_result_awaited_as_task_is_produced() {
+    let calls = instructions(|p| {
+        asm! {
+            call p.static_method;
+            call p.await_task;
+            LoadConstantInt32 42;
+            Return;
+        }
+    });
+    assert_eq!(calls, [""; 0]);
+}
+
+/// Neither callee is a runtime-async body, so each one's own call of `Static` returns a task to
+/// a caller that is not at an await.
+#[test]
+fn a_callee_that_is_not_async_produces_its_task() {
+    let calls = instructions(|p| {
+        asm! { call p.not_async; call p.await_int.clone(); Return; }
+    });
+    assert_eq!(calls, [""; 0]);
+    let calls = instructions(|p| {
+        asm! {
+            new_object p.plain_ctor;
+            call_virtual p.virtual_method;
+            call p.await_int.clone();
+            Return;
+        }
+    });
+    assert_eq!(calls, [""; 0]);
+}
+
+/// `Awaits` can suspend, so it gets a task. Its own await of `Static` is direct.
+#[test]
+fn a_callee_that_awaits_produces_a_task() {
+    let calls = instructions(|p| {
+        asm! { call p.awaits; call p.await_int.clone(); Return; }
+    });
+    assert_eq!(calls, ["Target.Static"]);
+}
