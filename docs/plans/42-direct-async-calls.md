@@ -1,0 +1,314 @@
+# Direct async-to-async calls
+
+**Status:** Not started
+**Outcome:** A runtime-async method that calls another one and awaits it at once runs it as an ordinary
+callee, with no activation and no task, whether or not it suspends. Every other way to reach the method
+still produces a task. Results, exceptions, stack traces, context flow and the thread or context each
+caller continues on match `dotnet` 11.0.1 in differential fixtures.
+
+**Dependencies:** [plan 40](40-runtime-async.md) (complete).
+
+## Problem
+
+Every call of a runtime-async method goes through `start_async_invocation`
+(`crates/dotnet-vm/src/stack/runtime_async.rs`), which allocates a holder for the arguments, an
+`AsyncActivation<T>` and a task. The next instruction is nearly always `AsyncHelpers.Await`, which takes
+the task apart again. The [slice 5 measurements](evidence/40-runtime-async.md#slice-5) of plan 40 put a
+call that does not suspend at 395,626 instructions against 9,524 for a non-async call, and each further
+suspended callee at about 1.66 million.
+
+The detour is also visible to programs. Four probe programs, built for net11.0 with
+`runtime-async=on` in Release and run on 11.0.1 (2026-12-29, VM at `cb84a643`), differ as follows:
+
+| Observation | `dotnet` 11.0.1 | VM |
+|---|---|---|
+| `new StackTrace(e).ToString()` for a throw under three nested async callees | the user methods only | adds `RunVoid`, `MoveNext` and "End of stack trace from previous location" per callee |
+| `catch when` in the caller, `finally` in the callee, callee did not suspend | filter, then `finally`; the filter sees the callee's `AsyncLocal` value | `finally`, then filter; the filter sees the caller's value |
+| The same after the callee suspended | `finally`, then filter; the caller's value | same as `dotnet` |
+| `AsyncLocal` change notifications when a callee that set 7 suspends under a caller that set 1 | `7->0` | `7->1`, `1->0` |
+| Notifications when that chain finishes, the callee having set 107 | `107->1`, `1->0` | `107->1`, `1->107`, `107->0` |
+
+What the two already agree on, and this plan must keep: where each caller continues under a custom
+`SynchronizationContext`, a custom `TaskScheduler`, `ConfigureAwait(false)` and a suppressed flow (a
+seven-case probe printed the same lines); cancellation (same exception object, token and `Canceled`
+status); `NullReferenceException` from a `callvirt` on null; and overrides that are not async.
+
+## Scope
+
+In: `call`, `callvirt` and both `constrained.` forms of a runtime-async method followed by its `Await`,
+with and without `ConfigureAwait(bool)`; a chain of such calls suspended and resumed as a unit;
+`ValueTask<T>` results that hold their value; hiding the support frames from stack traces; and a
+measurement that decides deferred activation.
+
+Out:
+
+- **CoreCLR's continuation protocol.** Its sources (`~/Desktop/runtime` at `f5645e2a`, June 2026) are
+  used for semantics only. Nothing here runs or models `Continuation`, `AsyncSuspend` or `TailAwait`.
+- **Deferred activation**, until slice 5 has measured what is left for it.
+- **`ConfigureAwait(ConfigureAwaitOptions)`** and a `ConfigureAwait` whose argument is not a constant.
+  They keep the task path, which handles every option.
+- **State-machine and non-async callees.** They return a real task, and there is nothing to skip.
+- **`Exception.StackTrace` as a string.** It loses the captured frames at any `ExceptionDispatchInfo`
+  rethrow, a separate entry under "Not yet planned". Fixtures here compare `new StackTrace(e)`.
+
+## Design
+
+### Recognising the call site
+
+Roslyn (SDK 11.0.101) emits these shapes. `M` is any call instruction, with its `constrained.` prefix,
+which dotnetdll folds into the instruction.
+
+| Source | IL after the arguments | Await is at |
+|---|---|---|
+| `await M()`, any of the four return types | `M; call Await` | `M` + 1 |
+| `await TaskM().ConfigureAwait(false)` | `M; ldc.i4.0; callvirt ConfigureAwait(bool); call Await` | `M` + 3 |
+| `await ValueTaskM().ConfigureAwait(false)` | `M; stloc x; ldloca x; ldc.i4.0; call ConfigureAwait(bool); call Await` | `M` + 5 |
+
+Generic, virtual, interface, static abstract, struct-receiver and delegate calls all produce the first
+row. A task kept in a local (`var t = M(); return await t;`) also does in Release, because Roslyn removes
+the local; in Debug the `stloc`/`ldloc` pair stays and the site is not recognised. In `await (c ? M(1) :
+M(2))` only the arm that falls through to `Await` is recognised. The other branches to it with a task on
+the stack, which stays valid because the `Await` instruction is not changed.
+
+CoreCLR's JIT matches the same three shapes (`impMatchTaskAwaitPattern`, `jit/importer.cpp`).
+
+**When.** `build_method_info` scans the instructions of a method whose `async_return` is `Some` and
+stores the result in `MethodInfo`, which the VM caches per method instantiation:
+
+```rust
+/// A call whose task the next instructions await and nothing else can see.
+struct AwaitSite {
+    call: usize,          // index of M
+    awaited: usize,       // index of the Await call
+    expects: AsyncReturn, // the task kind that the Await overload takes
+    continue_on: ContinueOn,
+}
+enum ContinueOn { CapturedContext, AnyContext }
+```
+
+`Await` and `ConfigureAwait` are identified by resolving their tokens, after a check on the member name.
+`locate_method` already sends every reference to `AsyncHelpers` to the replacement type, so there is one
+type to compare with. A site inside a `catch`, `filter`, `finally` or `fault` handler is not recorded: a
+suspension is invalid there, and the task path reports it from the right method.
+
+**At the call.** `install_invocation_frame` is where every dispatch path meets and where a runtime-async
+method is sent to its `Start*` method today. The decision becomes a value:
+
+```rust
+enum AsyncInvocation<'a> { Direct(&'a AwaitSite), Task(AsyncReturn) }
+```
+
+It is `Direct` when the entry is `FrameEntry::Call`, the return destination is `Caller` naming the
+current frame at its current instruction, that instruction is an `AwaitSite`, and the resolved method's
+`async_return` equals `expects`. Everything else is `Task`: `MethodInfo.Invoke`, a non-async caller, a
+stored task, `Task.WhenAll(M(), N())`, a segment entry point, and each target of a multicast delegate,
+whose destination is `Native`. The test sees the method chosen by virtual dispatch, so an override that
+is a state machine or not async runs unchanged. The lookup happens only for a runtime-async callee;
+other calls pay nothing.
+
+`expects` must match exactly. This covers two cases in which the callee returns `Task<int>` and the
+awaited type is `Task`: an override with a covariant return, for which CoreCLR has a result-dropping
+thunk, and `Task t = M(); await t;`, for which CoreCLR 11.0.1 throws `InvalidProgramException`
+(observed). Both take the task path and work.
+
+### The direct callee
+
+The VM moves the caller's instruction index from the call to the `Await` and installs the callee's own
+frame with that instruction as its return destination. The callee's IL already returns the bare `T`, or
+nothing, which is what the `Await` call would return. So `ret` is an ordinary return, an exception
+unwinds by the ordinary rules, and no filter or `finally` needs special handling. The call and its
+`Await` cannot be in different protected regions, because the stack is empty where a region begins.
+
+One thing does need work. A callee's changes to `ExecutionContext` and `SynchronizationContext` must not
+reach its caller. `AsyncMethodBuilderCore.Start` ensures that today. A frame therefore records how it
+was entered:
+
+```rust
+enum AsyncEntry<'gc> {
+    /// Not a runtime-async body, or one that `RuntimeAsync.Resume` runs. The activation owns the contexts.
+    None,
+    /// Called directly by the frame below, with the contexts the thread had at the call.
+    Direct { execution: ObjectRef<'gc>, synchronization: ObjectRef<'gc> },
+}
+```
+
+- **Return.** `return_frame` compares the two references with the thread's current ones. If they are the
+  same, as in the common case, it returns. If not, it installs a support method
+  `RuntimeAsync.Leave<T>(T result, ExecutionContext, SynchronizationContext)` with the callee's return
+  destination; that method restores the contexts and returns `result`. A `Task` or `ValueTask` callee
+  uses a form without a result.
+- **Exception.** The unwinder restores after the callee's own handlers have run and before the frame is
+  popped, which is where the CLR's `fault` block does it. Restoring can call `AsyncLocal` handlers, so it
+  is a managed call made during the unwind. `ExecutingHandler` already lets managed code run there. The
+  injected frame gets a new `FrameReturnDestination::Unwind`, whose delivery does what `endfinally` does.
+
+The VM reads `_executionContext` and `_synchronizationContext` of CoreLib's `Thread` by name, as it does
+five other fields of that type (`write_thread_field`, `stack/context_ops.rs`). `RuntimeAsync` restores
+through an InternalCall that redirects to CoreLib's `ExecutionContext.RestoreInternal`. The public
+`Restore` rejects null, which is how CoreLib stores the default context. The fields and the method are
+the same in 10.0.16 and 11.0.1. See decision 1.
+
+### Suspension
+
+`Suspend` walks down from the `AsyncHelpers` frame while each body's entry is `Direct`, ending at the
+body that `Resume` runs. Direct frames are contiguous by construction: anything between two async bodies
+means the inner one was started as a task. The existing checks (`suspension_base`) apply to every frame
+in the range.
+
+Each method becomes its own holder. The chain is not saved as one block:
+
+```rust
+enum AsyncRecord {
+    Start { method, generics },
+    /// The innermost method and its AsyncHelpers frame, waiting for an `Awaiting`.
+    Awaiting { frames: [SavedFrame; 2] },
+    /// A caller waiting for the method above it. Its values start with the contexts it had at the call.
+    AwaitingCallee { frame: SavedFrame, site: AwaitSite },
+    /// What a finished callee returned, on its way to the caller that awaits it.
+    Returned,
+}
+```
+
+The reason is what happens when a resumed callee finishes. Its caller may have to continue on another
+context or thread, and must run under its own execution context. That decision comes between two frames
+and needs managed code. Rebuilding the whole stack at once would hide the point where it is made, and
+would copy every caller at each suspension of a loop in the leaf. With separate holders a caller is saved
+once and rebuilt once, however often its callee suspends. CoreCLR's dispatcher works the same way.
+
+A caller's contexts are its callee's `Direct` entry, so nothing new is captured. `Suspend` leaves the
+thread's contexts alone. The innermost method's contexts are still current while the awaited operation is
+registered, and `Builder.Start` or `ExecutionContext.Run` then restores the root's in one step, which
+gives the CLR's notifications.
+
+The activation stays the managed half and becomes a loop. It holds the invocation to run and a stack of
+suspended callers:
+
+1. Run the innermost invocation. A callee other than the outermost runs through `RunCallee`, which has
+   the shape of `Run`; its value stays in a `Returned` holder, so managed code never names its type.
+2. If it suspended, push the callers it brought with it, register the activation with the `Awaiting`,
+   and return.
+3. If it returned or threw and a caller is waiting, pop that caller and decide where it continues. Here:
+   restore its execution context and go to 1 with the value or the exception. Elsewhere: schedule the
+   activation there and return.
+4. If no caller is waiting, complete the builder.
+
+The value is pushed as the result of the caller's `Await`. An exception is raised at that instruction as
+a continuing throw (`throw_continuing`), so the trace grows by one frame per caller without a boundary
+marker.
+
+**Where a caller continues** follows CoreCLR's `QueueContinuationFollowUpActionIfNecessary`:
+
+| Captured at the suspension | Continues here when | Otherwise |
+|---|---|---|
+| A `SynchronizationContext` of a derived type | it is current | `Post` |
+| A non-default `TaskScheduler` | never decided here | the scheduler, which may run it inline |
+| Neither, or `AnyContext` | no derived context and no scheduler is current | the thread pool, local queue |
+
+For the scheduler row the activation registers with a `TaskCompletionSource` when it captures, and
+completes it to continue. CoreLib's own awaiter then makes the choice, including the `TryExecuteTaskInline`
+call that the probe observed. `Task.RunSynchronously` would block and `StartNew` would skip that call.
+
+**Suppressed flow.** A caller whose saved context has flow suppressed is resumed without restoring it.
+This needs `ExecutionContext.m_isFlowSuppressed`, read by name.
+
+Plan 40's rules for what survives a suspension apply to each frame unchanged.
+
+### `ValueTask<T>` results
+
+`StartValueTaskOf<T>` gets an activation over `AsyncValueTaskMethodBuilder<T>`, and `StartValueTask` one
+over the non-generic builder. A method that completes synchronously then returns its value in the
+`ValueTask<T>`, or `default` for `ValueTask`, as CoreCLR does. The activations differ only in the
+builder, so the loop above belongs in one type that they hold.
+
+## Slices
+
+1. **`ValueTask<T>` results and hidden support frames.** Support library only. Mark `RuntimeAsync` and
+   the activations `[StackTraceHidden]`. A throwaway version of both on `cb84a643` took `syncvt` from
+   473,038 to 334,555 instructions (−29%; state machines take 304,353) and made the three-callee stack
+   trace equal to `dotnet`'s, before any direct call exists.
+   Fixtures: value-task results from synchronous, suspended, faulted and canceled methods; the text of
+   `new StackTrace(e, false)` with and without a suspension.
+2. **Direct calls to methods that cannot suspend.** Recognition of the first shape, `AsyncEntry`,
+   `Leave<T>` and the unwinder step, for callees whose IL never calls an `AsyncHelpers` member. Such a
+   callee can never be on the stack at a `Suspend`, so the slice is complete without the next one.
+   Fixtures: every kind of dispatch in the shapes table; an override that is a state machine or not
+   async; a covariant override; a discarded `Task<int>`; filter and `finally` order with an `AsyncLocal`;
+   context changes undone after a return and after a throw; the same method reached directly, by
+   reflection, by a multicast delegate and as a stored task; a callee whose type initializer has not
+   run; recursion 1,500 deep.
+3. **Suspended chains.** Remove the restriction: the walk in `Suspend`, one holder per method, the
+   activation loop. Fixtures: a leaf that suspends repeatedly under three callers; a resumed caller that
+   makes a new direct call; exceptions caught at each level; operands and homed locals in every frame; a
+   value-type result; notification order; continuation on a custom context and scheduler; suppressed
+   flow; cancellation; an abandoned chain that is collected. In `pool/`: a chain that resumes on another
+   thread at each step.
+4. **`ConfigureAwait(bool)`.** The other two shapes and `ContinueOn::AnyContext`. The local that the
+   value-task shape writes is left at its default, as on CoreCLR (decision 3).
+5. **Measure and decide deferred activation.** Rerun [`40-async-cost.cs`](evidence/40-async-cost.cs)
+   both ways as slice 5 of plan 40 did, with two added cases: an async method called from a non-async
+   one, and one whose task is stored and then awaited. Those are the calls that still create an
+   activation. Count direct and task invocations over the net11 framework fixtures as well. Recommend a
+   plan for deferred activation only if task invocations that complete synchronously are a substantial
+   share of that count; otherwise record the numbers and close the README entry.
+
+Slices 1 and 2 are independent. 3 needs 2, and 4 needs 3.
+
+### Bounds
+
+From plan 40's evidence unless marked. None is a prediction.
+
+| Case | Now | Bound | What the bound leaves out |
+|---|---:|---:|---|
+| Direct callee, no suspension (`sync`) | 395,626 | 9,524 | reading and comparing the two contexts |
+| The same with contexts saved by a public API | 395,626 | about 97,000 (measured 2026-12-29) | the frame of the direct call |
+| `ValueTask<int>` callee, no suspension (`syncvt`) | 473,575 | 334,555 (throwaway, slice 1); 9,524 (slice 2) | as for `sync` |
+| Each further suspended callee | 1.66 million | not measured | saving and rebuilding one frame, and one turn of the loop |
+
+The second row is why decision 1 matters. On the VM, running a call inside `AsyncTaskMethodBuilder.Start`
+costs 87,000 instructions more than the bare call, and `ExecutionContext.Capture` with
+`SynchronizationContext.Current` and a `finally` costs 74,000 more.
+
+## Verification
+
+- Fixtures go in `crates/dotnet-cli/tests/fixtures_net11/async/`, or `pool/` where a thread pool is
+  needed, and compare exit code and output with `dotnet`. The existing 18 pass unchanged.
+- A fixture could pass on the task path, so each slice also asserts in `runtime_async_tests.rs`, with a
+  test-only counter like `ABSTRACT_REDIRECTS`, that the shapes it claims ran directly and that the
+  excluded ones did not.
+- Unit tests for the recogniser: each shape, a mismatched local, a site in a handler, a mismatched task
+  kind, and a truncated pattern at the end of the body.
+- A metadata test beside `async_helpers.rs` asserts that the CoreLib fields and the method named above
+  exist on each framework major.
+- Miri: a two-method chain with a homed local in each frame, suspended, collected and resumed.
+- `StackFrame` grows for every call. Compare interleaved wall time on the `end_to_end` benchmarks before
+  and after slice 2; a regression above noise blocks it.
+- Each slice runs the clippy and nextest lanes, `scripts/check_doc_drift.sh` and
+  `scripts/check_provenance_lints.sh`.
+
+## Decisions for the maintainer
+
+1. **Who saves the contexts of a direct call.** Recommended: the VM, in the frame, reading two private
+   `Thread` fields and one of `ExecutionContext`. The alternative is a managed wrapper per call over
+   public API. It depends on no private layout and leaves the unwinder alone, but costs at least 74,000
+   instructions a call, which is most of what remains. Choose it if a new dependency on CoreLib internals
+   is worse than that cost. The same argument would then apply to the `Thread` fields already in use.
+2. **A slice of its own for callees that cannot suspend.** Recommended: it lands the new frame state and
+   the unwinder step with a small callee set, before the activation changes. Its restriction is removed
+   one slice later. Merge 2 and 3 if that temporary rule is not worth a review.
+3. **The `ValueTask` local after `ConfigureAwait`.** `var v = M(); await v.ConfigureAwait(false);` then
+   `v.Result` prints 0 on CoreCLR and 42 on the VM today. Recommended: do as CoreCLR does, since storing
+   a value would require making a task. The documentation already forbids reading a `ValueTask` twice.
+4. **`Task t = M(); await t;` where `M` returns `Task<int>`.** CoreCLR 11.0.1 rejects it with
+   `InvalidProgramException`. Recommended: keep running it. The C# is valid and the failure looks like a
+   CoreCLR defect (inferred from the JIT matching the pattern without checking the result type). Record
+   the difference in the README when slice 2 lands.
+
+## Not determined
+
+- The cost of a suspended direct callee. Slice 3 gives the first number.
+- Whether `FrameReturnDestination::Unwind` meets the nested-filter unwind state (`nested_filter` in
+  `UnwindState`) anywhere the existing `endfinally` path does not. Slice 2 needs a test in which a filter
+  calls code that makes a direct call that throws.
+- Whether a single-target delegate reaches `install_invocation_frame` with the caller's destination in
+  every form. `try_delegate_dispatch` receives it, but closed, open and virtual targets were not traced.
+  Any form that does not takes the task path and stays correct.
