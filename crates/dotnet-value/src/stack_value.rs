@@ -1131,9 +1131,10 @@ impl<'gc> Neg for StackValue<'gc> {
     fn neg(self) -> Self::Output {
         use StackValue::*;
         match self {
-            Int32(i) => Ok(Int32(-i)),
-            Int64(i) => Ok(Int64(-i)),
-            NativeInt(i) => Ok(NativeInt(-i)),
+            // `neg` of the smallest integer is itself (ECMA-335 III.3.50).
+            Int32(i) => Ok(Int32(i.wrapping_neg())),
+            Int64(i) => Ok(Int64(i.wrapping_neg())),
+            NativeInt(i) => Ok(NativeInt(i.wrapping_neg())),
             NativeFloat(f) => Ok(NativeFloat(-f)),
             v => Err(ExecutionError::TypeMismatch {
                 expected: "neg operand (Int32, Int64, NativeInt, NativeFloat)",
@@ -1147,6 +1148,17 @@ impl<'gc> Neg for StackValue<'gc> {
 mod tests {
     use super::*;
     use crate::pointer::{FrameHomeSerial, PointerOrigin};
+
+    #[test]
+    fn neg_of_the_smallest_integer_is_itself() {
+        for smallest in [
+            StackValue::Int32(i32::MIN),
+            StackValue::Int64(i64::MIN),
+            StackValue::NativeInt(isize::MIN),
+        ] {
+            assert_eq!((-smallest.clone()).unwrap(), smallest);
+        }
+    }
 
     #[test]
     fn test_stack_value_arithmetic() {
