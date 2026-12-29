@@ -49,11 +49,9 @@ pub(crate) fn build(
     Ok(Some(AsyncBody {
         returns,
         await_sites: await_sites(instructions, exceptions, ctx),
-        runs_directly: !instructions.iter().any(|instruction| {
-            matches!(instruction, Instruction::Jump(_))
-                || named_method(instruction)
-                    .is_some_and(|source| names_async_helpers(source, ctx.resolution))
-        }),
+        runs_directly: !instructions
+            .iter()
+            .any(|instruction| matches!(instruction, Instruction::Jump(_))),
     }))
 }
 
@@ -174,27 +172,6 @@ fn is_call(instruction: &Instruction) -> bool {
             | CallVirtualConstrained(..)
             | CallVirtualConstrainedTail(..)
     )
-}
-
-/// The method an instruction names, for every instruction that names one.
-pub(crate) fn named_method(instruction: &Instruction) -> Option<&MethodSource> {
-    use Instruction::*;
-    match instruction {
-        Call { param0, .. }
-        | CallReadonly(param0)
-        | CallVirtual { param0, .. }
-        | CallVirtualTail(param0)
-        | CallVirtualReadonly(param0)
-        | CallConstrained(_, param0)
-        | CallConstrainedTail(_, param0)
-        | CallVirtualConstrained(_, param0)
-        | CallVirtualConstrainedTail(_, param0)
-        | LoadMethodPointer(param0)
-        | LoadVirtualMethodPointer { param0, .. }
-        | LoadTokenMethod(param0)
-        | Jump(param0) => Some(param0),
-        _ => None,
-    }
 }
 
 fn user_method(source: &MethodSource) -> UserMethod {

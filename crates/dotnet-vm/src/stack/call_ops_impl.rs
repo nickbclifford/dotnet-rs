@@ -428,18 +428,6 @@ impl<'a, 'gc> VmCallOps<'gc> for VesContext<'a, 'gc> {
         self.queue_redirect(method, lookup)
     }
 
-    fn resume_async_frames(&mut self, frames: ObjectRef<'gc>) -> StepResult {
-        VesContext::resume_async_frames(self, frames)
-    }
-
-    fn suspend_async_frames(&mut self, awaiting: ObjectRef<'gc>) -> StepResult {
-        VesContext::suspend_async_frames(self, awaiting)
-    }
-
-    fn awaiting_of(&self, suspended: ObjectRef<'gc>) -> Option<ObjectRef<'gc>> {
-        VesContext::awaiting_of(self, suspended)
-    }
-
     #[inline]
     fn unified_dispatch(
         &mut self,
@@ -1490,7 +1478,7 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
                 Some(dotnet_vm_data::FrameReturnDestination::Native(_))
             )
             || frame.constructor_result.is_some()
-            || matches!(frame.async_entry, dotnet_vm_data::AsyncEntry::Direct(_))
+            || matches!(frame.async_entry, dotnet_vm_data::AsyncEntry::Awaited(_))
         {
             return false;
         }

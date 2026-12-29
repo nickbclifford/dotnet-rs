@@ -158,6 +158,14 @@ impl ExceptionTrace {
     }
 }
 
+/// Adds a method to the trace of `exception` that the exception passes without reaching a frame
+/// of it: a suspended runtime-async caller that has no handler for it.
+pub fn append(exception: ObjectRef<'_>, exception_type: TypeDescription, frame: TraceFrame) {
+    if let Some(trace) = ExceptionTrace::of(exception, exception_type) {
+        trace.push(None, frame);
+    }
+}
+
 /// Records that the search reached the frame at `frame_index`, and the native methods it was
 /// calling.
 pub(crate) fn visit<'gc>(

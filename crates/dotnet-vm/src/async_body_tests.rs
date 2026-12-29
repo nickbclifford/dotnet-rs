@@ -322,22 +322,13 @@ fn a_site_in_a_handler_or_filter_is_left_out() {
 }
 
 #[test]
-fn a_body_runs_directly_unless_it_names_async_helpers_or_jumps() {
-    let cases: [(&str, bool, With<Vec<Instruction>>); 6] = [
+fn a_body_runs_directly_unless_it_jumps() {
+    let cases: [(&str, bool, With<Vec<Instruction>>); 3] = [
         ("calls a task method", true, |t| {
             asm! { call t.task; Pop; Return; }
         }),
-        ("another type named AsyncHelpers", true, |t| {
-            asm! { LoadNull; call t.other_await; Return; }
-        }),
-        ("awaits", false, |t| {
+        ("awaits", true, |t| {
             asm! { LoadNull; call t.await_task; Return; }
-        }),
-        ("awaits an awaiter", false, |t| {
-            asm! { LoadConstantInt32 0; call t.unsafe_await_awaiter.clone(); Return; }
-        }),
-        ("takes the address of an await", false, |t| {
-            asm! { load_method_pointer t.await_task; Pop; Return; }
         }),
         ("jumps", false, |t| {
             vec![Instruction::Jump(MethodSource::User(t.task.into()))]

@@ -5,55 +5,97 @@
 //! `DotnetRs.RuntimeAsync.Start*` method for the declared return type, which produces the task.
 //! `RuntimeAsync.Resume` runs the saved invocation.
 //!
-//! A runtime-async caller that awaits the task at once has no use for it. If the method cannot
-//! suspend, its body then runs as an ordinary callee that returns to the `Await` call
-//! ([`AsyncInvocation::Direct`], `docs/plans/42-direct-async-calls.md`). What a method builder
-//! would do for the caller is left to the VM: the frame records the thread's contexts, and they
-//! are restored when it returns or unwinds.
+//! A runtime-async caller that awaits the task at once has no use for it. The method's body then
+//! runs as an ordinary callee that returns to the `Await` call ([`AsyncInvocation::Direct`],
+//! `docs/plans/42-direct-async-calls.md`). What a method builder would do for the caller is left
+//! to the VM: the frame records the thread's contexts, and they are restored when it returns or
+//! unwinds.
 //!
-//! `RuntimeAsync.Suspend` ends that run early. It turns the method's frame and the
-//! `AsyncHelpers` frame above it back into values in a new heap object, and makes the method
-//! that called `Resume` return that object. `Resume` on it rebuilds both frames and continues
-//! after the `Suspend` call. Frames are saved as values, not moved, so their homes are released
-//! with them and allocated again on the resuming thread; no address into a frame survives.
+//! `RuntimeAsync.Suspend` ends that run early. It turns the `AsyncHelpers` frame that called it,
+//! the method below and that method's direct callers back into values, and makes the method that
+//! called `Resume` return the innermost. Each caller gets an object of its own, which the object
+//! of the method it awaits refers to. The callers continue one at a time: when `Resume` has run a
+//! method to its end, its result and its caller make the next invocation, and `Resume` on that
+//! rebuilds the caller's frame after its `Await` call. In between, managed code decides which
+//! thread and context the caller continues on.
+//!
+//! Frames are saved as values, not moved, so their homes are released with them and allocated
+//! again on the resuming thread; no address into a frame survives.
 use super::call_ops_impl::FrameEntry;
 use crate::{
     MethodInfo, ResolutionContext, StepResult,
     stack::{
         context::VesContext,
         context_ops::read_thread_reference,
-        ops::{ArgumentOps, EvalStackOps, ExceptionOps, LocalOps},
+        ops::{
+            ArgumentOps, EvalStackOps, ExceptionOps, LoaderOps, LocalOps, RawMemoryOps,
+            RuntimeAsyncOps,
+        },
     },
 };
+use dotnet_exceptions::trace::{self, TraceFrame};
 use dotnet_types::{
-    TypeDescription,
+    TypeDescription, WellKnown,
     error::TypeResolutionError,
     generics::{GenericArgs, GenericLookup},
     members::MethodDescription,
 };
 use dotnet_value::{
     StackValue,
+    layout::{LayoutManager, Scalar},
     object::{HeapStorage, Object, ObjectRef, OpaqueState},
-    pointer::ManagedPtr,
+    pointer::{ManagedPtr, PointerOrigin},
     storage::FieldStorage,
 };
 use dotnet_vm_data::{
-    AsyncBody, AsyncEntry, AsyncReturn, AwaitSite, FrameAddress, FrameReturnDestination,
-    StackFrame, ThreadContexts, exceptions::ExceptionState, stack::SynchronizedEntryState,
+    AsyncBody, AsyncEntry, AsyncReturn, AwaitSite, AwaitingCaller, FrameAddress,
+    FrameReturnDestination, StackFrame, ThreadContexts, exceptions::ExceptionState,
+    stack::SynchronizedEntryState,
 };
 use dotnetdll::prelude::{BaseType, MethodMemberIndex, MethodType, ParameterType, TypeSource};
 use std::sync::Arc;
 
-/// What the [`OpaqueState`] of a runtime-async invocation holds beside its values.
+/// What the [`OpaqueState`] of a runtime-async invocation holds beside its values. The constants
+/// name the values that come before those of the frames.
 enum AsyncRecord {
-    /// The invocation has not started. The values are the method's arguments.
+    /// The method has not started. The values are its arguments.
     Start {
         method: MethodInfo<'static>,
         generics: GenericLookup,
     },
-    /// The invocation is suspended at an await. The first value is the `DotnetRs.Awaiting` it
-    /// waits for; the values of each frame follow, the method's own frame first.
-    Suspended { frames: Vec<SavedFrame> },
+    /// The innermost method of a suspended chain and, above it, the `AsyncHelpers` member that
+    /// called `Suspend`. It can run when the operation in [`Self::AWAITING`] has completed.
+    Awaiting { frames: Box<[SavedFrame; 2]> },
+    /// A suspended method that called another one directly. It can run when that one has
+    /// finished, as part of a `Returned` or `Threw`.
+    AwaitingCallee { frame: SavedFrame },
+    /// A method in [`Self::READY`] whose callee has returned. The value the callee returned
+    /// follows, unless it returns none.
+    Returned,
+    /// A method in [`Self::READY`] whose callee ended with the exception that follows.
+    Threw,
+}
+
+impl AsyncRecord {
+    /// In an `Awaiting` or `AwaitingCallee`: the `AwaitingCallee` that awaits this method, or
+    /// null if a task receives its result.
+    const CALLER: usize = 0;
+
+    /// In an `Awaiting`: the `DotnetRs.Awaiting` it waits for.
+    const AWAITING: usize = 1;
+    const AWAITING_FRAMES: usize = 2;
+
+    /// In an `AwaitingCallee`: the contexts the method had when it called.
+    const EXECUTION: usize = 1;
+    const SYNCHRONIZATION: usize = 2;
+    /// In an `AwaitingCallee`: the `DotnetRs.SchedulerReturn` if it ran on a task scheduler of
+    /// its own, or null.
+    const SCHEDULER: usize = 3;
+    const AWAITING_CALLEE_FRAME: usize = 4;
+
+    /// In a `Returned` or `Threw`: the `AwaitingCallee` that can run now.
+    const READY: usize = 0;
+    const OUTCOME: usize = 1;
 }
 
 /// A detached frame. Its values are `arguments` arguments, then `locals` locals, then
@@ -86,22 +128,42 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// Where a detached frame goes on.
+enum SavedAt {
+    /// After the call it is at, whose result is on its stack.
+    AfterCall,
+    /// At that call, which has yet to deliver its result.
+    Call,
+}
+
 /// Why `RuntimeAsync.Suspend` refuses to detach the frames above it.
 enum SuspendRejection {
-    /// The caller's caller is not a runtime-async method that `RuntimeAsync.Resume` is running.
+    /// The caller's caller is not a runtime-async method that `RuntimeAsync.Resume` is running,
+    /// nor called directly from one.
     OutsideAsyncMethod,
     /// A frame to detach holds state that cannot be saved as values: it is inside a handler or
     /// filter, or holds a monitor.
     FrameNotSuspendable,
 }
 
-/// The number of frames `RuntimeAsync.Suspend` detaches: the `AsyncHelpers` member that called
-/// it and the runtime-async method that called that.
-const SUSPENDED_FRAMES: usize = 2;
-
 /// The fields of CoreLib's `Thread` that hold the current contexts.
 pub(crate) const EXECUTION_CONTEXT_FIELD: &str = "_executionContext";
 pub(crate) const SYNCHRONIZATION_CONTEXT_FIELD: &str = "_synchronizationContext";
+/// The field of CoreLib's `ExecutionContext` that says its flow is suppressed.
+pub(crate) const FLOW_SUPPRESSED_FIELD: &str = "m_isFlowSuppressed";
+
+/// Whether the flow of an `ExecutionContext`, null for the default one, is suppressed.
+fn suppresses_flow(context: ObjectRef<'_>) -> bool {
+    context.0.is_some()
+        && context.as_object(|object| {
+            object
+                .instance_storage
+                .field::<u8>(object.description, FLOW_SUPPRESSED_FIELD)
+                .expect("System.Threading.ExecutionContext field")
+                .read()
+                != 0
+        })
+}
 
 /// The last two arguments of `RuntimeAsync.Leave` and `LeaveVoid`.
 fn context_arguments(contexts: ThreadContexts<'_>) -> [StackValue<'_>; 2] {
@@ -299,7 +361,7 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
         {
             *instruction = site.awaited;
         }
-        frame.async_entry = AsyncEntry::Direct(Box::new(contexts));
+        frame.async_entry = AsyncEntry::Awaited(Box::new(AwaitingCaller::Running(contexts)));
     }
 
     /// The current thread's contexts. A thread whose `Thread` object nothing has asked for yet
@@ -410,17 +472,13 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
         let values = (0..num_args)
             .map(|index| self.evaluation_stack.get_slot(argument_base + index))
             .collect();
-        let holder = ObjectRef::new(
-            self.gc,
-            HeapStorage::Opaque(Some(Box::new(OpaqueState {
-                values,
-                record: Arc::new(AsyncRecord::Start {
-                    method,
-                    generics: generic_inst,
-                }),
-            }))),
+        let holder = self.new_invocation(
+            AsyncRecord::Start {
+                method,
+                generics: generic_inst,
+            },
+            values,
         );
-        self.register_new_object(&holder);
         self.clear_evaluation_stack_from(argument_base);
         self.evaluation_stack.push(StackValue::ObjectRef(holder));
         if entry == FrameEntry::Call
@@ -440,56 +498,129 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
         )
     }
 
-    /// `RuntimeAsync.Resume`: runs the invocation `frames` holds as frames above the caller,
-    /// which receives the value the method's IL returns as the result of the `Resume` call.
-    pub(crate) fn resume_async_frames(&mut self, frames: ObjectRef<'gc>) -> StepResult {
-        let Some(state) = frames.take_opaque(self.gc) else {
-            return StepResult::internal_error(
-                "RuntimeAsync.Resume: the object holds no suspended invocation",
-            );
+    /// Allocates an invocation. A suspension always makes a new one, because the object that
+    /// `Resume` emptied may belong to another thread's arena.
+    fn new_invocation(
+        &mut self,
+        record: AsyncRecord,
+        values: Vec<StackValue<'gc>>,
+    ) -> ObjectRef<'gc> {
+        let holder = ObjectRef::new(
+            self.gc,
+            HeapStorage::Opaque(Some(Box::new(OpaqueState {
+                values,
+                record: Arc::new(record),
+            }))),
+        );
+        self.register_new_object(&holder);
+        holder
+    }
+
+    /// The invocation of `caller`, whose directly called method has returned `value`.
+    pub(super) fn returned_to_suspended_caller(
+        &mut self,
+        caller: ObjectRef<'gc>,
+        value: Option<StackValue<'gc>>,
+    ) -> ObjectRef<'gc> {
+        let values = std::iter::once(StackValue::ObjectRef(caller))
+            .chain(value)
+            .collect();
+        self.new_invocation(AsyncRecord::Returned, values)
+    }
+
+    /// Makes the current frame, which called `Resume`, return `invocation` in place of running the
+    /// rest of its IL. Its operands at that call are dropped.
+    fn return_from_resumer(&mut self, invocation: ObjectRef<'gc>) -> StepResult {
+        let resumer = self.frame_stack.current_frame_mut();
+        let operand_base = resumer.base.stack;
+        resumer.stack_height = crate::StackSlotIndex::new(0);
+        self.clear_evaluation_stack_from(operand_base);
+        self.push(StackValue::ObjectRef(invocation));
+        StepResult::Return
+    }
+
+    /// Runs what `invocation` holds as frames above the current one.
+    fn resume_invocation(
+        &mut self,
+        invocation: ObjectRef<'gc>,
+    ) -> Result<StepResult, crate::error::VmError> {
+        let invalid = |what: &str| {
+            crate::error::VmError::from(crate::error::ExecutionError::InternalError(
+                format!("RuntimeAsync.Resume: {what}").into(),
+            ))
         };
-        let OpaqueState { values, record } = *state;
-        let Some(record) = record.downcast_ref::<AsyncRecord>() else {
-            return StepResult::internal_error(
-                "RuntimeAsync.Resume: the object holds state of another kind",
-            );
+        let take = |holder: ObjectRef<'gc>, gc| {
+            holder
+                .take_opaque(gc)
+                .map(|state| (state.values, state.record))
+                .ok_or_else(|| invalid("the object holds no invocation"))
         };
-        let installed = match record {
-            AsyncRecord::Start { method, generics } => {
+        let (values, record) = take(invocation, self.gc)?;
+        let outcome = match record.downcast_ref::<AsyncRecord>() {
+            Some(AsyncRecord::Start { method, generics }) => {
                 let argument_base = self.evaluation_stack.top_of_stack();
                 let num_args = values.len();
                 for value in values {
                     self.push(value);
                 }
-                self.redirect_destination_for_count(num_args)
-                    .and_then(|destination| {
-                        self.install_invocation_frame(
-                            method.clone(),
-                            generics.clone(),
-                            argument_base,
-                            destination,
-                            FrameEntry::Resumed,
-                        )
-                    })
+                let destination = self.redirect_destination_for_count(num_args)?;
+                self.install_invocation_frame(
+                    method.clone(),
+                    generics.clone(),
+                    argument_base,
+                    destination,
+                    FrameEntry::Resumed,
+                )?;
+                return Ok(StepResult::FramePushed);
             }
-            AsyncRecord::Suspended { frames } => {
-                // The first value is the awaited operation, which has completed.
-                self.reinstall_frames(frames, values.into_iter().skip(1))
+            Some(AsyncRecord::Awaiting { frames }) => {
+                self.reinstall_frames(&**frames, values, AsyncRecord::AWAITING_FRAMES)?;
+                return Ok(StepResult::FramePushed);
             }
+            Some(AsyncRecord::AwaitingCallee { .. }) => {
+                return Err(invalid("the method waits for one it called"));
+            }
+            Some(outcome @ (AsyncRecord::Returned | AsyncRecord::Threw)) => outcome,
+            None => return Err(invalid("the object holds state of another kind")),
         };
-        match installed {
-            Ok(()) => StepResult::FramePushed,
-            Err(error) => StepResult::Error(error),
-        }
+
+        let (caller_values, caller) = take(values[AsyncRecord::READY].as_object_ref(), self.gc)?;
+        let Some(AsyncRecord::AwaitingCallee { frame }) = caller.downcast_ref::<AsyncRecord>()
+        else {
+            return Err(invalid("the caller does not wait for a callee"));
+        };
+        self.reinstall_frames(
+            std::slice::from_ref(frame),
+            caller_values,
+            AsyncRecord::AWAITING_CALLEE_FRAME,
+        )?;
+        let delivered = values.into_iter().nth(AsyncRecord::OUTCOME);
+        Ok(match (outcome, delivered) {
+            // The caller is at the `Await` call that it gets the exception from.
+            (AsyncRecord::Threw, Some(exception)) => {
+                self.throw_continuing(exception.as_object_ref())
+            }
+            (_, value) => {
+                if let Some(value) = value {
+                    self.push(value);
+                }
+                self.frame_stack.current_frame_mut().state.ip += 1;
+                StepResult::FramePushed
+            }
+        })
     }
 
-    /// Rebuilds `frames` above the current frame from `values`, lowest frame first. Each frame
-    /// is installed as a call from the one below it, so its return is an ordinary return.
+    /// Rebuilds `frames`, detached from one runtime-async method and the `AsyncHelpers` member it
+    /// called, above the current frame, lowest first. Their values start at `first_value`. Each
+    /// frame is installed as a call from the one below it, so its return is an ordinary return.
     fn reinstall_frames(
         &mut self,
         frames: &[SavedFrame],
-        mut values: impl Iterator<Item = StackValue<'gc>>,
+        values: Vec<StackValue<'gc>>,
+        first_value: usize,
     ) -> Result<(), crate::error::VmError> {
+        let caller = values[AsyncRecord::CALLER].as_object_ref();
+        let mut values = values.into_iter().skip(first_value);
         let mut next = move || {
             values.next().ok_or_else(|| {
                 crate::error::VmError::from(crate::error::ExecutionError::InternalError(
@@ -522,118 +653,82 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
             for _ in 0..frame.operands {
                 self.push(next()?);
             }
-            self.frame_stack.current_frame_mut().state.ip = frame.ip;
+            let installed = self.frame_stack.current_frame_mut();
+            installed.state.ip = frame.ip;
+            if position == 0 && caller.0.is_some() {
+                installed.async_entry =
+                    AsyncEntry::Awaited(Box::new(AwaitingCaller::Suspended(caller)));
+            }
         }
         Ok(())
     }
 
-    /// `RuntimeAsync.Suspend`, called by an `AsyncHelpers` member on behalf of the runtime-async
-    /// method that called it. Detaches both frames into a new object and makes the method that
-    /// called `RuntimeAsync.Resume` return it; the `Resume` call itself never returns.
-    pub(crate) fn suspend_async_frames(&mut self, awaiting: ObjectRef<'gc>) -> StepResult {
-        let base = match self.suspension_base() {
-            Ok(base) => base,
-            Err(SuspendRejection::OutsideAsyncMethod) => {
-                return self.throw_by_name_with_message(
-                    "System.InvalidOperationException",
-                    "An await can suspend only a runtime-async method that calls \
-                     AsyncHelpers directly.",
-                );
-            }
-            Err(SuspendRejection::FrameNotSuspendable) => {
-                return self.throw_by_name_with_message(
-                    "System.InvalidProgramException",
-                    "A runtime-async method cannot suspend inside a handler or filter, or \
-                     while synchronized.",
-                );
-            }
+    /// Removes the current frame and returns what it takes to rebuild it, with the values in the
+    /// order that [`SavedFrame`] describes and the entry it had.
+    fn detach_frame(&mut self, at: SavedAt) -> (SavedFrame, Vec<StackValue<'gc>>, AsyncEntry<'gc>) {
+        let frame = self.frame_stack.current_frame();
+        let method = frame.state.info_handle.clone();
+        let arguments = method.signature.instance as usize + method.signature.parameters.len();
+        let locals = method.locals.len();
+        let operands = frame.stack_height.as_usize();
+        let operand_base = frame.base.stack;
+        let ip = match at {
+            SavedAt::AfterCall => frame.state.ip + 1,
+            SavedAt::Call => frame.state.ip,
         };
 
-        // Frames come off the top, so they are saved highest first and reversed below.
-        let mut frames = Vec::with_capacity(SUSPENDED_FRAMES);
-        let mut frame_values = Vec::with_capacity(SUSPENDED_FRAMES);
-        while self.frame_stack.len() > base {
-            let frame = self.frame_stack.current_frame();
-            let method = frame.state.info_handle.clone();
-            let arguments = method.signature.instance as usize + method.signature.parameters.len();
-            let locals = method.locals.len();
-            let operands = frame.stack_height.as_usize();
-            let operand_base = frame.base.stack;
-            // The topmost frame continues after its `Suspend` call. A lower frame stays at the
-            // call it made, as it would be while that call runs.
-            let ip = frame.state.ip + usize::from(frames.is_empty());
-
-            let mut values = Vec::with_capacity(arguments + locals + operands);
-            for index in 0..arguments {
-                values.push(self.get_argument(crate::ArgumentIndex::new(index)));
-            }
-            for index in 0..locals {
-                let value = self.get_local(crate::LocalIndex::new(index));
-                let pinned = self.frame_stack.current_frame().pinned_locals[index];
-                // A pinned local stops pinning when its frame goes.
-                values.push(if pinned { StackValue::null() } else { value });
-            }
-            for index in 0..operands {
-                values.push(self.evaluation_stack.get_slot(operand_base + index));
-            }
-            frame_values.push(values);
-
-            let frame = self
-                .frame_stack
-                .pop()
-                .expect("the loop condition found a frame");
-            self.trace_method_exit_for_frame(&frame);
-            frames.push(SavedFrame {
-                method,
-                generics: frame.generic_inst.clone(),
-                ip,
-                arguments,
-                locals,
-                operands,
-            });
-            self.clear_evaluation_stack_from(frame.base.arguments);
+        let mut values = Vec::with_capacity(arguments + locals + operands);
+        for index in 0..arguments {
+            values.push(value_across_suspension(
+                self.get_argument(crate::ArgumentIndex::new(index)),
+            ));
         }
-        frames.reverse();
-        let values = std::iter::once(StackValue::ObjectRef(awaiting))
-            .chain(
-                frame_values
-                    .into_iter()
-                    .rev()
-                    .flatten()
-                    .map(value_across_suspension),
-            )
-            .collect();
+        for index in 0..locals {
+            let value = self.get_local(crate::LocalIndex::new(index));
+            let pinned = self.frame_stack.current_frame().pinned_locals[index];
+            // A pinned local stops pinning when its frame goes.
+            values.push(if pinned {
+                StackValue::null()
+            } else {
+                value_across_suspension(value)
+            });
+        }
+        for index in 0..operands {
+            values.push(value_across_suspension(
+                self.evaluation_stack.get_slot(operand_base + index),
+            ));
+        }
 
-        // A new object, because the one `Resume` emptied may belong to another thread's arena.
-        let holder = ObjectRef::new(
-            self.gc,
-            HeapStorage::Opaque(Some(Box::new(OpaqueState {
-                values,
-                record: Arc::new(AsyncRecord::Suspended { frames }),
-            }))),
-        );
-        self.register_new_object(&holder);
-
-        // The frame now on top is the one that called `Resume`. Its operands at that call are
-        // dropped and it returns the holder in place of running the rest of its IL.
-        let caller = self.frame_stack.current_frame_mut();
-        let operand_base = caller.base.stack;
-        caller.stack_height = crate::StackSlotIndex::new(0);
-        self.clear_evaluation_stack_from(operand_base);
-        self.push(StackValue::ObjectRef(holder));
-        StepResult::Return
+        let mut frame = self
+            .frame_stack
+            .pop()
+            .expect("suspension_base found the frame");
+        self.trace_method_exit_for_frame(&frame);
+        self.clear_evaluation_stack_from(frame.base.arguments);
+        let saved = SavedFrame {
+            method,
+            generics: frame.generic_inst.clone(),
+            ip,
+            arguments,
+            locals,
+            operands,
+        };
+        (saved, values, std::mem::take(&mut frame.async_entry))
     }
 
-    /// Checks that the two topmost frames can be detached and returns the depth the frame stack
-    /// has without them.
+    /// Checks that the frames of the suspending method can be detached: its `AsyncHelpers` frame,
+    /// its own and those of its direct callers down to the body that `Resume` runs. Returns the
+    /// depth the frame stack has without them.
     fn suspension_base(&self) -> Result<usize, SuspendRejection> {
         let frames = &self.frame_stack.frames;
-        // Below the two frames to detach is the one that called `Resume`.
-        let Some(base) = frames
-            .len()
-            .checked_sub(SUSPENDED_FRAMES)
-            .filter(|&base| base > 0)
-        else {
+        // The topmost frame is the `AsyncHelpers` member. A body that was called directly has its
+        // caller below it, which is again a runtime-async body.
+        let Some(base) = frames.len().checked_sub(2).and_then(|innermost| {
+            (1..=innermost).rev().find(|&index| {
+                !matches!(&frames[index].async_entry, AsyncEntry::Awaited(caller)
+                    if matches!(**caller, AwaitingCaller::Running(_)))
+            })
+        }) else {
             return Err(SuspendRejection::OutsideAsyncMethod);
         };
         let body = &frames[base];
@@ -643,10 +738,7 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
             Some(FrameReturnDestination::Caller { address, .. })
                 if address == FrameAddress { segment: resumer.segment, frame: resumer.identity }
         );
-        // A directly called body is above its caller, which would have to be detached with it.
-        // Its own IL cannot get here, but a delegate to an `AsyncHelpers` member can.
         if body.state.info_handle.async_body.is_none()
-            || matches!(body.async_entry, AsyncEntry::Direct(_))
             || !resumed_by_caller
             || !resumer.state.info_handle.body_returns_value()
             // Native work started by a frame to detach would outlive it.
@@ -680,21 +772,254 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
         Ok(base)
     }
 
-    /// `RuntimeAsync.AwaitingOf`: the operation the suspended invocation in `suspended` waits
-    /// for.
-    pub(crate) fn awaiting_of(&self, suspended: ObjectRef<'gc>) -> Option<ObjectRef<'gc>> {
-        suspended.0?;
-        suspended.as_heap_storage(|storage| {
-            let HeapStorage::Opaque(Some(state)) = storage else {
-                return None;
-            };
-            let AsyncRecord::Suspended { .. } = state.record.downcast_ref::<AsyncRecord>()? else {
-                return None;
-            };
-            match state.values.first() {
-                Some(StackValue::ObjectRef(awaiting)) => Some(*awaiting),
-                _ => None,
+    /// Reads an invocation. `None` for any other object.
+    fn read_invocation<R>(
+        &self,
+        invocation: ObjectRef<'gc>,
+        read: impl FnOnce(&AsyncRecord, &[StackValue<'gc>]) -> Option<R>,
+    ) -> Option<R> {
+        invocation.0?;
+        invocation.as_heap_storage(|storage| match storage {
+            HeapStorage::Opaque(Some(state)) => {
+                read(state.record.downcast_ref::<AsyncRecord>()?, &state.values)
             }
+            _ => None,
+        })
+    }
+
+    /// The value at `index` of the `AwaitingCallee` in `caller`.
+    fn suspended_caller_value(
+        &self,
+        caller: ObjectRef<'gc>,
+        index: usize,
+    ) -> Option<ObjectRef<'gc>> {
+        self.read_invocation(caller, |record, values| {
+            matches!(record, AsyncRecord::AwaitingCallee { .. })
+                .then(|| values[index].as_object_ref())
+        })
+    }
+
+    /// The `AwaitingCallee` that a `Returned` or `Threw` is about to continue.
+    fn ready_caller(&self, ready: ObjectRef<'gc>) -> Option<ObjectRef<'gc>> {
+        self.read_invocation(ready, |record, values| {
+            matches!(record, AsyncRecord::Returned | AsyncRecord::Threw)
+                .then(|| values[AsyncRecord::READY].as_object_ref())
         })
     }
 }
+
+impl<'a, 'gc> RuntimeAsyncOps<'gc> for VesContext<'a, 'gc> {
+    fn resume_async_frames(&mut self, invocation: ObjectRef<'gc>) -> StepResult {
+        if self
+            .caller_of(invocation)
+            .is_some_and(|caller| caller.0.is_some())
+        {
+            return self.return_from_resumer(invocation);
+        }
+        self.resume_async_callee(invocation)
+    }
+
+    fn resume_async_callee(&mut self, invocation: ObjectRef<'gc>) -> StepResult {
+        match self.resume_invocation(invocation) {
+            Ok(step) => step,
+            Err(error) => StepResult::Error(error),
+        }
+    }
+
+    fn suspend_async_frames(&mut self, awaiting: ObjectRef<'gc>) -> StepResult {
+        let base = match self.suspension_base() {
+            Ok(base) => base,
+            Err(SuspendRejection::OutsideAsyncMethod) => {
+                return self.throw_by_name_with_message(
+                    "System.InvalidOperationException",
+                    "An await can suspend only a runtime-async method that calls \
+                     AsyncHelpers directly.",
+                );
+            }
+            Err(SuspendRejection::FrameNotSuspendable) => {
+                return self.throw_by_name_with_message(
+                    "System.InvalidProgramException",
+                    "A runtime-async method cannot suspend inside a handler or filter, or \
+                     while synchronized.",
+                );
+            }
+        };
+
+        let (helper, helper_values, _) = self.detach_frame(SavedAt::AfterCall);
+        let (innermost, innermost_values, mut entry) = self.detach_frame(SavedAt::Call);
+
+        // An object refers to its caller's, so the outermost has to be made first.
+        let mut callers = Vec::new();
+        let mut caller = loop {
+            match entry {
+                AsyncEntry::Awaited(awaiting) => match *awaiting {
+                    AwaitingCaller::Running(contexts) => {
+                        let (frame, values, next) = self.detach_frame(SavedAt::Call);
+                        callers.push((contexts, frame, values));
+                        entry = next;
+                    }
+                    AwaitingCaller::Suspended(caller) => break caller,
+                },
+                AsyncEntry::None => break ObjectRef(None),
+            }
+        };
+        debug_assert_eq!(self.frame_stack.len(), base);
+        for (contexts, frame, frame_values) in callers.into_iter().rev() {
+            let mut values = vec![
+                StackValue::ObjectRef(caller),
+                StackValue::ObjectRef(contexts.execution),
+                StackValue::ObjectRef(contexts.synchronization),
+                StackValue::null(),
+            ];
+            values.extend(frame_values);
+            caller = self.new_invocation(AsyncRecord::AwaitingCallee { frame }, values);
+        }
+        let mut values = vec![
+            StackValue::ObjectRef(caller),
+            StackValue::ObjectRef(awaiting),
+        ];
+        values.extend(innermost_values);
+        values.extend(helper_values);
+        let suspended = self.new_invocation(
+            AsyncRecord::Awaiting {
+                frames: Box::new([innermost, helper]),
+            },
+            values,
+        );
+
+        self.return_from_resumer(suspended)
+    }
+
+    fn awaiting_of(&self, invocation: ObjectRef<'gc>) -> Option<ObjectRef<'gc>> {
+        self.read_invocation(invocation, |record, values| {
+            matches!(record, AsyncRecord::Awaiting { .. })
+                .then(|| values[AsyncRecord::AWAITING].as_object_ref())
+        })
+    }
+
+    fn caller_of(&self, invocation: ObjectRef<'gc>) -> Option<ObjectRef<'gc>> {
+        enum Caller<'gc> {
+            Known(ObjectRef<'gc>),
+            OfReady(ObjectRef<'gc>),
+        }
+        let caller = self.read_invocation(invocation, |record, values| {
+            Some(match record {
+                AsyncRecord::Start { .. } => Caller::Known(ObjectRef(None)),
+                AsyncRecord::Awaiting { .. } | AsyncRecord::AwaitingCallee { .. } => {
+                    Caller::Known(values[AsyncRecord::CALLER].as_object_ref())
+                }
+                AsyncRecord::Returned | AsyncRecord::Threw => {
+                    Caller::OfReady(values[AsyncRecord::READY].as_object_ref())
+                }
+            })
+        })?;
+        match caller {
+            Caller::Known(caller) => Some(caller),
+            Caller::OfReady(ready) => self.suspended_caller_value(ready, AsyncRecord::CALLER),
+        }
+    }
+
+    fn throw_into_caller(
+        &mut self,
+        mut caller: ObjectRef<'gc>,
+        exception: ObjectRef<'gc>,
+    ) -> Result<ObjectRef<'gc>, crate::error::VmError> {
+        let exception_type = self.loader().corlib_wkt(WellKnown::Exception)?;
+        while caller.0.is_some() {
+            let passed = self
+                .read_invocation(caller, |record, values| {
+                    let AsyncRecord::AwaitingCallee { frame } = record else {
+                        return None;
+                    };
+                    let protected = frame
+                        .method
+                        .exceptions
+                        .iter()
+                        .any(|section| section.instructions.contains(&frame.ip));
+                    Some((!protected).then(|| {
+                        (
+                            TraceFrame::new(frame.method.source.clone(), Some(frame.ip)),
+                            values[AsyncRecord::CALLER].as_object_ref(),
+                        )
+                    }))
+                })
+                .ok_or_else(|| {
+                    crate::error::ExecutionError::InternalError(
+                        "RuntimeAsync.ThrowInto: the object holds no suspended caller".into(),
+                    )
+                })?;
+            let Some((frame, next)) = passed else {
+                let values = vec![
+                    StackValue::ObjectRef(caller),
+                    StackValue::ObjectRef(exception),
+                ];
+                return Ok(self.new_invocation(AsyncRecord::Threw, values));
+            };
+            trace::append(exception, exception_type, frame);
+            caller = next;
+        }
+        Ok(ObjectRef(None))
+    }
+
+    fn contexts_of(&self, ready: ObjectRef<'gc>) -> Option<ThreadContexts<'gc>> {
+        let caller = self.ready_caller(ready)?;
+        Some(ThreadContexts {
+            execution: self.suspended_caller_value(caller, AsyncRecord::EXECUTION)?,
+            synchronization: self.suspended_caller_value(caller, AsyncRecord::SYNCHRONIZATION)?,
+        })
+    }
+
+    fn scheduler_return_of(&self, ready: ObjectRef<'gc>) -> Option<ObjectRef<'gc>> {
+        self.suspended_caller_value(self.ready_caller(ready)?, AsyncRecord::SCHEDULER)
+    }
+
+    fn set_scheduler_return(&mut self, caller: ObjectRef<'gc>, value: ObjectRef<'gc>) -> bool {
+        self.suspended_caller_value(caller, AsyncRecord::SCHEDULER)
+            .is_some()
+            && caller.set_opaque_value(
+                self.gc,
+                AsyncRecord::SCHEDULER,
+                StackValue::ObjectRef(value),
+            )
+    }
+
+    fn must_restore(&self, context: ObjectRef<'gc>) -> bool {
+        self.thread_contexts().execution != context && !suppresses_flow(context)
+    }
+
+    fn is_flow_suppressed(&self) -> bool {
+        suppresses_flow(self.thread_contexts().execution)
+    }
+
+    fn exchange_execution_context(
+        &mut self,
+        thread: ObjectRef<'gc>,
+        context: ObjectRef<'gc>,
+    ) -> Result<ObjectRef<'gc>, crate::error::VmError> {
+        let previous = read_thread_reference(thread, EXECUTION_CONTEXT_FIELD);
+        let offset = thread.as_object(|object| {
+            object
+                .instance_storage
+                .layout()
+                .get_field(object.description, EXECUTION_CONTEXT_FIELD)
+                .expect("System.Threading.Thread field")
+                .position
+        });
+        // SAFETY: F2.DescriptorMatchesEcmaLayout — `offset` is where the thread's layout has the
+        // field, which holds a reference as `read_thread_reference` checked.
+        unsafe {
+            self.write_unaligned(
+                PointerOrigin::Heap(thread),
+                offset,
+                StackValue::ObjectRef(context),
+                &LayoutManager::Scalar(Scalar::ObjectRef),
+            )
+        }
+        .map_err(crate::error::VmError::from)?;
+        Ok(previous)
+    }
+}
+
+#[cfg(test)]
+#[path = "runtime_async_tests.rs"]
+mod tests;

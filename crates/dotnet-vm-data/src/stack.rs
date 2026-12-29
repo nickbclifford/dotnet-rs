@@ -128,17 +128,28 @@ pub struct ThreadContexts<'gc> {
     pub synchronization: ObjectRef<'gc>,
 }
 
-/// Who gives a runtime-async method's caller its contexts back when the frame goes.
+/// Whether another runtime-async method awaits the one a frame runs, without a task between them.
+/// The caller is boxed so that every other frame grows by one word only.
 #[derive(Collect, Default)]
 #[collect(no_drop)]
 pub enum AsyncEntry<'gc> {
-    /// Not this frame. It is not the body of a runtime-async method, or it is one that
-    /// `RuntimeAsync.Resume` runs, and the activation's method builder restores them.
+    /// No. The frame is not the body of a runtime-async method, or it is the outermost one of an
+    /// activation, whose method builder receives the result and restores the contexts.
     #[default]
     None,
-    /// The frame below called the body directly, with these contexts current. They are restored
-    /// when the frame returns or unwinds.
-    Direct(Box<ThreadContexts<'gc>>),
+    Awaited(Box<AwaitingCaller<'gc>>),
+}
+
+/// The method that awaits a directly called runtime-async body.
+#[derive(Collect)]
+#[collect(no_drop)]
+pub enum AwaitingCaller<'gc> {
+    /// The frame below, which called the body with these contexts current. They are restored when
+    /// the frame returns or unwinds.
+    Running(ThreadContexts<'gc>),
+    /// This object holds the caller, which was detached at an earlier suspension. The body runs
+    /// for `RuntimeAsync.ResumeCallee`, which receives the caller together with the result.
+    Suspended(ObjectRef<'gc>),
 }
 
 #[derive(Collect, Default)]

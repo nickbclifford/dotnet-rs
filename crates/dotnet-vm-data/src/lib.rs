@@ -33,9 +33,9 @@ pub use exceptions::{
     SavedHandlerUnwind, SearchState, UnwindState, UnwindStep, UnwindTarget,
 };
 pub use stack::{
-    AsyncEntry, BasePointer, EvaluationStack, FrameAddress, FrameId, FrameInstallation,
-    FrameReturnDestination, FrameStack, NativeId, NativeReturnDestination, PinnedLocals, SegmentId,
-    StackFrame, SuspendedFilter, SynchronizedEntryState, ThreadContexts,
+    AsyncEntry, AwaitingCaller, BasePointer, EvaluationStack, FrameAddress, FrameId,
+    FrameInstallation, FrameReturnDestination, FrameStack, NativeId, NativeReturnDestination,
+    PinnedLocals, SegmentId, StackFrame, SuspendedFilter, SynchronizedEntryState, ThreadContexts,
 };
 
 /// Per-frame execution state for a single active method invocation.
@@ -97,8 +97,8 @@ pub struct AsyncBody {
     /// Ordered by `call`.
     pub await_sites: Box<[AwaitSite]>,
     /// Whether a runtime-async caller that awaits the method at once can run the body as an
-    /// ordinary callee. Not if the IL names an `AsyncHelpers` member, because a suspension would
-    /// have to detach the caller too, and not if it contains `jmp`, which replaces the frame.
+    /// ordinary callee. Not if the IL contains `jmp`, which replaces the frame that records what
+    /// the caller is owed.
     pub runs_directly: bool,
 }
 

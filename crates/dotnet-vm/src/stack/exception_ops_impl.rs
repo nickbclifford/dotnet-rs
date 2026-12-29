@@ -100,7 +100,8 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
         self.handle_exception()
     }
 
-    fn throw_continuing(&mut self, exception: ObjectRef<'gc>) -> StepResult {
+    /// Raises an exception that was thrown before and keeps its stack trace.
+    pub(super) fn throw_continuing(&mut self, exception: ObjectRef<'gc>) -> StepResult {
         if let ExceptionState::ExecutingHandler(state) = *self.exception_mode {
             self.push_handler_unwind(state);
         }

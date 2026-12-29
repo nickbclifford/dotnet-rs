@@ -9,6 +9,7 @@
 //! - [`VesOps`]: The unified trait that combines all other operational traits.
 //! - [`VmStackOps`]: VM-local stack operations (frame and slot access helpers).
 //! - [`VmCallOps`]: VM-local frame management and method dispatch operations.
+//! - [`RuntimeAsyncOps`]: Suspending and resuming the frames of runtime-async methods.
 //! - [`ExceptionOps`]: Exception throwing and flow control (leave, endfinally).
 //! - [`VmResolutionOps`]: VM-local type and method resolution services.
 //! - [`RawMemoryOps`]: Low-level, unsafe memory access for unaligned reads/writes.
@@ -434,17 +435,6 @@ pub trait VmCallOps<'gc>: CallArgumentBufferOps<'gc> {
     /// Forward the current invocation, retaining its original return destination.
     fn redirect_method(&mut self, method: MethodDescription, lookup: GenericLookup) -> StepResult;
 
-    /// Run the runtime-async invocation held by `frames` in place of the current call, which
-    /// receives what the method's IL returns.
-    fn resume_async_frames(&mut self, frames: ObjectRef<'gc>) -> StepResult;
-
-    /// Detach the calling `AsyncHelpers` frame and the runtime-async method below it, and make
-    /// the method that resumed them return an object holding both and `awaiting`.
-    fn suspend_async_frames(&mut self, awaiting: ObjectRef<'gc>) -> StepResult;
-
-    /// The `awaiting` object of a suspended invocation, or `None` if `suspended` is not one.
-    fn awaiting_of(&self, suspended: ObjectRef<'gc>) -> Option<ObjectRef<'gc>>;
-
     fn unified_dispatch(
         &mut self,
         target: UnifiedDispatchTarget<'_>,
@@ -472,6 +462,65 @@ pub trait VmCallOps<'gc>: CallArgumentBufferOps<'gc> {
     );
 }
 
+/// What `DotnetRs.RuntimeAsync` asks of the VM. An *invocation* is an object that holds a
+/// runtime-async method which is not on any stack; a query about anything else returns `None`.
+pub trait RuntimeAsyncOps<'gc> {
+    /// Run `invocation`, which a task was made for, in place of the current call, which receives
+    /// what the method's IL returns. If a suspended caller awaits the method, run nothing and make
+    /// the current frame return `invocation`.
+    fn resume_async_frames(&mut self, invocation: ObjectRef<'gc>) -> StepResult;
+
+    /// Run `invocation`, which a suspended caller awaits, in place of the current call, which
+    /// receives that caller, ready to continue with the result.
+    fn resume_async_callee(&mut self, invocation: ObjectRef<'gc>) -> StepResult;
+
+    /// Detach the calling `AsyncHelpers` frame, the runtime-async method below it and the methods
+    /// that called that one directly, and make the method that called `Resume` return the
+    /// innermost, which waits for `awaiting`.
+    fn suspend_async_frames(&mut self, awaiting: ObjectRef<'gc>) -> StepResult;
+
+    /// The operation that a suspended invocation waits for.
+    fn awaiting_of(&self, invocation: ObjectRef<'gc>) -> Option<ObjectRef<'gc>>;
+
+    /// The suspended method that awaits the one in `invocation`. Null if a task receives its
+    /// result.
+    fn caller_of(&self, invocation: ObjectRef<'gc>) -> Option<ObjectRef<'gc>>;
+
+    /// The innermost of `caller` and the methods that await it whose await is in a protected
+    /// region, ready to continue with `exception`. Null if there is none. The methods left out
+    /// are added to the exception's stack trace.
+    fn throw_into_caller(
+        &mut self,
+        caller: ObjectRef<'gc>,
+        exception: ObjectRef<'gc>,
+    ) -> Result<ObjectRef<'gc>, crate::error::VmError>;
+
+    /// The contexts that a caller about to continue had when it was suspended.
+    fn contexts_of(&self, ready: ObjectRef<'gc>) -> Option<dotnet_vm_data::ThreadContexts<'gc>>;
+
+    /// What `set_scheduler_return` stored for a caller about to continue, or null.
+    fn scheduler_return_of(&self, ready: ObjectRef<'gc>) -> Option<ObjectRef<'gc>>;
+
+    /// Records how the suspended `caller` gets back to the task scheduler it was running on.
+    /// `false` if `caller` is not a suspended caller.
+    fn set_scheduler_return(&mut self, caller: ObjectRef<'gc>, value: ObjectRef<'gc>) -> bool;
+
+    /// Whether `context` differs from the current thread's `ExecutionContext` and its flow is not
+    /// suppressed, so that a method which had it must get it back.
+    fn must_restore(&self, context: ObjectRef<'gc>) -> bool;
+
+    /// Whether the flow of the current thread's `ExecutionContext` is suppressed.
+    fn is_flow_suppressed(&self) -> bool;
+
+    /// Makes `context` the `ExecutionContext` of `thread` without telling `AsyncLocal` handlers.
+    /// Returns the one it replaces.
+    fn exchange_execution_context(
+        &mut self,
+        thread: ObjectRef<'gc>,
+        context: ObjectRef<'gc>,
+    ) -> Result<ObjectRef<'gc>, crate::error::VmError>;
+}
+
 pub trait VesOps<'gc>:
     dotnet_vm_ops::effects::NativeIntrinsicHost<'gc>
     + PInvokeContext<'gc>
@@ -485,6 +534,7 @@ pub trait VesOps<'gc>:
     + VmStaticsOps<'gc>
     + ThreadOps
     + VmCallOps<'gc>
+    + RuntimeAsyncOps<'gc>
     + VmSimdIntrinsicHost<'gc>
     + dotnet_intrinsics_string::IntrinsicStringHost<'gc>
     + dotnet_intrinsics_delegates::DelegateInvokeHost<'gc>

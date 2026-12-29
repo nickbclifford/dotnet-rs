@@ -3,13 +3,15 @@
 //! framework that calls a member it lacks would run CoreLib's body and fail at run time.
 use super::{Major, boundary_metadata_sets, declared_method_indices, outermost_type_name};
 use crate::{
-    async_body::named_method,
     intrinsics::runtime_async::RESTORE_EXECUTION_CONTEXT,
-    stack::runtime_async::{EXECUTION_CONTEXT_FIELD, SYNCHRONIZATION_CONTEXT_FIELD},
+    stack::runtime_async::{
+        EXECUTION_CONTEXT_FIELD, FLOW_SUPPRESSED_FIELD, SYNCHRONIZATION_CONTEXT_FIELD,
+    },
 };
 use dotnet_types::{TypeDescription, generics::GenericLookup, members::MethodDescription};
 use dotnetdll::prelude::{
-    BaseType, MemberType, MethodSource, MethodType, ParameterType, ResolvedDebug, TypeSource,
+    BaseType, Instruction, MemberType, MethodSource, MethodType, ParameterType, ResolvedDebug,
+    TypeSource,
 };
 use std::collections::BTreeSet;
 
@@ -23,6 +25,27 @@ const CONTINUATION_PROTOCOL: [&str; 3] = [
     "System.Runtime.CompilerServices.Continuation",
     "System.Runtime.CompilerServices.RuntimeAsyncTaskContinuation",
 ];
+
+/// The method an instruction names, for every instruction that names one.
+fn named_method(instruction: &Instruction) -> Option<&MethodSource> {
+    use dotnetdll::prelude::Instruction::*;
+    match instruction {
+        Call { param0, .. }
+        | CallReadonly(param0)
+        | CallVirtual { param0, .. }
+        | CallVirtualTail(param0)
+        | CallVirtualReadonly(param0)
+        | CallConstrained(_, param0)
+        | CallConstrainedTail(_, param0)
+        | CallVirtualConstrained(_, param0)
+        | CallVirtualConstrainedTail(_, param0)
+        | LoadMethodPointer(param0)
+        | LoadVirtualMethodPointer { param0, .. }
+        | LoadTokenMethod(param0)
+        | Jump(param0) => Some(param0),
+        _ => None,
+    }
+}
 
 #[test]
 fn async_helpers_members_the_frameworks_call_are_replaced() {
@@ -118,7 +141,8 @@ fn async_helpers_members_the_frameworks_call_are_replaced() {
 }
 
 /// A directly called runtime-async body gives its caller's contexts back by reading two fields of
-/// `Thread` and calling `ExecutionContext.RestoreInternal`, all of them private to CoreLib.
+/// `Thread` and one of `ExecutionContext` and calling `ExecutionContext.RestoreInternal`, all of
+/// them private to CoreLib.
 #[test]
 fn context_members_exist_in_every_corelib() {
     for set in boundary_metadata_sets() {
@@ -159,6 +183,18 @@ fn context_members_exist_in_every_corelib() {
             );
             assert!(!field.static_member, ".NET {major}: {name} is static");
         }
+
+        let suppressed = context
+            .definition()
+            .fields
+            .iter()
+            .find(|field| field.name == FLOW_SUPPRESSED_FIELD)
+            .unwrap_or_else(|| panic!(".NET {major}: no field {FLOW_SUPPRESSED_FIELD}"));
+        assert!(
+            matches!(&suppressed.return_type, MemberType::Base(base)
+                if matches!(**base, BaseType::Boolean)),
+            ".NET {major}: {FLOW_SUPPRESSED_FIELD} is not a bool"
+        );
 
         let (type_name, method_name) = RESTORE_EXECUTION_CONTEXT;
         let restore = set

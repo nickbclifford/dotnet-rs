@@ -443,11 +443,10 @@ fn a_callee_that_is_not_async_produces_its_task() {
     assert_eq!(calls, [""; 0]);
 }
 
-/// `Awaits` can suspend, so it gets a task. Its own await of `Static` is direct.
 #[test]
-fn a_callee_that_awaits_produces_a_task() {
+fn a_callee_that_awaits_runs_directly() {
     let calls = instructions(|p| {
         asm! { call p.awaits; call p.await_int.clone(); Return; }
     });
-    assert_eq!(calls, ["Target.Static"]);
+    assert_eq!(calls, ["Target.Awaits", "Target.Static"]);
 }

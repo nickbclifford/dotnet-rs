@@ -965,6 +965,33 @@ impl<'gc> ObjectRef<'gc> {
         }
     }
 
+    /// Replaces a value of a [`HeapStorage::Opaque`] object that this thread allocated. Returns
+    /// whether there was one to replace.
+    pub fn set_opaque_value(
+        &self,
+        gc: GCHandle<'gc>,
+        index: usize,
+        value: crate::StackValue<'gc>,
+    ) -> bool {
+        let ObjectRef(Some(o)) = &self else {
+            return false;
+        };
+        // The write barrier belongs to this thread's arena.
+        #[cfg(feature = "multithreading")]
+        if ObjectPtr::from_handle(*o).owner_id() != get_current_thread_id() {
+            return false;
+        }
+        let mut inner = ThreadSafeLock::borrow_mut(*o, &gc);
+        let HeapStorage::Opaque(Some(state)) = &mut inner.storage else {
+            return false;
+        };
+        state
+            .values
+            .get_mut(index)
+            .map(|slot| *slot = value)
+            .is_some()
+    }
+
     /// Safely accesses the object's data as a byte slice.
     ///
     /// This method ensures that the object is locked for the duration of the access

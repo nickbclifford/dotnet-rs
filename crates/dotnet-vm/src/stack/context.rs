@@ -19,7 +19,7 @@ use dotnet_value::{
     pointer::{ManagedPtrInfo, ManagedPtrResolver, StaticMetadata},
     storage::FieldStorage,
 };
-use dotnet_vm_data::frame_homes::FrameHomeLayout;
+use dotnet_vm_data::{AsyncEntry, AwaitingCaller, frame_homes::FrameHomeLayout};
 use dotnetdll::prelude::*;
 use gc_arena::{Collect, Mutation};
 use std::ptr::NonNull;
@@ -925,11 +925,15 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
         {
             return StepResult::internal_error("managed return result shape mismatch");
         }
-        if let dotnet_vm_data::AsyncEntry::Direct(contexts) = &active.async_entry
-            && self.thread_contexts() != **contexts
-        {
-            let contexts = **contexts;
-            return self.return_through_context_restore(contexts);
+        let mut suspended_caller = None;
+        if let AsyncEntry::Awaited(caller) = &active.async_entry {
+            match **caller {
+                AwaitingCaller::Running(contexts) if self.thread_contexts() != contexts => {
+                    return self.return_through_context_restore(contexts);
+                }
+                AwaitingCaller::Running(_) => {}
+                AwaitingCaller::Suspended(caller) => suspended_caller = Some(caller),
+            }
         }
         let mut frame = self
             .frame_stack
@@ -974,6 +978,11 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
                 },
             };
             return_value = Some(value);
+        }
+        if let Some(caller) = suspended_caller {
+            return_value = Some(StackValue::ObjectRef(
+                self.returned_to_suspended_caller(caller, return_value),
+            ));
         }
 
         if let Some(destination) = native_destination {
@@ -1104,10 +1113,13 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
         let entry = std::mem::take(&mut frame.async_entry);
         drop(frame);
         match entry {
-            dotnet_vm_data::AsyncEntry::Direct(contexts) => {
-                (self.thread_contexts() != *contexts).then_some(*contexts)
-            }
-            dotnet_vm_data::AsyncEntry::None => None,
+            AsyncEntry::Awaited(caller) => match *caller {
+                AwaitingCaller::Running(contexts) => {
+                    (self.thread_contexts() != contexts).then_some(contexts)
+                }
+                AwaitingCaller::Suspended(_) => None,
+            },
+            AsyncEntry::None => None,
         }
     }
 
