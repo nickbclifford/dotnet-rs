@@ -1,6 +1,6 @@
 # Arrays with rank and lower bounds
 
-**Status:** In progress. Slices 1 to 4 are done; slice 5 is next.
+**Status:** Complete
 **Outcome:** An array object knows whether it is a vector (`T[]`) or a general array (`T[,]`, `T[*]`)
 and, for a general array, the lower bound and length of every dimension. Element access through the
 `Get`, `Set` and `Address` methods the VES supplies for array types works, casts and store checks
@@ -304,9 +304,13 @@ as differential fixtures, and the full check matrix green.
    `CreateBounds`, `CreateBounds1`, `CreateFromArrayType`. 39 of 40 match, on .NET 10 and 11.
    Covered by `tests/fixtures/arrays/create_instance_42.cs` and `create_instance_checks_42.cs`. See
    "What slice 4 found".
-5. **Reflection over array-type members.** Probe `typeof(int[])`, `typeof(int[,])` and
-   `typeof(int[*])` for constructors and methods on `dotnet`, then return the same members and make
-   `Invoke` work. Probe case fixed: `Ctor2`.
+5. **Reflection over array-type members. Done.** `GetConstructors`, `GetMethods` and the lookups by
+   name on every array type, `Invoke`, delegates, and `Activator.CreateInstance` with lengths. Probe
+   case fixed: `Ctor2`. 40 of 40 match, on .NET 10 and 11. Covered by
+   `tests/fixtures/arrays/reflection_constructors_42.cs`, `reflection_methods_42.cs` and
+   `tests/fixtures/threading/array_type_members_mt_42.cs`, and by
+   `tests/fixtures/reflection/inherited_members_42.cs`, `activator_arguments_42.cs` and
+   `is_assignable_from_42.cs`. See "What slice 5 found".
 
 Slices 1 and 2 are the ones user code hits most. All five are committed to.
 
@@ -400,6 +404,38 @@ Slices 1 and 2 are the ones user code hits most. All five are committed to.
 - **Not fixed:** `MakeArrayType` accepts what the CLR refuses, `MakePointerType` is missing, and
   `void*` and function pointers lose their names as element types. See "Not yet planned" in the
   [plans index](README.md#not-yet-planned).
+
+### What slice 5 found
+
+- **The members are C# classes, not entries in the VM's method table.** `ArrayConstructorInfo` and
+  `ArrayMethodInfo` (`support/ArrayTypeMembers.cs`) derive everything they report from the array
+  type's rank and element, and each array type's `RuntimeType` keeps one set, so reflection returns the
+  same objects each time. The alternative was a second variant of the Rust table of runtime methods,
+  which is indexed by metadata rows that these members do not have.
+- **Four operations cross into Rust**, `DotnetRs.ArrayAccessors::Construct`, `Get`, `Set` and `Address`
+  (`crates/dotnet-vm/src/intrinsics/array_accessors.rs`), plus `HandleOf` for `MethodHandle`. Each
+  ends in the `construct_array` or `call_accessor` that `newobj` and `call` use. The argument checks
+  are C#; the conversion of one argument is `RuntimeType.CheckValue`, a CoreLib method, which runs the
+  rules `Invoke` applies to other methods.
+- **Queries start at `System.Array`.** `RuntimeType` adds the array members to those the VM reads from
+  metadata. The metadata queries now walk base types themselves, so `GetMethods`, `GetFields` and
+  `GetProperties` list inherited members on every type, `Object`'s included. That closed the entry
+  "`Type.GetMethods()` omits the methods inherited from `Object`".
+- **`Activator.CreateInstance(Type, object[])` was a second constructor binder, in Rust.** It chose
+  another overload than the CLR for a `char` or an enum, and knew no `params`. It is gone: CoreLib's
+  body runs down to the support library's `RuntimeType.CreateInstanceImpl`, like the other overloads.
+  Creating an abstract class or a `ref struct` through `ConstructorInfo.Invoke` used to succeed and
+  now throws.
+- **Generic variance accepted value types.** `new List<int>() is IEnumerable<object>` was true, so
+  `Cast<object>()` returned its source and the next call through it stopped the VM. The comparer now
+  requires references on both sides. `Type.IsAssignableFrom` uses the comparer for closed types, which
+  gives it array covariance and variance.
+- **`Array.Initialize`** is declared on the stub and runs the element type's parameterless constructor.
+- **Lookups by name and `Activator` cost more**, because overload resolution runs in the interpreter.
+  See the [evidence](evidence/41-array-shapes.md#after-slice-5-2026-12-29).
+- **Not fixed:** `ldftn`, `ldvirtftn` and `ldtoken` of an accessor, function pointers of array
+  members, delegates to `Address`, and general reflection gaps the comparison showed. See "Not yet
+  planned" in the [plans index](README.md#not-yet-planned).
 
 ## Verification
 

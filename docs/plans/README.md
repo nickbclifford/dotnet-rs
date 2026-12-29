@@ -10,7 +10,7 @@ Newest first. Each plan's own `Status:` line is the only record of its status.
 
 | ID | Plan | Note |
 |---|---|---|
-| 41 | [Arrays with rank and lower bounds](41-array-shapes.md) | In progress; slices 1 to 4 of 5 are done: array objects record a vector or general shape, casts and store checks respect rank, the VES-supplied `Get`, `Set`, `Address` and both constructors run, the `System.Array` and `Buffer` members work for any rank, and `Array.CreateInstance` creates every shape. Remaining: reflection over the array-type members |
+| 41 | [Arrays with rank and lower bounds](41-array-shapes.md) | Complete; array objects record a vector or general shape, casts and store checks respect rank, the VES-supplied `Get`, `Set`, `Address` and constructors run, the `System.Array` and `Buffer` members work for any rank, `Array.CreateInstance` creates every shape, and reflection reports and invokes the array-type members |
 | 40 | [Execute runtime-async methods](40-runtime-async.md) | In progress, slices 1 to 4 of 5 done; suspend and resume interpreter frames for impl flag 0x2000, with `AsyncHelpers` replaced at its public surface; [observations](evidence/40-runtime-async.md) |
 | 39 | [Reflection objects shaped like the runtimes' own](39-reflection-object-model.md) | Complete; reflection overrides, events, attributes, method bodies and string members |
 | 38 | [Check the intrinsic registry against the class library](38-intrinsic-registry-boundary.md) | Complete; boundary audits, .NET 11 metadata in CI, and Enum formatting/parsing seam with an accepted direct `ToString()` handler; from the [boundary survey](evidence/bcl-boundary-survey.md) |
@@ -153,18 +153,34 @@ Evidence and IDs (p01…, R01…) are defined in the
     CLR's do.
   - `Buffer.BlockCopy` leaves `ActualValue` null in the `ArgumentOutOfRangeException` for a negative
     offset or count, so its message lacks the "Actual value was" line.
-  - `Array.Initialize` throws `NullReferenceException`; the CLR runs the element type's parameterless
-    constructor, or does nothing.
-  - `typeof(T[]).GetConstructors()` returns no constructors (the CLR reports one per rank
-    overload), and `typeof(Array)` prints as `DotnetRs.Array`.
   - An array of references does not implement the invariant generic interfaces of its element's base
     types: `new string[1] is IList<object>` is false, and the CLR says true.
-  - `Type.IsAssignableFrom` (`crates/dotnet-assemblies/src/support/RuntimeType.cs`) knows no array
-    covariance, so `typeof(object[]).IsAssignableFrom(typeof(string[]))` is false. The
-    cast instructions and the store check do apply it.
-- **`Type.GetMethods()` omits the methods inherited from `Object`** (`GetType`, `ToString`, `Equals`,
-  `GetHashCode`), which the CLR lists. Seen on `net10.0` for `Buffer`, `Math` and a class with no
-  explicit base.
+  - `Address` invoked through reflection returns the element for every index. The CLR calls it without
+    its type argument, so the element at index 0 fails with `IndexOutOfRangeException` or
+    `ArrayTypeMismatchException`. A delegate to `Address` works on the CLR and throws
+    `NotSupportedException` on the VM.
+  - `RuntimeMethodHandle.GetFunctionPointer` of an array member throws `NotSupportedException`. A
+    delegate to `Get` or `Set` has a support-library method as its `Method`.
+- **Reflection gaps found by plan 41:** none is specific to arrays.
+  - Comparing `RuntimeMethodHandle`s with `==` throws `InvalidCastException` on .NET 10 and
+    `AccessViolationException` on .NET 11, and `RuntimeMethodHandle.Value` is 0.
+    `MethodBase.GetMethodFromHandle(handle)` returns the exact method for code shared between
+    reference types; the CLR returns the shared one.
+  - `ConstructorInvoker.Create` and `MethodInvoker.Create` reject the VM's reflection objects.
+  - `Delegate.CreateDelegate(Type, object, string)` and `(Type, Type, string)` stop the VM with
+    "m_handle is not modeled".
+  - `Type.DeclaringType` of a nested type is null, so `IsNested` is false.
+  - Type and method parameters report no constraints: `GetGenericParameterConstraints` throws
+    `InvalidOperationException`, and `GetMethods` lists only `Object`'s members.
+  - A BCL type that the support library replaces lists the replacement's members and prints
+    its name: `typeof(Array)` is `DotnetRs.Array` and lacks `Array.Find`.
+  - `GetMethods` returns a type's methods before its property accessors; the CLR uses metadata order.
+  - `Type.GetProperty(name)` returns the first of several indexers, where the CLR throws
+    `AmbiguousMatchException`.
+  - The binder passed to `MethodBase.Invoke` is ignored.
+  - `typeof(int).MakeByRefType().BaseType` and other queries on a byref type panic: they look for
+    `System.ByReference`1`, which .NET 10 does not have.
+  - Invoking a constructor of `List<>` names the type `List`1` in the exception, without `[T]`.
 - **String storage interning:** `CLRString::new` (`crates/dotnet-value/src/string.rs`) looks every
   new string up in a content-keyed table, process-wide and behind one mutex in multithreaded
   builds, and shares the buffer on a hit. `String.FastAllocateString` and `new string(char, int)`
@@ -183,9 +199,8 @@ Evidence and IDs (p01…, R01…) are defined in the
 - **Stack trace frames the CLR has and the VM does not:** a method the VM implements in Rust
   has no frame when it throws, so `ArgumentNullException.ThrowIfNull(null)` reports its caller as
   `TargetSite`. `StackFrame.GetNativeOffset()` returns `OFFSET_UNKNOWN`: there is no native code.
-- **Reflection members on the way to a stack trace:** `MethodInfo.ToString()` returns
-  `DotnetRs.MethodInfo`, `MemberInfo.MetadataToken` throws `InvalidOperationException` and
-  `Assembly.Location` fails with `DllNotFoundException` for `QCall`.
+- **Reflection members on the way to a stack trace:** `MemberInfo.MetadataToken` throws
+  `InvalidOperationException` and `Assembly.Location` fails with `DllNotFoundException` for `QCall`.
 - **`AppDomain.ProcessExit` when `Main` returns:** the event is raised by `Environment.Exit`
   only. The CLR raises it at the end of every normal run.
 - **`Environment.FailFast` does nothing:** the hook

@@ -383,6 +383,37 @@ As for slice 3, in millions. "Before" is `52ca06df`. An empty program takes 423.
 | 20,000 `Array.CreateInstance(typeof(int), lengths, lowerBounds)`, rank 2 | fails | 2930 |
 | 200 `Enum.GetValues(typeof(DayOfWeek))` | 598 | 618 |
 
+## After slice 5, 2026-12-29
+
+Same probe, on the slice 5 branch from `120602f3`, built for `net10.0` and `net11.0` and compared
+with `dotnet` 10.0.16 and 11.0.1. 40 of 40 cases match on each. The new one:
+
+```text
+OK   Ctor2 2 Get|Set|Address
+```
+
+A second program printed 1468 lines about array types on `net10.0` and 1472 on `net11.0`: their
+constructors and methods, every property of those, `Invoke` with good and bad arguments,
+`Activator`, delegates and expression trees. Ignoring the order within a group, the VM prints all but
+91 of them identically on each runtime. Those 91 have the causes listed under "Not yet planned" in
+the [plans index](../README.md#not-yet-planned), or name the reflection classes themselves
+(`DotnetRs.MethodInfo` for `RuntimeMethodInfo`).
+
+### Instructions
+
+Thousands of user-mode instructions per call in the debug build, from 2,000 calls less an empty
+program. "Before" is `120602f3`. `X` has two constructors and three methods.
+
+| Call | Before | After |
+|---|---:|---:|
+| `typeof(X).GetMethod("Bar")` | 69 | 565 |
+| `typeof(X).GetMethod("Foo", types)`, two overloads | 461 | 3009 |
+| `typeof(X).GetMethods()` | 100 | 372 |
+| `Activator.CreateInstance(typeof(X), 1, "a")` | 500 | 7938 |
+| `Activator.CreateInstance(typeof(X))` | 360 | 360 |
+| `typeof(string).GetProperty("Length")` | 535 | 564 |
+| `typeof(int[,]).GetMethod("Get").Invoke(array, indices)` | fails | 13043 |
+
 ## Probe source
 
 ```csharp
