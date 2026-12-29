@@ -312,6 +312,7 @@ fn main() {
                 || matches!(
                     test_name.as_str(),
                     "memory_nullable_boxing_42"
+                        | "arrays_structural_hash_42"
                         // Reads its own PDB for line numbers, which opens a file through P/Invoke.
                         | "exceptions_stack_trace_42"
                         | "reflection_json_serializer_numbers_42"

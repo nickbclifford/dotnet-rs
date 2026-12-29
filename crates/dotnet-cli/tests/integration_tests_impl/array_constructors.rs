@@ -1,5 +1,5 @@
 //! Array constructors C# has no syntax for: lower bounds, `T[*]`, and all levels of a jagged array
-//! at once. Each case is a generated assembly whose exit code must match on the CLR and the VM.
+//! at once. The `System.Array` members are here too, for arrays with lower bounds. Each case is a generated assembly whose exit code must match on the CLR and the VM.
 use crate::integration_tests_impl::{
     diff_harness::{clr_command, fixture_output},
     harness::TestHarness,
@@ -101,7 +101,13 @@ impl Program {
                 "Main",
                 Some(body::Method {
                     data_sections,
-                    ..body::Method::with_locals(vec![LocalVariable::new(int32())], instructions)
+                    ..body::Method::with_locals(
+                        vec![
+                            LocalVariable::new(int32()),
+                            LocalVariable::new(MethodType::Base(Box::new(BaseType::Object))),
+                        ],
+                        instructions,
+                    )
                 }),
             ),
         );
@@ -353,5 +359,190 @@ fn jagged_constructor_allocates_the_nested_vectors() {
             Instruction::Convert(ConversionType::Int32),
         ]);
         check(name, program.write(code, throws), expected);
+    }
+}
+
+/// The members of `System.Array` count from the lower bound of `int32[5..7]`: each case stores
+/// 1, 2 and 3 and leaves a number that only the right index gives.
+#[test]
+fn array_members_count_from_the_lower_bound() {
+    for (name, members, expected) in [
+        // GetValue(6)
+        ("array_bound_get_value", Members::GetValue(6), 2),
+        ("array_bound_index_of", Members::Search("IndexOf", 3), 7),
+        (
+            "array_bound_last_index_of",
+            Members::Search("LastIndexOf", 1),
+            5,
+        ),
+        // A search that finds nothing returns the lower bound minus 1.
+        ("array_bound_not_found", Members::Search("IndexOf", 9), 4),
+        (
+            "array_bound_binary_search",
+            Members::Search("BinarySearch", 2),
+            6,
+        ),
+        ("array_bound_reverse", Members::ReverseThenGetValue(5), 3),
+        ("array_bound_clear", Members::ClearThenSum(6, 1), 4),
+        ("array_bound_copy", Members::CopyThenGetValue(5, 6, 7), 2),
+    ] {
+        check(name, members.program(name).write(None), expected);
+    }
+    for (name, members, exception) in [
+        (
+            "array_bound_get_value_zero",
+            Members::GetValue(0),
+            "IndexOutOfRangeException",
+        ),
+        (
+            "array_bound_clear_zero",
+            Members::ClearThenSum(4, 1),
+            "IndexOutOfRangeException",
+        ),
+        (
+            "array_bound_copy_zero",
+            Members::CopyThenGetValue(4, 5, 5),
+            "ArgumentOutOfRangeException",
+        ),
+    ] {
+        check(name, members.program(name).write(Some(exception)), 42);
+    }
+}
+
+/// What a case does with the array in local 1.
+#[derive(Clone, Copy)]
+enum Members {
+    GetValue(i32),
+    /// A static `(Array, object) : int32` member, called with a boxed value.
+    Search(&'static str, i32),
+    ReverseThenGetValue(i32),
+    /// `Clear(array, index, length)`, then the sum of the elements.
+    ClearThenSum(i32, i32),
+    /// Copies two elements from one index to another, then reads at a third.
+    CopyThenGetValue(i32, i32, i32),
+}
+
+struct MembersProgram {
+    program: Program,
+    code: Vec<Instruction>,
+}
+
+impl MembersProgram {
+    fn write(self, throws: Option<&'static str>) -> Vec<u8> {
+        self.program.write(self.code, throws)
+    }
+}
+
+impl Members {
+    fn program(self, name: &str) -> MembersProgram {
+        let mut program = Program::new(name);
+        let system_array: MethodType = BaseType::class(program.system_type("Array")).into();
+        let object = || MethodType::Base(Box::new(BaseType::Object));
+        let int32_type = program.system_type("Int32");
+        let int32_box: MethodType = BaseType::valuetype(int32_type).into();
+
+        let vector_of_bounds = general(1);
+        let constructor = program.constructor(&vector_of_bounds, 2);
+        let set = program.member(&vector_of_bounds, "Set", 1, Some(int32()), ReturnType::VOID);
+        let get_value = program.member(
+            &system_array,
+            "GetValue",
+            1,
+            None,
+            ReturnType::value(object()),
+        );
+        let mut static_member = |name: &'static str, parameters: Vec<MethodType>, returns| {
+            UserMethod::Reference(program.resolution.push_method_reference(
+                ExternalMethodReference {
+                    parent: MethodReferenceParent::Type(system_array.clone()),
+                    name: name.into(),
+                    signature: ManagedMethod::static_member(
+                        returns,
+                        parameters.into_iter().map(Parameter::value).collect(),
+                    ),
+                    attributes: vec![],
+                },
+            ))
+        };
+        let read = |index| {
+            [
+                Instruction::LoadLocal(1),
+                Instruction::LoadConstantInt32(index),
+                call_virtual(get_value),
+                Instruction::UnboxIntoValue(int32_box.clone()),
+            ]
+        };
+
+        let mut code: Vec<_> = constants(&[5, 3]).collect();
+        code.extend([
+            Instruction::NewObject(constructor),
+            Instruction::StoreLocal(1),
+        ]);
+        for (index, value) in [(5, 1), (6, 2), (7, 3)] {
+            code.push(Instruction::LoadLocal(1));
+            code.extend(constants(&[index, value]));
+            code.push(call(set));
+        }
+        match self {
+            Self::GetValue(index) => code.extend(read(index)),
+            Self::Search(member, value) => {
+                let search = static_member(
+                    member,
+                    vec![system_array.clone(), object()],
+                    ReturnType::value(int32()),
+                );
+                code.extend([
+                    Instruction::LoadLocal(1),
+                    Instruction::LoadConstantInt32(value),
+                    Instruction::BoxValue(int32_box.clone()),
+                    call(search),
+                ]);
+            }
+            Self::ReverseThenGetValue(index) => {
+                let reverse =
+                    static_member("Reverse", vec![system_array.clone()], ReturnType::VOID);
+                code.extend([Instruction::LoadLocal(1), call(reverse)]);
+                code.extend(read(index));
+            }
+            Self::ClearThenSum(index, length) => {
+                let clear = static_member(
+                    "Clear",
+                    vec![system_array.clone(), int32(), int32()],
+                    ReturnType::VOID,
+                );
+                code.push(Instruction::LoadLocal(1));
+                code.extend(constants(&[index, length]));
+                code.push(call(clear));
+                code.extend(read(5));
+                for index in [6, 7] {
+                    code.extend(read(index));
+                    code.push(Instruction::Add);
+                }
+            }
+            Self::CopyThenGetValue(from, to, index) => {
+                let copy = static_member(
+                    "Copy",
+                    vec![
+                        system_array.clone(),
+                        int32(),
+                        system_array.clone(),
+                        int32(),
+                        int32(),
+                    ],
+                    ReturnType::VOID,
+                );
+                code.extend([
+                    Instruction::LoadLocal(1),
+                    Instruction::LoadConstantInt32(from),
+                ]);
+                code.extend([
+                    Instruction::LoadLocal(1),
+                    Instruction::LoadConstantInt32(to),
+                ]);
+                code.extend([Instruction::LoadConstantInt32(2), call(copy)]);
+                code.extend(read(index));
+            }
+        }
+        MembersProgram { program, code }
     }
 }
