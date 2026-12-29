@@ -345,6 +345,7 @@ fn main() {
             || file_name == "canonical_token_mt_42"
             || file_name == "canonical_field_access_mt_42"
             || file_name == "canonical_reflection_mt_42"
+            || file_name == "array_type_members_mt_42"
             || file_name == "canonical_join_race_mt_42"
             || file_name == "monitor_contended_lock_42"
             || file_name == "delegate_monitor_enter_42"

@@ -417,6 +417,26 @@ diff_test!(
     "tests/fixtures/arrays/create_instance_checks_42.cs"
 );
 diff_test!(
+    array_reflection_constructors_matches_dotnet,
+    "tests/fixtures/arrays/reflection_constructors_42.cs"
+);
+diff_test!(
+    array_reflection_methods_matches_dotnet,
+    "tests/fixtures/arrays/reflection_methods_42.cs"
+);
+diff_test!(
+    reflection_inherited_members_matches_dotnet,
+    "tests/fixtures/reflection/inherited_members_42.cs"
+);
+diff_test!(
+    reflection_activator_arguments_matches_dotnet,
+    "tests/fixtures/reflection/activator_arguments_42.cs"
+);
+diff_test!(
+    reflection_is_assignable_from_matches_dotnet,
+    "tests/fixtures/reflection/is_assignable_from_42.cs"
+);
+diff_test!(
     array_type_members_matches_dotnet,
     "tests/fixtures/reflection/array_type_members_42.cs"
 );
@@ -950,6 +970,11 @@ diff_test_exit_code!(
     42
 );
 
+#[cfg(feature = "multithreading")]
+diff_test!(
+    array_type_members_mt_matches_dotnet,
+    "tests/fixtures/threading/array_type_members_mt_42.cs"
+);
 #[cfg(feature = "multithreading")]
 diff_test!(
     canonical_type_objects_42_matches_dotnet,
