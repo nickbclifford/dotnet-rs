@@ -1,6 +1,6 @@
 # Arrays with rank and lower bounds
 
-**Status:** In progress. Slices 1 to 3 are done; slice 4 is next.
+**Status:** In progress. Slices 1 to 4 are done; slice 5 is next.
 **Outcome:** An array object knows whether it is a vector (`T[]`) or a general array (`T[,]`, `T[*]`)
 and, for a general array, the lower bound and length of every dimension. Element access through the
 `Get`, `Set` and `Address` methods the VES supplies for array types works, casts and store checks
@@ -250,13 +250,23 @@ rank or bounds, and each one either completes or throws:
 | `void ClearFlat(object, int, int)` | `Clear` |
 | `int ClassifyCopy(object, object)`, an `ArrayCopyKind` | `Copy`, `ConstrainedCopy` |
 | `void CopyFlat(...)` and `void WidenFlat(...)` | copies of kind `Unchanged` and `Widen` |
-| `Array Create(Type elementType, int[] lengths, int[]? lowerBounds)` (slice 4) | the `CreateInstance` overloads |
+| `Array Create(Type elementType, int[] lengths, int[]? lowerBounds)` | the `CreateInstance` and `CreateInstanceFromArrayType` overloads |
 
-`Rank`, `Length`, `GetLength` and `GetLowerBound` stay intrinsics that read the shape. In slice 4 the
-six `CreateInstance` overloads and `CreateInstanceFromArrayType` (three overloads) become C# over
-`Create`, which returns a vector when `lowerBounds` is null or `{0}` and rank is 1, and a general
-array otherwise. `CreateInstanceFromArrayType` takes its rank and element type from the `Type`
-(`GetArrayRank`, `GetElementType`), which already work.
+`Rank`, `Length`, `GetLength` and `GetLowerBound` stay intrinsics that read the shape. The six
+`CreateInstance` overloads and the three of `CreateInstanceFromArrayType` are C# over `Create`,
+which returns a vector for one dimension from 0 and a general array otherwise.
+`CreateInstanceFromArrayType` takes the element type from the array `Type` and compares its rank with
+the lengths.
+
+`Create` is above CoreLib's `InternalCreate`, the managed wrapper of the QCall, and does not have its
+shape: no pointers, no `fromArrayType` flag, no out handle. Only the overloads call it. The checks
+that need nothing but the arguments are in C#. The checks on the element type are in `Create`, where
+the CLR has them, so it is safe for any runtime type. No public
+CoreLib method reaches a `System.Array` native any more (`reachable_natives_are_known`, on .NET 10
+and 11). It lives in
+`crates/dotnet-intrinsics-reflection/src/types/type_construction.rs`, next to the code that reads
+runtime types, and allocates with `new_array` (`crates/dotnet-vm-ops/src/array_allocation.rs`), which
+the constructors of slice 2 use too.
 
 `Buffer.ByteLength` and `Buffer.BlockCopy` are intrinsics at those public members. The other members
 of `System.Buffer` run CoreLib's IL.
@@ -288,12 +298,12 @@ as differential fixtures, and the full check matrix green.
 3. **`System.Array` members. Done.** `GetFlat`/`SetFlat`, the `GetValue`/`SetValue` overloads, rank
    checks, `Buffer`, structural comparison. Probe cases fixed: `GetValue`, `SetValue`, `GetValue1`,
    `CopyTo1D`, `IndexOf`, `Static`, `Equals`. 35 of 40 match. Arrays with lower bounds are covered by
-   IL in `array_constructors.rs` until slice 4 lets C# create them. See "What slice 3 found".
-4. **Creation by type.** `ArrayOps.Create`, the `CreateInstance` overloads,
+   IL in `array_constructors.rs`, and since slice 4 by C# as well. See "What slice 3 found".
+4. **Creation by type. Done.** `ArrayOps.Create`, the `CreateInstance` overloads,
    `CreateInstanceFromArrayType`, lower bounds end to end. Probe cases fixed: `Create2`,
-   `CreateBounds`, `CreateBounds1`, `CreateFromArrayType`, and the seven creation cases of the
-   earlier 37-case `System.Array` probe. Updates `docs/plans/README.md`.
-
+   `CreateBounds`, `CreateBounds1`, `CreateFromArrayType`. 39 of 40 match, on .NET 10 and 11.
+   Covered by `tests/fixtures/arrays/create_instance_42.cs` and `create_instance_checks_42.cs`. See
+   "What slice 4 found".
 5. **Reflection over array-type members.** Probe `typeof(int[])`, `typeof(int[,])` and
    `typeof(int[*])` for constructors and methods on `dotnet`, then return the same members and make
    `Invoke` work. Probe case fixed: `Ctor2`.
@@ -364,6 +374,31 @@ Slices 1 and 2 are the ones user code hits most. All five are committed to.
   about a sixteenth. See the [evidence](evidence/41-array-shapes.md#after-slice-3-2026-12-28).
 - **Not fixed:** exception messages that name types, `ActualValue` of `Buffer.BlockCopy`'s sign
   errors, and `Array.Initialize`. See "Not yet planned" in the
+  [plans index](README.md#not-yet-planned).
+
+### What slice 4 found
+
+- **`CreateInstanceFromArrayType` is not in .NET 8.** CoreLib 8.0.34 has the six `CreateInstance`
+  overloads; 10.0.16 and 11.0.1 have all nine, with the same bodies. The stub follows those. The
+  VM does not start a `net8.0` program (`String.FastAllocateString` has no body), so the older checks
+  of .NET 8 are not modelled: another message for a negative length, and `ArgumentException` before
+  `ArgumentNullException` for a null type with an empty `long[]`.
+- **One dimension from 0 is a vector even when the type asked for is `T[*]`.** So `Create` needs no
+  array type, only an element type. `ArrayShape::from_bounds` holds the rule for `Create` and the
+  constructors.
+- **The two families refuse open types differently.** For a type parameter `T`,
+  `CreateInstance(T, 1)` says "Type is not supported." and `CreateInstanceFromArrayType(T[], 1)` says
+  "Cannot create arrays of open type.". The CLR also creates a `T*[]` from `T*`, but not from `T*[]`.
+- **The old `CreateInstance(Type, int)` intrinsic was too lenient.** It created arrays of `void`,
+  `List<>` and `Span<int>`, left `ParamName` null, and stopped the VM for a length it does not
+  allocate. That length now throws `OutOfMemoryException`.
+- **`CreateInstance(Type, int)` costs more.** Its checks run in the interpreter, so a call takes about
+  2.8 times the instructions it did. See the
+  [evidence](evidence/41-array-shapes.md#after-slice-4-2026-12-28).
+- **`-int.MinValue` panicked** in builds with overflow checks. Printing a lower bound of `int.MinValue`
+  reached it. `neg` now wraps.
+- **Not fixed:** `MakeArrayType` accepts what the CLR refuses, `MakePointerType` is missing, and
+  `void*` and function pointers lose their names as element types. See "Not yet planned" in the
   [plans index](README.md#not-yet-planned).
 
 ## Verification

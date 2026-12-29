@@ -10,7 +10,7 @@ Newest first. Each plan's own `Status:` line is the only record of its status.
 
 | ID | Plan | Note |
 |---|---|---|
-| 41 | [Arrays with rank and lower bounds](41-array-shapes.md) | In progress; slices 1 to 3 of 5 are done: array objects record a vector or general shape, casts and store checks respect rank, the VES-supplied `Get`, `Set`, `Address` and both constructors run, and the `System.Array` and `Buffer` members work for any rank. Remaining: creation by type, and reflection over the array-type members |
+| 41 | [Arrays with rank and lower bounds](41-array-shapes.md) | In progress; slices 1 to 4 of 5 are done: array objects record a vector or general shape, casts and store checks respect rank, the VES-supplied `Get`, `Set`, `Address` and both constructors run, the `System.Array` and `Buffer` members work for any rank, and `Array.CreateInstance` creates every shape. Remaining: reflection over the array-type members |
 | 40 | [Execute runtime-async methods](40-runtime-async.md) | In progress, slices 1 to 4 of 5 done; suspend and resume interpreter frames for impl flag 0x2000, with `AsyncHelpers` replaced at its public surface; [observations](evidence/40-runtime-async.md) |
 | 39 | [Reflection objects shaped like the runtimes' own](39-reflection-object-model.md) | Complete; reflection overrides, events, attributes, method bodies and string members |
 | 38 | [Check the intrinsic registry against the class library](38-intrinsic-registry-boundary.md) | Complete; boundary audits, .NET 11 metadata in CI, and Enum formatting/parsing seam with an accepted direct `ToString()` handler; from the [boundary survey](evidence/bcl-boundary-survey.md) |
@@ -86,9 +86,9 @@ Evidence and IDs (p01…, R01…) are defined in the
 - **Natives reachable from public CoreLib methods without a handler:** the
   [QCall reachability audit](evidence/qcall-reachability-audit.md) lists every cluster by owner
   type with the public member to hook. The wait-handle, mutex, semaphore, named-mutex,
-  `StackTrace`, `DependentHandle`, `Exception.TargetSite` and `Environment` variable and exit
+  `StackTrace`, `DependentHandle`, `Exception.TargetSite`, `Array` and `Environment` variable and exit
   clusters are closed, and so are the public `Thread` members. The rest are open; of those, the
-  audit ranks `Array.CreateInstance` and the public `GC` methods first by likely user impact.
+  audit ranks the public `GC` methods first by likely user impact.
   `reachable_natives_are_known`
   (`crates/dotnet-vm/src/intrinsics/metadata/tests/native_reachability.rs`) holds the current
   table and fails on a new cluster.
@@ -141,7 +141,14 @@ Evidence and IDs (p01…, R01…) are defined in the
     CLR accepts them. `call` of an array constructor does too, where the CLR throws
     `InvalidProgramException`.
   - `newarr` with more than 0x40000000 elements stops the VM with "Massive allocation"; the CLR
-    allocates the array or throws `OutOfMemoryException`. General arrays of that size always throw.
+    allocates the array or throws `OutOfMemoryException`. General arrays and `Array.CreateInstance`
+    always throw at that size.
+  - `Type.MakeArrayType` accepts `void`, byref and byref-like element types, where the CLR throws
+    `TypeLoadException`. Rank 33 and above throws `IndexOutOfRangeException` instead of
+    `TypeLoadException`.
+  - `Type.MakePointerType` throws `NotSupportedException`.
+  - `typeof(void*)` prints as `System.IntPtr`, and an array of function pointers reports
+    `System.Object[]` as its type.
   - `InvalidCastException` messages from casts and `Array.Copy` do not name the two types, as the
     CLR's do.
   - `Buffer.BlockCopy` leaves `ActualValue` null in the `ArgumentOutOfRangeException` for a negative

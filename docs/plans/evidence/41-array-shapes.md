@@ -350,6 +350,39 @@ each, in millions. "Before" is `50dfaa78`. An empty program takes 382.
 | 200 `Array.IndexOf(Array, object)` over 100 elements | 1155 | 1204 |
 | 200 `Array.Sort(Array)` of 100 elements | 13717 | 13717 |
 
+## After slice 4, 2026-12-28
+
+Same probe, on the slice 4 branch from `main` at `52ca06df`, built for `net10.0` and `net11.0` and
+compared with `dotnet` 10.0.16 and 11.0.1. 39 of 40 cases match on each. The four new ones are below;
+only `Ctor2`, slice 5's case, differs.
+
+```text
+OK   Create2 2 6 System.Int32[,]
+OK   CreateBounds 5 1 4 System.Int32[,]
+OK   CreateBounds1 5 4 System.Int32[*] False
+OK   CreateFromArrayType 6 System.Int32[,]
+DIFF clr: Ctor2 2 Get|Set|Address
+     vm:  Ctor2 0
+```
+
+A second program printed 938 lines for the `CreateInstance` and `CreateInstanceFromArrayType`
+overloads: 45 element types, signs, bounds, sizes and ranks up to 40, with the shape of the result or
+the exception's type, message, `ParamName` and `ActualValue`. 929 are identical on `dotnet` and the
+VM, on both runtimes. The other nine create the right shape and differ in how the VM names the
+element type: `void*` prints as `System.IntPtr`, a function pointer as `System.Object` and `Array` as
+`DotnetRs.Array`, as they did before this slice.
+
+### Instructions
+
+As for slice 3, in millions. "Before" is `52ca06df`. An empty program takes 423.
+
+| Program | Before | After |
+|---|---:|---:|
+| 20,000 `Array.CreateInstance(typeof(int), 4)` | 990 | 1996 |
+| 20,000 `Array.CreateInstance(typeof(int), 2, 2)` | fails | 2111 |
+| 20,000 `Array.CreateInstance(typeof(int), lengths, lowerBounds)`, rank 2 | fails | 2930 |
+| 200 `Enum.GetValues(typeof(DayOfWeek))` | 598 | 618 |
+
 ## Probe source
 
 ```csharp
