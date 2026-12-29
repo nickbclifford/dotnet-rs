@@ -88,30 +88,6 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
         result
     }
 
-    /// Throws `name`, a subclass of `ArgumentException`, with its `ParamName` set.
-    fn throw_argument_exception(
-        &mut self,
-        name: &str,
-        message: &str,
-        param_name: Option<&str>,
-    ) -> StepResult {
-        let argument_type =
-            dotnet_vm_ops::vm_try!(self.shared.loader.corlib_type("System.ArgumentException"));
-        let result = self.throw_by_name_with_message(name, message);
-        if let Some(param_name) = param_name
-            && let (StepResult::Exception, ExceptionState::Throwing(exception, _)) =
-                (&result, *self.exception_mode)
-        {
-            self.initialize_exception_string(
-                exception,
-                argument_type,
-                ExceptionStringField::ParameterName,
-                param_name,
-            );
-        }
-        result
-    }
-
     /// Raises the exception a native method ended with. One that the native method let through
     /// from managed code it called keeps its stack trace; one it created has none yet.
     pub(crate) fn throw_from_native(&mut self, exception: ObjectRef<'gc>) -> StepResult {
@@ -142,6 +118,29 @@ impl<'a, 'gc> ExceptionOps<'gc> for VesContext<'a, 'gc> {
             "Value cannot be null.",
             param_name,
         )
+    }
+
+    fn throw_argument_exception(
+        &mut self,
+        name: &str,
+        message: &str,
+        param_name: Option<&str>,
+    ) -> StepResult {
+        let argument_type =
+            dotnet_vm_ops::vm_try!(self.shared.loader.corlib_type("System.ArgumentException"));
+        let result = self.throw_by_name_with_message(name, message);
+        if let Some(param_name) = param_name
+            && let (StepResult::Exception, ExceptionState::Throwing(exception, _)) =
+                (&result, *self.exception_mode)
+        {
+            self.initialize_exception_string(
+                exception,
+                argument_type,
+                ExceptionStringField::ParameterName,
+                param_name,
+            );
+        }
+        result
     }
 
     #[inline]

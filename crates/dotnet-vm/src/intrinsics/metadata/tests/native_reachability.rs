@@ -1060,7 +1060,7 @@ const KNOWN_CLUSTERS: &[(Provider, &str, Option<Major>, &str)] = &[
         RUNTIME,
         "System.Buffer",
         None,
-        "Array.SetValue(object, params int[]) and Buffer.BulkMoveWithWriteBarrier",
+        "RuntimeHelpers.Box and Buffer.BulkMoveWithWriteBarrier",
     ),
     (
         RUNTIME,
@@ -1192,13 +1192,13 @@ const KNOWN_CLUSTERS: &[(Provider, &str, Option<Major>, &str)] = &[
         RUNTIME,
         "System.Runtime.CompilerServices.CastHelpers",
         None,
-        "Array.SetValue(object, params int[]) and RuntimeHelpers.Box; casts in IL never get here",
+        "RuntimeHelpers.Box and reflection's ReboxToNullable; casts in IL never get here",
     ),
     (
         RUNTIME,
         "System.Runtime.CompilerServices.MethodTable",
         None,
-        "Array.SetValue(object, params int[]), RuntimeHelpers.Box and TypedReference.ToObject",
+        "RuntimeHelpers.Box and TypedReference.ToObject",
     ),
     (
         RUNTIME,

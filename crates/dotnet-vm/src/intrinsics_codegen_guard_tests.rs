@@ -162,62 +162,32 @@ mod tests {
 
     #[test]
     #[cfg(not(miri))]
-    fn array_get_value_registry_filters_managed_overload_shapes() {
+    fn flat_index_registry_filters_managed_overload_shapes() {
         let loader = runtime_loader();
         let registry = IntrinsicRegistry::initialize();
-        let methods = method_descriptions(&loader, "System.Array", "GetValue");
-        let find = |arity: usize, predicate: &dyn Fn(&MethodDescription) -> bool| {
-            methods
+        let methods = method_descriptions(&loader, "DotnetRs.ArrayOps", "FlatIndex");
+        let handler = |shape: &str, matches: &dyn Fn(&MethodDescription) -> bool| {
+            let method = methods
                 .iter()
-                .find(|method| {
-                    method.signature().parameters.len() == arity
-                        && method.signature().instance
-                        && predicate(method)
-                })
-                .unwrap_or_else(|| {
-                    panic!("missing System.Array::GetValue overload with {arity} parameters")
-                })
+                .find(|method| matches(method))
+                .unwrap_or_else(|| panic!("missing ArrayOps.FlatIndex(object, {shape})"));
+            assert!(
+                registry.get(method, &loader).is_some(),
+                "FlatIndex(object, {shape}) dispatches"
+            );
+            let metadata = registry
+                .get_metadata(method, &loader)
+                .unwrap_or_else(|| panic!("FlatIndex(object, {shape}) is registered"));
+            assert_ne!(
+                metadata.handler,
+                crate::intrinsics::MethodIntrinsicId::Missing
+            );
+            metadata.handler
         };
-        let get_i32 = find(1, &|method| has_primitive_parameter(method, "Int32"));
-        let get_i64 = find(1, &|method| has_primitive_parameter(method, "Int64"));
-        let get_i32_array = find(1, &is_int32_vector_parameter);
-
-        let i32_metadata = registry
-            .get_metadata(get_i32, &loader)
-            .expect("GetValue(int)");
-        let i64_metadata = registry
-            .get_metadata(get_i64, &loader)
-            .expect("GetValue(long)");
-        let array_metadata = registry
-            .get_metadata(get_i32_array, &loader)
-            .expect("GetValue(int[])");
-        assert!(
-            registry.get(get_i32, &loader).is_some(),
-            "GetValue(int) dispatches"
-        );
-        assert!(
-            registry.get(get_i64, &loader).is_some(),
-            "GetValue(long) dispatches"
-        );
-        assert!(
-            registry.get(get_i32_array, &loader).is_some(),
-            "GetValue(int[]) dispatches"
-        );
-        assert_ne!(
-            i32_metadata.handler,
-            crate::intrinsics::MethodIntrinsicId::Missing
-        );
-        assert_ne!(
-            i64_metadata.handler,
-            crate::intrinsics::MethodIntrinsicId::Missing
-        );
-        assert_ne!(
-            array_metadata.handler,
-            crate::intrinsics::MethodIntrinsicId::Missing
-        );
         // Each overload shape selects its own handler, so the filters discriminate.
-        assert_ne!(i32_metadata.handler, i64_metadata.handler);
-        assert_ne!(i32_metadata.handler, array_metadata.handler);
-        assert_ne!(i64_metadata.handler, array_metadata.handler);
+        assert_ne!(
+            handler("int", &|method| has_primitive_parameter(method, "Int32")),
+            handler("int[]", &is_int32_vector_parameter)
+        );
     }
 }

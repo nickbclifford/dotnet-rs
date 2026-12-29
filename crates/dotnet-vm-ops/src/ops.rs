@@ -244,6 +244,14 @@ pub trait ExceptionOps<'gc> {
     fn throw_by_name_with_message(&mut self, name: &str, message: &str) -> StepResult;
     fn throw_argument_out_of_range(&mut self, param_name: &str) -> StepResult;
     fn throw_argument_null(&mut self, param_name: Option<&str>) -> StepResult;
+    /// Throws `name`, a subclass of `ArgumentException` or that class itself, with its `ParamName`
+    /// set.
+    fn throw_argument_exception(
+        &mut self,
+        name: &str,
+        message: &str,
+        param_name: Option<&str>,
+    ) -> StepResult;
     fn throw_by_name_with_inner(
         &mut self,
         name: &str,

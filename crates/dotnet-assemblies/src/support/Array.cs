@@ -7,6 +7,20 @@ namespace DotnetRs;
 [Stub(InPlaceOf = "System.Array")]
 public class Array : ICloneable, IList, IStructuralComparable, IStructuralEquatable
 {
+    private const string Need1DArray = "Array was not a one-dimensional array.";
+    private const string Need2DArray = "Array was not a two-dimensional array.";
+    private const string Need3DArray = "Array was not a three-dimensional array.";
+    private const string RankIndices = "Indices length does not match the array rank.";
+    private const string HugeArrayNotSupported = "Arrays larger than 2GB are not supported.";
+    private const string RankMultiDimNotSupported = "Only single dimension arrays are supported here.";
+    private const string LowerBoundsMustMatch = "The arrays' lower bounds must be identical.";
+    private const string NeedNonNegNum = "Non-negative number required.";
+    private const string InvalidOffLen = "Offset and length were out of bounds for the array or count is greater than the number of elements from index to the end of the source collection.";
+    private const string FixedSizeCollection = "Collection was of a fixed size.";
+    private const string StartIndexMustBeLessOrEqual = "Index was out of range. Must be non-negative and less than or equal to the size of the collection.";
+    private const string StartIndexMustBeLess = "Index was out of range. Must be non-negative and less than the size of the collection.";
+    private const string CountOutOfRange = "Count must be positive and count must refer to a location within the string/array/collection.";
+
     public extern int Length { [MethodImpl(MethodImplOptions.InternalCall)] get; }
 
     public long LongLength => Length;
@@ -30,23 +44,102 @@ public class Array : ICloneable, IList, IStructuralComparable, IStructuralEquata
     [MethodImpl(MethodImplOptions.InternalCall)]
     public extern int GetUpperBound(int dimension);
 
-    [MethodImpl(MethodImplOptions.InternalCall)]
-    public extern object? GetValue(int index);
+    // Element access by index. The bodies follow CoreLib's, which check the rank, then the indices,
+    // then the element type, but reach the elements through ArrayOps where CoreLib computes
+    // addresses from the array's MethodTable.
 
-    [MethodImpl(MethodImplOptions.InternalCall)]
-    public extern object? GetValue(long index);
+    public object? GetValue(int index)
+    {
+        if (Rank != 1) throw new ArgumentException(Need1DArray);
+        return ArrayOps.GetFlat(this, ArrayOps.FlatIndex(this, index));
+    }
 
-    [MethodImpl(MethodImplOptions.InternalCall)]
-    public virtual extern object? GetValue(params int[] indices);
+    public object? GetValue(int index1, int index2)
+    {
+        if (Rank != 2) throw new ArgumentException(Need2DArray);
+        return ArrayOps.GetFlat(this, ArrayOps.FlatIndex(this, [index1, index2]));
+    }
 
-    [MethodImpl(MethodImplOptions.InternalCall)]
-    public extern void SetValue(object? value, int index);
+    public object? GetValue(int index1, int index2, int index3)
+    {
+        if (Rank != 3) throw new ArgumentException(Need3DArray);
+        return ArrayOps.GetFlat(this, ArrayOps.FlatIndex(this, [index1, index2, index3]));
+    }
 
-    [MethodImpl(MethodImplOptions.InternalCall)]
-    public extern void SetValue(object? value, long index);
+    public object? GetValue(params int[] indices)
+    {
+        ArgumentNullException.ThrowIfNull(indices);
+        if (Rank != indices.Length) throw new ArgumentException(RankIndices);
+        return ArrayOps.GetFlat(this, ArrayOps.FlatIndex(this, indices));
+    }
 
-    [MethodImpl(MethodImplOptions.InternalCall)]
-    public virtual extern void SetValue(object? value, params int[] indices);
+    public object? GetValue(long index) => GetValue(ToInt32(index, nameof(index)));
+
+    public object? GetValue(long index1, long index2) =>
+        GetValue(ToInt32(index1, nameof(index1)), ToInt32(index2, nameof(index2)));
+
+    public object? GetValue(long index1, long index2, long index3) =>
+        GetValue(
+            ToInt32(index1, nameof(index1)),
+            ToInt32(index2, nameof(index2)),
+            ToInt32(index3, nameof(index3)));
+
+    public object? GetValue(params long[] indices) => GetValue(ToInt32Indices(indices));
+
+    public void SetValue(object? value, int index)
+    {
+        if (Rank != 1) throw new ArgumentException(Need1DArray);
+        ArrayOps.SetFlat(this, ArrayOps.FlatIndex(this, index), value);
+    }
+
+    public void SetValue(object? value, int index1, int index2)
+    {
+        if (Rank != 2) throw new ArgumentException(Need2DArray);
+        ArrayOps.SetFlat(this, ArrayOps.FlatIndex(this, [index1, index2]), value);
+    }
+
+    public void SetValue(object? value, int index1, int index2, int index3)
+    {
+        if (Rank != 3) throw new ArgumentException(Need3DArray);
+        ArrayOps.SetFlat(this, ArrayOps.FlatIndex(this, [index1, index2, index3]), value);
+    }
+
+    public void SetValue(object? value, params int[] indices)
+    {
+        ArgumentNullException.ThrowIfNull(indices);
+        if (Rank != indices.Length) throw new ArgumentException(RankIndices);
+        ArrayOps.SetFlat(this, ArrayOps.FlatIndex(this, indices), value);
+    }
+
+    public void SetValue(object? value, long index) => SetValue(value, ToInt32(index, nameof(index)));
+
+    public void SetValue(object? value, long index1, long index2) =>
+        SetValue(value, ToInt32(index1, nameof(index1)), ToInt32(index2, nameof(index2)));
+
+    public void SetValue(object? value, long index1, long index2, long index3) =>
+        SetValue(
+            value,
+            ToInt32(index1, nameof(index1)),
+            ToInt32(index2, nameof(index2)),
+            ToInt32(index3, nameof(index3)));
+
+    public void SetValue(object? value, params long[] indices) => SetValue(value, ToInt32Indices(indices));
+
+    private static int ToInt32(long value, string parameter)
+    {
+        int narrowed = (int)value;
+        if (value != narrowed) throw new ArgumentOutOfRangeException(parameter, HugeArrayNotSupported);
+        return narrowed;
+    }
+
+    private int[] ToInt32Indices(long[] indices)
+    {
+        ArgumentNullException.ThrowIfNull(indices);
+        if (Rank != indices.Length) throw new ArgumentException(RankIndices);
+        int[] narrowed = new int[indices.Length];
+        for (int i = 0; i < indices.Length; i++) narrowed[i] = ToInt32(indices[i], "index");
+        return narrowed;
+    }
 
     [MethodImpl(MethodImplOptions.InternalCall)]
     public static extern System.Array CreateInstance(Type elementType, int length);
@@ -66,97 +159,155 @@ public class Array : ICloneable, IList, IStructuralComparable, IStructuralEquata
         set => SetValue(value, index);
     }
 
-    int IList.Add(object? value) => throw new NotSupportedException();
-    void IList.Clear() => throw new NotSupportedException();
-    bool IList.Contains(object? value) => IndexOf(this, value) >= 0;
+    int IList.Add(object? value) => throw new NotSupportedException(FixedSizeCollection);
+    void IList.Clear() => Clear(this);
+    bool IList.Contains(object? value) => IndexOf(this, value) >= GetLowerBound(0);
     int IList.IndexOf(object? value) => IndexOf(this, value);
-    void IList.Insert(int index, object? value) => throw new NotSupportedException();
-    void IList.Remove(object? value) => throw new NotSupportedException();
-    void IList.RemoveAt(int index) => throw new NotSupportedException();
+    void IList.Insert(int index, object? value) => throw new NotSupportedException(FixedSizeCollection);
+    void IList.Remove(object? value) => throw new NotSupportedException(FixedSizeCollection);
+    void IList.RemoveAt(int index) => throw new NotSupportedException(FixedSizeCollection);
 
     public IEnumerator GetEnumerator() => new ArrayEnumerator(this);
 
     public void CopyTo(System.Array array, int index)
     {
-        ArgumentNullException.ThrowIfNull(array);
-        if (Rank != 1) throw new RankException();
-        ArgumentOutOfRangeException.ThrowIfNegative(index);
-        if (index + Length > array.Length) throw new ArgumentException();
-
-        for (int i = 0; i < Length; i++)
+        if (array != null && array.Rank != 1)
         {
-            array.SetValue(GetValue(i), index + i);
+            throw new ArgumentException("Only single dimensional arrays are supported for the requested action.");
         }
+        Copy(this, GetLowerBound(0), (Array)(object)array!, index, Length);
     }
 
-    // IStructuralComparable / IStructuralEquatable stubs
-    int IStructuralComparable.CompareTo(object? other, IComparer comparer) => throw new NotImplementedException();
-    bool IStructuralEquatable.Equals(object? other, IEqualityComparer comparer) => throw new NotImplementedException();
-    int IStructuralEquatable.GetHashCode(IEqualityComparer comparer) => throw new NotImplementedException();
+    public void CopyTo(System.Array array, long index) => CopyTo(array, ToInt32(index, nameof(index)));
 
-    // Static helper methods
+    // The structural members use GetValue(int) as CoreLib's do, so an array of rank 2 or more that
+    // is not empty throws ArgumentException.
+
+    int IStructuralComparable.CompareTo(object? other, IComparer comparer)
+    {
+        if (other == null) return 1;
+        if (other is not Array array || Length != array.Length)
+        {
+            throw new ArgumentException("The object is not an array with the same number of elements as the array to compare it to.", nameof(other));
+        }
+
+        int order = 0;
+        for (int i = 0; i < array.Length && order == 0; i++)
+        {
+            order = comparer.Compare(GetValue(i), array.GetValue(i));
+        }
+        return order;
+    }
+
+    bool IStructuralEquatable.Equals(object? other, IEqualityComparer comparer)
+    {
+        if (other == null) return false;
+        if (ReferenceEquals(this, other)) return true;
+        if (other is not Array array || array.Length != Length) return false;
+
+        for (int i = 0; i < array.Length; i++)
+        {
+            if (!comparer.Equals(GetValue(i), array.GetValue(i))) return false;
+        }
+        return true;
+    }
+
+    int IStructuralEquatable.GetHashCode(IEqualityComparer comparer)
+    {
+        ArgumentNullException.ThrowIfNull(comparer);
+        HashCode hash = default;
+        for (int i = Length >= 8 ? Length - 8 : 0; i < Length; i++)
+        {
+            hash.Add(comparer.GetHashCode(GetValue(i)!));
+        }
+        return hash.ToHashCode();
+    }
+
+    // Static helper methods. An index parameter counts from the array's lower bound, and a search
+    // that finds nothing returns the lower bound minus 1. The checks are in CoreLib's order.
+
     public static int IndexOf(Array array, object? value)
     {
         ArgumentNullException.ThrowIfNull(array);
-        return IndexOf(array, value, 0, array.Length);
+        return IndexOf(array, value, array.GetLowerBound(0), array.Length);
     }
 
     public static int IndexOf(Array array, object? value, int startIndex)
     {
         ArgumentNullException.ThrowIfNull(array);
-        return IndexOf(array, value, startIndex, array.Length - startIndex);
+        return IndexOf(array, value, startIndex, array.Length - startIndex + array.GetLowerBound(0));
     }
 
     public static int IndexOf(Array array, object? value, int startIndex, int count)
     {
         ArgumentNullException.ThrowIfNull(array);
-        if (startIndex < 0 || startIndex > array.Length) throw new ArgumentOutOfRangeException(nameof(startIndex));
-        if (count < 0 || startIndex + count > array.Length) throw new ArgumentOutOfRangeException(nameof(count));
-
-        for (int i = startIndex; i < startIndex + count; i++)
+        if (array.Rank != 1) throw new RankException(RankMultiDimNotSupported);
+        int lowerBound = array.GetLowerBound(0);
+        if (startIndex < lowerBound || startIndex > array.Length + lowerBound)
         {
-            var item = array.GetValue(i);
-            if (item == null && value == null) return i;
-            if (item != null && item.Equals(value)) return i;
+            throw new ArgumentOutOfRangeException(nameof(startIndex), StartIndexMustBeLessOrEqual);
         }
-        return -1;
+        if (count < 0 || count > array.Length - startIndex + lowerBound)
+        {
+            throw new ArgumentOutOfRangeException(nameof(count), CountOutOfRange);
+        }
+
+        int first = startIndex - lowerBound;
+        for (int i = first; i < first + count; i++)
+        {
+            if (ElementEquals(ArrayOps.GetFlat(array, i), value)) return i + lowerBound;
+        }
+        return lowerBound - 1;
     }
+
+    private static bool ElementEquals(object? element, object? value) =>
+        value == null ? element == null : element != null && element.Equals(value);
 
     public static int LastIndexOf(Array array, object? value)
     {
         ArgumentNullException.ThrowIfNull(array);
-        return LastIndexOf(array, value, array.Length - 1, array.Length);
+        return LastIndexOf(array, value, array.Length - 1 + array.GetLowerBound(0), array.Length);
     }
 
     public static int LastIndexOf(Array array, object? value, int startIndex)
     {
         ArgumentNullException.ThrowIfNull(array);
-        return LastIndexOf(array, value, startIndex, startIndex + 1);
+        return LastIndexOf(array, value, startIndex, startIndex + 1 - array.GetLowerBound(0));
     }
 
     public static int LastIndexOf(Array array, object? value, int startIndex, int count)
     {
         ArgumentNullException.ThrowIfNull(array);
-        if (array.Length == 0) return -1;
-        if (startIndex < 0 || startIndex >= array.Length) throw new ArgumentOutOfRangeException(nameof(startIndex));
-        if (count < 0 || startIndex - count + 1 < 0) throw new ArgumentOutOfRangeException(nameof(count));
-
-        for (int i = startIndex; i > startIndex - count; i--)
+        int lowerBound = array.GetLowerBound(0);
+        if (array.Length == 0) return lowerBound - 1;
+        if (startIndex < lowerBound || startIndex >= array.Length + lowerBound)
         {
-            var item = array.GetValue(i);
-            if (item == null && value == null) return i;
-            if (item != null && item.Equals(value)) return i;
+            throw new ArgumentOutOfRangeException(nameof(startIndex), StartIndexMustBeLess);
         }
-        return -1;
+        if (count < 0) throw new ArgumentOutOfRangeException(nameof(count), CountOutOfRange);
+        if (count > startIndex - lowerBound + 1)
+        {
+            throw new ArgumentOutOfRangeException("endIndex", "endIndex cannot be greater than startIndex.");
+        }
+        if (array.Rank != 1) throw new RankException(RankMultiDimNotSupported);
+
+        int last = startIndex - lowerBound;
+        for (int i = last; i > last - count; i--)
+        {
+            if (ElementEquals(ArrayOps.GetFlat(array, i), value)) return i + lowerBound;
+        }
+        return lowerBound - 1;
     }
 
     public static int IndexOf<T>(T[] array, T value)
     {
+        ArgumentNullException.ThrowIfNull(array);
         return IndexOf((Array)(object)array, value, 0, array.Length);
     }
 
     public static int IndexOf<T>(T[] array, T value, int startIndex)
     {
+        ArgumentNullException.ThrowIfNull(array);
         return IndexOf((Array)(object)array, value, startIndex, array.Length - startIndex);
     }
 
@@ -209,7 +360,14 @@ public class Array : ICloneable, IList, IStructuralComparable, IStructuralEquata
 
     public static void Copy(Array sourceArray, Array destinationArray, int length)
     {
-        Copy(sourceArray, 0, destinationArray, 0, length);
+        // Null arguments are reported by the checks both overloads share.
+        CopyRange(
+            sourceArray,
+            sourceArray?.GetLowerBound(0) ?? 0,
+            destinationArray,
+            destinationArray?.GetLowerBound(0) ?? 0,
+            length,
+            constrained: false);
     }
 
     public static void Reverse<T>(T[] array)
@@ -229,43 +387,104 @@ public class Array : ICloneable, IList, IStructuralComparable, IStructuralEquata
         }
     }
 
-    public static void Copy(Array sourceArray, int sourceIndex, Array destinationArray, int destinationIndex, int length)
+    public static void Copy(Array sourceArray, int sourceIndex, Array destinationArray, int destinationIndex, int length) =>
+        CopyRange(sourceArray, sourceIndex, destinationArray, destinationIndex, length, constrained: false);
+
+    // Copy that never boxes, unboxes, widens or downcasts, so it cannot fail part of the way.
+    public static void ConstrainedCopy(Array sourceArray, int sourceIndex, Array destinationArray, int destinationIndex, int length) =>
+        CopyRange(sourceArray, sourceIndex, destinationArray, destinationIndex, length, constrained: true);
+
+    private static void CopyRange(
+        Array? sourceArray, int sourceIndex, Array? destinationArray, int destinationIndex, int length, bool constrained)
     {
-        ArgumentNullException.ThrowIfNull(sourceArray);
-        ArgumentNullException.ThrowIfNull(destinationArray);
-        ArgumentOutOfRangeException.ThrowIfNegative(length);
-        ArgumentOutOfRangeException.ThrowIfNegative(sourceIndex);
-        ArgumentOutOfRangeException.ThrowIfNegative(destinationIndex);
-        ArgumentOutOfRangeException.ThrowIfGreaterThan(sourceIndex + length, sourceArray.Length);
-        ArgumentOutOfRangeException.ThrowIfGreaterThan(destinationIndex + length, destinationArray.Length);
-
-        if (ArrayOps.TryBlit(sourceArray, sourceIndex, destinationArray, destinationIndex, length))
+        // The ThrowIf helpers format the message; each is called only once its check has failed,
+        // because a call costs more than the comparison.
+        if (sourceArray == null) throw new ArgumentNullException(nameof(sourceArray));
+        if (destinationArray == null) throw new ArgumentNullException(nameof(destinationArray));
+        if (sourceArray.Rank != destinationArray.Rank)
         {
-            return;
+            throw new RankException("The specified arrays must have the same number of dimensions.");
+        }
+        if (length < 0) ArgumentOutOfRangeException.ThrowIfNegative(length);
+
+        int lowerBound = sourceArray.GetLowerBound(0);
+        if (sourceIndex < lowerBound) ArgumentOutOfRangeException.ThrowIfLessThan(sourceIndex, lowerBound);
+        sourceIndex -= lowerBound;
+        if (sourceIndex < 0 || (uint)(sourceIndex + length) > (uint)sourceArray.Length)
+        {
+            throw new ArgumentException(
+                "Source array was not long enough. Check the source index, length, and the array's lower bounds.",
+                nameof(sourceArray));
         }
 
-        // An overlapping copy within one array must not read elements it has already written.
-        if (ReferenceEquals(sourceArray, destinationArray) && sourceIndex < destinationIndex)
+        lowerBound = destinationArray.GetLowerBound(0);
+        if (destinationIndex < lowerBound) ArgumentOutOfRangeException.ThrowIfLessThan(destinationIndex, lowerBound);
+        destinationIndex -= lowerBound;
+        if (destinationIndex < 0 || (uint)(destinationIndex + length) > (uint)destinationArray.Length)
         {
-            for (int i = length - 1; i >= 0; i--)
-            {
-                destinationArray.SetValue(sourceArray.GetValue(sourceIndex + i), destinationIndex + i);
-            }
-            return;
+            throw new ArgumentException(
+                "Destination array was not long enough. Check the destination index, length, and the array's lower bounds.",
+                nameof(destinationArray));
         }
 
-        for (int i = 0; i < length; i++)
+        ArrayCopyKind kind = (ArrayCopyKind)ArrayOps.ClassifyCopy(sourceArray, destinationArray);
+        if (constrained && kind != ArrayCopyKind.Unchanged)
         {
-            destinationArray.SetValue(sourceArray.GetValue(sourceIndex + i), destinationIndex + i);
+            throw new ArrayTypeMismatchException(
+                "Array.ConstrainedCopy will only work on array types that are provably compatible, without any form of boxing, unboxing, widening, or casting of each array element.  Change the array types (i.e., copy a Derived[] to a Base[]), or use a mitigation strategy in the CER for Array.Copy's less powerful reliability contract, such as cloning the array or throwing away the potentially corrupt destination array.");
+        }
+
+        switch (kind)
+        {
+            case ArrayCopyKind.Unchanged:
+                ArrayOps.CopyFlat(sourceArray, sourceIndex, destinationArray, destinationIndex, length);
+                break;
+            case ArrayCopyKind.Widen:
+                ArrayOps.WidenFlat(sourceArray, sourceIndex, destinationArray, destinationIndex, length);
+                break;
+            case ArrayCopyKind.Box:
+            case ArrayCopyKind.Cast:
+                for (int i = 0; i < length; i++)
+                {
+                    ArrayOps.SetFlat(destinationArray, destinationIndex + i, ArrayOps.GetFlat(sourceArray, sourceIndex + i));
+                }
+                break;
+            case ArrayCopyKind.Unbox:
+                CopyUnboxed(sourceArray, sourceIndex, destinationArray, destinationIndex, length);
+                break;
+            default:
+                throw new ArrayTypeMismatchException(
+                    "Source array type cannot be assigned to destination array type.");
         }
     }
 
-    // The non-generic Sort, BinarySearch and Reverse members and ConstrainedCopy are declared
-    // here because CoreLib's bodies read the array's MethodTable. Generic members such as
+    // SetFlat widens a boxed primitive and zeroes a value type for null. A copy does neither: the
+    // box must hold exactly the element type, and only a Nullable<T> takes null.
+    private static void CopyUnboxed(Array source, int sourceIndex, Array destination, int destinationIndex, int length)
+    {
+        Type element = destination.GetType().GetElementType()!;
+        Type? underlying = Nullable.GetUnderlyingType(element);
+        for (int i = 0; i < length; i++)
+        {
+            object? value = ArrayOps.GetFlat(source, sourceIndex + i);
+            if (value == null ? underlying == null : value.GetType() != (underlying ?? element))
+            {
+                throw new InvalidCastException("At least one element in the source array could not be cast down to the destination array type.");
+            }
+            ArrayOps.SetFlat(destination, destinationIndex + i, value);
+        }
+    }
+
+    // The non-generic Sort, BinarySearch and Reverse members are declared here because CoreLib's
+    // bodies read the array's MethodTable. Generic members such as
     // Sort<T>, BinarySearch<T> and Find<T> are not declared: a call to them resolves to
     // CoreLib's IL, which works on a T[] directly.
 
-    public static void Sort(System.Array array) => Sort(array, null, null);
+    public static void Sort(System.Array array)
+    {
+        ArgumentNullException.ThrowIfNull(array);
+        Sort(array, null, array.GetLowerBound(0), array.Length, null);
+    }
 
     public static void Sort(System.Array keys, System.Array? items) => Sort(keys, items, null);
 
@@ -274,12 +493,16 @@ public class Array : ICloneable, IList, IStructuralComparable, IStructuralEquata
     public static void Sort(System.Array keys, System.Array? items, int index, int length) =>
         Sort(keys, items, index, length, null);
 
-    public static void Sort(System.Array array, IComparer? comparer) => Sort(array, null, comparer);
+    public static void Sort(System.Array array, IComparer? comparer)
+    {
+        ArgumentNullException.ThrowIfNull(array);
+        Sort(array, null, array.GetLowerBound(0), array.Length, comparer);
+    }
 
     public static void Sort(System.Array keys, System.Array? items, IComparer? comparer)
     {
         ArgumentNullException.ThrowIfNull(keys);
-        Sort(keys, items, 0, keys.Length, comparer);
+        Sort(keys, items, keys.GetLowerBound(0), keys.Length, comparer);
     }
 
     public static void Sort(System.Array array, int index, int length, IComparer? comparer) =>
@@ -288,20 +511,19 @@ public class Array : ICloneable, IList, IStructuralComparable, IStructuralEquata
     public static void Sort(System.Array keys, System.Array? items, int index, int length, IComparer? comparer)
     {
         ArgumentNullException.ThrowIfNull(keys);
-        if (keys.Rank != 1 || (items != null && items.Rank != 1)) throw new RankException();
-        ArgumentOutOfRangeException.ThrowIfNegative(index);
-        ArgumentOutOfRangeException.ThrowIfNegative(length);
-        if (keys.Length - index < length || (items != null && index > items.Length - length))
-        {
-            throw new ArgumentException();
-        }
+        if (keys.Rank != 1 || (items != null && items.Rank != 1)) throw new RankException(RankMultiDimNotSupported);
+        int lowerBound = keys.GetLowerBound(0);
+        if (items != null && lowerBound != items.GetLowerBound(0)) throw new ArgumentException(LowerBoundsMustMatch);
+        CheckRange(keys, index, length);
+        int first = index - lowerBound;
+        if (items != null && first > items.Length - length) throw new ArgumentException(InvalidOffLen);
         if (length < 2) return;
 
         // Sort boxed copies with CoreLib's generic sort, then write them back.
         IComparer nonGeneric = comparer ?? Comparer.Default;
         IComparer<object?> generic = Comparer<object?>.Create((x, y) => nonGeneric.Compare(x, y));
         object?[] sortedKeys = new object?[length];
-        for (int i = 0; i < length; i++) sortedKeys[i] = keys.GetValue(index + i);
+        for (int i = 0; i < length; i++) sortedKeys[i] = ArrayOps.GetFlat(keys, first + i);
 
         if (items == null)
         {
@@ -310,17 +532,26 @@ public class Array : ICloneable, IList, IStructuralComparable, IStructuralEquata
         else
         {
             object?[] sortedItems = new object?[length];
-            for (int i = 0; i < length; i++) sortedItems[i] = items.GetValue(index + i);
+            for (int i = 0; i < length; i++) sortedItems[i] = ArrayOps.GetFlat(items, first + i);
             System.Array.Sort(sortedKeys, sortedItems, 0, length, generic);
-            for (int i = 0; i < length; i++) items.SetValue(sortedItems[i], index + i);
+            for (int i = 0; i < length; i++) ArrayOps.SetFlat(items, first + i, sortedItems[i]);
         }
-        for (int i = 0; i < length; i++) keys.SetValue(sortedKeys[i], index + i);
+        for (int i = 0; i < length; i++) ArrayOps.SetFlat(keys, first + i, sortedKeys[i]);
+    }
+
+    // The range checks Sort, BinarySearch and Reverse share. `index` counts from the lower bound.
+    private static void CheckRange(System.Array array, int index, int length)
+    {
+        int lowerBound = array.GetLowerBound(0);
+        if (index < lowerBound) throw new ArgumentOutOfRangeException(nameof(index), NeedNonNegNum);
+        if (length < 0) throw new ArgumentOutOfRangeException(nameof(length), NeedNonNegNum);
+        if (array.Length - (index - lowerBound) < length) throw new ArgumentException(InvalidOffLen);
     }
 
     public static int BinarySearch(System.Array array, object? value)
     {
         ArgumentNullException.ThrowIfNull(array);
-        return BinarySearch(array, 0, array.Length, value, null);
+        return BinarySearch(array, array.GetLowerBound(0), array.Length, value, null);
     }
 
     public static int BinarySearch(System.Array array, int index, int length, object? value) =>
@@ -329,18 +560,17 @@ public class Array : ICloneable, IList, IStructuralComparable, IStructuralEquata
     public static int BinarySearch(System.Array array, object? value, IComparer? comparer)
     {
         ArgumentNullException.ThrowIfNull(array);
-        return BinarySearch(array, 0, array.Length, value, comparer);
+        return BinarySearch(array, array.GetLowerBound(0), array.Length, value, comparer);
     }
 
     public static int BinarySearch(System.Array array, int index, int length, object? value, IComparer? comparer)
     {
         ArgumentNullException.ThrowIfNull(array);
-        ArgumentOutOfRangeException.ThrowIfNegative(index);
-        ArgumentOutOfRangeException.ThrowIfNegative(length);
-        if (array.Length - index < length) throw new ArgumentException();
-        if (array.Rank != 1) throw new RankException();
+        CheckRange(array, index, length);
+        if (array.Rank != 1) throw new RankException(RankMultiDimNotSupported);
 
         comparer ??= Comparer.Default;
+        int lowerBound = array.GetLowerBound(0);
         int lo = index;
         int hi = index + length - 1;
         while (lo <= hi)
@@ -349,7 +579,7 @@ public class Array : ICloneable, IList, IStructuralComparable, IStructuralEquata
             int order;
             try
             {
-                order = comparer.Compare(array.GetValue(i), value);
+                order = comparer.Compare(ArrayOps.GetFlat(array, i - lowerBound), value);
             }
             catch (Exception e)
             {
@@ -366,62 +596,43 @@ public class Array : ICloneable, IList, IStructuralComparable, IStructuralEquata
     public static void Reverse(System.Array array)
     {
         ArgumentNullException.ThrowIfNull(array);
-        Reverse(array, 0, array.Length);
+        Reverse(array, array.GetLowerBound(0), array.Length);
     }
 
     public static void Reverse(System.Array array, int index, int length)
     {
         ArgumentNullException.ThrowIfNull(array);
-        ArgumentOutOfRangeException.ThrowIfNegative(index);
-        ArgumentOutOfRangeException.ThrowIfNegative(length);
-        if (array.Length - index < length) throw new ArgumentException();
-        if (array.Rank != 1) throw new RankException();
+        CheckRange(array, index, length);
+        if (array.Rank != 1) throw new RankException(RankMultiDimNotSupported);
 
-        int left = index;
-        int right = index + length - 1;
+        int left = index - array.GetLowerBound(0);
+        int right = left + length - 1;
         while (left < right)
         {
-            object? value = array.GetValue(left);
-            array.SetValue(array.GetValue(right), left);
-            array.SetValue(value, right);
+            object? value = ArrayOps.GetFlat(array, left);
+            ArrayOps.SetFlat(array, left, ArrayOps.GetFlat(array, right));
+            ArrayOps.SetFlat(array, right, value);
             left++;
             right--;
         }
     }
 
-    // Copy that never boxes, unboxes, widens or downcasts: the element types must be the same,
-    // or the destination's a base class or interface of the source's.
-    public static void ConstrainedCopy(Array sourceArray, int sourceIndex, Array destinationArray, int destinationIndex, int length)
-    {
-        ArgumentNullException.ThrowIfNull(sourceArray);
-        ArgumentNullException.ThrowIfNull(destinationArray);
-        Type source = sourceArray.GetType().GetElementType()!;
-        Type destination = destinationArray.GetType().GetElementType()!;
-        if (source != destination
-            && (source.IsValueType || destination.IsValueType || !destination.IsAssignableFrom(source)))
-        {
-            throw new ArrayTypeMismatchException();
-        }
-        Copy(sourceArray, sourceIndex, destinationArray, destinationIndex, length);
-    }
-
     public static void Clear(Array array)
     {
-        ArgumentNullException.ThrowIfNull(array);
-        Clear(array, 0, array.Length);
+        if (array == null) throw new ArgumentNullException(nameof(array));
+        ArrayOps.ClearFlat(array, 0, array.Length);
     }
 
     public static void Clear(Array array, int index, int length)
     {
-        ArgumentNullException.ThrowIfNull(array);
-        ArgumentOutOfRangeException.ThrowIfNegative(index);
-        ArgumentOutOfRangeException.ThrowIfNegative(length);
-        if (index + length > array.Length) throw new ArgumentException();
-
-        for (int i = index; i < index + length; i++)
+        if (array == null) throw new ArgumentNullException(nameof(array));
+        int lowerBound = array.GetLowerBound(0);
+        int first = index - lowerBound;
+        if (index < lowerBound || first < 0 || length < 0 || (uint)(first + length) > (uint)array.Length)
         {
-            array.SetValue(null, i);
+            throw new IndexOutOfRangeException();
         }
+        ArrayOps.ClearFlat(array, first, length);
     }
 
     public static T[] Empty<T>() => new T[0];
@@ -447,25 +658,41 @@ public class Array : ICloneable, IList, IStructuralComparable, IStructuralEquata
         array = newArray;
     }
 
-    private class ArrayEnumerator(Array array) : IEnumerator
+    // Enumerates every element in storage order, whatever the rank.
+    private sealed class ArrayEnumerator(Array array) : IEnumerator, ICloneable
     {
+        private readonly int _length = array.Length;
         private int _index = -1;
 
-        public object? Current => array.GetValue(_index);
+        public object? Current
+        {
+            get
+            {
+                if ((uint)_index >= (uint)_length) ThrowNoCurrent(_index);
+                return ArrayOps.GetFlat(array, _index);
+            }
+        }
 
         public bool MoveNext()
         {
-            if (_index < array.Length - 1)
+            int next = _index + 1;
+            if (next >= _length)
             {
-                _index++;
-                return true;
+                _index = _length;
+                return false;
             }
-            return false;
+            _index = next;
+            return true;
         }
 
         public void Reset() => _index = -1;
+
+        public object Clone() => MemberwiseClone();
     }
 
+    internal static void ThrowNoCurrent(int index) =>
+        throw new InvalidOperationException(
+            index < 0 ? "Enumeration has not started. Call MoveNext." : "Enumeration already finished.");
 }
 
 internal sealed class SZArrayHelper<T> : IEnumerable<T>, ICollection<T>, IList<T>, IReadOnlyCollection<T>, IReadOnlyList<T>
@@ -477,8 +704,24 @@ internal sealed class SZArrayHelper<T> : IEnumerable<T>, ICollection<T>, IList<T
 
     public T this[int index]
     {
-        get => (T)AsArray(this).GetValue(index)!;
-        set => throw new NotSupportedException();
+        get
+        {
+            CheckIndex(index);
+            return (T)ArrayOps.GetFlat(this, index)!;
+        }
+        set
+        {
+            CheckIndex(index);
+            ((T[])(object)this)[index] = value;
+        }
+    }
+
+    private void CheckIndex(int index)
+    {
+        if ((uint)index >= (uint)AsArray(this).Length)
+        {
+            throw new ArgumentOutOfRangeException(nameof(index), "Index was out of range. Must be non-negative and less than the size of the collection.");
+        }
     }
 
     public void Add(T item) => throw new NotSupportedException();
@@ -493,16 +736,8 @@ internal sealed class SZArrayHelper<T> : IEnumerable<T>, ICollection<T>, IList<T
 
     public void CopyTo(T[] array, int arrayIndex)
     {
-        ArgumentNullException.ThrowIfNull(array);
-        ArgumentOutOfRangeException.ThrowIfNegative(arrayIndex);
-
         var source = AsArray(this);
-        if (arrayIndex + source.Length > array.Length) throw new ArgumentException();
-
-        for (int i = 0; i < source.Length; i++)
-        {
-            array[arrayIndex + i] = (T)source.GetValue(i)!;
-        }
+        Array.Copy(source, 0, (Array)(object)array, arrayIndex, source.Length);
     }
 
     public IEnumerator<T> GetEnumerator() => new SZGenericArrayEnumerator<T>(AsArray(this));
@@ -511,19 +746,29 @@ internal sealed class SZArrayHelper<T> : IEnumerable<T>, ICollection<T>, IList<T
 
     private sealed class SZGenericArrayEnumerator<TElement>(Array array) : IEnumerator<TElement>
     {
+        private readonly int _length = array.Length;
         private int _index = -1;
 
         object? IEnumerator.Current { get { return Current; } }
-        public TElement Current { get { return (TElement)array.GetValue(_index)!; } }
+        public TElement Current
+        {
+            get
+            {
+                if ((uint)_index >= (uint)_length) Array.ThrowNoCurrent(_index);
+                return (TElement)ArrayOps.GetFlat(array, _index)!;
+            }
+        }
 
         public bool MoveNext()
         {
-            if (_index < array.Length - 1)
+            int next = _index + 1;
+            if (next >= _length)
             {
-                _index++;
-                return true;
+                _index = _length;
+                return false;
             }
-            return false;
+            _index = next;
+            return true;
         }
 
         public void Reset() => _index = -1;

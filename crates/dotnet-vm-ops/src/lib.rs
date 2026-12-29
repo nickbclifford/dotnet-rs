@@ -8,6 +8,7 @@
 //! crates to depend on operation traits without depending on the VM implementation.
 pub mod array_assignability;
 pub mod effects;
+pub mod instance_of;
 pub mod intrinsic_args;
 mod macros;
 pub mod ops;

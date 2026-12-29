@@ -647,7 +647,9 @@ impl AssemblyLoader {
                 // Prefer support-stub implementations for these kinds of definition-bound CoreLib
                 // call, and keep every other definition dispatch on its original declaring type
                 // to avoid broad behavior changes:
-                // - `System.Array.Copy` (e.g., HashSet.Resize).
+                // - Non-generic `System.Array` members the stub implements in IL. CoreLib's bodies
+                //   read the array's `MethodTable`. The generic members work on a `T[]` directly
+                //   and keep CoreLib's.
                 // - `System.RuntimeType` methods the stub implements in IL. Every `RuntimeType`
                 //   object is a `DotnetRs.RuntimeType`, which lacks CoreLib's fields (`m_handle`,
                 //   `m_cache`), so a CoreLib body that reads them can't run. Virtual calls already
@@ -665,9 +667,8 @@ impl AssemblyLoader {
                 let method_sig =
                     MethodDescription::new(parent_type, GenericLookup::default(), member_index)
                         .signature();
-                let should_redirect_array_copy = canonical_parent == "System.Array"
-                    && method.name == "Copy"
-                    && !method_sig.instance;
+                let should_redirect_array_member =
+                    canonical_parent == "System.Array" && method.generic_parameters.is_empty();
                 let should_redirect_il_stub = matches!(
                     canonical_parent,
                     "System.RuntimeType"
@@ -676,7 +677,7 @@ impl AssemblyLoader {
                         | "System.Runtime.DependentHandle"
                 );
 
-                if (should_redirect_array_copy || should_redirect_il_stub)
+                if (should_redirect_array_member || should_redirect_il_stub)
                     && let Some(stub_type) = self.stubs.get(canonical_parent)
                     && let Some(stub_method) = self.find_method_in_type_with_substitution(
                         *stub_type,
@@ -686,11 +687,11 @@ impl AssemblyLoader {
                         generic_inst,
                         false,
                     )?
-                    && (should_redirect_array_copy || {
+                    && {
                         // Has IL: method bodies may be decoded lazily, so `body` can't be used.
                         let m = stub_method.method();
                         !m.internal_call && !m.abstract_member && m.pinvoke.is_none()
-                    })
+                    }
                 {
                     return Ok(stub_method);
                 }

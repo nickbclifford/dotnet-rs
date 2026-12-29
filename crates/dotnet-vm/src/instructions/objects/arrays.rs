@@ -1,4 +1,3 @@
-use super::helpers::object_is_instance_of;
 use crate::{
     StepResult,
     instructions::NULL_REF_MSG,
@@ -17,6 +16,7 @@ use dotnet_value::{
     object::{HeapStorage, ObjectRef},
     pointer::{ManagedPtr, PointerOrigin},
 };
+use dotnet_vm_ops::instance_of::object_is_instance_of;
 use dotnetdll::prelude::*;
 use std::ptr::NonNull;
 

@@ -9,3 +9,14 @@ macro_rules! vm_try {
         }
     };
 }
+
+/// Unwraps a `Result<_, StepResult>`, returning the step result on `Err`.
+#[macro_export]
+macro_rules! step_try {
+    ($expr:expr) => {
+        match $expr {
+            Ok(v) => v,
+            Err(step) => return step,
+        }
+    };
+}

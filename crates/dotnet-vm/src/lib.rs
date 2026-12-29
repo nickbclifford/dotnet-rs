@@ -21,6 +21,8 @@ mod macros;
 
 #[cfg(test)]
 mod array_accessor_tests;
+#[cfg(test)]
+mod array_ops_tests;
 pub(crate) mod branch_hint;
 pub(crate) mod cache;
 pub mod context;
