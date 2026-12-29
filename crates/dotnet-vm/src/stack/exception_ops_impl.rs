@@ -88,6 +88,30 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
         result
     }
 
+    /// Throws `name`, a subclass of `ArgumentException`, with its `ParamName` set.
+    fn throw_argument_exception(
+        &mut self,
+        name: &str,
+        message: &str,
+        param_name: Option<&str>,
+    ) -> StepResult {
+        let argument_type =
+            dotnet_vm_ops::vm_try!(self.shared.loader.corlib_type("System.ArgumentException"));
+        let result = self.throw_by_name_with_message(name, message);
+        if let Some(param_name) = param_name
+            && let (StepResult::Exception, ExceptionState::Throwing(exception, _)) =
+                (&result, *self.exception_mode)
+        {
+            self.initialize_exception_string(
+                exception,
+                argument_type,
+                ExceptionStringField::ParameterName,
+                param_name,
+            );
+        }
+        result
+    }
+
     /// Raises the exception a native method ended with. One that the native method let through
     /// from managed code it called keeps its stack trace; one it created has none yet.
     pub(crate) fn throw_from_native(&mut self, exception: ObjectRef<'gc>) -> StepResult {
@@ -105,21 +129,19 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
 
 impl<'a, 'gc> ExceptionOps<'gc> for VesContext<'a, 'gc> {
     fn throw_argument_out_of_range(&mut self, param_name: &str) -> StepResult {
-        let argument_type =
-            dotnet_vm_ops::vm_try!(self.shared.loader.corlib_type("System.ArgumentException"));
-        let result =
-            self.throw_by_name_with_message("System.ArgumentOutOfRangeException", param_name);
-        if let (StepResult::Exception, ExceptionState::Throwing(exception, _)) =
-            (&result, *self.exception_mode)
-        {
-            self.initialize_exception_string(
-                exception,
-                argument_type,
-                ExceptionStringField::ParameterName,
-                param_name,
-            );
-        }
-        result
+        self.throw_argument_exception(
+            "System.ArgumentOutOfRangeException",
+            param_name,
+            Some(param_name),
+        )
+    }
+
+    fn throw_argument_null(&mut self, param_name: Option<&str>) -> StepResult {
+        self.throw_argument_exception(
+            "System.ArgumentNullException",
+            "Value cannot be null.",
+            param_name,
+        )
     }
 
     #[inline]

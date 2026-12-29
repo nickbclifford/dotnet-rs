@@ -25,13 +25,18 @@ pub fn intrinsic_argument_null_exception_throw_if_null<
     _method: MethodDescription,
     _generics: &GenericLookup,
 ) -> StepResult {
-    let _param_name = ctx.pop();
+    let param_name = ctx.pop_obj();
     let target = ctx.pop();
     if let StackValue::ObjectRef(obj_ref) = target
         && obj_ref.0.is_none()
     {
-        return ctx
-            .throw_by_name_with_message("System.ArgumentNullException", "Value cannot be null.");
+        let param_name = param_name.0.and_then(|_| {
+            param_name.as_heap_storage(|storage| match storage {
+                HeapStorage::Str(name) => Some(name.as_string()),
+                _ => None,
+            })
+        });
+        return ctx.throw_argument_null(param_name.as_deref());
     }
     StepResult::Continue
 }
