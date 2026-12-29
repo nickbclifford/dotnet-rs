@@ -195,13 +195,24 @@ fn allocate<'gc, T: VesOps<'gc>>(
     Ok(array)
 }
 
+/// Whether `Address` checks that the array's element type is exactly the one the call names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ElementTypeCheck {
+    /// A plain call. The pointer can be written through, so the types must be the same.
+    Exact,
+    /// A call with the `readonly.` prefix (ECMA-335 III.2.3). The caller may not write through the
+    /// pointer, so an array of a derived element type is accepted, as for `readonly. ldelema`.
+    Skipped,
+}
+
 /// `call` or `callvirt` of `Get`, `Set` or `Address`: pops the arguments and the array, and pushes
-/// the result if there is one.
+/// the result if there is one. `check` only affects `Address`.
 pub(crate) fn call_accessor<'gc, T: VesOps<'gc>>(
     ctx: &mut T,
     target: &ArrayAccessorTarget,
+    check: ElementTypeCheck,
 ) -> StepResult {
-    match call(ctx, target) {
+    match call(ctx, target, check) {
         Ok(result) | Err(result) => result,
     }
 }
@@ -209,6 +220,7 @@ pub(crate) fn call_accessor<'gc, T: VesOps<'gc>>(
 fn call<'gc, T: VesOps<'gc>>(
     ctx: &mut T,
     target: &ArrayAccessorTarget,
+    check: ElementTypeCheck,
 ) -> Result<StepResult, StepResult> {
     match target.accessor {
         ArrayAccessor::Get => {
@@ -231,7 +243,9 @@ fn call<'gc, T: VesOps<'gc>>(
         }
         ArrayAccessor::Address => {
             let (array, index) = pop_element(ctx, target.kind)?;
-            if !has_exact_element_type(ctx, array, &target.element)? {
+            if check == ElementTypeCheck::Exact
+                && !has_exact_element_type(ctx, array, &target.element)?
+            {
                 return Err(array_type_mismatch(ctx));
             }
             let index = in_range(ctx, index)?;

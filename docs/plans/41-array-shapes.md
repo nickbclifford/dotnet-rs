@@ -277,7 +277,8 @@ as differential fixtures, and the full check matrix green.
    `Double`. 28 of 40 match. The constructors with lower bounds and nested lengths, which C# cannot
    express, are covered by IL assemblies the tests build
    (`crates/dotnet-cli/tests/integration_tests_impl/array_constructors.rs`).
-   Not delivered: `readonly.` on `call Address`. See "What slice 2 found".
+   `readonly.` on `call Address` came after the slice, with dotnetdll 0.6.0. See "What slice 2
+   found".
 3. **`System.Array` members.** `GetFlat`/`SetFlat`, the `GetValue`/`SetValue` overloads, rank
    checks, `Buffer`, structural comparison. Probe cases fixed: `GetValue`, `SetValue`, `GetValue1`,
    `CopyTo1D`, `IndexOf`, `Static`, `Equals`.
@@ -314,12 +315,16 @@ Slices 1 and 2 are the ones user code hits most. All five are committed to.
 
 ### What slice 2 found
 
-- **Generic code that takes an element's address does not run.** For `T[,]` with a generic `T`,
-  C# compiles `a[i, j].ToString()` and passing `in a[i, j]` to `readonly. call T[,]::Address`.
-  dotnetdll 0.5.2 accepts `readonly.` before `ldelema` only, so the whole method body fails to decode
-  and the VM stops with "no body in executing method". `a[i, j]`, `a[i, j] = v` and
-  `ref a[i, j]` use no prefix and work. The fix is in dotnetdll; after it, `call` needs to pass the
-  prefix to `Address`, which then skips the type check.
+- **Generic code that takes an element's address did not run. Fixed.** For `T[,]` with a generic
+  `T`, C# compiles `a[i, j].ToString()` and passing `in a[i, j]` to
+  `readonly. call T[,]::Address`. dotnetdll 0.5.2 accepted `readonly.` before `ldelema` only, so the
+  whole method body failed to decode and the VM stopped with "no body in executing method".
+  dotnetdll 0.6.0 decodes the prefix as `Instruction::CallReadonly` and `CallVirtualReadonly`. The
+  VM runs both, and `Address` skips its type check for them (`ElementTypeCheck::Skipped`), so a
+  `string[,]` seen as `object[,]` is accepted. On a method that is not an array accessor the prefix
+  is ignored. The dynamic-method decoder accepts the prefix too. Covered by
+  `tests/fixtures/arrays/general_array_readonly_address_42.cs`. A body that fails to decode now
+  ends the VM with dotnetdll's reason after the method name.
 - **`ldelema` has no exact-type check to share.** An earlier version of this plan said `Address` runs
   the same one. `Address` has its own; `ldelema` is still listed under "Not yet planned".
 - **Arrays the VM refuses.** The VM allocates at most 0x40000000 elements and 0x7FFFFFFF bytes for one

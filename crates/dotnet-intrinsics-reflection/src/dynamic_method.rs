@@ -964,7 +964,9 @@ impl Prefixes {
         if self.readonly {
             return match instruction {
                 I::LoadElementAddress { param0, .. } => Ok(I::LoadElementAddressReadonly(param0)),
-                _ => Err("readonly prefix requires ldelema".into()),
+                I::Call { param0, .. } => Ok(I::CallReadonly(param0)),
+                I::CallVirtual { param0, .. } => Ok(I::CallVirtualReadonly(param0)),
+                _ => Err("readonly prefix requires ldelema, call or callvirt".into()),
             };
         }
         if self.no_checks != 0 {

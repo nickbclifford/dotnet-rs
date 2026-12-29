@@ -243,7 +243,9 @@ fn body_is_placeholder(
 
     let is_placeholder_exit = |instruction: &Instruction| match instruction {
         Instruction::Call { param0, .. }
+        | Instruction::CallReadonly(param0)
         | Instruction::CallVirtual { param0, .. }
+        | Instruction::CallVirtualReadonly(param0)
         | Instruction::Jump(param0) => {
             let user = match param0 {
                 MethodSource::User(user) => user,

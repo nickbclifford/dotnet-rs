@@ -37,8 +37,6 @@ type RawMethodBodies = HashMap<(TypeIndex, MethodMemberIndex), Option<Arc<RawMet
 /// Original IL and physical header and exception sections of a method body.
 pub struct RawMethodBody {
     pub il: Vec<u8>,
-    /// The byte offset in `il` of each decoded instruction.
-    pub instruction_offsets: Vec<usize>,
     pub local_signature_token: u32,
     pub clauses: Vec<dotnetdll::binary::method::Exception>,
 }
@@ -858,16 +856,6 @@ impl ResolutionS {
             let size = u32::try_from(size)
                 .map_err(|_| ParseError::BadStructure("method body size overflow"))?;
             let il = dll.at_rva(&RVASize { rva, size })?.to_vec();
-            let mut next_offset = 0;
-            let instruction_offsets = raw
-                .body
-                .iter()
-                .map(|instruction| {
-                    let offset = next_offset;
-                    next_offset += instruction.bytesize();
-                    offset
-                })
-                .collect();
             let clauses = raw
                 .data_sections
                 .into_iter()
@@ -878,7 +866,6 @@ impl ResolutionS {
                 .collect();
             Ok(Some(Arc::new(RawMethodBody {
                 il,
-                instruction_offsets,
                 local_signature_token: token,
                 clauses,
             })))

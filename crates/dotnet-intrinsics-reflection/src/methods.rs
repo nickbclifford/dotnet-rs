@@ -1070,6 +1070,12 @@ fn method_implementation_flags(method: &MethodDescription) -> i32 {
     if method_def.preserve_sig {
         flags |= 0x0080;
     }
+    if method_def.aggressive_inlining {
+        flags |= 0x0100;
+    }
+    if method_def.aggressive_optimization {
+        flags |= 0x0200;
+    }
     if method_def.internal_call {
         flags |= 0x1000;
     }

@@ -16,7 +16,7 @@ use dotnet_types::{
 use dotnet_value::{StackValue, object::ObjectRef, pointer::PointerOrigin};
 
 const ACCESS_VIOLATION_MSG: &str = "Attempted to read or write protected memory.";
-use super::objects::array_accessors::{call_accessor, unsupported_accessor};
+use super::objects::array_accessors::{ElementTypeCheck, call_accessor, unsupported_accessor};
 use dotnet_macros::dotnet_instruction;
 use dotnet_runtime_resolver::MethodTokenTarget;
 use dotnetdll::prelude::*;
@@ -62,6 +62,41 @@ pub fn call<'gc, T: VmCallOps<'gc>>(
         ctx.unified_dispatch_tail(UnifiedDispatchTarget::Source(param0), None)
     } else {
         ctx.unified_dispatch(UnifiedDispatchTarget::Source(param0), None)
+    }
+}
+
+/// Runs `source` if it names an array accessor, without `Address`'s element type check. The
+/// prefix is only valid on `Address` (ECMA-335 III.2.3); on any other method it has nothing to
+/// change, and the caller runs the call as if it were not there.
+fn call_readonly_accessor<'gc, T: VesOps<'gc>>(
+    ctx: &mut T,
+    source: &MethodSource,
+) -> Option<StepResult> {
+    match ctx
+        .resolver()
+        .find_generic_method(source, &ctx.current_context())
+    {
+        Ok(MethodTokenTarget::ArrayAccessor(target)) => {
+            Some(call_accessor(ctx, &target, ElementTypeCheck::Skipped))
+        }
+        Ok(MethodTokenTarget::Method(..)) => None,
+        Err(error) => Some(StepResult::Error(error.into())),
+    }
+}
+
+#[dotnet_instruction(CallReadonly(param0))]
+pub fn call_readonly<'gc, T: VesOps<'gc>>(ctx: &mut T, param0: &MethodSource) -> StepResult {
+    match call_readonly_accessor(ctx, param0) {
+        Some(result) => result,
+        None => ctx.unified_dispatch(UnifiedDispatchTarget::Source(param0), None),
+    }
+}
+
+#[dotnet_instruction(CallVirtualReadonly(param0))]
+pub fn callvirt_readonly<'gc, T: VesOps<'gc>>(ctx: &mut T, param0: &MethodSource) -> StepResult {
+    match call_readonly_accessor(ctx, param0) {
+        Some(result) => result,
+        None => dispatch_callvirt(ctx, param0, false),
     }
 }
 
@@ -197,7 +232,7 @@ fn dispatch_callvirt<'gc, T: VesOps<'gc>>(
     let (base_method, lookup) = match target {
         MethodTokenTarget::Method(method, lookup) => (method, lookup),
         MethodTokenTarget::ArrayAccessor(target) => {
-            return call_accessor(ctx, &target);
+            return call_accessor(ctx, &target, ElementTypeCheck::Exact);
         }
     };
     if base_method.signature().calling_convention == CallingConvention::Vararg {

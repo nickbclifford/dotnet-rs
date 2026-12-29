@@ -1,6 +1,8 @@
 use crate::{
     BasePointer, ByteOffset, MethodInfo, ResolutionContext, StepResult,
-    instructions::objects::array_accessors::{call_accessor, unsupported_accessor},
+    instructions::objects::array_accessors::{
+        ElementTypeCheck, call_accessor, unsupported_accessor,
+    },
     resolution::{TypeResolutionExt, ValueResolution},
     stack::{
         context::VesContext,
@@ -86,10 +88,20 @@ fn vmt_dispatch_shadow_enabled() -> bool {
 #[cold]
 #[inline(never)]
 fn no_body_in_executing_method_step_result(method: &MethodDescription) -> StepResult {
+    // `MethodDescription::body` drops the reason. Ask again, so that a body dotnetdll could not
+    // decode is told apart from a method that has none.
+    let reason = match method
+        .resolution()
+        .definition()
+        .method_body(method.method_index())
+    {
+        Ok(_) => String::new(),
+        Err(error) => format!(" ({error})"),
+    };
     StepResult::Error(
         crate::error::ExecutionError::NotImplemented(
             format!(
-                "no body in executing method: {}.{}",
+                "no body in executing method: {}.{}{reason}",
                 method.parent.type_name(),
                 method.method().name
             )
@@ -1298,7 +1310,7 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
                     // The VES runs an accessor in place, so there is no frame to push or, for a
                     // tail call, to replace.
                     Ok(MethodTokenTarget::ArrayAccessor(target)) => {
-                        return call_accessor(self, &target);
+                        return call_accessor(self, &target, ElementTypeCheck::Exact);
                     }
                     Err(e) => return StepResult::Error(e.into()),
                 }

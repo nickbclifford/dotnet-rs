@@ -841,6 +841,7 @@ fn execute_cil_program_with_loader_result(
             Instruction::Return,
         ],
         data_sections: vec![],
+        decoded_offsets: None,
     };
     methods.push(MethodSource::User(UserMethod::Definition(res.push_method(
         type_idx,
@@ -917,6 +918,7 @@ fn execute_cil_program_with_loader_result(
         },
         instructions,
         data_sections: vec![],
+        decoded_offsets: None,
     };
 
     let method = Method::new(
@@ -946,6 +948,7 @@ fn execute_cil_program_with_loader_result(
             },
             instructions: vec![Instruction::LoadNull, Instruction::Pop, Instruction::Return],
             data_sections: vec![],
+            decoded_offsets: None,
         };
         methods.push(MethodSource::User(UserMethod::Definition(res.push_method(
             type_idx,

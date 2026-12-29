@@ -1585,6 +1585,8 @@ mod tests {
             no_inlining: false,
             no_optimization: false,
             runtime_async: false,
+            aggressive_inlining: false,
+            aggressive_optimization: false,
         };
 
         // TypeDefinition "MyClass": property "Value" with a getter, but methods is EMPTY.

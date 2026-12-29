@@ -746,6 +746,7 @@ impl<'a> Reachability<'a> {
         for instruction in &body.instructions {
             match instruction {
                 Instruction::Call { param0, .. }
+                | Instruction::CallReadonly(param0)
                 | Instruction::LoadMethodPointer(param0)
                 | Instruction::Jump(param0) => {
                     for target in self.targets(resolution, param0) {
@@ -754,6 +755,7 @@ impl<'a> Reachability<'a> {
                 }
                 Instruction::CallVirtual { param0, .. }
                 | Instruction::CallVirtualTail(param0)
+                | Instruction::CallVirtualReadonly(param0)
                 | Instruction::LoadVirtualMethodPointer { param0, .. } => {
                     for target in self.targets(resolution, param0) {
                         self.edge(vertex, self.dispatch_vertex(target), false);

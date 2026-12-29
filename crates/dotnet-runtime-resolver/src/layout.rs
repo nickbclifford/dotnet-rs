@@ -273,7 +273,7 @@ impl LayoutFactory {
                     };
                 }
                 let total_size = match e {
-                    Some(ExplicitLayout { class_size }) => (base_size + class_size).max(offset),
+                    Some(ExplicitLayout { class_size, .. }) => (base_size + class_size).max(offset),
                     None => offset,
                 };
 

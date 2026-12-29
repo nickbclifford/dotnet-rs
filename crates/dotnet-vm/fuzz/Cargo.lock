@@ -176,7 +176,7 @@ dependencies = [
  "dotnet-types",
  "dotnet-utils",
  "dotnet-value",
- "dotnetdll 0.5.2",
+ "dotnetdll 0.6.0",
  "gc-arena",
  "hashbrown 0.17.1",
  "serde",
@@ -199,7 +199,7 @@ dependencies = [
  "dotnet-value",
  "dotnet-vm-data",
  "dotnet-vm-ops",
- "dotnetdll 0.5.2",
+ "dotnetdll 0.6.0",
 ]
 
 [[package]]
@@ -212,7 +212,7 @@ dependencies = [
  "dotnet-value",
  "dotnet-vm-data",
  "dotnet-vm-ops",
- "dotnetdll 0.5.2",
+ "dotnetdll 0.6.0",
 ]
 
 [[package]]
@@ -224,7 +224,7 @@ dependencies = [
  "dotnet-value",
  "dotnet-vm-data",
  "dotnet-vm-ops",
- "dotnetdll 0.5.2",
+ "dotnetdll 0.6.0",
 ]
 
 [[package]]
@@ -240,7 +240,7 @@ dependencies = [
  "dotnet-value",
  "dotnet-vm-data",
  "dotnet-vm-ops",
- "dotnetdll 0.5.2",
+ "dotnetdll 0.6.0",
  "tracing",
 ]
 
@@ -255,7 +255,7 @@ dependencies = [
  "dotnet-value",
  "dotnet-vm-data",
  "dotnet-vm-ops",
- "dotnetdll 0.5.2",
+ "dotnetdll 0.6.0",
 ]
 
 [[package]]
@@ -269,7 +269,7 @@ dependencies = [
  "dotnet-value",
  "dotnet-vm-data",
  "dotnet-vm-ops",
- "dotnetdll 0.5.2",
+ "dotnetdll 0.6.0",
  "gc-arena",
 ]
 
@@ -283,7 +283,7 @@ dependencies = [
  "dotnet-value",
  "dotnet-vm-data",
  "dotnet-vm-ops",
- "dotnetdll 0.5.2",
+ "dotnetdll 0.6.0",
 ]
 
 [[package]]
@@ -297,7 +297,7 @@ dependencies = [
  "dotnet-value",
  "dotnet-vm-data",
  "dotnet-vm-ops",
- "dotnetdll 0.5.2",
+ "dotnetdll 0.6.0",
 ]
 
 [[package]]
@@ -339,7 +339,7 @@ dependencies = [
  "dotnet-value",
  "dotnet-vm-data",
  "dotnet-vm-ops",
- "dotnetdll 0.5.2",
+ "dotnetdll 0.6.0",
  "gc-arena",
  "libffi",
  "libloading",
@@ -374,7 +374,7 @@ dependencies = [
  "dotnet-types",
  "dotnet-utils",
  "dotnet-value",
- "dotnetdll 0.5.2",
+ "dotnetdll 0.6.0",
  "hashbrown 0.17.1",
  "tracing",
 ]
@@ -400,7 +400,7 @@ version = "0.1.0"
 dependencies = [
  "arbitrary",
  "dotnet-utils",
- "dotnetdll 0.5.2",
+ "dotnetdll 0.6.0",
  "gc-arena",
  "lru",
  "thiserror",
@@ -426,7 +426,7 @@ dependencies = [
  "dotnet-profiler",
  "dotnet-types",
  "dotnet-utils",
- "dotnetdll 0.5.2",
+ "dotnetdll 0.6.0",
  "gc-arena",
  "hashbrown 0.17.1",
  "smallvec",
@@ -463,7 +463,7 @@ dependencies = [
  "dotnet-value",
  "dotnet-vm-data",
  "dotnet-vm-ops",
- "dotnetdll 0.5.2",
+ "dotnetdll 0.6.0",
  "gc-arena",
  "hashbrown 0.17.1",
  "loom",
@@ -485,7 +485,7 @@ dependencies = [
  "dotnet-types",
  "dotnet-utils",
  "dotnet-value",
- "dotnetdll 0.5.2",
+ "dotnetdll 0.6.0",
  "gc-arena",
  "smallvec",
 ]
@@ -516,7 +516,7 @@ dependencies = [
  "dotnet-utils",
  "dotnet-value",
  "dotnet-vm-data",
- "dotnetdll 0.5.2",
+ "dotnetdll 0.6.0",
  "gc-arena",
 ]
 
@@ -543,9 +543,9 @@ dependencies = [
 
 [[package]]
 name = "dotnetdll"
-version = "0.5.2"
+version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d13544894ce123ab50befbc2dcd167886152a0ad9a4e93cd926ff736edce811f"
+checksum = "2157b7bf29ebb9a5503c33e59e73cecc22fca69bbe90fbd7fac474dfc7e0b1f6"
 dependencies = [
  "bitfield",
  "bitvec",
@@ -564,9 +564,9 @@ dependencies = [
 
 [[package]]
 name = "dotnetdll-macros"
-version = "0.2.2"
+version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a16fcef7e86ef82cad586ce7a293d0044a526a3111d1d17341a753609781a732"
+checksum = "8b4cccb89a00de085e2af9d558bd3cddd62b256c4d73f9506b83d8a8614a8a86"
 dependencies = [
  "heck",
  "proc-macro2",

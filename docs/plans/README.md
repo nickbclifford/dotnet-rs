@@ -138,9 +138,6 @@ Evidence and IDs (p01…, R01…) are defined in the
 - **Array gaps left by the December correctness batch:**
   - `Array.GetValue(int, int)` and the other multi-index overloads are not implemented.
   - `ldelema` does not perform the covariance check of ECMA-335 III.4.9 (`stelem` does).
-  - `readonly. call T[,]::Address`, which C# emits for `a[i, j].ToString()` and `in a[i, j]` when `T`
-    is a type parameter, makes the method body fail to decode: dotnetdll 0.5.2 allows `readonly.`
-    before `ldelema` only. The dynamic-method decoder has the same rule.
   - `ldftn`, `ldvirtftn` and `ldtoken` of an array accessor stop with a "not implemented" error; the
     CLR accepts them. `call` of an array constructor does too, where the CLR throws
     `InvalidProgramException`.

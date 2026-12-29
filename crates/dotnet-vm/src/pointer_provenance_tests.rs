@@ -80,6 +80,7 @@ fn corlib_resolution(module: &'static str, assembly: &'static str) -> Resolution
                 },
                 instructions: vec![Instruction::Return],
                 data_sections: vec![],
+                decoded_offsets: None,
             }),
         ),
     );
@@ -108,6 +109,7 @@ fn corlib_resolution(module: &'static str, assembly: &'static str) -> Resolution
                 },
                 instructions: vec![Instruction::Return],
                 data_sections: vec![],
+                decoded_offsets: None,
             }),
         ),
     );

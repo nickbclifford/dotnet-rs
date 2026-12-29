@@ -33,12 +33,9 @@ fn frame_at(frames: ObjectRef<'_>, index: i32) -> Result<TraceFrame, VmError> {
 }
 
 fn il_offset(frame: &TraceFrame) -> Option<i32> {
-    let method = &frame.method;
-    let body = method
-        .resolution()
-        .raw_method_body(method.parent.index, method.method_member_index)?
-        .ok()??;
-    i32::try_from(*body.instruction_offsets.get(frame.instruction?)?).ok()
+    // A body the VM built itself has no offsets.
+    let offsets = frame.method.body()?.decoded_offsets.as_ref()?;
+    i32::try_from(offsets.get(frame.instruction?)?).ok()
 }
 
 /// Replaces the top `arguments` operands with the reflection object for the method's definition,

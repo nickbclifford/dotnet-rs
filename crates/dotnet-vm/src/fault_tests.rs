@@ -60,6 +60,7 @@ mod tests {
                             },
                             instructions: vec![Instruction::Return],
                             data_sections: vec![],
+                            decoded_offsets: None,
                         }),
                     ),
                 );
@@ -80,6 +81,7 @@ mod tests {
                             },
                             instructions: vec![Instruction::Return],
                             data_sections: vec![],
+                            decoded_offsets: None,
                         }),
                     ),
                 );

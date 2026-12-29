@@ -118,6 +118,7 @@ macro_rules! make_test_method {
             },
             instructions: $instructions,
             data_sections: make_test_method!(@data_sections $($data_sections)?),
+            decoded_offsets: None,
         }
     };
     (@locals $locals:expr) => {

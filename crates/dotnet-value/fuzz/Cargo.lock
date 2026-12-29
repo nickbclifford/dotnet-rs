@@ -207,9 +207,9 @@ dependencies = [
 
 [[package]]
 name = "dotnetdll"
-version = "0.5.2"
+version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d13544894ce123ab50befbc2dcd167886152a0ad9a4e93cd926ff736edce811f"
+checksum = "2157b7bf29ebb9a5503c33e59e73cecc22fca69bbe90fbd7fac474dfc7e0b1f6"
 dependencies = [
  "bitfield",
  "bitvec",
@@ -228,9 +228,9 @@ dependencies = [
 
 [[package]]
 name = "dotnetdll-macros"
-version = "0.2.2"
+version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a16fcef7e86ef82cad586ce7a293d0044a526a3111d1d17341a753609781a732"
+checksum = "8b4cccb89a00de085e2af9d558bd3cddd62b256c4d73f9506b83d8a8614a8a86"
 dependencies = [
  "heck",
  "proc-macro2",

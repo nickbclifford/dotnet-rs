@@ -357,6 +357,10 @@ diff_test!(
     "tests/fixtures/arrays/general_array_refs_42.cs"
 );
 diff_test!(
+    general_array_readonly_address_matches_dotnet,
+    "tests/fixtures/arrays/general_array_readonly_address_42.cs"
+);
+diff_test!(
     general_array_set_checks_type_matches_dotnet,
     "tests/fixtures/arrays/general_array_set_checks_type_42.cs"
 );
