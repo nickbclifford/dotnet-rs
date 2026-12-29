@@ -137,6 +137,7 @@ FOREIGN = {'executor::native_substring_tests::' + name for name in (
     'thread_static_gc_on_worker_exit',
     'condition_wait_tests::dedicated_finalizer_thread_claims_runs_and_completes_collected_finalizer')}
 HANDLES_MT = {'executor::executor_collection_tests::dependent_handle_chain_survives_and_clears'}
+ASYNC = {'stack::runtime_async::tests::suspended_chain_survives_collection'}
 COLLECTION_MT = {'executor::executor_collection_tests::' + name for name in (
     'arena_lifetime_vm_collection_fixed_point_payload_and_reclamation',
     'arena_lifetime_vm_collection',
@@ -279,6 +280,9 @@ class CrossArenaManifestTests(unittest.TestCase):
             handles = {selector for crate, selector in seen[config]
                        if crate == 'dotnet-vm' and selector in HANDLES_MT}
             self.assertEqual(handles, HANDLES_MT if config == 'multithreading' else set())
+            suspended = {selector for crate, selector in seen[config]
+                         if crate == 'dotnet-vm' and selector.startswith('stack::runtime_async::')}
+            self.assertEqual(suspended, ASYNC)
 
     def test_strict_core_is_isolated_and_guarded(self):
         strict = JOB[JOB.index('      - name: Isolated strict-provenance controls'):
