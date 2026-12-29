@@ -1,7 +1,7 @@
 use crate::ReflectionIntrinsicHost;
 use crate::invoke_args::{
-    ArgPlan, ParamShape, nullable_with_value, param_shape, plan_argument, receiver_fits,
-    widen_boxed,
+    ArgPlan, ParamShape, heap_type_name, nullable_with_value, param_shape, plan_argument,
+    receiver_fits, type_name, type_shape, widen_boxed,
 };
 use dotnet_intrinsics_delegates::helpers::{
     set_delegate_multicast_targets, set_delegate_target_method,
@@ -848,8 +848,13 @@ pub fn intrinsic_method_handle_get_function_pointer<'gc, T: ReflectionIntrinsicH
             "Value cannot be null. (Parameter 'Invalid handle.')",
         );
     }
-    let (method, lookup) =
-        dotnet_vm_ops::vm_try!(crate::common::resolve_runtime_method(ctx, method_obj));
+    let Ok((method, lookup)) = crate::common::resolve_runtime_method(ctx, method_obj) else {
+        // The support library's `ArrayMethodInfo` or `ArrayConstructorInfo`.
+        return ctx.throw_by_name_with_message(
+            "System.NotSupportedException",
+            "The members of an array type have no function pointers.",
+        );
+    };
     let index = crate::common::get_runtime_method_index(ctx, method, lookup);
     ctx.push_isize(dotnet_types::runtime::managed_method_pointer(index));
     StepResult::Continue
@@ -1150,20 +1155,69 @@ fn argument_mismatch<'gc, T: ReflectionIntrinsicHost<'gc>>(
     arg: ObjectRef<'gc>,
     shape: &ParamShape,
 ) -> StepResult {
-    let actual = if arg.0.is_none() {
-        "null".to_string()
-    } else {
-        ctx.get_heap_description(arg)
-            .map(|td| td.type_name())
-            .unwrap_or_else(|_| "object".to_string())
-    };
+    let actual = heap_type_name(ctx, arg);
+    let wanted = type_name(ctx, &shape.concrete);
     ctx.throw_by_name_with_message(
         "System.ArgumentException",
-        &format!(
-            "Object of type '{actual}' cannot be converted to type '{}'.",
-            shape.td.type_name()
-        ),
+        &format!("Object of type '{actual}' cannot be converted to type '{wanted}'."),
     )
+}
+
+/// The value `arg` becomes when it is passed to a parameter of type `shape` by value, or the CLR's
+/// `ArgumentException` if it cannot be.
+fn convert_argument<'gc, T: ReflectionIntrinsicHost<'gc>>(
+    ctx: &mut T,
+    arg: ObjectRef<'gc>,
+    shape: &ParamShape,
+) -> Result<StackValue<'gc>, StepResult> {
+    let value =
+        match plan_argument(ctx, arg, shape, false).map_err(|e| StepResult::Error(e.into()))? {
+            ArgPlan::Reject => return Err(argument_mismatch(ctx, arg, shape)),
+            ArgPlan::Reference => StackValue::ObjectRef(arg),
+            ArgPlan::Exact => {
+                let value = arg.as_heap_storage(|s| match s {
+                    HeapStorage::Boxed(o) => Some(
+                        o.instance_storage
+                            .with_data(|data| ctx.read_cts_value(&shape.representation(), data)),
+                    ),
+                    _ => None,
+                });
+                match value {
+                    Some(Ok(v)) => v.into_stack(),
+                    Some(Err(e)) => return Err(StepResult::Error(e.into())),
+                    None => return Err(argument_mismatch(ctx, arg, shape)),
+                }
+            }
+            ArgPlan::Widen { from, to } => match widen_boxed(arg, from, to) {
+                Some(value) => value,
+                None => return Err(argument_mismatch(ctx, arg, shape)),
+            },
+            ArgPlan::NullableSome => nullable_with_value(ctx, shape, arg)?,
+            ArgPlan::Default => {
+                let instance = ctx
+                    .reflection_new_object_with_lookup(shape.td, &shape.concrete.make_lookup())
+                    .map_err(|e| StepResult::Error(e.into()))?;
+                match instance
+                    .instance_storage
+                    .with_data(|data| ctx.read_cts_value(&shape.representation(), data))
+                {
+                    Ok(v) => v.into_stack(),
+                    Err(e) => return Err(StepResult::Error(e.into())),
+                }
+            }
+        };
+    Ok(value)
+}
+
+/// [`convert_argument`] for a type that no method signature names, such as an array's element type.
+pub fn convert_to_type<'gc, T: ReflectionIntrinsicHost<'gc>>(
+    ctx: &mut T,
+    arg: ObjectRef<'gc>,
+    ty: &ConcreteType,
+) -> Result<StackValue<'gc>, StepResult> {
+    let shape = type_shape(ctx, ty.clone(), &ty.make_lookup())
+        .map_err(|error| StepResult::Error(error.into()))?;
+    convert_argument(ctx, arg, &shape)
 }
 
 fn unbox_param_to_stack_value<'gc, T: ReflectionIntrinsicHost<'gc>>(
@@ -1209,43 +1263,7 @@ fn unbox_param_to_stack_value<'gc, T: ReflectionIntrinsicHost<'gc>>(
         ParameterType::Value(t) => {
             let shape =
                 param_shape(ctx, method, lookup, t).map_err(|e| StepResult::Error(e.into()))?;
-            let stack_value = match plan_argument(ctx, arg, &shape, false)
-                .map_err(|e| StepResult::Error(e.into()))?
-            {
-                ArgPlan::Reject => return Err(argument_mismatch(ctx, arg, &shape)),
-                ArgPlan::Reference => StackValue::ObjectRef(arg),
-                ArgPlan::Exact => {
-                    let value = arg.as_heap_storage(|s| match s {
-                        HeapStorage::Boxed(o) => Some(
-                            o.instance_storage
-                                .with_data(|data| ctx.read_cts_value(&shape.concrete, data)),
-                        ),
-                        _ => None,
-                    });
-                    match value {
-                        Some(Ok(v)) => v.into_stack(),
-                        Some(Err(e)) => return Err(StepResult::Error(e.into())),
-                        None => return Err(argument_mismatch(ctx, arg, &shape)),
-                    }
-                }
-                ArgPlan::Widen { from, to } => match widen_boxed(arg, from, to) {
-                    Some(value) => value,
-                    None => return Err(argument_mismatch(ctx, arg, &shape)),
-                },
-                ArgPlan::NullableSome => nullable_with_value(ctx, &shape, arg)?,
-                ArgPlan::Default => {
-                    let instance = ctx
-                        .reflection_new_object_with_lookup(shape.td, &shape.concrete.make_lookup())
-                        .map_err(|e| StepResult::Error(e.into()))?;
-                    match instance
-                        .instance_storage
-                        .with_data(|data| ctx.read_cts_value(&shape.concrete, data))
-                    {
-                        Ok(v) => v.into_stack(),
-                        Err(e) => return Err(StepResult::Error(e.into())),
-                    }
-                }
-            };
+            let stack_value = convert_argument(ctx, arg, &shape)?;
             Ok(UnboxedInvokeArg {
                 stack_value,
                 replacement_box: None,
@@ -1405,6 +1423,35 @@ fn parameter_is_byref_like<'gc, T: ReflectionIntrinsicHost<'gc>>(
         ParameterType::Value(ty) | ParameterType::Ref(ty) => param_shape(ctx, method, lookup, ty)
             .is_ok_and(|shape| crate::invoke_args::is_byref_like(ctx, &shape.td)),
     }
+}
+
+/// Throw the CLR's exception when reflection cannot create an instance of the type that declares
+/// `constructor`: an abstract class, an open generic type or a byref-like type. Called before
+/// arguments are marshalled.
+pub fn validate_construct<'gc, T: ReflectionIntrinsicHost<'gc>>(
+    ctx: &mut T,
+    constructor: &MethodDescription,
+    lookup: &GenericLookup,
+) -> Result<(), StepResult> {
+    let parent = constructor.parent;
+    let reason = if parent.definition().flags.abstract_type {
+        "it is an abstract class"
+    } else if parent.definition().generic_parameters.len() > lookup.type_generics.len() {
+        "Type.ContainsGenericParameters is true"
+    } else if crate::invoke_args::is_byref_like(ctx, &parent) {
+        return Err(ctx.throw_by_name_with_message(
+            "System.Reflection.TargetException",
+            "Exception of type 'System.Reflection.TargetException' was thrown.",
+        ));
+    } else {
+        return Ok(());
+    };
+    let message = format!(
+        "Cannot create an instance of {} because {reason}.",
+        crate::common::declaring_type_for_definition(ctx, parent)
+            .display_name(ctx.loader().as_ref())
+    );
+    Err(ctx.throw_by_name_with_message("System.MemberAccessException", &message))
 }
 
 /// Throw the CLR's `NotSupportedException` when `method` returns a byref-like value, which

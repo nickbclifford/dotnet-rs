@@ -1803,6 +1803,19 @@ impl<'gc> NativeBackend<'gc> for Adapter<'_, '_, 'gc> {
                 let target = self
                     .entry_method
                     .cloned_own_method_arg(self.entry_generics, 0)?;
+                if target.as_array().is_some()
+                    && let Some(array) = dotnet_types::runtime::runtime_type_from_concrete(
+                        self.context.loader().as_ref(),
+                        &target,
+                    )
+                {
+                    let step = dotnet_intrinsics_reflection::types::throw_not_creatable(
+                        self.context,
+                        &array,
+                        dotnet_intrinsics_reflection::types::UNSUPPORTED_TYPE,
+                    );
+                    return Err(reflection_prepare_error(self.context, step));
+                }
                 let td = self
                     .context
                     .shared
@@ -1836,16 +1849,18 @@ impl<'gc> NativeBackend<'gc> for Adapter<'_, '_, 'gc> {
                         })?;
                 (method, lookup, None, ObjectRef(None))
             }
-            [StackValue::ObjectRef(target), StackValue::Int32(_)]
-            | [
+            // `Activator.CreateInstance(type, nonPublic)`, or
+            // `RuntimeType.CreateInstanceDefaultCtor(publicOnly, wrapExceptions)`.
+            [
                 StackValue::ObjectRef(target),
-                StackValue::Int32(_),
-                StackValue::Int32(_),
-            ] => {
+                StackValue::Int32(flag),
+                wrap @ ..,
+            ] if matches!(wrap, [] | [StackValue::Int32(_)]) => {
+                let non_public = (*flag != 0) == wrap.is_empty();
                 match dotnet_intrinsics_reflection::types::activator_target(
                     self.context,
                     *target,
-                    ObjectRef(None),
+                    non_public,
                 )
                 .map_err(|step| reflection_prepare_error(self.context, step))?
                 {
@@ -1861,29 +1876,6 @@ impl<'gc> NativeBackend<'gc> for Adapter<'_, '_, 'gc> {
                 }
             }
 
-            [
-                StackValue::ObjectRef(target),
-                StackValue::ObjectRef(parameters),
-            ] => {
-                let (target, parameters) = (*target, *parameters);
-                match dotnet_intrinsics_reflection::types::activator_target(
-                    self.context,
-                    target,
-                    parameters,
-                )
-                .map_err(|step| reflection_prepare_error(self.context, step))?
-                {
-                    dotnet_intrinsics_reflection::types::ActivatorTarget::Constructor(
-                        method,
-                        generics,
-                    ) => (method, generics, None, parameters),
-                    dotnet_intrinsics_reflection::types::ActivatorTarget::Default(value) => {
-                        return Ok(dotnet_vm_ops::effects::NativeReflectionPlan::Value(
-                            StackValue::ObjectRef(value),
-                        ));
-                    }
-                }
-            }
             [
                 StackValue::ObjectRef(obj),
                 receiver,
@@ -1929,6 +1921,14 @@ impl<'gc> NativeBackend<'gc> for Adapter<'_, '_, 'gc> {
                 &method,
                 &generics,
                 receiver,
+            )
+            .map_err(|step| reflection_prepare_error(self.context, step))?;
+        }
+        if is_constructor && receiver.is_none() {
+            dotnet_intrinsics_reflection::methods::validate_construct(
+                self.context,
+                &method,
+                &generics,
             )
             .map_err(|step| reflection_prepare_error(self.context, step))?;
         }

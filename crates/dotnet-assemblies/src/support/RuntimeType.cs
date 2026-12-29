@@ -10,7 +10,31 @@ internal class RuntimeType : TypeInfo
 {
     [RuntimeSlot(RuntimeSlotId.RuntimeTypeIndex)]
     [UsedImplicitly] private nint index;
-    
+
+    // Set once for an array type, so that reflection returns the same objects each time.
+    private ArrayTypeMembers? arrayMembers;
+
+    /// <summary>The members the VES supplies for this array type.</summary>
+    private ArrayTypeMembers ArrayMembers
+    {
+        get
+        {
+            if (Volatile.Read(ref arrayMembers) is null)
+                Interlocked.CompareExchange(ref arrayMembers, new ArrayTypeMembers(this), null);
+            return arrayMembers!;
+        }
+    }
+
+    /// <summary>
+    /// The value to pass to a parameter of this type for <paramref name="value"/>: the conversions of
+    /// CoreLib's <c>RuntimeType.CheckValue</c>, which <c>MethodBase.Invoke</c> applies.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.InternalCall)]
+    internal extern object? CheckValue(object? value);
+
+    [MethodImpl(MethodImplOptions.InternalCall)]
+    public override extern bool IsInstanceOfType(object? o);
+
     [MethodImpl(MethodImplOptions.InternalCall)]
     public override extern Type MakeGenericType(params Type[] typeArguments);
 
@@ -36,6 +60,17 @@ internal class RuntimeType : TypeInfo
 
         if (c == this)
             return true;
+
+        // Pointers and byrefs convert to nothing but themselves.
+        if (IsPointer || IsByRef || c.IsPointer || c.IsByRef)
+            return false;
+
+        if (this == typeof(object))
+            return true;
+
+        if (c is RuntimeType source && !ContainsGenericParameters && !source.ContainsGenericParameters)
+            return source.CanCastTo(this)
+                || (IsGenericType && GetGenericTypeDefinition() == typeof(Nullable<>) && GetGenericArguments()[0] == c);
 
         // Check inheritance
         var baseType = c.BaseType;
@@ -66,14 +101,15 @@ internal class RuntimeType : TypeInfo
             }
         }
 
-        // Check nullable value types
-        if (c.IsValueType && IsGenericType && GetGenericTypeDefinition() == typeof(Nullable<>))
-        {
-            return GetGenericArguments()[0] == c;
-        }
-
         return false;
     }
+
+    /// <summary>
+    /// Whether an instance of this closed type is one of <paramref name="target"/>, which is closed too:
+    /// the rule of the cast instructions, as in CoreLib's <c>RuntimeTypeHandle.CanCastTo</c>.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.InternalCall)]
+    private extern bool CanCastTo(Type target);
 
     public new bool IsAssignableTo(Type? targetType)
     {
@@ -315,24 +351,22 @@ internal class RuntimeType : TypeInfo
         for (var i = 0; i < args.Length; i++)
             argumentTypes[i] = args[i]?.GetType();
 
-        var all = GetConstructors(bindingAttr);
-        var candidates = new MethodBase[all.Length];
-        var count = 0;
-        foreach (var constructor in all)
+        var accepting = new List<MethodBase>();
+        foreach (var constructor in GetConstructors(bindingAttr))
         {
             if (MethodAcceptsArity(constructor, bindingAttr, argumentTypes))
-                candidates[count++] = constructor;
+                accepting.Add(constructor);
         }
-        if (count == 0)
+        if (accepting.Count == 0)
             throw new MissingMethodException($"Constructor on type '{FullName}' not found.");
-        if (count != candidates.Length)
-            Array.Resize(ref candidates, count);
+        var candidates = accepting.ToArray();
 
         MethodBase? selected;
-        object? state;
+        object? state = null;
         try
         {
-            selected = binder.BindToMethod(bindingAttr, candidates, ref args, null, culture, null, out state);
+            selected = binder == DefaultBinder ? FindExactMatch(candidates, argumentTypes) : null;
+            selected ??= binder.BindToMethod(bindingAttr, candidates, ref args, null, culture, null, out state);
         }
         catch (MissingMethodException inner)
         {
@@ -348,7 +382,7 @@ internal class RuntimeType : TypeInfo
             return CreateInstanceDefaultCtor(publicOnly: false, wrapExceptions);
         }
 
-        var result = ((ConstructorInfo)selected).Invoke(bindingAttr, binder, args, culture);
+        var result = ((System.Reflection.ConstructorInfo)selected).Invoke(bindingAttr, binder, args, culture);
         if (state != null)
             binder.ReorderArgumentArray(ref args, state);
         return result;
@@ -413,39 +447,85 @@ internal class RuntimeType : TypeInfo
     [MethodImpl(MethodImplOptions.InternalCall)]
     protected override extern TypeAttributes GetAttributeFlagsImpl();
 
-    protected override ConstructorInfo? GetConstructorImpl(
+    // The metadata queries below return the members of this type and its base types. An array type
+    // has no metadata, so for one they start at System.Array, and the members the VES supplies come
+    // from ArrayMembers.
+
+    protected override System.Reflection.ConstructorInfo? GetConstructorImpl(
         BindingFlags bindingAttr, Binder? binder, CallingConventions callConvention,
         Type[] types, ParameterModifier[]? modifiers)
     {
         // CoreLib uses exact matching before consulting a binder and ignores callConvention here.
-        if (binder == null || (bindingAttr & BindingFlags.ExactBinding) != 0)
+        if (!IsArray && (binder == null || (bindingAttr & BindingFlags.ExactBinding) != 0))
             return GetConstructorDefault(bindingAttr, types);
 
         var candidates = new List<MethodBase>();
         foreach (var constructor in GetConstructors(bindingAttr))
         {
-            if (constructor.GetParameters().Length == types.Length)
+            if (MethodAcceptsArity(constructor, bindingAttr, types))
                 candidates.Add(constructor);
         }
         if (candidates.Count == 0) return null;
-        if (types.Length == 0 && candidates.Count == 1) return (ConstructorInfo)candidates[0];
-        return binder.SelectMethod(bindingAttr, candidates.ToArray(), types, modifiers) as ConstructorInfo;
+        if (types.Length == 0 && candidates.Count == 1) return (System.Reflection.ConstructorInfo)candidates[0];
+        return (binder ?? DefaultBinder).SelectMethod(bindingAttr, candidates.ToArray(), types, modifiers)
+            as System.Reflection.ConstructorInfo;
     }
 
     [MethodImpl(MethodImplOptions.InternalCall)]
-    private extern ConstructorInfo? GetConstructorDefault(BindingFlags bindingAttr, Type[] types);
+    private extern System.Reflection.ConstructorInfo? GetConstructorDefault(BindingFlags bindingAttr, Type[] types);
 
     [MethodImpl(MethodImplOptions.InternalCall)]
-    public override extern ConstructorInfo[] GetConstructors(BindingFlags bindingAttr);
+    private extern System.Reflection.ConstructorInfo[] GetMetadataConstructors(BindingFlags bindingAttr);
+
+    public override System.Reflection.ConstructorInfo[] GetConstructors(BindingFlags bindingAttr) =>
+        IsArray ? ArrayMembers.Constructors(bindingAttr).ToArray() : GetMetadataConstructors(bindingAttr);
 
     [MethodImpl(MethodImplOptions.InternalCall)]
-    public override extern MemberInfo[] GetMembers(BindingFlags bindingAttr);
+    private extern MemberInfo[] GetMetadataMembers(BindingFlags bindingAttr);
+
+    public override MemberInfo[] GetMembers(BindingFlags bindingAttr)
+    {
+        var members = GetMetadataMembers(bindingAttr);
+        return IsArray ? WithArrayMembers(members, MemberTypes.All, bindingAttr, null) : members;
+    }
 
     [MethodImpl(MethodImplOptions.InternalCall)]
-    public override extern MemberInfo[] GetMember(string name, BindingFlags bindingAttr);
+    private extern MemberInfo[] GetMetadataMembers(string name, MemberTypes type, BindingFlags bindingAttr);
 
-    [MethodImpl(MethodImplOptions.InternalCall)]
-    public override extern MemberInfo[] GetMember(string name, MemberTypes type, BindingFlags bindingAttr);
+    public override MemberInfo[] GetMember(string name, MemberTypes type, BindingFlags bindingAttr)
+    {
+        ArgumentNullException.ThrowIfNull(name);
+        var members = GetMetadataMembers(name, type, bindingAttr);
+        return IsArray ? WithArrayMembers(members, type, bindingAttr, name) : members;
+    }
+
+    /// <summary>
+    /// The members of an array type of the given kinds: its methods, then the inherited ones, then
+    /// its constructors, then the rest of <paramref name="inherited"/>, in an array of the same type.
+    /// </summary>
+    private MemberInfo[] WithArrayMembers(MemberInfo[] inherited, MemberTypes types, BindingFlags bindingAttr, string? name)
+    {
+        var members = new List<MemberInfo>(inherited);
+        if ((types & MemberTypes.Constructor) != 0)
+            members.InsertRange(
+                members.FindLastIndex(member => member is System.Reflection.MethodInfo) + 1,
+                ArrayMembers.Constructors(bindingAttr).Where(member => NameMatches(member.Name, name, bindingAttr)));
+        if ((types & MemberTypes.Method) != 0)
+            members.InsertRange(
+                0, ArrayMembers.Methods(bindingAttr).Where(member => NameMatches(member.Name, name, bindingAttr)));
+        var result = (MemberInfo[])System.Array.CreateInstance(inherited.GetType().GetElementType()!, members.Count);
+        members.CopyTo(result);
+        return result;
+    }
+
+    // A pattern that ends in * matches a prefix, as Type.GetMember documents.
+    private static bool NameMatches(string name, string? pattern, BindingFlags bindingAttr)
+    {
+        if (pattern is null) return true;
+        return pattern.EndsWith('*')
+            ? name.StartsWith(pattern.Substring(0, pattern.Length - 1), NameComparison(bindingAttr))
+            : name.Equals(pattern, NameComparison(bindingAttr));
+    }
 
     [MethodImpl(MethodImplOptions.InternalCall)]
     public override extern EventInfo? GetEvent(string name, BindingFlags bindingAttr);
@@ -465,18 +545,20 @@ internal class RuntimeType : TypeInfo
     [MethodImpl(MethodImplOptions.InternalCall)]
     public override extern Type[] GetInterfaces();
 
-    [MethodImpl(MethodImplOptions.InternalCall)]
-    protected override extern System.Reflection.MethodInfo? GetMethodImpl(
+    // Type's name for "any number of generic parameters", and the same for parameters.
+    private const int AnyCount = -1;
+
+    protected override System.Reflection.MethodInfo? GetMethodImpl(
         string name,
         BindingFlags bindingAttr,
         Binder? binder,
         CallingConventions callConvention,
         Type[]? types,
         ParameterModifier[]? modifiers
-    );
+    ) => GetMethodImpl(name, AnyCount, bindingAttr, binder, callConvention, types, modifiers);
 
-    [MethodImpl(MethodImplOptions.InternalCall)]
-    protected override extern System.Reflection.MethodInfo? GetMethodImpl(
+    // CoreLib's `RuntimeType.GetMethodImplCommon`.
+    protected override System.Reflection.MethodInfo? GetMethodImpl(
         string name,
         int genericParameterCount,
         BindingFlags bindingAttr,
@@ -484,11 +566,93 @@ internal class RuntimeType : TypeInfo
         CallingConventions callConvention,
         Type[]? types,
         ParameterModifier[]? modifiers
-    );
+    )
+    {
+        var candidates = GetMethodCandidates(name, bindingAttr, genericParameterCount, types?.Length ?? AnyCount);
+        if (IsArray && genericParameterCount is (AnyCount or 0))
+            candidates = ArrayMethodCandidates(name, bindingAttr, types).Concat(candidates).ToArray();
+        if (types is not null && (bindingAttr & BindingFlags.ExactBinding) != 0)
+            candidates = AcceptingMethods(candidates, bindingAttr, types);
+        if (candidates.Length == 0) return null;
+        if (candidates.Length == 1 && (types is null || types.Length == 0)) return candidates[0];
+        if (types is null)
+        {
+            // Overloads are ambiguous. Methods that hide each other are not: the most derived one,
+            // which comes first, is the answer.
+            var first = ParameterTypes(candidates[0]);
+            for (var i = 1; i < candidates.Length; i++)
+                if (!SameTypes(first, ParameterTypes(candidates[i])))
+                    throw new AmbiguousMatchException(
+                        $"Ambiguous match found for '{candidates[0].DeclaringType} {candidates[0]}'.");
+            return candidates[0];
+        }
+        if ((binder is null || binder == DefaultBinder) && FindExactMatch(candidates, types) is { } exact)
+            return exact;
+        return (binder ?? DefaultBinder).SelectMethod(bindingAttr, candidates, types, modifiers)
+            as System.Reflection.MethodInfo;
+    }
+
+    // These two are methods of their own so that only the calls that need them allocate a closure.
+    private IEnumerable<System.Reflection.MethodInfo> ArrayMethodCandidates(
+        string name, BindingFlags bindingAttr, Type[]? types) =>
+        ArrayMembers.Methods(bindingAttr).Where(method =>
+            method.Name.Equals(name, NameComparison(bindingAttr))
+            && (types is null || method.GetParameters().Length == types.Length));
+
+    private static System.Reflection.MethodInfo[] AcceptingMethods(
+        System.Reflection.MethodInfo[] candidates, BindingFlags bindingAttr, Type[] types) =>
+        candidates.Where(method => MethodAcceptsArity(method, bindingAttr, types)).ToArray();
+
+    /// <summary>
+    /// The only candidate whose parameter types are exactly <paramref name="types"/>, or null if none
+    /// or several are. The default binder always prefers it, and running the binder costs much more
+    /// than this.
+    /// </summary>
+    private static T? FindExactMatch<T>(T[] candidates, Type?[] types) where T : MethodBase
+    {
+        T? match = null;
+        foreach (var candidate in candidates)
+        {
+            if (!SameTypes(types, ParameterTypes(candidate))) continue;
+            if (match is not null) return null;
+            match = candidate;
+        }
+        return match;
+    }
+
+    private static Type[] ParameterTypes(MethodBase method)
+    {
+        var parameters = method.GetParameters();
+        var types = new Type[parameters.Length];
+        for (var i = 0; i < types.Length; i++) types[i] = parameters[i].ParameterType;
+        return types;
+    }
+
+    private static bool SameTypes(Type?[] left, Type?[] right)
+    {
+        if (left.Length != right.Length) return false;
+        for (var i = 0; i < left.Length; i++)
+            if (left[i] != right[i]) return false;
+        return true;
+    }
+
+    private static StringComparison NameComparison(BindingFlags bindingAttr) =>
+        (bindingAttr & BindingFlags.IgnoreCase) != 0 ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+
+    /// <summary>The methods of this type and its base types with a name and numbers of parameters.</summary>
+    [MethodImpl(MethodImplOptions.InternalCall)]
+    private extern System.Reflection.MethodInfo[] GetMethodCandidates(
+        string name, BindingFlags bindingAttr, int genericParameterCount, int parameterCount);
 
     [MethodImpl(MethodImplOptions.InternalCall)]
-    public override extern System.Reflection.MethodInfo[] GetMethods(BindingFlags bindingAttr);
-    
+    private extern System.Reflection.MethodInfo[] GetMetadataMethods(BindingFlags bindingAttr);
+
+    public override System.Reflection.MethodInfo[] GetMethods(BindingFlags bindingAttr)
+    {
+        var methods = GetMetadataMethods(bindingAttr);
+        return IsArray ? ArrayMembers.Methods(bindingAttr).Concat(methods).ToArray() : methods;
+    }
+
     [MethodImpl(MethodImplOptions.InternalCall)]
     public override extern Type? GetNestedType(string name, BindingFlags bindingAttr);
     
@@ -511,6 +675,20 @@ internal class RuntimeType : TypeInfo
     [MethodImpl(MethodImplOptions.InternalCall)]
     private extern byte[] GetGuid();
     public override Guid GUID => new (GetGuid());
+
+    private string? DefaultMemberName()
+    {
+        for (Type? type = this; type != null; type = type.BaseType)
+        {
+            var attributes = type.GetCustomAttributes(typeof(DefaultMemberAttribute), false);
+            if (attributes.Length != 0)
+                return ((DefaultMemberAttribute)attributes[0]).MemberName;
+        }
+        return null;
+    }
+
+    public override MemberInfo[] GetDefaultMembers() =>
+        DefaultMemberName() is { } name ? GetMember(name) : [];
 
     public override object? InvokeMember(
         string name,
@@ -557,16 +735,7 @@ internal class RuntimeType : TypeInfo
             throw new ArgumentNullException(nameof(name));
         if (name.Length == 0 || name == "[DISPID=0]")
         {
-            Type? defaultType = this;
-            string? defaultName = null;
-            while (defaultType != null && defaultName == null)
-            {
-                var attributes = defaultType.GetCustomAttributes(typeof(DefaultMemberAttribute), false);
-                if (attributes.Length != 0)
-                    defaultName = ((DefaultMemberAttribute)attributes[0]).MemberName;
-                defaultType = defaultType.BaseType;
-            }
-            name = defaultName ?? nameof(ToString);
+            name = DefaultMemberName() ?? nameof(ToString);
         }
 
         if ((invokeAttr & (BindingFlags.GetField | BindingFlags.SetField)) != 0)
@@ -605,8 +774,7 @@ internal class RuntimeType : TypeInfo
                 throw new MissingFieldException($"Field '{name}' on type '{FullName}' was not found.");
         }
 
-        var comparison = (invokeAttr & BindingFlags.IgnoreCase) != 0
-            ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        var comparison = NameComparison(invokeAttr);
         var argumentTypes = new Type?[args.Length];
         var candidates = new List<MethodBase>();
         if ((operations & BindingFlags.InvokeMethod) != 0)
@@ -694,7 +862,7 @@ internal class RuntimeType : TypeInfo
             culture,
             namedParameters,
             out state);
-        if (selected is not MethodInfo method)
+        if (selected is not System.Reflection.MethodInfo method)
             throw new MissingMethodException($"Method '{name}' on type '{FullName}' was not found.");
         try
         {

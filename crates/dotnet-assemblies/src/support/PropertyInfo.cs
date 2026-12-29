@@ -25,6 +25,7 @@ public class PropertyInfo : System.Reflection.PropertyInfo
     public override Type? DeclaringType => declaringType;
     public override Type? ReflectedType => declaringType;
     public override string Name => name ?? string.Empty;
+    public override string ToString() => MemberFormat.Property(this);
 
     public override System.Reflection.MethodInfo[] GetAccessors(bool nonPublic)
     {

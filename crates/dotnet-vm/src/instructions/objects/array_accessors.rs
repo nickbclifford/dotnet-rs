@@ -57,7 +57,7 @@ fn pop_int32s<'gc, T: VesOps<'gc>>(ctx: &mut T, arguments: &mut [i32]) -> Result
 }
 
 /// `newobj` of an array constructor: pops its arguments and pushes the new array.
-pub(super) fn construct_array<'gc, T: VesOps<'gc>>(
+pub(crate) fn construct_array<'gc, T: VesOps<'gc>>(
     ctx: &mut T,
     target: &ArrayAccessorTarget,
 ) -> StepResult {

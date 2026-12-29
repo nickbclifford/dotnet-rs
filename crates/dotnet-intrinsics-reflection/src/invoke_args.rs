@@ -3,7 +3,7 @@
 //! These follow what `MethodBase.Invoke` and the default binder accept in the CLR: exact types,
 //! reference conversions, primitive and enum widening, `null` as `default(T)` for value types, and
 //! `Nullable<T>` accepting `null` or a boxed `T`. The classification is shared by invocation,
-//! constructor selection for `Activator.CreateInstance` and `Type.GetConstructor`.
+//! `Type.GetConstructor`.
 
 use crate::ReflectionIntrinsicHost;
 use dotnet_types::{
@@ -12,6 +12,7 @@ use dotnet_types::{
     error::{TypeResolutionError, VmError},
     generics::{ConcreteType, GenericLookup},
     members::MethodDescription,
+    runtime::{RuntimeType, runtime_type_from_concrete},
 };
 use dotnet_value::{
     StackValue,
@@ -20,10 +21,7 @@ use dotnet_value::{
 };
 use dotnet_vm_data::StepResult;
 pub(crate) use dotnet_vm_ops::primitive_widening::{Prim, widen_boxed};
-use dotnetdll::prelude::{
-    Accessibility, BaseType, MemberAccessibility, MethodMemberIndex, MethodType, ParameterType,
-    TypeSource, UserType,
-};
+use dotnetdll::prelude::{BaseType, MethodType, ParameterType, TypeSource, UserType};
 
 /// A parameter type resolved far enough to classify arguments against it.
 #[derive(Clone)]
@@ -31,6 +29,16 @@ pub(crate) struct ParamShape {
     pub concrete: ConcreteType,
     pub td: TypeDescription,
     pub value_type: bool,
+}
+
+impl ParamShape {
+    /// The type whose representation a converted argument has. A pointer is passed as an `IntPtr`.
+    pub fn representation(&self) -> ConcreteType {
+        match self.concrete.get() {
+            BaseType::ValuePointer(..) | BaseType::FunctionPointer(_) => self.td.into(),
+            _ => self.concrete.clone(),
+        }
+    }
 }
 
 /// How one argument is converted to its parameter.
@@ -59,6 +67,14 @@ pub(crate) fn param_shape<'gc, T: ReflectionIntrinsicHost<'gc>>(
     ty: &MethodType,
 ) -> Result<ParamShape, dotnet_types::error::TypeResolutionError> {
     let concrete = lookup.make_concrete(method.resolution(), ty.clone(), ctx.loader().as_ref())?;
+    type_shape(ctx, concrete, lookup)
+}
+
+pub(crate) fn type_shape<'gc, T: ReflectionIntrinsicHost<'gc>>(
+    ctx: &T,
+    concrete: ConcreteType,
+    lookup: &GenericLookup,
+) -> Result<ParamShape, TypeResolutionError> {
     let td = ctx.loader().find_concrete_type(concrete.clone())?;
     let value_type = ctx.reflection_is_value_type_with_lookup(td, lookup)?;
     Ok(ParamShape {
@@ -165,6 +181,42 @@ fn heap_concrete<'gc, T: ReflectionIntrinsicHost<'gc>>(
     }
 }
 
+/// The name `Type.ToString()` gives `ty`.
+pub(crate) fn type_name<'gc, T: ReflectionIntrinsicHost<'gc>>(
+    ctx: &T,
+    ty: &ConcreteType,
+) -> String {
+    let loader = ctx.loader().as_ref();
+    runtime_type_from_concrete(loader, ty)
+        .map(|ty| ty.display_name(loader))
+        .unwrap_or_else(|| format!("{ty:?}"))
+}
+
+/// [`type_name`] of an object's type.
+pub(crate) fn heap_type_name<'gc, T: ReflectionIntrinsicHost<'gc>>(
+    ctx: &T,
+    object: ObjectRef<'gc>,
+) -> String {
+    if object.0.is_none() {
+        return "null".to_string();
+    }
+    let array = object.as_heap_storage(|storage| match storage {
+        HeapStorage::Vec(v) => Some(format!(
+            "{}{}",
+            type_name(ctx, &v.element),
+            v.shape().kind()
+        )),
+        _ => None,
+    });
+    match array {
+        Some(name) => name,
+        None => match heap_concrete(ctx, object) {
+            Ok(Some(ty)) => type_name(ctx, &ty),
+            _ => "object".to_string(),
+        },
+    }
+}
+
 /// The declaring type of `method`, with the generic arguments of `lookup`.
 fn declaring_concrete(method: &MethodDescription, lookup: &GenericLookup) -> ConcreteType {
     let parent = &method.parent;
@@ -215,6 +267,68 @@ fn reference_fits<'gc, T: ReflectionIntrinsicHost<'gc>>(
         return Ok(true);
     };
     ctx.is_a(source, target.clone())
+}
+
+/// Whether objects or boxed values can have the type `ty`: none has a pointer or byref type.
+fn has_instances(ty: &RuntimeType) -> bool {
+    !matches!(
+        ty,
+        RuntimeType::ByRef(_)
+            | RuntimeType::Pointer(_)
+            | RuntimeType::ValuePointer(..)
+            | RuntimeType::FunctionPointer(_)
+    )
+}
+
+/// Whether `object` is an instance of `target` (`Type.IsInstanceOfType`). A boxed `T` is an instance
+/// of `Nullable<T>`, and nothing is one of an open, pointer or byref type.
+pub(crate) fn is_instance_of<'gc, T: ReflectionIntrinsicHost<'gc>>(
+    ctx: &T,
+    object: ObjectRef<'gc>,
+    target: &RuntimeType,
+) -> Result<bool, TypeResolutionError> {
+    if object.0.is_none()
+        || !has_instances(target)
+        || crate::types::contains_generic_parameters(target)
+    {
+        return Ok(false);
+    }
+    let target = target.to_concrete(ctx.loader().as_ref());
+    match nullable_inner(&target) {
+        Some(inner) if target.is_nullable(ctx.loader().as_ref()) => {
+            reference_fits(ctx, object, &inner)
+        }
+        _ => reference_fits(ctx, object, &target),
+    }
+}
+
+/// Whether an instance of `source` is one of `target`, by the rules of the cast instructions. A
+/// pointer or byref type converts to nothing but itself.
+pub(crate) fn can_cast<'gc, T: ReflectionIntrinsicHost<'gc>>(
+    ctx: &T,
+    source: &RuntimeType,
+    target: &RuntimeType,
+) -> Result<bool, TypeResolutionError> {
+    if source == target {
+        return Ok(true);
+    }
+    if !has_instances(source) || !has_instances(target) {
+        return Ok(false);
+    }
+    let loader = ctx.loader();
+    let source = source.to_concrete(loader.as_ref());
+    let target = target.to_concrete(loader.as_ref());
+    if let Some((kind, element)) = source.as_array()
+        && dotnet_vm_ops::array_assignability::array_matches_type(
+            loader.as_ref(),
+            kind,
+            element,
+            &target,
+        )?
+    {
+        return Ok(true);
+    }
+    ctx.is_a(source, target)
 }
 
 /// Whether `receiver` is an acceptable `this` for an instance `method`.
@@ -397,99 +511,6 @@ pub(crate) fn constructor_more_specific<'gc, T: ReflectionIntrinsicHost<'gc>>(
         }
     }
     Ok(better)
-}
-
-#[derive(Debug)]
-pub(crate) enum ConstructorSelectionError {
-    Ambiguous,
-    Resolution(VmError),
-}
-
-/// Choose the public instance constructor of `td` that `args` bind to, as the default binder does
-/// for `Activator.CreateInstance(Type, object[])`. A constructor must accept every argument; among
-/// those, one needing fewer conversions wins; equally ranked candidates are ambiguous.
-pub(crate) fn select_constructor<'gc, T: ReflectionIntrinsicHost<'gc>>(
-    ctx: &T,
-    td: &TypeDescription,
-    lookup: &GenericLookup,
-    args: &[ObjectRef<'gc>],
-) -> Result<Option<MethodDescription>, ConstructorSelectionError> {
-    let mut best: Option<(usize, MethodDescription)> = None;
-    let mut ambiguous = false;
-    for (index, method) in td.definition().methods.iter().enumerate() {
-        if method.name != ".ctor"
-            || method.accessibility != MemberAccessibility::Access(Accessibility::Public)
-        {
-            continue;
-        }
-        let candidate =
-            MethodDescription::new(*td, lookup.clone(), MethodMemberIndex::Method(index));
-        let signature = candidate.signature();
-        if !signature.instance || signature.parameters.len() != args.len() {
-            continue;
-        }
-        let mut conversions = 0;
-        let mut fits = true;
-        for (parameter, arg) in signature.parameters.iter().zip(args) {
-            let (ty, byref) = match &parameter.1 {
-                ParameterType::Value(ty) => (ty, false),
-                ParameterType::Ref(ty) => (ty, true),
-                ParameterType::TypedReference => {
-                    fits = false;
-                    break;
-                }
-            };
-            let Ok(shape) = param_shape(ctx, &candidate, lookup, ty) else {
-                fits = false;
-                break;
-            };
-            match plan_argument(ctx, *arg, &shape, byref)
-                .map_err(|error| ConstructorSelectionError::Resolution(error.into()))?
-            {
-                ArgPlan::Reject => {
-                    fits = false;
-                    break;
-                }
-                // The binder only lets `null` stand for a reference or `Nullable<T>`.
-                ArgPlan::Default => {
-                    conversions += 1;
-                    if shape.value_type && !is_nullable(&shape.td) {
-                        fits = false;
-                        break;
-                    }
-                }
-                ArgPlan::Widen { .. } | ArgPlan::NullableSome => conversions += 1,
-                ArgPlan::Reference | ArgPlan::Exact => {}
-            }
-        }
-        if fits {
-            match best.as_ref() {
-                None => best = Some((conversions, candidate)),
-                Some((score, _)) if conversions < *score => {
-                    best = Some((conversions, candidate));
-                    ambiguous = false;
-                }
-                Some((score, current)) if conversions == *score => {
-                    if constructor_more_specific(ctx, &candidate, current, lookup)
-                        .map_err(ConstructorSelectionError::Resolution)?
-                    {
-                        best = Some((conversions, candidate));
-                        ambiguous = false;
-                    } else if !constructor_more_specific(ctx, current, &candidate, lookup)
-                        .map_err(ConstructorSelectionError::Resolution)?
-                    {
-                        ambiguous = true;
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    if ambiguous {
-        Err(ConstructorSelectionError::Ambiguous)
-    } else {
-        Ok(best.map(|(_, method)| method))
-    }
 }
 
 #[cfg(test)]

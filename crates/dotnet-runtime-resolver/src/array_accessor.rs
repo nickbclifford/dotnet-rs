@@ -29,6 +29,24 @@ pub enum ArrayAccessor {
 }
 
 impl ArrayAccessor {
+    /// The constructor with `parameters` parameters of the array type with this kind and element,
+    /// or `None` if it has no such constructor.
+    pub fn constructor(kind: ArrayKind, element: &ConcreteType, parameters: usize) -> Option<Self> {
+        let accepts_lengths = match kind {
+            ArrayKind::Vector => (1..=1 + nested_vectors(element)).contains(&parameters),
+            ArrayKind::General { rank } => parameters == rank,
+        };
+        if accepts_lengths {
+            Some(Self::ConstructWithLengths {
+                lengths: parameters,
+            })
+        } else if kind != ArrayKind::Vector && parameters == 2 * kind.rank() {
+            Some(Self::ConstructWithBounds)
+        } else {
+            None
+        }
+    }
+
     /// The accessor that a reference to `name` with `signature` means on the array type with this
     /// kind and element, or `None` if it is not one of them.
     fn classify(
@@ -43,19 +61,7 @@ impl ArrayAccessor {
         }
         let count = signature.parameters.len();
         let (accessor, int32_count) = match name {
-            ".ctor" => {
-                let accepts_lengths = match kind {
-                    ArrayKind::Vector => (1..=1 + nested_vectors(element)).contains(&count),
-                    ArrayKind::General { rank } => count == rank,
-                };
-                if accepts_lengths {
-                    (Self::ConstructWithLengths { lengths: count }, count)
-                } else if kind != ArrayKind::Vector && count == 2 * rank {
-                    (Self::ConstructWithBounds, count)
-                } else {
-                    return None;
-                }
-            }
+            ".ctor" => (Self::constructor(kind, element, count)?, count),
             "Get" if count == rank => (Self::Get, rank),
             "Set" if count == rank + 1 => (Self::Set, rank),
             "Address" if count == rank => (Self::Address, rank),
@@ -188,6 +194,21 @@ mod tests {
     fn accessor(name: &str, int32s: usize, array: &ConcreteType) -> Option<ArrayAccessor> {
         let signature = signature(vec![BaseType::Int32; int32s]);
         ArrayAccessorTarget::classify(name, &signature, array).map(|target| target.accessor)
+    }
+
+    #[test]
+    fn constructors_follow_from_kind_and_element() {
+        let arities = |array: &ConcreteType| {
+            let (kind, element) = array.as_array().unwrap();
+            (0..=5)
+                .filter(|&count| ArrayAccessor::constructor(kind, element, count).is_some())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(arities(&vector(int32())), [1]);
+        assert_eq!(arities(&vector(vector(vector(int32())))), [1, 2, 3]);
+        assert_eq!(arities(&vector(general(int32(), 2))), [1]);
+        assert_eq!(arities(&general(int32(), 1)), [1, 2]);
+        assert_eq!(arities(&general(vector(int32()), 2)), [2, 4]);
     }
 
     #[test]

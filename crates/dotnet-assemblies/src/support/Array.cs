@@ -1,5 +1,6 @@
 using System.Collections;
 using System.Collections.Generic;
+using System.Reflection;
 using System.Runtime.CompilerServices;
 
 namespace DotnetRs;
@@ -28,11 +29,13 @@ public class Array : ICloneable, IList, IStructuralComparable, IStructuralEquata
     private const string StartIndexMustBeLess = "Index was out of range. Must be non-negative and less than the size of the collection.";
     private const string CountOutOfRange = "Count must be positive and count must refer to a location within the string/array/collection.";
 
+    private protected Array() { }
+
     public extern int Length { [MethodImpl(MethodImplOptions.InternalCall)] get; }
 
     public long LongLength => Length;
 
-    public nuint NativeLength => (nuint)Length;
+    internal nuint NativeLength => (nuint)Length;
 
     public static int MaxLength => 0X7FFFFFC7;
 
@@ -42,8 +45,6 @@ public class Array : ICloneable, IList, IStructuralComparable, IStructuralEquata
     public extern int GetLength(int dimension);
 
     public long GetLongLength(int dimension) => GetLength(dimension);
-
-    public virtual int GetRank() => Rank;
 
     [MethodImpl(MethodImplOptions.InternalCall)]
     public extern int GetLowerBound(int dimension);
@@ -275,12 +276,31 @@ public class Array : ICloneable, IList, IStructuralComparable, IStructuralEquata
 
     public object Clone() => MemberwiseClone();
 
+    /// <summary>
+    /// Runs the parameterless constructor of the element type on every element, if it is a value
+    /// type that has one.
+    /// </summary>
+    public void Initialize()
+    {
+        var element = GetType().GetElementType()!;
+        if (!element.IsValueType) return;
+        var constructor = element.GetConstructor(
+            BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance, null, Type.EmptyTypes, null);
+        if (constructor is null) return;
+        for (var i = 0; i < Length; i++)
+        {
+            var value = ArrayOps.GetFlat(this, i);
+            constructor.Invoke(value, BindingFlags.DoNotWrapExceptions, null, null, null);
+            ArrayOps.SetFlat(this, i, value);
+        }
+    }
+
     // IList implementation
     public bool IsFixedSize => true;
     public bool IsReadOnly => false;
     public bool IsSynchronized => false;
     public object SyncRoot => this;
-    public int Count => Length;
+    int ICollection.Count => Length;
 
     object? IList.this[int index]
     {

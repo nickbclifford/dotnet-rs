@@ -350,7 +350,7 @@ internal static class AttributeDataReader
         return selected;
     }
 
-    private static object[] AttributeArray(Type? filter, int length) =>
+    internal static object[] AttributeArray(Type? filter, int length) =>
         filter != null && !filter.IsValueType && !filter.ContainsGenericParameters
             ? (object[])Array.CreateInstance(filter, length) : new object[length];
 

@@ -211,7 +211,9 @@ pub fn runtime_field_type<'gc, T: ReflectionIntrinsicHost<'gc>>(
         )
         .ok()
         .and_then(|concrete| runtime_type_from_concrete(ctx.loader().as_ref(), &concrete))
-        .unwrap_or_else(|| ctx.reflection_make_runtime_type_with_lookup(&field_type, &lookup)))
+        .unwrap_or_else(|| {
+            ctx.reflection_make_runtime_type_for_member(field.parent, &field_type, &lookup)
+        }))
 }
 
 fn field_type_select<'gc, T: ReflectionIntrinsicHost<'gc>>(

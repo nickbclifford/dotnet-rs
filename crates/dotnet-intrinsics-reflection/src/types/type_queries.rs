@@ -507,6 +507,16 @@ pub fn intrinsic_type_get_is_value_type<'gc, T: ReflectionIntrinsicHost<'gc>>(
 ) -> StepResult {
     let o = ctx.pop_obj();
     let target = dotnet_vm_ops::vm_try!(crate::common::resolve_runtime_type(ctx, o));
+    if matches!(
+        target,
+        RuntimeType::ByRef(_)
+            | RuntimeType::Pointer(_)
+            | RuntimeType::ValuePointer(..)
+            | RuntimeType::FunctionPointer(_)
+    ) {
+        ctx.push_i32(0);
+        return StepResult::Continue;
+    }
     let target_ct = target.to_concrete(ctx.loader().as_ref());
     let target_desc = ctx
         .loader()

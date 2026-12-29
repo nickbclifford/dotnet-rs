@@ -18,6 +18,8 @@ public class FieldInfo : System.Reflection.FieldInfo
     [MethodImpl(MethodImplOptions.InternalCall)]
     private extern bool IsMetadataDefined(Type attributeType, bool inherit);
 
+    public override string ToString() => MemberFormat.Field(this);
+
     public override object[] GetCustomAttributes(bool inherit) =>
         AttributeDataReader.WithPseudo(this, false, null, GetMetadataAttributes(inherit));
 

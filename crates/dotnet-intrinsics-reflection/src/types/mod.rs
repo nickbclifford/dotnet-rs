@@ -22,10 +22,12 @@ mod interface_guid;
 pub mod type_construction;
 pub mod type_members;
 pub mod type_queries;
+pub mod type_values;
 
 pub use type_construction::*;
 pub use type_members::*;
 pub use type_queries::*;
+pub use type_values::*;
 
 /// The lookup one `GetType` overload performs, read from the operand stack without popping.
 struct NamedTypeLookup {
@@ -170,22 +172,16 @@ pub fn intrinsic_type_get_type<'gc, T: ReflectionIntrinsicHost<'gc>>(
 #[dotnet_intrinsic("int System.RuntimeType::GetArrayRank()")]
 #[dotnet_intrinsic("bool System.RuntimeType::get_IsSZArray()")]
 #[dotnet_intrinsic(
-    "System.Reflection.MethodInfo[] System.RuntimeType::GetMethods(System.Reflection.BindingFlags)"
+    "System.Reflection.MethodInfo[] System.RuntimeType::GetMetadataMethods(System.Reflection.BindingFlags)"
 )]
 #[dotnet_intrinsic(
-    "System.Reflection.MemberInfo[] System.RuntimeType::GetMember(string, System.Reflection.BindingFlags)"
+    "System.Reflection.MemberInfo[] System.RuntimeType::GetMetadataMembers(string, System.Reflection.MemberTypes, System.Reflection.BindingFlags)"
 )]
 #[dotnet_intrinsic(
-    "System.Reflection.MemberInfo[] System.RuntimeType::GetMember(string, System.Reflection.MemberTypes, System.Reflection.BindingFlags)"
+    "System.Reflection.MethodInfo[] System.RuntimeType::GetMethodCandidates(string, System.Reflection.BindingFlags, int, int)"
 )]
 #[dotnet_intrinsic(
-    "System.Reflection.MethodInfo System.RuntimeType::GetMethodImpl(string, System.Reflection.BindingFlags, System.Reflection.Binder, System.Reflection.CallingConventions, System.Type[], System.Reflection.ParameterModifier[])"
-)]
-#[dotnet_intrinsic(
-    "System.Reflection.MethodInfo System.RuntimeType::GetMethodImpl(string, int, System.Reflection.BindingFlags, System.Reflection.Binder, System.Reflection.CallingConventions, System.Type[], System.Reflection.ParameterModifier[])"
-)]
-#[dotnet_intrinsic(
-    "System.Reflection.ConstructorInfo[] System.RuntimeType::GetConstructors(System.Reflection.BindingFlags)"
+    "System.Reflection.ConstructorInfo[] System.RuntimeType::GetMetadataConstructors(System.Reflection.BindingFlags)"
 )]
 #[dotnet_intrinsic(
     "System.Reflection.ConstructorInfo System.RuntimeType::GetConstructorDefault(System.Reflection.BindingFlags, System.Type[])"
@@ -219,7 +215,7 @@ pub fn intrinsic_type_get_type<'gc, T: ReflectionIntrinsicHost<'gc>>(
 #[dotnet_intrinsic("string System.RuntimeType::GetQualifiedName()")]
 #[dotnet_intrinsic("byte[] System.RuntimeType::GetGuid()")]
 #[dotnet_intrinsic(
-    "System.Reflection.MemberInfo[] System.RuntimeType::GetMembers(System.Reflection.BindingFlags)"
+    "System.Reflection.MemberInfo[] System.RuntimeType::GetMetadataMembers(System.Reflection.BindingFlags)"
 )]
 #[dotnet_intrinsic(
     "System.Reflection.EventInfo System.RuntimeType::GetEvent(string, System.Reflection.BindingFlags)"
@@ -254,14 +250,10 @@ pub fn runtime_type_intrinsic_call<'gc, T: ReflectionIntrinsicHost<'gc>>(
     match (method_name, param_count) {
         ("CreateInstanceCheckThis", 0) => handle_create_instance_check_this(ctx, generics),
         ("GetNamespace" | "get_Namespace", 0) => handle_get_namespace(ctx, generics),
-        ("GetMethods", 1) => handle_get_methods(ctx, generics),
-        ("GetMethodImpl", 6) => handle_get_method_impl(ctx, generics, false),
-        ("GetMethodImpl", 7) => handle_get_method_impl(ctx, generics, true),
-        ("GetConstructors", 1) => handle_get_constructors(ctx, generics),
+        ("GetMetadataMethods" | "GetMetadataConstructors" | "GetFields" | "GetProperties", 1)
+        | ("GetMetadataMembers", 1 | 3)
+        | ("GetMethodCandidates", 4) => handle_member_query(ctx, &method),
         ("GetConstructorDefault", 2) => handle_get_constructor_impl(ctx, generics),
-        ("GetMembers", 1) => handle_get_members(ctx, generics),
-        ("GetMember", 2) => handle_get_member(ctx, generics, false),
-        ("GetMember", 3) => handle_get_member(ctx, generics, true),
         ("GetNestedType", 2) => handle_get_nested_type(ctx, generics),
         ("GetNestedTypes", 1) => handle_get_nested_types(ctx, generics),
         ("GetEvent", 2) => handle_get_event(ctx, generics),
@@ -295,9 +287,7 @@ pub fn runtime_type_intrinsic_call<'gc, T: ReflectionIntrinsicHost<'gc>>(
         ("MakeArrayType", 1) => handle_make_array_type_with_rank(ctx, generics),
         ("GetArrayRank", 0) => handle_get_array_rank(ctx, generics),
         ("get_IsSZArray", 0) => handle_is_sz_array(ctx, generics),
-        ("GetFields", 1) => handle_get_fields(ctx, generics),
         ("GetField", 2) => handle_get_field(ctx, generics),
-        ("GetProperties", 1) => handle_get_properties(ctx, generics),
         ("GetPropertyImpl", 6) => handle_get_property_impl(ctx, generics),
         ("IsPrimitiveImpl", 0) => handle_is_primitive_impl(ctx, generics),
         ("IsArrayImpl", 0) => handle_is_array_impl(ctx, generics),

@@ -10,6 +10,8 @@ public class MethodInfo : System.Reflection.MethodInfo
     [RuntimeSlot(RuntimeSlotId.MethodInfoIndex)]
     [UsedImplicitly] private nint index;
 
+    public override string ToString() => MemberFormat.Method(this, ReturnType);
+
     [MethodImpl(MethodImplOptions.InternalCall)]
     private extern object[] GetMetadataAttributes(bool inherit);
 

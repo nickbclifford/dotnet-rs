@@ -116,6 +116,7 @@ use dotnet_types::{
 use std::sync::Arc;
 
 pub mod app_context;
+pub mod array_accessors;
 pub mod constants;
 pub mod cpu_intrinsics;
 pub mod diagnostics;

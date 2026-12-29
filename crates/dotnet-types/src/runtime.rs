@@ -1,6 +1,6 @@
 use crate::{
     TypeDescription, TypeResolver, WellKnown,
-    generics::{ConcreteType, GenericLookup},
+    generics::{ArrayKind, ConcreteType, GenericLookup},
     members::MethodDescription,
     resolution::ResolutionS,
 };
@@ -231,12 +231,8 @@ runtime_type_impls! {
         Type(td) | Generic(td, _) => td.definition().name.to_string(),
         Vector(t) => format!("{}[]", t.get_name()),
         Array(t, rank) => {
-            let commas = if *rank > 1 {
-                ",".repeat(*rank as usize - 1)
-            } else {
-                "".to_string()
-            };
-            format!("{}[{}]", t.get_name(), commas)
+            let kind = ArrayKind::General { rank: *rank as usize };
+            format!("{}{}", t.get_name(), kind)
         },
         Pointer(t) => format!("{}*", t.get_name()),
         ByRef(t) => format!("{}&", t.get_name()),
@@ -457,15 +453,12 @@ impl RuntimeType {
                 Some(name)
             }
             Vector(t) => Some(format!("{}[]", t.format_name(loader, full)?)),
-            Array(t, rank) => Some(format!(
-                "{}[{}]",
-                t.format_name(loader, full)?,
-                if *rank == 1 {
-                    "*".into()
-                } else {
-                    ",".repeat(rank.saturating_sub(1) as usize)
-                }
-            )),
+            Array(t, rank) => {
+                let kind = ArrayKind::General {
+                    rank: *rank as usize,
+                };
+                Some(format!("{}{kind}", t.format_name(loader, full)?))
+            }
             Pointer(t) | ValuePointer(t, _) => Some(format!("{}*", t.format_name(loader, full)?)),
             ByRef(t) => Some(format!("{}&", t.format_name(loader, full)?)),
             TypeParameter { .. } | MethodParameter { .. } if full => None,

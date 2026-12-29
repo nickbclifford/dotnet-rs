@@ -215,12 +215,14 @@ impl<'a, 'gc> IntrinsicDispatchOps<'gc> for VesContext<'a, 'gc> {
 }
 
 impl<'a, 'gc> dotnet_intrinsics_reflection::ResolutionContextHost<'gc> for VesContext<'a, 'gc> {
-    fn reflection_make_runtime_type_with_lookup(
+    fn reflection_make_runtime_type_for_member(
         &self,
+        owner: TypeDescription,
         source: &DllMethodType,
         lookup: &GenericLookup,
     ) -> RuntimeType {
-        let ctx = self.current_context().with_generics(lookup);
+        let ctx = self.current_context();
+        let ctx = ctx.for_type_with_generics(owner, lookup);
         dotnet_intrinsics_reflection::common::make_runtime_type(&ctx, source)
             .expect("failed to build runtime type")
     }

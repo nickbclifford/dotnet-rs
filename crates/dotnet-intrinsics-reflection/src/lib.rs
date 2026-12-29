@@ -69,8 +69,10 @@ pub trait RuntimeTypeContext {
 }
 
 pub trait ResolutionContextHost<'gc>: TypeLayoutOps {
-    fn reflection_make_runtime_type_with_lookup(
+    /// The type that `source` names in the metadata of a member of `owner`.
+    fn reflection_make_runtime_type_for_member(
         &self,
+        owner: TypeDescription,
         source: &MethodType,
         lookup: &GenericLookup,
     ) -> RuntimeType;

@@ -18,6 +18,7 @@ use dotnet_vm_ops::effects::{
     NativeInvocation, NativeOperandView, NativeResult, NativeSelection, VmEffects,
 };
 use dotnet_vm_ops::ops::TypedStackOps;
+use dotnetdll::prelude::{Accessibility, Kind, MemberAccessibility};
 
 #[dotnet_intrinsic(
     "static void System.Runtime.CompilerServices.RuntimeHelpers::RunClassConstructor(System.RuntimeTypeHandle)"
@@ -136,24 +137,42 @@ pub async fn activator_default_async(fx: VmEffects) -> NativeResult {
     crate::methods::run_reflection_call(fx).await
 }
 
-/// What `Activator.CreateInstance(Type, object[])` creates once its operands are validated.
+/// What `Activator.CreateInstance(Type, bool)` creates once its operands are validated.
 pub enum ActivatorTarget<'gc> {
     /// Run the constructor using the regular or intrinsic-constructor allocation path.
     Constructor(MethodDescription, GenericLookup),
-    /// A value type with no matching constructor and no arguments: its boxed default value.
+    /// A value type with no parameterless constructor: its boxed default value.
     Default(ObjectRef<'gc>),
 }
 
-/// Resolve `Activator.CreateInstance(Type, object[])` the way the CLR does, raising its managed
-/// exceptions: `ArgumentNullException` for a null type, `ArgumentException` for an open generic,
-/// `NotSupportedException` for a byref-like type, and `MissingMethodException` when no public
-/// constructor binds or the type is abstract. With no arguments, a value type without a matching
-/// constructor produces its default value. Among several binding constructors the one needing the
-/// fewest conversions wins, with equally ranked candidates reported as ambiguous.
+/// Why `Activator` creates no array, pointer or byref: none has a constructor without parameters.
+pub const UNSUPPORTED_TYPE: &str = "Type is not supported.";
+
+/// The CLR's `MissingMethodException` for a type that `Activator` cannot create without constructor
+/// arguments.
+pub fn throw_not_creatable<'gc, T: ReflectionIntrinsicHost<'gc>>(
+    ctx: &mut T,
+    runtime: &RuntimeType,
+    reason: &str,
+) -> StepResult {
+    let message = format!(
+        "Cannot dynamically create an instance of type '{}'. Reason: {reason}",
+        runtime.display_name(ctx.loader().as_ref())
+    );
+    ctx.throw_by_name_with_message("System.MissingMethodException", &message)
+}
+
+/// Resolve `Activator.CreateInstance(Type, bool)` and `RuntimeType.CreateInstanceDefaultCtor` the
+/// way the CLR does, raising its managed exceptions: `ArgumentNullException` for a null type,
+/// `ArgumentException` for an open generic, `NotSupportedException` for a byref-like type, and
+/// `MissingMethodException` when there is no parameterless constructor, or none that is public
+/// unless `non_public`, or the type is abstract. A value type without one produces its default
+/// value. The overloads that take constructor arguments run in managed code, down to the support
+/// library's `RuntimeType.CreateInstanceImpl`.
 pub fn activator_target<'gc, T: ReflectionIntrinsicHost<'gc>>(
     ctx: &mut T,
     target: ObjectRef<'gc>,
-    parameters: ObjectRef<'gc>,
+    non_public: bool,
 ) -> Result<ActivatorTarget<'gc>, StepResult> {
     if target.0.is_none() {
         return Err(ctx.throw_by_name_with_message(
@@ -167,7 +186,7 @@ pub fn activator_target<'gc, T: ReflectionIntrinsicHost<'gc>>(
     if contains_generic_parameters(&runtime) {
         let message = format!(
             "Cannot create an instance of {} because Type.ContainsGenericParameters is true.",
-            runtime.get_name()
+            runtime.display_name(ctx.loader().as_ref())
         );
         return Err(ctx.throw_by_name_with_message("System.ArgumentException", &message));
     }
@@ -181,19 +200,19 @@ pub fn activator_target<'gc, T: ReflectionIntrinsicHost<'gc>>(
                     .collect(),
             ),
         ),
-        // Arrays declare no constructors that `Activator` binds.
-        RuntimeType::Vector(_) | RuntimeType::Array(..) => {
-            return Err(missing_constructor(ctx, &runtime.get_name()));
+        RuntimeType::Void => {
+            return Err(ctx.throw_by_name_with_message(
+                "System.NotSupportedException",
+                "Cannot dynamically create an instance of System.Void.",
+            ));
         }
-        // Pointers, byrefs and `void` are not creatable.
-        RuntimeType::Void
+        RuntimeType::Vector(_)
+        | RuntimeType::Array(..)
         | RuntimeType::Pointer(_)
         | RuntimeType::ByRef(_)
         | RuntimeType::ValuePointer(..)
         | RuntimeType::FunctionPointer(_) => {
-            return Err(
-                ctx.throw_by_name_with_message("System.ArgumentException", "Arg_MustBeType")
-            );
+            return Err(throw_not_creatable(ctx, &runtime, UNSUPPORTED_TYPE));
         }
         // Primitives, `object` and `TypedReference` are ordinary CoreLib type definitions.
         other => {
@@ -207,34 +226,21 @@ pub fn activator_target<'gc, T: ReflectionIntrinsicHost<'gc>>(
     if crate::invoke_args::is_byref_like(ctx, &td) {
         return Err(crate::invoke_args::throw_byref_like_value(ctx));
     }
-    let gc = ctx.gc_with_token(&ctx.no_active_borrows_token());
-    let args = if parameters.0.is_none() {
-        Vec::new()
-    } else {
-        parameters
-            .try_as_vector(|vector: &dotnet_value::object::Vector<'gc>| {
-                vector.object_ref_elements(&gc).collect::<Vec<_>>()
-            })
-            .map_err(|error| StepResult::Error(error.into()))?
-    };
-    let selected =
-        crate::invoke_args::select_constructor(ctx, &td, &lookup, &args).map_err(|error| {
-            match error {
-                crate::invoke_args::ConstructorSelectionError::Ambiguous => ctx
-                    .throw_by_name_with_message(
-                        "System.Reflection.AmbiguousMatchException",
-                        "Ambiguous match found.",
-                    ),
-                crate::invoke_args::ConstructorSelectionError::Resolution(error) => {
-                    StepResult::Error(error)
-                }
-            }
-        })?;
-    if let Some(method) = selected {
+    if matches!(td.definition().flags.kind, Kind::Interface) {
+        let reason = "Cannot create an instance of an interface.";
+        return Err(throw_not_creatable(ctx, &runtime, reason));
+    }
+    if let Some(method) = crate::common::find_parameterless_ctor(&td, &lookup) {
         if td.definition().flags.abstract_type {
+            let reason = "Cannot create an abstract class.";
+            return Err(throw_not_creatable(ctx, &runtime, reason));
+        }
+        let is_public =
+            method.method().accessibility == MemberAccessibility::Access(Accessibility::Public);
+        if !is_public && !non_public {
             let message = format!(
-                "Cannot dynamically create an instance of type '{}'. Reason: Cannot create an abstract class.",
-                td.type_name()
+                "No parameterless constructor defined for type '{}'.",
+                runtime.display_name(ctx.loader().as_ref())
             );
             return Err(ctx.throw_by_name_with_message("System.MissingMethodException", &message));
         }
@@ -243,7 +249,8 @@ pub fn activator_target<'gc, T: ReflectionIntrinsicHost<'gc>>(
     let value_type = ctx
         .reflection_is_value_type_with_lookup(td, &lookup)
         .map_err(|error| StepResult::Error(error.into()))?;
-    if args.is_empty() && value_type {
+    if value_type {
+        let gc = ctx.gc_with_token(&ctx.no_active_borrows_token());
         let instance = ctx
             .reflection_new_object_with_lookup(td, &lookup)
             .map_err(|error| StepResult::Error(error.into()))?;
@@ -251,22 +258,17 @@ pub fn activator_target<'gc, T: ReflectionIntrinsicHost<'gc>>(
         ctx.register_new_object(&boxed);
         return Ok(ActivatorTarget::Default(boxed));
     }
-    Err(missing_constructor(ctx, &td.type_name()))
-}
-
-fn missing_constructor<'gc, T: ReflectionIntrinsicHost<'gc>>(
-    ctx: &mut T,
-    name: &str,
-) -> StepResult {
-    ctx.throw_by_name_with_message(
-        "System.MissingMethodException",
-        &format!("Constructor on type '{name}' not found."),
-    )
+    let reason = if td.has_type_name("System.String") {
+        "Uninitialized Strings cannot be created."
+    } else {
+        "No parameterless constructor defined."
+    };
+    Err(throw_not_creatable(ctx, &runtime, reason))
 }
 
 /// Whether `runtime` mentions an unbound type or method generic parameter (`List<>`, or `T[]`
 /// inside a generic method), which `Type.ContainsGenericParameters` reports.
-fn contains_generic_parameters(runtime: &RuntimeType) -> bool {
+pub(crate) fn contains_generic_parameters(runtime: &RuntimeType) -> bool {
     match runtime {
         RuntimeType::TypeParameter { .. } | RuntimeType::MethodParameter { .. } => true,
         RuntimeType::Generic(_, args) => args.iter().any(contains_generic_parameters),
@@ -279,8 +281,8 @@ fn contains_generic_parameters(runtime: &RuntimeType) -> bool {
     }
 }
 
-/// Every `Activator.CreateInstance(Type, object[])` runs in the native body; validation there
-/// raises the CLR's managed exceptions.
+/// Every `Activator.CreateInstance(Type, bool)` runs in the native body; validation there raises
+/// the CLR's managed exceptions.
 pub fn activator_select<'gc, T: ReflectionIntrinsicHost<'gc>>(
     _ctx: &T,
     operands: NativeOperandView<'_, 'gc>,
@@ -289,10 +291,7 @@ pub fn activator_select<'gc, T: ReflectionIntrinsicHost<'gc>>(
 ) -> NativeSelection {
     if !matches!(
         (operands.peek_at(1), operands.peek_at(0)),
-        (
-            StackValue::ObjectRef(_),
-            StackValue::ObjectRef(_) | StackValue::Int32(_)
-        )
+        (StackValue::ObjectRef(_), StackValue::Int32(_))
     ) {
         return NativeSelection::Reject(
             ExecutionError::InternalError(
@@ -309,7 +308,6 @@ pub fn activator_select<'gc, T: ReflectionIntrinsicHost<'gc>>(
     })
 }
 
-#[dotnet_intrinsic("static object System.Activator::CreateInstance(System.Type, object[])", select = activator_select)]
 #[dotnet_intrinsic("static object System.Activator::CreateInstance(System.Type, bool)", select = activator_select)]
 pub async fn activator_async(fx: VmEffects) -> NativeResult {
     crate::methods::run_reflection_call(fx).await
