@@ -409,6 +409,14 @@ diff_test!(
     "tests/fixtures/arrays/buffer_block_copy_42.cs"
 );
 diff_test!(
+    array_create_instance_matches_dotnet,
+    "tests/fixtures/arrays/create_instance_42.cs"
+);
+diff_test!(
+    array_create_instance_checks_matches_dotnet,
+    "tests/fixtures/arrays/create_instance_checks_42.cs"
+);
+diff_test!(
     array_type_members_matches_dotnet,
     "tests/fixtures/reflection/array_type_members_42.cs"
 );
