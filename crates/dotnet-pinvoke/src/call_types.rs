@@ -65,6 +65,8 @@ pub(crate) struct PInvokeTypedReferenceAbi {
     pub(crate) type_handle: *const TypeDescription,
 }
 
+/// Storage for one native argument. libffi receives its address while further arguments are added to
+/// the same list, so every variant keeps its bytes in an allocation of its own.
 pub(crate) enum TempBuffer {
     I32(Box<i32>),
     I64(Box<i64>),
@@ -72,7 +74,7 @@ pub(crate) enum TempBuffer {
     F64(Box<f64>),
     Ptr(Box<*mut u8>),
     Bytes(Vec<u8>),
-    TypedReference(PInvokeTypedReferenceAbi),
+    TypedReference(Box<PInvokeTypedReferenceAbi>),
 }
 
 impl TempBuffer {

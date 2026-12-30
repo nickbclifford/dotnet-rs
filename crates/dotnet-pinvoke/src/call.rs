@@ -1159,7 +1159,7 @@ fn marshal_and_call<'gc>(
                     type_handle: Arc::as_ptr(slot.type_desc()),
                 };
 
-                temp_buffers.push(TempBuffer::TypedReference(abi));
+                temp_buffers.push(TempBuffer::TypedReference(Box::new(abi)));
                 let idx = temp_buffers.len() - 1;
                 arg_buffer_map[i] = Some(idx);
                 arg_ptrs[i] = match temp_buffers[idx].as_typed_reference() {
@@ -1389,15 +1389,33 @@ mod tests {
             align_of::<*mut u8>(),
         );
 
-        let temporary = TempBuffer::TypedReference(PInvokeTypedReferenceAbi {
+        let temporary = TempBuffer::TypedReference(Box::new(PInvokeTypedReferenceAbi {
             value: std::ptr::null_mut(),
             type_handle: std::ptr::null(),
-        });
+        }));
         let abi = temporary
             .as_typed_reference()
             .expect("typedref temporary must retain its ABI pair");
         assert!(abi.value.is_null());
         assert!(abi.type_handle.is_null());
+    }
+
+    #[test]
+    fn typed_reference_argument_keeps_its_address_as_arguments_are_added() {
+        let mut buffers = vec![TempBuffer::TypedReference(Box::new(
+            PInvokeTypedReferenceAbi {
+                value: std::ptr::null_mut(),
+                type_handle: std::ptr::null(),
+            },
+        ))];
+        let address = |buffers: &[TempBuffer]| {
+            std::ptr::from_ref(buffers[0].as_typed_reference().unwrap()).addr()
+        };
+        let before = address(&buffers);
+        buffers.reserve_exact(1000);
+        assert_eq!(address(&buffers), before);
+        let list = buffers.as_ptr_range();
+        assert!(!(list.start.addr()..list.end.addr()).contains(&before));
     }
 
     #[test]
