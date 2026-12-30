@@ -505,6 +505,10 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
     /// Invoking a runtime-async method installs the frame of its `RuntimeAsync.Start*` method
     /// instead, and the method's own frame later with [`FrameEntry::Resumed`], unless
     /// [`AsyncInvocation::Direct`] applies.
+    ///
+    /// A runtime-async body that contains `jmp` never gets a frame: installing it fails with
+    /// `InvalidProgramException`, so none of its own handlers can catch that. On the task path
+    /// the exception leaves `Resume` and faults the task; a direct caller catches it at its await.
     pub(super) fn install_invocation_frame(
         &mut self,
         method: MethodInfo<'static>,
@@ -539,6 +543,14 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
                     );
                 }
             }
+        }
+        if let Some(body) = &method.async_body
+            && body.contains_jmp
+        {
+            return Err(TypeResolutionError::InvalidAsyncMethod(
+                format!("{:?}: Async method body contains jmp", method.source).into(),
+            )
+            .into());
         }
         let resolution_context = ResolutionContext {
             generics: &generic_inst,

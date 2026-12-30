@@ -21,6 +21,8 @@ use dotnetdll::prelude::*;
 ///     static async ValueTask<int> Value() => 42;
 ///     static async Task<int> Awaits() => await Static();
 ///     static Task<int> NotAsync() => Static();
+///     static async Task<int> Jumps() { jmp Static; }
+///     static async Task<int> CatchesAndJumps() { try { } catch (Exception) { } return 1; jmp Static; }
 ///     static async Task<int> M() { ... }
 ///     static int Main() => M().Result;
 /// }
@@ -77,6 +79,8 @@ fn direct_calls(build: impl FnOnce(&Program) -> body::Method) -> Vec<String> {
     let method_base = class(external("System.Reflection", "MethodBase").into());
     let type_handle: MethodType =
         BaseType::valuetype(external("System", "RuntimeTypeHandle")).into();
+    let exception = class(external("System", "Exception").into());
+    let invalid_program = class(external("System", "InvalidProgramException").into());
     let task_of_int = of(task_of, ctype! { int });
     let task_of_t = of(task_of, ctype! { M0 });
     let func = of(func, task_of_int.clone());
@@ -145,6 +149,42 @@ fn direct_calls(build: impl FnOnce(&Program) -> body::Method) -> Vec<String> {
         false,
         asm! { call static_method; Return; },
     );
+    let jump = || Instruction::Jump(MethodSource::User(static_method.into()));
+    let jumps = push(
+        target,
+        "Jumps",
+        msig! { static @task_of_int () },
+        true,
+        vec![jump()],
+    );
+    // The `jmp` is never reached, and the handler covers the first instruction.
+    let catches_and_jumps = resolution.push_method(target, {
+        let mut method = Method::new(
+            Accessibility::Public,
+            msig! { static @task_of_int () },
+            "CatchesAndJumps",
+            Some(make_test_method!(
+                max_stack: 1,
+                instructions: vec![
+                    Instruction::Leave(3),
+                    Instruction::Pop,
+                    Instruction::Leave(3),
+                    Instruction::LoadConstantInt32(1),
+                    Instruction::Return,
+                    jump(),
+                ],
+                data_sections: vec![body::DataSection::ExceptionHandlers(vec![body::Exception {
+                    kind: body::ExceptionKind::TypedException(exception),
+                    try_offset: 0,
+                    try_length: 1,
+                    handler_offset: 1,
+                    handler_length: 2,
+                }])]
+            )),
+        );
+        method.runtime_async = true;
+        method
+    });
 
     let interface = resolution.push_type_definition(TypeDefinition::new(None, "I"));
     resolution[interface].flags.kind = Kind::Interface;
@@ -224,6 +264,9 @@ fn direct_calls(build: impl FnOnce(&Program) -> body::Method) -> Vec<String> {
         value,
         awaits,
         not_async,
+        jumps,
+        catches_and_jumps,
+        invalid_program,
         interface_method,
         virtual_method,
         derived_ctor,
@@ -310,6 +353,9 @@ struct Program {
     value: MethodIndex,
     awaits: MethodIndex,
     not_async: MethodIndex,
+    jumps: MethodIndex,
+    catches_and_jumps: MethodIndex,
+    invalid_program: MethodType,
     interface_method: MethodIndex,
     virtual_method: MethodIndex,
     derived_ctor: MethodIndex,
@@ -610,4 +656,66 @@ fn an_await_that_two_calls_reach_gets_a_task() {
         }
     });
     assert_eq!(calls, [""; 0]);
+}
+
+/// Awaits a jumping method inside `catch (InvalidProgramException)`, which makes `M` return 42.
+/// Without the exception `M` returns 0. With `stored`, the call is made and its task kept before
+/// the protected region, so an exception from the call itself is unhandled.
+fn awaits_a_jumping_method(callee: fn(&Program) -> MethodIndex, stored: bool) -> Vec<String> {
+    direct_calls(|p| {
+        let callee = callee(p);
+        let await_int = p.await_int.clone();
+        let mut code = if stored {
+            asm! { call callee; StoreLocal 1; }
+        } else {
+            vec![]
+        };
+        let try_offset = code.len();
+        code.extend(if stored {
+            asm! { LoadLocal 1; }
+        } else {
+            asm! { call callee; }
+        });
+        code.extend(asm! { call await_int; Pop; });
+        let handler_offset = code.len() + 1;
+        let end = handler_offset + 4;
+        code.extend([
+            Instruction::Leave(end),
+            Instruction::Pop,
+            Instruction::LoadConstantInt32(42),
+            Instruction::StoreLocal(0),
+            Instruction::Leave(end),
+        ]);
+        code.extend(asm! { LoadLocal 0; Return; });
+        make_test_method!(
+            max_stack: 1,
+            instructions: code,
+            locals: vec![
+                LocalVariable::new(ctype! { int }),
+                LocalVariable::new(p.task_of_int.clone()),
+            ],
+            data_sections: vec![body::DataSection::ExceptionHandlers(vec![body::Exception {
+                kind: body::ExceptionKind::TypedException(p.invalid_program.clone()),
+                try_offset,
+                try_length: handler_offset - try_offset,
+                handler_offset,
+                handler_length: end - handler_offset,
+            }])]
+        )
+    })
+}
+
+/// On the task path the call returns a task, and awaiting it throws.
+#[test]
+fn a_jumping_method_returns_a_faulted_task() {
+    for callee in [|p: &Program| p.jumps, |p: &Program| p.catches_and_jumps] {
+        assert_eq!(awaits_a_jumping_method(callee, true), [""; 0]);
+    }
+}
+
+#[test]
+fn a_directly_awaited_jumping_method_throws_at_the_await() {
+    for callee in [|p: &Program| p.jumps, |p: &Program| p.catches_and_jumps] {
+        assert_eq!(awaits_a_jumping_method(callee, false), [""; 0]);
+    }
 }

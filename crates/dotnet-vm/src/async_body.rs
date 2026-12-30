@@ -52,7 +52,7 @@ pub(crate) fn build(
     Ok(Some(AsyncBody {
         returns,
         await_sites: await_sites(instructions, exceptions, ctx),
-        runs_directly: !instructions
+        contains_jmp: instructions
             .iter()
             .any(|instruction| matches!(instruction, Instruction::Jump(_))),
     }))

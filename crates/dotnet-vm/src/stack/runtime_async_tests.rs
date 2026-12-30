@@ -70,7 +70,7 @@ fn methods(shared: &StateArc<SharedGlobalState>, continue_on: ContinueOn) -> Met
                 expects: AsyncReturn::TaskOf,
                 continue_on,
             }]),
-            runs_directly: true,
+            contains_jmp: false,
         })),
         ..info(index)
     };

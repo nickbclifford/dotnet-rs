@@ -108,10 +108,9 @@ pub struct AsyncBody {
     pub returns: AsyncReturn,
     /// Ordered by `call`, and also by `awaited`: sites do not overlap.
     pub await_sites: Box<[AwaitSite]>,
-    /// Whether a runtime-async caller that awaits the method at once can run the body as an
-    /// ordinary callee. Not if the IL contains `jmp`, which replaces the frame that records what
-    /// the caller is owed.
-    pub runs_directly: bool,
+    /// Whether the IL contains `jmp`. Invoking such a method raises `InvalidProgramException`,
+    /// as on CoreCLR: `jmp` would replace the frame that records what the caller is owed.
+    pub contains_jmp: bool,
 }
 
 impl AsyncBody {

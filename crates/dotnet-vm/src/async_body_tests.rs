@@ -712,22 +712,22 @@ fn a_configured_site_in_a_handler_is_left_out() {
 }
 
 #[test]
-fn a_body_runs_directly_unless_it_jumps() {
+fn a_body_records_whether_it_jumps() {
     let cases: [(&str, bool, With<Vec<Instruction>>); 3] = [
-        ("calls a task method", true, |t| {
+        ("calls a task method", false, |t| {
             asm! { call t.task; Pop; Return; }
         }),
-        ("awaits", true, |t| {
+        ("awaits", false, |t| {
             asm! { LoadNull; call t.await_task; Return; }
         }),
-        ("jumps", false, |t| {
+        ("jumps", true, |t| {
             vec![Instruction::Jump(MethodSource::User(t.task.into()))]
         }),
     ];
-    for (name, direct, instructions) in cases {
+    for (name, jumps, instructions) in cases {
         assert_eq!(
-            scan_instructions(instructions).runs_directly,
-            direct,
+            scan_instructions(instructions).contains_jmp,
+            jumps,
             "{name}"
         );
     }

@@ -306,7 +306,7 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
         entry: FrameEntry,
     ) -> AsyncInvocation {
         let site = || {
-            if entry != FrameEntry::Call || !body.runs_directly {
+            if entry != FrameEntry::Call {
                 return None;
             }
             let FrameReturnDestination::Caller {

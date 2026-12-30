@@ -1,6 +1,6 @@
 # Deferred activation of runtime-async methods
 
-**Status:** Proposed
+**Status:** In progress; slice 1 of 3 is done
 **Outcome:** A call of a runtime-async method that needs a task runs the method's body at once, in a frame of its
 own. If the body returns or throws, the caller gets a finished task and no `AsyncActivation` was created; one is
 created only when the body suspends. Contexts, exceptions, handler order, task status and stack traces match
@@ -186,8 +186,16 @@ support library is public API.
 
 Each slice runs the clippy and nextest lanes, `scripts/check_doc_drift.sh` and `scripts/check_provenance_lints.sh`.
 
-1. **`jmp` in a runtime-async body.** It raises `InvalidProgramException`, through the task or at the direct await.
-   `runs_directly` becomes `contains_jmp`. C# cannot emit `jmp`, so the test is IL in `direct_async_tests.rs`.
+1. **`jmp` in a runtime-async body (done).** It raises `InvalidProgramException`, through the task or at the direct await.
+   `runs_directly` became `contains_jmp`, which no longer chooses the path: a body with `jmp` can be a direct callee.
+   `install_invocation_frame` fails before it installs the body's frame, so a handler of the body that covers its first
+   instruction does not catch the exception. On the task path the body is installed by `RuntimeAsync.Resume`, and the
+   exception faults the task; on the direct path the caller gets it at its await. It is raised even if the `jmp`
+   instruction is never reached. Tests in `direct_async_tests.rs`: `a_jumping_method_returns_a_faulted_task` and
+   `a_directly_awaited_jumping_method_throws_at_the_await`.
+
+   **For slice 2:** once the call itself installs a deferred body, failing before the frame would throw from the call.
+   That path still has to produce a faulted task, and the body's handlers must not see the exception.
 2. **Deferred bodies.** The frame entry, `Completed*`, `Faulted*`, the unwinder target, `Activate*` and the new root
    in `suspension_base`, for every method, and the removals above. The maintainer chose one slice for returns,
    exceptions and suspensions (decision 2).
