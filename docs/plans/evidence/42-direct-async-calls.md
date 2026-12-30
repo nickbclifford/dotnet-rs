@@ -413,13 +413,14 @@ fixture printed the same lines in 40 runs on `dotnet` and 40 on the VM.
 In ten programs over framework async methods and two over sockets, 98% of the invocations that produced a
 task completed without suspending, and they were about as many as the direct ones. If each cost no more than a
 non-async call that returns the same finished task, six of the ten would execute 5% to 17% fewer instructions,
-one 2% and three no fewer. Caching the `Thread` fields saves 1,000 instructions per
-direct call and does not show in a whole program, so it was left out.
+one 2% and three no fewer. Caching the `Thread` fields saves 1,000 instructions per direct call and does not
+show in a whole program, so it was left out.
 
 ### Instructions
 
-Method as for slice 1, with one build of `310e79a6`, SDK 11.0.101, framework 11.0.1, 2026-12-29. Both builds
-of [`40-async-cost.cs`](40-async-cost.cs) were run twice for each case. The spread is the larger of the two builds'.
+Method as for slice 1, with one VM build of `310e79a6`, SDK 11.0.101, framework 11.0.1, 2026-12-29.
+[`40-async-cost.cs`](40-async-cost.cs) was compiled with and without `runtime-async=on`, and each case run
+twice. The spread is the larger one of the two assemblies.
 
 | Case | State machines | Runtime-async | Difference | Spread |
 |---|---:|---:|---:|---:|
@@ -505,10 +506,10 @@ Every synchronous task invocation in these programs was made by a method that is
 framework methods that handle the common case themselves and otherwise return the task of an async one:
 `StreamReader.ReadLineAsync` calls `ReadLineAsyncInternal` and keeps the task in a field, and
 `XmlWellFormedWriter.StartElementContentAsync` calls `StartElementContentAsync_WithNS`. In a single run of all
-twelve programs, 776 of 4,130 such tasks were only returned, through one or more methods, to an `Await` that a
-direct call would have matched. A direct call that looked through such methods would reach 19% of them.
+twelve programs, 776 of 4,130 such tasks (19%) were only returned, through one or more methods, to a call at an
+await site. Extending direct calls to look through such methods could reach no more than those.
 
-The net11 fixtures, debug builds as the tests run them, one run each:
+The net11 fixtures as of `310e79a6`, debug builds as the tests run them, one run each:
 
 | Fixtures | Direct | Task | Task, synchronous | Task, suspended |
 |---|---:|---:|---:|---:|

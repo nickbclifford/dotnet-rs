@@ -371,7 +371,7 @@ every suspension 1.3% slower, so they are repeated too.
    local, each kind of dispatch), `async/configure_await_chain_42.cs` (suspended chains with captured
    contexts and schedulers, exceptions, notifications, suppressed flow) and
    `pool/configure_await_leaves_context_42.cs` (a caller that leaves the context or scheduler its callee
-   finished on). `async_body_tests.rs` covers the recogniser, `direct_async_tests.rs` which calls ran
+   finished on), and `pool/configure_await_force_yielding_42.cs` for the option that keeps the task. `async_body_tests.rs` covers the recogniser, `direct_async_tests.rs` which calls ran
    directly, and `stack/runtime_async_tests.rs` what a suspended caller captured.
 5. **Measure and decide deferred activation.** Done. The question was whether task invocations that complete
    synchronously are a substantial share of all invocations. They are: 98% of the task invocations of twelve
