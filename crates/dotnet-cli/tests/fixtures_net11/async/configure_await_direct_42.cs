@@ -109,15 +109,14 @@ static class Program
         return 1;
     }
 
-    // The options None and ContinueOnCapturedContext are the two Booleans. Any other has a task.
+    // The options None and ContinueOnCapturedContext are the two Booleans. Any other has a task;
+    // ForceYielding needs a thread pool and is in pool/configure_await_force_yielding_42.cs.
     static async Task<int> OptionsShape()
     {
         try { await Fails().ConfigureAwait(ConfigureAwaitOptions.None); }
         catch (Exception e) when (Filter("None")) { Log(e.Message + " " + Local.Value); }
         try { return await FailsOf().ConfigureAwait(ConfigureAwaitOptions.ContinueOnCapturedContext); }
         catch (Exception e) when (Filter("ContinueOnCapturedContext")) { Log(e.Message + " " + Local.Value); }
-        try { await Fails().ConfigureAwait(ConfigureAwaitOptions.ForceYielding); }
-        catch (Exception e) when (Filter("ForceYielding")) { Log(e.Message + " " + Local.Value); }
         await Fails().ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
         return await Two().ConfigureAwait(ConfigureAwaitOptions.None)
             + await Two().ConfigureAwait(ConfigureAwaitOptions.ContinueOnCapturedContext);
