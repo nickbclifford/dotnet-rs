@@ -407,3 +407,178 @@ fixture printed the same lines in 40 runs on `dotnet` and 40 on the VM.
   changed.
 - Miri runs `suspended_chain_survives_collection`, whose caller now has an await site, but no caller with
   `ConfigureAwait(false)`.
+
+## Slice 5
+
+In ten programs over framework async methods and two over sockets, 98% of the invocations that produced a
+task completed without suspending, and they were about as many as the direct ones. If each cost no more than a
+non-async call that returns the same finished task, six of the ten would execute 5% to 17% fewer instructions,
+one 2% and three no fewer. Caching the `Thread` fields saves 1,000 instructions per
+direct call and does not show in a whole program, so it was left out.
+
+### Instructions
+
+Method as for slice 1, with one build of `310e79a6`, SDK 11.0.101, framework 11.0.1, 2026-12-29. Both builds
+of [`40-async-cost.cs`](40-async-cost.cs) were run twice for each case. The spread is the larger of the two builds'.
+
+| Case | State machines | Runtime-async | Difference | Spread |
+|---|---:|---:|---:|---:|
+| `plain` | 9,595 | 9,637 | +0.4% | 0.23% |
+| `completed` | 123,041 | 108,352 | −11.9% | 0.18% |
+| `taskleaf` | 228,651 | 217,183 | −5.0% | 0.17% |
+| `vtleaf` | 138,293 | 126,921 | −8.2% | 0.24% |
+| `voidleaf` | 117,225 | 103,670 | −11.6% | 0.11% |
+| `sync` | 370,686 | 12,772 | −96.6% | 0.47% |
+| `syncvt` | 305,499 | 13,013 | −95.7% | 1.12% |
+| `syncdeep` | 1,070,774 | 29,289 | −97.3% | 2.22% |
+| `synccfg` | 409,407 | 12,924 | −96.8% | 1.99% |
+| `syncvtcfg` | 378,816 | 13,040 | −96.6% | 3.12% |
+| `suspend` | 550,204 | 794,799 | +44.5% | 0.10% |
+| `suspendcall` | 1,895,128 | 1,085,917 | −42.7% | 0.12% |
+| `suspendcfg` | 1,934,842 | 1,086,076 | −43.9% | 0.03% |
+| `suspendvtcfg` | 2,147,785 | 1,085,482 | −49.5% | 0.14% |
+| `suspenddeep` | 4,462,995 | 1,385,405 | −69.0% | 0.06% |
+| `blocking` | 320,443 | 363,927 | +13.6% | 0.10% |
+| `stored` | 371,850 | 404,000 | +8.6% | 0.23% |
+| `storedvt` | 306,877 | 342,937 | +11.8% | 0.08% |
+| `storedvoid` | 244,147 | 275,334 | +12.8% | 0.22% |
+
+The last four are the calls that still create an activation. `blocking` calls a `Task<int>` method from a
+non-async one and takes `GetAwaiter().GetResult()`. The others keep the task in a local and await it after
+another statement: `stored` a `Task<int>`, `storedvt` a `ValueTask<int>`, `storedvoid` a `Task`. The slice
+asked for the first two; the other two and `voidleaf`, the same loop as `storedvoid` over a non-async callee
+that returns `Task.CompletedTask`, show what each return type could save:
+
+| Returns | Through an activation | Non-async callee | Difference |
+|---|---:|---:|---:|
+| `Task` | 275,334 (`storedvoid`) | 103,670 (`voidleaf`) | 171,664 |
+| `Task<int>` | 404,000 (`stored`) | 217,183 (`taskleaf`) | 186,817 |
+| `ValueTask<int>` | 342,937 (`storedvt`) | 126,921 (`vtleaf`) | 216,016 |
+
+The difference is the most that deferred activation can save on a call that completes synchronously. It would
+still have to record and compare contexts, which costs a direct call about 3,100 instructions, and to turn an
+exception into a faulted task. No version of it was built.
+
+### Which code is runtime-async
+
+A scan of the metadata of `Microsoft.NETCore.App` 11.0.1 found 901 methods with the flag and 292 state
+machine types. CoreLib has 101 and 5, `System.Private.Xml` 310 and 0, `System.Net.Http` 119 and 2 and
+`System.IO.Compression` 82 and 0. `System.Linq.AsyncEnumerable` (200), `System.Text.Json` (20) and
+`System.IO.Pipelines` (11) have only state machines. A program that calls framework async methods therefore
+runs runtime-async methods however it was compiled itself.
+
+`EfInMemory.dll`, `DependencyInjection.dll` and `NewtonsoftRoundtrip.dll`, with their `runtimeconfig.json`
+changed to 11.0.0, made no runtime-async invocation, and neither did the 22 fixtures of `fixtures/async` run
+with `-a` on 11.0.1. No host program in the repository is built with runtime-async. So
+[`42-framework-async.cs`](42-framework-async.cs) was written for this count, built like the `runtime-async=on`
+case above.
+
+### Invocations
+
+A temporary log in `start_async_invocation`, `enter_direct_async_body`, `resume_invocation` and
+`suspend_async_frames` recorded each invocation. It is not in the repository. A task invocation suspended if
+the frame that `Resume` built for its start was later detached by `Suspend`; one that threw before that counts
+as synchronous. "Direct" includes calls whose callee then suspended.
+
+Each program of `42-framework-async.cs`, per run (the mean of ten runs in one process, without the first; one
+run for `sockets` and `http`):
+
+| Program | Direct | Task | Task, synchronous | Task, suspended |
+|---|---:|---:|---:|---:|
+| `xmlread` | 207 | 205 | 205 | 0 |
+| `xmlwrite` | 405 | 706 | 706 | 0 |
+| `xlinq` | 2,526 | 1,317 | 1,317 | 0 |
+| `gzip` | 103 | 55 | 55 | 0 |
+| `zip` | 558 | 201 | 201 | 0 |
+| `text` | 14 | 416 | 416 | 0 |
+| `files` | 25 | 1,218 | 1,191 | 27 |
+| `semaphore` | 0 | 9 | 0 | 9 |
+| `parallel` | 100 | 5 | 0 | 5 |
+| `json` | 0 | 1 | 1 | 0 |
+| `sockets` | 0 | 4 | 0 | 4 |
+| `http` | 16 | 87 | 30 | 57 |
+| Total | 3,954 | 4,224 | 4,122 (98%) | 102 (2%) |
+
+The total depends on how often each program loops, so the rows matter more than the sum.
+
+Every synchronous task invocation in these programs was made by a method that is not async. Nearly all are
+framework methods that handle the common case themselves and otherwise return the task of an async one:
+`StreamReader.ReadLineAsync` calls `ReadLineAsyncInternal` and keeps the task in a field, and
+`XmlWellFormedWriter.StartElementContentAsync` calls `StartElementContentAsync_WithNS`. In a single run of all
+twelve programs, 776 of 4,130 such tasks were only returned, through one or more methods, to an `Await` that a
+direct call would have matched. A direct call that looked through such methods would reach 19% of them.
+
+The net11 fixtures, debug builds as the tests run them, one run each:
+
+| Fixtures | Direct | Task | Task, synchronous | Task, suspended |
+|---|---:|---:|---:|---:|
+| `pool/framework_file_io_42` | 66 | 4,016 | 3,989 | 27 |
+| `async/direct_and_task_calls_42` | 2,005 | 719 | 719 | 0 |
+| The other 30 | 1,490 | 314 | 96 | 218 |
+| Total | 3,561 | 5,049 | 4,804 (95%) | 245 (5%) |
+
+The fixtures were written to exercise suspension and dispatch, so their mix says little about programs.
+3,988 of the calls in the first row are `StreamReader.ReadLineAsyncInternal`.
+
+### What deferred activation could save in a program
+
+For each program, the synchronous task invocations times the difference for their return type in the table
+above (`ValueTask` was not measured and is counted as `Task`), against the instructions of one further run in
+the same process, (count at `N=11` − count at `N=1`) / 10. One run each. This is an upper bound:
+
+| Program | Instructions per run | At most saved | Share |
+|---|---:|---:|---:|
+| `text` | 444 million | 74 million | 16.8% |
+| `files` | 1,738 million | 218 million | 12.5% |
+| `xmlwrite` | 1,052 million | 121 million | 11.5% |
+| `gzip` | 124 million | 9 million | 7.6% |
+| `xlinq` | 3,965 million | 228 million | 5.7% |
+| `zip` | 701 million | 37 million | 5.3% |
+| `xmlread` | 1,621 million | 37 million | 2.3% |
+| `json`, `semaphore`, `parallel` | 368, 802, 413 million | 0.2 million, 0, 0 | 0.0% |
+
+For a process that runs a program once, the shares are 1.6% to 9.3% in the first seven rows, because startup
+and first use cost the same either way.
+
+### Reading the `Thread` fields
+
+A direct call reads `_executionContext` and `_synchronizationContext` when it is made and again when it
+returns. `ExecutionContext.m_isFlowSuppressed` is not read by a direct call, only when a suspended caller
+continues.
+
+With 100 extra reads of the pair at each direct call, `sync` costs 133,358 instructions (mean of six runs), so
+one read of the pair costs about 1,206 and a direct call spends about 2,400 of its 12,800 on them. The runs
+differ by up to 19%: reading a reference at an offset checks the slot against the fields of the layout in hash
+order, and the order changes from run to run.
+
+A prototype kept the two offsets in a `OnceLock` of the shared state, as `runtime_async_methods` is kept, and
+left that check in place. Five runs of each build in alternating order, instructions per iteration:
+
+| Case | By name | Cached offsets | Change |
+|---|---:|---:|---:|
+| `sync` | 12,908 | 11,872 | −8.0% |
+| `syncdeep` | 29,249 | 26,039 | −11.0% |
+| `plain` | 9,622 | 9,624 | 0.0% |
+
+`xlinq`, which makes the most direct calls, went from 3,962 to 3,957 million (−0.1%, means of four runs), and
+the four runs of one build differ by 0.2%. `zip` did not change. The saving is about 1,000 instructions per
+direct call. It was not kept: the direct calls of these programs are too few for it to matter, and it would
+add a second copy of what the layout already records. Reading both fields under one borrow of the object
+instead saved 4%, within the spread.
+
+### Defects found on the way
+
+Both are in the VM with the 10.0.16 framework too, in programs without runtime-async, and are under "Not yet
+planned" in the [plans queue](../README.md):
+
+- `await foreach` over `ChannelReader<T>.ReadAllAsync()` that has to wait stops the VM.
+- `TarWriter.WriteEntry` stops the VM.
+
+A third shows after the program has finished: a process that has created a `Socket` never exits. `sockets` and
+`http` printed the right output and were then killed by a timeout, so they have no instruction counts.
+
+### Not measured or tested
+
+- Wall time. CI jobs were using the machine.
+- What deferred activation would really save, and what it would cost a call that suspends.
+- Task invocations in server programs. ASP.NET Core was not tried.

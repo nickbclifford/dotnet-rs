@@ -10,9 +10,9 @@ Newest first. Each plan's own `Status:` line is the only record of its status.
 
 | ID | Plan | Note |
 |---|---|---|
-| 42 | [Direct async-to-async calls](42-direct-async-calls.md) | In progress; slices 1 to 4 done (`ValueTask<T>` results without a task; support frames hidden from stack traces; a callee that is awaited at once, with or without `ConfigureAwait(bool)`, runs as an ordinary callee, and suspends and resumes together with its callers; [measurements](evidence/42-direct-async-calls.md)). Remaining: measure whether deferred activation is still worth a plan |
+| 42 | [Direct async-to-async calls](42-direct-async-calls.md) | Complete; `ValueTask<T>` results without a task; support frames hidden from stack traces; a callee that is awaited at once, with or without `ConfigureAwait`, runs as an ordinary callee, and suspends and resumes together with its callers ([measurements](evidence/42-direct-async-calls.md)). Whether deferred activation gets a plan is left to the maintainer (see Not yet planned) |
 | 41 | [Arrays with rank and lower bounds](41-array-shapes.md) | Complete; array objects record a vector or general shape, casts and store checks respect rank, the VES-supplied `Get`, `Set`, `Address` and constructors run, the `System.Array` and `Buffer` members work for any rank, `Array.CreateInstance` creates every shape, and reflection reports and invokes the array-type members |
-| 40 | [Execute runtime-async methods](40-runtime-async.md) | Complete; suspend and resume interpreter frames for impl flag 0x2000, with `AsyncHelpers` replaced at its public surface; costs more than compiler state machines per async call (see Not yet planned); [observations](evidence/40-runtime-async.md) |
+| 40 | [Execute runtime-async methods](40-runtime-async.md) | Complete; suspend and resume interpreter frames for impl flag 0x2000, with `AsyncHelpers` replaced at its public surface; a call that needs a task costs more than with compiler state machines (see Not yet planned); [observations](evidence/40-runtime-async.md) |
 | 39 | [Reflection objects shaped like the runtimes' own](39-reflection-object-model.md) | Complete; reflection overrides, events, attributes, method bodies and string members |
 | 38 | [Check the intrinsic registry against the class library](38-intrinsic-registry-boundary.md) | Complete; boundary audits, .NET 11 metadata in CI, and Enum formatting/parsing seam with an accepted direct `ToString()` handler; from the [boundary survey](evidence/bcl-boundary-survey.md) |
 | 37 | [Compact benchmark and profiling artifacts](37-compact-artifacts.md) | Complete; streamed and compressed perf post-processing, run directories packed by rule with an integrity manifest; build-tree options left to the maintainer |
@@ -395,11 +395,19 @@ Evidence and IDs (p01…, R01…) are defined in the
   metadata against the .NET 11.0.0 runtime pack in its no-features lane, but all fixture execution
   stays on .NET 10; CI does not run second-major fixtures.
 - **Deferred activation of runtime-async methods:** every call that produces a task allocates its
-  `AsyncActivation<T>` at the call, where creating it at the first suspension would do. Awaiting an
-  async callee through a task costs 395,626 instructions when it completes synchronously and could cost
-  about 215,815 ([plan 40 evidence](evidence/40-runtime-async.md#slice-5)).
-  [Plan 42](42-direct-async-calls.md) removes the activation from calls that are awaited at once;
-  its last slice measures what is left and decides whether this needs a plan.
+  `AsyncActivation<T>` at the call, where creating it at the first suspension would do. In twelve programs
+  over framework async methods, 98% of these calls completed synchronously. Each costs 275,000 to 404,000
+  instructions and could cost 104,000 to 217,000 at best, which bounds the saving at 2% to 17% of the
+  instructions of programs that read or write text, files, XML and archives
+  ([evidence](evidence/42-direct-async-calls.md#slice-5)). A plan is recommended and awaits the maintainer
+  ([plan 42](42-direct-async-calls.md#decisions-for-the-maintainer), decision 8).
+- **Framework gaps found by plan 42:** causes not traced.
+  - `await foreach` over `ChannelReader<T>.ReadAllAsync()` stops the VM with "could not find virtual method
+    implementation of T0 System.Threading.Tasks.Sources.IValueTaskSource`1::GetResult(short)" if it has to
+    wait for an item. It works if the items are there already.
+  - `TarWriter.WriteEntry` and `WriteEntryAsync` stop the VM with "Invalid layout: explicit field layout
+    requires all fields to have defined offsets".
+  - A process that has created a `Socket` does not exit after `Main` returns.
 - **Byrefs survive an await that does not suspend:** the runtime-async draft clears byref and
   byref-like locals after every suspension point, "even if the method continued executing
   synchronously". The VM zeroes them only when frames are detached

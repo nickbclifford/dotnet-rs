@@ -1,6 +1,6 @@
 # Direct async-to-async calls
 
-**Status:** In progress; slices 1 to 4 done
+**Status:** Complete; whether to plan deferred activation is left to the maintainer (decision 8)
 **Outcome:** A runtime-async method that calls another one and awaits it at once runs it as an ordinary
 callee, with no activation and no task, whether or not it suspends. Every other way to reach the method
 still produces a task. Results, exceptions, stack traces, context flow and the thread or context each
@@ -44,7 +44,7 @@ Out:
 
 - **CoreCLR's continuation protocol.** Its sources (`~/Desktop/runtime` at `f5645e2a`, June 2026) are
   used for semantics only. Nothing here runs or models `Continuation`, `AsyncSuspend` or `TailAwait`.
-- **Deferred activation**, until slice 5 has measured what is left for it.
+- **Deferred activation.** Slice 5 measured what is left for it; see decision 8.
 - **`ConfigureAwait(ConfigureAwaitOptions)` with any option but the constants `None` and
   `ContinueOnCapturedContext`**, and a `ConfigureAwait` whose argument is not a constant. They keep the
   task path, which handles every option. The two constants mean the same as `ConfigureAwait(false)` and
@@ -373,12 +373,19 @@ every suspension 1.3% slower, so they are repeated too.
    `pool/configure_await_leaves_context_42.cs` (a caller that leaves the context or scheduler its callee
    finished on). `async_body_tests.rs` covers the recogniser, `direct_async_tests.rs` which calls ran
    directly, and `stack/runtime_async_tests.rs` what a suspended caller captured.
-5. **Measure and decide deferred activation.** Rerun [`40-async-cost.cs`](evidence/40-async-cost.cs)
-   both ways as slice 5 of plan 40 did, with two added cases: an async method called from a non-async
-   one, and one whose task is stored and then awaited. Those are the calls that still create an
-   activation. Count direct and task invocations over the net11 framework fixtures as well. Recommend a
-   plan for deferred activation only if task invocations that complete synchronously are a substantial
-   share of that count; otherwise record the numbers and close the README entry.
+5. **Measure and decide deferred activation.** Done. The question was whether task invocations that complete
+   synchronously are a substantial share of all invocations. They are: 98% of the task invocations of twelve
+   programs over framework async methods (4,122 of 4,224, against 3,954 direct calls) and 95% of those of the
+   net11 fixtures (4,804 of 5,049, against 3,561). CoreLib and most of the framework are compiled with
+   runtime-async, and their public methods are often not async themselves but return the task of a method that
+   is ([evidence](evidence/42-direct-async-calls.md#slice-5)).
+
+   The calls that still create an activation cost 363,927 instructions when a non-async method calls and blocks
+   (`blocking`; state machines 320,443) and 404,000 when the task is stored and then awaited (`stored`; state
+   machines 371,850). A non-async callee that returns a finished task costs 217,183.
+
+   Programs: [`40-async-cost.cs`](evidence/40-async-cost.cs) with five new cases, and
+   [`42-framework-async.cs`](evidence/42-framework-async.cs).
 
 Slices 1 and 2 are independent. 3 needs 2, and 4 needs 3.
 
@@ -444,10 +451,28 @@ Slice 4 raised three more, decided on 2026-12-29:
 7. **The `ValueTask` local when the callee is not runtime-async.** CoreCLR leaves it at its default; the
    VM writes it. Accepted, and under "Not yet planned".
 
+Slice 5 leaves one, which is open:
+
+8. **A plan for deferred activation.** Recommended: yes, but not ahead of correctness work. A runtime-async
+   method that needs a task would run its body at once in a frame of its own. If it returns, the VM hands back a
+   finished task or value; it makes an activation only if the body suspends. The most this can save is 2% to 17%
+   of the instructions of the seven programs that read or write text, files, XML and archives, and nothing in
+   the other three measured ([evidence](evidence/42-direct-async-calls.md#what-deferred-activation-could-save-in-a-program)).
+   That is a bound, not an estimate: nothing was built.
+
+   The frame, the saved contexts and the detaching of frames exist since slices 2 and 3. The new part is
+   expected to be exceptions: one that leaves the body has to become a faulted task, so the frame must act as a
+   catch-all that is found in the first pass. A plan should start with the synchronous return and measure it
+   before the rest. Decline it if a few percent in such programs is not worth another way to enter an async
+   method; the README entry then closes with these numbers.
+
 ## Not determined
 
-- Whether reading the two `Thread` fields by name at each direct call is worth caching. Slice 3 left it as
-  it was; slice 5 can measure it.
+- What deferred activation would save in practice, and what it would add to a call that suspends.
+
+Reading the two `Thread` fields by name was measured and is not worth caching. A cache saves about 1,000 of the
+12,900 instructions of a direct call, and whole programs did not change
+([evidence](evidence/42-direct-async-calls.md#reading-the-thread-fields)).
 
 Slice 2 answered two questions that were open:
 

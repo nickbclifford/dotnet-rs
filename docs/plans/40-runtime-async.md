@@ -1,6 +1,6 @@
 # Execute runtime-async methods
 
-**Status:** Complete; direct async-to-async calls are [plan 42](42-direct-async-calls.md), which also decides deferred activation
+**Status:** Complete; direct async-to-async calls are [plan 42](42-direct-async-calls.md), which also measures deferred activation
 **Outcome:** A method with `MethodImplAttributes.Async` (0x2000) runs correctly however it is reached, by
 suspending and resuming its interpreter frames; framework async methods on .NET 11 and user code built
 with `runtime-async=on` match `dotnet` in differential fixtures; and no CoreCLR continuation internals
