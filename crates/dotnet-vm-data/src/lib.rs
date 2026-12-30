@@ -33,7 +33,7 @@ pub use exceptions::{
     SavedHandlerUnwind, SearchState, UnwindState, UnwindStep, UnwindTarget,
 };
 pub use stack::{
-    AsyncEntry, AwaitingCaller, BasePointer, EvaluationStack, FrameAddress, FrameId,
+    AsyncEntry, AsyncReceiver, BasePointer, EvaluationStack, FrameAddress, FrameId,
     FrameInstallation, FrameReturnDestination, FrameStack, NativeId, NativeReturnDestination,
     PinnedLocals, SegmentId, StackFrame, SuspendedFilter, SynchronizedEntryState, ThreadContexts,
 };
@@ -108,8 +108,9 @@ pub struct AsyncBody {
     pub returns: AsyncReturn,
     /// Ordered by `call`, and also by `awaited`: sites do not overlap.
     pub await_sites: Box<[AwaitSite]>,
-    /// Whether the IL contains `jmp`. Invoking such a method raises `InvalidProgramException`,
-    /// as on CoreCLR: `jmp` would replace the frame that records what the caller is owed.
+    /// Whether the IL contains `jmp`. Such a body never runs: its frame raises
+    /// `InvalidProgramException` at once, as on CoreCLR. `jmp` would replace the frame that
+    /// records who receives the result.
     pub contains_jmp: bool,
 }
 

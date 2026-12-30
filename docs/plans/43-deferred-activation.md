@@ -1,6 +1,6 @@
 # Deferred activation of runtime-async methods
 
-**Status:** In progress; slice 1 of 3 is done
+**Status:** In progress; slices 1 and 2 of 3 are done
 **Outcome:** A call of a runtime-async method that needs a task runs the method's body at once, in a frame of its
 own. If the body returns or throws, the caller gets a finished task and no `AsyncActivation` was created; one is
 created only when the body suspends. Contexts, exceptions, handler order, task status and stack traces match
@@ -10,8 +10,8 @@ created only when the body suspends. Contexts, exceptions, handler order, task s
 
 ## Problem
 
-A runtime-async method whose caller does not await it at once goes through `start_async_invocation`
-(`crates/dotnet-vm/src/stack/runtime_async.rs`). It saves the arguments in a heap object, and
+This is the state before slice 2. A runtime-async method whose caller does not await it at once goes through
+`start_async_invocation` (`crates/dotnet-vm/src/stack/runtime_async.rs`). It saves the arguments in a heap object, and
 `RuntimeAsync.StartTaskOf<T>` allocates an `AsyncActivation<T>`, whose builder runs
 `Start`, `MoveNext` and `Run` before the body gets a frame. All of that serves a suspension. In twelve programs over
 framework async methods, 98% of these calls did not suspend
@@ -28,7 +28,7 @@ write text, files, XML and archives execute 2% to 16% fewer instructions
 
 ## Scope
 
-In: every call that takes the task path today (a non-async caller, a stored task, reflection, a multicast delegate, a
+In: every call that took the task path before slice 2 (a non-async caller, a stored task, reflection, a multicast delegate, a
 segment entry point), for the four return types.
 
 Out:
@@ -50,12 +50,12 @@ task becomes a third receiver:
 
 ```rust
 /// Set on the body of a runtime-async method, unless `RuntimeAsync.Resume` runs it for its activation.
-enum AsyncEntry<'gc> { None, Body(Box<AsyncReceiver<'gc>>) }   // `Awaited(Box<AwaitingCaller>)` today
+enum AsyncEntry<'gc> { None, Body(Box<AsyncReceiver<'gc>>) }
 
 enum AsyncReceiver<'gc> {
-    /// The frame below awaits the body directly.        (`Running` today)
+    /// The frame below awaits the body directly.
     Caller(ThreadContexts<'gc>),
-    /// A detached method awaits it.                     (`Suspended` today)
+    /// A detached method awaits it.
     SuspendedCaller(ObjectRef<'gc>),
     /// The return destination expects a task. The contexts are those of the call.
     Task(ThreadContexts<'gc>),
@@ -131,9 +131,9 @@ Step 2 must not use `unwind_frame`. That also retires native work of the frame b
 multicast delegate is where the task has to go. The first version of the prototype stopped the VM here with
 "stale native return destination".
 
-**The task.** `Faulted*` uses the public builder: `AsyncTaskMethodBuilder<T>.Create()`, `SetException(e)`, `Task`. It maps an
-`OperationCanceledException` to a canceled task that keeps the exception object and its token, which
-`Task.FromException` and `Task.FromCanceled` do not. For a `Task` without a result see decision 3.
+**The task.** `Faulted*` uses `Task.FromException`. For an `OperationCanceledException` it uses the public builder
+(`AsyncTaskMethodBuilder<T>.Create()`, `SetException(e)`, `Task`), whose canceled task keeps the exception object and its
+token, which `Task.FromCanceled` does not. See decision 3.
 
 **`ExceptionDispatchInfo`.** Nothing changes. The task holds the exception as `TrySetException` stores it. `GetResult`
 rethrows it, and the trace continues from the body to the rethrowing method.
@@ -170,9 +170,9 @@ callers. A chain may be direct above a deferred root, and a method that a resume
 When suspensions are deferred, nothing starts an invocation up front. `AsyncRecord::Start`, `start_async_invocation` and the
 four `Start*` methods go away.
 
-A body that contains `jmp` still needs them today, because `jmp` replaces the frame that holds the contexts.
+A body that contains `jmp` needed them before slice 1, because `jmp` replaces the frame that holds the contexts.
 On CoreCLR 11.0.1 such a method produces a task faulted with `InvalidProgramException`, whatever it jumps to. The VM
-runs the target and then fails on the task it returns. So the VM raises `InvalidProgramException` in the
+ran the target and then failed on the task it returns. Now the VM raises `InvalidProgramException` in the
 body's frame before its first instruction. `AsyncBody::runs_directly` then no longer chooses a path and becomes
 `contains_jmp`.
 
@@ -188,15 +188,15 @@ Each slice runs the clippy and nextest lanes, `scripts/check_doc_drift.sh` and `
 
 1. **`jmp` in a runtime-async body (done).** It raises `InvalidProgramException`, through the task or at the direct await.
    `runs_directly` became `contains_jmp`, which no longer chooses the path: a body with `jmp` can be a direct callee.
-   `install_invocation_frame` fails before it installs the body's frame, so a handler of the body that covers its first
-   instruction does not catch the exception. On the task path the body is installed by `RuntimeAsync.Resume`, and the
-   exception faults the task; on the direct path the caller gets it at its await. It is raised even if the `jmp`
-   instruction is never reached. Tests in `direct_async_tests.rs`: `a_jumping_method_returns_a_faulted_task` and
+   A handler of the body that covers its first instruction does not catch the exception. It is raised even if the
+   `jmp` instruction is never reached. Tests in `direct_async_tests.rs`: `a_jumping_method_returns_a_faulted_task` and
    `a_directly_awaited_jumping_method_throws_at_the_await`.
 
-   **For slice 2:** once the call itself installs a deferred body, failing before the frame would throw from the call.
-   That path still has to produce a faulted task, and the body's handlers must not see the exception.
-2. **Deferred bodies.** The frame entry, `Completed*`, `Faulted*`, the unwinder target, `Activate*` and the new root
+   Slice 1 failed before it installed the body's frame. Slice 2 installs the frame without its handlers and raises the
+   exception in it, so a caller that needs a task gets a faulted one and the trace names the body, as on CoreCLR.
+   A body with `ldtoken` of a value type that has a `Synchronized` method takes the same path and gives a task
+   faulted with `TypeLoadException` ([evidence](evidence/43-deferred-activation.md#rejected-bodies)).
+2. **Deferred bodies (done; [evidence](evidence/43-deferred-activation.md#slice-2)).** The frame entry, `Completed*`, `Faulted*`, the unwinder target, `Activate*` and the new root
    in `suspension_base`, for every method, and the removals above. The maintainer chose one slice for returns,
    exceptions and suspensions (decision 2).
 
@@ -209,7 +209,8 @@ Each slice runs the clippy and nextest lanes, `scripts/check_doc_drift.sh` and `
    suspension, notifications, suppressed flow, a completion inside `OnCompleted`, struct and generic
    methods, collections), `async/running_stack_trace_42.cs` (`new StackTrace()` before a suspension) and
    `pool/deferred_changes_threads_42.cs` (`Task.Yield`, `Task.Delay`, a completion that races with the return of the
-   task, an `OnCompleted` that throws).
+   task). An `OnCompleted` that throws has no fixture: the exception goes unhandled on a pool thread, and the VM does not
+   raise `AppDomain.UnhandledException`, so the two processes cannot end alike.
 
    Miri: a frame with receiver `Task` whose contexts nothing else refers to survives a collection, and a chain with
    a deferred root is suspended, collected and resumed. The existing
@@ -217,8 +218,9 @@ Each slice runs the clippy and nextest lanes, `scripts/check_doc_drift.sh` and `
    operation is split: one part detaches the chain and returns the object, the contexts and the destination, and the
    test calls that part. New selectors go into the `async-chain` shards of `ci.yml` in both
    configurations, and into the `ASYNC` set of `scripts/tests/test_ci_cross_arena_manifest.py`.
-3. **Measure and close.** Repeat the tables below with the final code, and update `docs/EXCEPTION_HANDLING.md` and the README
-   entries on deferred activation and on the stack traces of a running method.
+3. **Measure and close.** Slice 2 already repeated the instruction tables, compared wall time and updated
+   `docs/EXCEPTION_HANDLING.md` and the README entries. What is left is to review those figures and to decide whether anything
+   under "Not determined" needs work.
 
 2 can remove the up-front path only after 1.
 
@@ -236,14 +238,15 @@ measured. "Bound" is a non-async callee that returns the same finished task, als
 | Suspends once (`tasksuspend`) | 1,366,031 | 1,316,606 | not known | |
 | Throws at once (`thrown`) | 2,190,352 | 1,830,870 | not known; 1,544,799 for a non-async `throw`, `catch` and `Task.FromException` | the difference between two ways to unwind |
 
-**Prediction:** the final code reaches the prototype's figures within 2%. It adds one check per call for `jmp`,
+**Prediction**, which slice 2 confirmed for every case but `thrown`, which is cheaper: the final code reaches the prototype's figures within 2%. It adds one check per call for `jmp`,
 which the scan has already answered, and a `try` around the registration. It does the same work otherwise.
 
 A program saves about what plan 42 calculated as its bound: `text` 16.4%, `files` 12.5%, `xmlwrite` 11.4%, `gzip`
 8.6%, `xlinq` 5.7%, `zip` 5.4%, `xmlread` 2.0% and `json` nothing. In a process that runs its program once, the
 range is 0% to 9%.
 
-Not included in any of these: wall time, allocation and collection.
+Not included in any of these: allocation and collection. Wall time was compared
+[after slice 2](evidence/43-deferred-activation.md#wall-time-after-slice-2).
 
 ## Verification
 
@@ -289,9 +292,5 @@ suspensions land as one slice. The slices above are numbered accordingly, and th
 
 ## Not determined
 
-- Wall time, and what fewer allocations do to collections.
+- What fewer allocations do to collections.
 - Why the prototype makes a direct call (`sync`) 17% cheaper. It changes nothing there on purpose. Slice 3 should not count it.
-- An exception object that does not derive from `Exception`. Only IL can throw one. The search passes a
-  deferred body then, as the activation's `catch (Exception)` does today, so the unwinder has to restore the contexts of
-  a `Task` receiver that it passes. CoreCLR's behaviour was not probed.
-- The prototype in the `--no-default-features` configuration and under Miri.

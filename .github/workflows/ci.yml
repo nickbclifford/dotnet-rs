@@ -871,6 +871,7 @@ jobs:
           - { configuration: no-features, group: vm-native, shard: native-child-return, job_timeout: 45, invocation_timeout: 1800, selector: executor::native_substring_tests::native_activation_managed_calls_through_frames }
           - { configuration: no-features, group: vm-native, shard: native-destination, job_timeout: 45, invocation_timeout: 1800, selector: executor::native_substring_tests::native_operation_destination_is_segment_bound_and_single_use }
           - { configuration: no-features, group: vm-native, shard: async-chain, job_timeout: 45, invocation_timeout: 1800, selector: stack::runtime_async::tests::suspended_chain_survives_collection }
+          - { configuration: no-features, group: vm-native, shard: async-chain-deferred, job_timeout: 45, invocation_timeout: 1800, selector: stack::runtime_async::tests::deferred_chain_survives_collection }
           - { configuration: no-features, group: vm-native, shard: redirect-gc-stop, job_timeout: 45, invocation_timeout: 1800, selector: executor::native_substring_tests::redirect_packet_survives_collection_and_gc_stop_precedes_dispatch }
           - { configuration: no-features, group: vm-native, shard: redirect-abort, job_timeout: 45, invocation_timeout: 1800, selector: executor::native_substring_tests::redirect_packet_is_not_dispatched_after_abort }
           - { configuration: no-features, group: vm-native, shard: destination-tail, job_timeout: 45, invocation_timeout: 1800, selector: executor::native_substring_tests::native_child_tail_decline_returns_to_live_operation }
@@ -972,6 +973,7 @@ jobs:
           - { configuration: multithreading, group: vm-native, shard: dependent-handles, job_timeout: 45, invocation_timeout: 1800, selector: executor::executor_collection_tests::dependent_handle_chain_survives_and_clears }
           - { configuration: multithreading, group: vm-native, shard: lent-arena, job_timeout: 45, invocation_timeout: 1800, selector: executor::lent_arena_tests::a_lent_arena_is_swept_while_native_code_writes_to_its_buffer }
           - { configuration: multithreading, group: vm-native, shard: async-chain, job_timeout: 45, invocation_timeout: 1800, selector: stack::runtime_async::tests::suspended_chain_survives_collection }
+          - { configuration: multithreading, group: vm-native, shard: async-chain-deferred, job_timeout: 45, invocation_timeout: 1800, selector: stack::runtime_async::tests::deferred_chain_survives_collection }
           - { configuration: multithreading, group: vm-native, shard: finalizer-thread, job_timeout: 45, invocation_timeout: 1800, selector: executor::native_substring_tests::condition_wait_tests::dedicated_finalizer_thread_claims_runs_and_completes_collected_finalizer }
           - { configuration: no-features, group: vm-collection, shard: main, job_timeout: 45, invocation_timeout: 1800, selector: unused }
           - { configuration: multithreading, group: vm-collection, shard: main, job_timeout: 45, invocation_timeout: 1800, selector: unused }

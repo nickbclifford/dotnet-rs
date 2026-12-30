@@ -651,9 +651,12 @@ pub trait VesInternals<'gc> {
     ) -> Result<(), VmError>;
     /// Retire native calls whose call site is in the specified active frame.
     fn unwind_native_at(&mut self, caller: dotnet_vm_data::FrameAddress);
-    /// Remove the top frame. Returns the contexts to restore if it was the body of a directly
-    /// called runtime-async method and the thread's contexts are no longer its caller's.
+    /// Remove the top frame. Returns the contexts to restore if it was the body of a runtime-async
+    /// method and the thread's contexts are no longer those of the call.
     fn unwind_frame(&mut self) -> Option<dotnet_vm_data::ThreadContexts<'gc>>;
+    /// Replace the top frame, a runtime-async body whose receiver is
+    /// [`dotnet_vm_data::AsyncReceiver::Task`], by a call that returns a task `exception` ended.
+    fn fault_task(&mut self, exception: ObjectRef<'gc>) -> Result<(), VmError>;
     /// Install a frame that makes `contexts` current. Its return continues the unwind saved in
     /// the [`dotnet_vm_data::ExceptionState::ExecutingHandler`] state the caller has set.
     fn restore_contexts_for_unwind(

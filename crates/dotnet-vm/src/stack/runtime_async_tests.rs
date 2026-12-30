@@ -149,9 +149,33 @@ fn assert_rebuilt(ctx: &VesContext<'_, '_>, name: &str, number: i32, ip: usize) 
     assert_string(operand, &format!("{name} operand"));
 }
 
-/// Suspends `Callee`, which `Caller` awaits directly, below `Helper`. The invocation is then the
-/// resumer's operand.
-fn suspend_chain(ctx: &mut VesContext<'_, '_>, methods: &Methods) {
+/// Contexts that only the frame or object given them keeps alive. Both name `owner`.
+fn contexts<'gc>(ctx: &VesContext<'_, 'gc>, owner: &str) -> ThreadContexts<'gc> {
+    ThreadContexts {
+        execution: string(ctx, &format!("{owner} execution")).as_object_ref(),
+        synchronization: string(ctx, &format!("{owner} synchronization")).as_object_ref(),
+    }
+}
+
+#[track_caller]
+fn assert_contexts(contexts: ThreadContexts<'_>, owner: &str) {
+    assert_string(
+        StackValue::ObjectRef(contexts.execution),
+        &format!("{owner} execution"),
+    );
+    assert_string(
+        StackValue::ObjectRef(contexts.synchronization),
+        &format!("{owner} synchronization"),
+    );
+}
+
+fn set_receiver<'gc>(ctx: &mut VesContext<'_, 'gc>, receiver: AsyncReceiver<'gc>) {
+    ctx.frame_stack.current_frame_mut().async_entry = AsyncEntry::Body(Box::new(receiver));
+}
+
+/// Installs `Helper` above `Callee`, which `Caller` awaits directly, which `Resumer` called.
+/// `Caller` owes `Resumer` a task or runs under its `Resume`.
+fn install_chain(ctx: &mut VesContext<'_, '_>, methods: &Methods, owes_task: bool) {
     ctx.entrypoint_frame(
         methods.resumer.clone(),
         GenericLookup::default(),
@@ -159,16 +183,20 @@ fn suspend_chain(ctx: &mut VesContext<'_, '_>, methods: &Methods) {
     )
     .unwrap();
     install(ctx, &methods.caller, "caller", 7);
+    if owes_task {
+        let contexts = contexts(ctx, "resumer");
+        set_receiver(ctx, AsyncReceiver::Task(contexts));
+    }
     install(ctx, &methods.callee, "callee", 5);
-    let contexts = ThreadContexts {
-        execution: string(ctx, "execution").as_object_ref(),
-        synchronization: string(ctx, "synchronization").as_object_ref(),
-    };
-    ctx.frame_stack.current_frame_mut().async_entry =
-        AsyncEntry::Awaited(Box::new(AwaitingCaller::Running(contexts)));
+    let contexts = contexts(ctx, "caller");
+    set_receiver(ctx, AsyncReceiver::Caller(contexts));
     install(ctx, &methods.helper, "helper", 1);
-    let awaiting = string(ctx, "awaiting").as_object_ref();
+}
 
+/// Suspends `Callee` in a chain that `Resume` runs. The invocation is then the resumer's operand.
+fn suspend_chain(ctx: &mut VesContext<'_, '_>, methods: &Methods) {
+    install_chain(ctx, methods, false);
+    let awaiting = string(ctx, "awaiting").as_object_ref();
     assert_eq!(ctx.suspend_async_frames(awaiting), StepResult::Return);
     assert_eq!(ctx.frame_stack.len(), 1);
 }
@@ -177,6 +205,60 @@ fn suspend_chain(ctx: &mut VesContext<'_, '_>, methods: &Methods) {
 /// the resumer's operand keeps alive, survive collections, and are rebuilt one at a time.
 #[test]
 fn suspended_chain_survives_collection() {
+    check_suspended_chain(|arena, methods| {
+        arena.mutate_root(|gc, engine| {
+            // SAFETY: F1.GcHandleRooted — the engine is the live arena root for this mutation.
+            let gc = unsafe { test_gc_handle(gc, engine) };
+            let mut ctx = engine.ves_context(gc);
+            suspend_chain(&mut ctx, methods);
+        });
+    });
+}
+
+/// The same chain below a caller that needs a task. Collections run while it is on the stack, when
+/// only the frame of `Caller` keeps the contexts of its call alive, and after it was detached.
+#[test]
+fn deferred_chain_survives_collection() {
+    check_suspended_chain(|arena, methods| {
+        arena.mutate_root(|gc, engine| {
+            // SAFETY: F1.GcHandleRooted — the engine is the live arena root for this mutation.
+            let gc = unsafe { test_gc_handle(gc, engine) };
+            let mut ctx = engine.ves_context(gc);
+            install_chain(&mut ctx, methods, true);
+        });
+        arena.finish_cycle();
+        arena.finish_cycle();
+        arena.mutate_root(|gc, engine| {
+            // SAFETY: F1.GcHandleRooted — the engine is the live arena root for this mutation.
+            let gc = unsafe { test_gc_handle(gc, engine) };
+            let mut ctx = engine.ves_context(gc);
+            let resumer = &ctx.frame_stack.frames[0];
+            let resumer = FrameAddress {
+                segment: resumer.segment,
+                frame: resumer.identity,
+            };
+            let awaiting = string(&ctx, "awaiting").as_object_ref();
+            let base = ctx.suspension_base().ok().unwrap();
+            assert_eq!(base, 1);
+            // Making the task needs CoreLib, so the part of the suspension that does is left out.
+            let DetachedChain { suspended, owed } = ctx.detach_chain(base, awaiting).unwrap();
+            assert_eq!(ctx.frame_stack.len(), 1);
+            let (task, contexts) = owed.unwrap();
+            assert_eq!(task.returns, AsyncReturn::TaskOf);
+            assert_eq!(task.argument_base, ctx.top_of_stack());
+            assert!(matches!(
+                task.destination,
+                FrameReturnDestination::Caller { address, .. } if address == resumer
+            ));
+            assert_contexts(contexts, "resumer");
+            ctx.push(StackValue::ObjectRef(suspended));
+        });
+    });
+}
+
+/// Runs `suspend`, which leaves the suspended `Callee` as the resumer's only operand, collects,
+/// and resumes the chain.
+fn check_suspended_chain(suspend: impl FnOnce(&mut crate::GCArena, &Methods)) {
     #[allow(
         clippy::arc_with_non_send_sync,
         reason = "the test keeps shared state on its own thread"
@@ -187,12 +269,7 @@ fn suspended_chain_survives_collection() {
     let methods = methods(&shared, ContinueOn::CapturedContext);
     let mut arena = new_test_arena(&shared);
 
-    arena.mutate_root(|gc, engine| {
-        // SAFETY: F1.GcHandleRooted — the engine is the live arena root for this mutation.
-        let gc = unsafe { test_gc_handle(gc, engine) };
-        let mut ctx = engine.ves_context(gc);
-        suspend_chain(&mut ctx, &methods);
-    });
+    suspend(&mut arena, &methods);
     arena.finish_cycle();
     arena.finish_cycle();
 
@@ -233,11 +310,7 @@ fn suspended_chain_survives_collection() {
         let ready = ctx.pop().as_object_ref();
         assert_eq!(ctx.caller_of(ready), Some(ObjectRef(None)));
         let contexts = ctx.contexts_of(ready).unwrap();
-        assert_string(StackValue::ObjectRef(contexts.execution), "execution");
-        assert_string(
-            StackValue::ObjectRef(contexts.synchronization),
-            "synchronization",
-        );
+        assert_contexts(contexts, "caller");
         let captured = ctx.captured_context_of(ready).unwrap();
         assert_string(StackValue::ObjectRef(captured), "awaiting");
 
@@ -260,7 +333,7 @@ fn suspended_chain_survives_collection() {
 #[test]
 fn a_suspended_caller_has_a_captured_context_only_if_it_asked_for_it() {
     for (continue_on, expected) in [
-        (ContinueOn::CapturedContext, Some("synchronization")),
+        (ContinueOn::CapturedContext, Some("caller synchronization")),
         (ContinueOn::AnyContext, None),
     ] {
         #[allow(
@@ -292,7 +365,7 @@ fn a_suspended_caller_has_a_captured_context_only_if_it_asked_for_it() {
                 None => assert!(captured.0.is_none()),
             }
             let contexts = ctx.contexts_of(ready).unwrap();
-            assert_string(StackValue::ObjectRef(contexts.execution), "execution");
+            assert_contexts(contexts, "caller");
         });
     }
 }

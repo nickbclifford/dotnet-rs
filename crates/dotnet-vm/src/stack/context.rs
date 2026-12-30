@@ -20,7 +20,7 @@ use dotnet_value::{
     pointer::{ManagedPtrInfo, ManagedPtrResolver, StaticMetadata},
     storage::FieldStorage,
 };
-use dotnet_vm_data::{AsyncEntry, AwaitingCaller, frame_homes::FrameHomeLayout};
+use dotnet_vm_data::{AsyncEntry, AsyncReceiver, frame_homes::FrameHomeLayout};
 use dotnetdll::prelude::*;
 use gc_arena::{Collect, Mutation};
 use std::ptr::NonNull;
@@ -965,13 +965,14 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
             return StepResult::internal_error("managed return result shape mismatch");
         }
         let mut suspended_caller = None;
-        if let AsyncEntry::Awaited(caller) = &active.async_entry {
-            match **caller {
-                AwaitingCaller::Running(contexts) if self.thread_contexts() != contexts => {
+        if let AsyncEntry::Body(receiver) = &active.async_entry {
+            match **receiver {
+                AsyncReceiver::Caller(contexts) if self.thread_contexts() != contexts => {
                     return self.return_through_context_restore(contexts);
                 }
-                AwaitingCaller::Running(_) => {}
-                AwaitingCaller::Suspended(caller) => suspended_caller = Some(caller),
+                AsyncReceiver::Caller(_) => {}
+                AsyncReceiver::SuspendedCaller(caller) => suspended_caller = Some(caller),
+                AsyncReceiver::Task(contexts) => return self.return_task(contexts),
             }
         }
         let mut frame = self
@@ -1116,8 +1117,8 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
         }
     }
 
-    /// Removes the top frame. Returns the contexts to restore if it was the body of a directly
-    /// called runtime-async method and the thread's contexts are no longer its caller's.
+    /// Removes the top frame. Returns the contexts to restore if it was the body of a runtime-async
+    /// method and the thread's contexts are no longer those of the call.
     pub(crate) fn unwind_frame(&mut self) -> Option<dotnet_vm_data::ThreadContexts<'gc>> {
         // An inline native body can throw without pushing a child frame. Retire only work
         // installed on this exact frame before recycling it; a later frame at this depth is
@@ -1152,11 +1153,12 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
         let entry = std::mem::take(&mut frame.async_entry);
         drop(frame);
         match entry {
-            AsyncEntry::Awaited(caller) => match *caller {
-                AwaitingCaller::Running(contexts) => {
+            AsyncEntry::Body(receiver) => match *receiver {
+                // An exception passes a body that owes a task only if it is not an `Exception`.
+                AsyncReceiver::Caller(contexts) | AsyncReceiver::Task(contexts) => {
                     (self.thread_contexts() != contexts).then_some(contexts)
                 }
-                AwaitingCaller::Suspended(_) => None,
+                AsyncReceiver::SuspendedCaller(_) => None,
             },
             AsyncEntry::None => None,
         }

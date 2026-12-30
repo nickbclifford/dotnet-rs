@@ -3,22 +3,21 @@ using System.Runtime.CompilerServices;
 
 namespace DotnetRs;
 
-// The managed half of runtime-async (ECMA-335 augment, MethodImplAttributes.Async). The VM turns
-// the invocation of an async method into a call to the Start method for its return type, passing
-// the invocation as an opaque object. The activation runs the method's IL through Run; the task,
-// its scheduling and the exception-to-task mapping belong to the method builders.
+// The managed half of runtime-async (ECMA-335 augment, MethodImplAttributes.Async). The VM runs
+// the IL of an async method as an ordinary callee. A caller that awaits it at once gets what the
+// IL returns, and the VM calls Leave if the callee changed the thread's contexts. For any other
+// caller the VM ends the call with one of the methods that return a task: Completed*, Faulted* or
+// Activate*, by whether the IL returned, threw or suspended.
 //
-// An await of something that has not completed calls Suspend. The VM detaches the method's frame
-// and the AsyncHelpers frame above it into a new opaque object, and the Run call that was running
-// them returns that object. The activation registers itself with the awaited operation and
-// returns; when the operation completes, the builder calls MoveNext again, which runs the
-// detached frames from the instruction after the Suspend call.
-//
-// A method that another async method awaits at once has none of this: the VM runs its IL as an
-// ordinary callee and calls Leave if it changed the thread's contexts. If such a callee suspends,
-// Suspend detaches its callers too, each into an object of its own. The activation then belongs
-// to the whole chain: RunCallees runs the methods that others wait for, innermost first, and
-// decides after each where its caller goes on.
+// An await of something that has not completed calls Suspend. The VM detaches the AsyncHelpers
+// frame, the method's frame below it and the callers that await that one directly, each method into
+// an opaque object of its own. If the outermost method owed its caller a task, Activate* gets the
+// innermost object and creates the activation, which registers itself with the awaited operation.
+// The task, its scheduling and the exception-to-task mapping belong to the activation's method
+// builder. When the operation completes, the builder calls MoveNext, which runs the detached
+// frames through Run, from the instruction after the Suspend call. If a method suspends again, the
+// Run call that was running it returns the new object. RunCallees runs the methods that others wait
+// for, innermost first, and decides after each where its caller goes on.
 //
 // The CLR has none of these frames, so every type here that can have one is hidden from stack
 // traces. StackFrameHelper drops the ones at the end of a trace, which CoreLib would show.
@@ -176,7 +175,8 @@ internal static class RuntimeAsync
         return result;
     }
 
-    // The same without a result, for a method that returns nothing or ends with an exception.
+    // The same without a result, for a method that returns nothing or ends with an exception. The
+    // methods that return a task use it too.
     // The order is that of AsyncMethodBuilderCore.Start.
     internal static void LeaveVoid(
         ExecutionContext? execution, SynchronizationContext? synchronization)
@@ -189,34 +189,170 @@ internal static class RuntimeAsync
     [MethodImpl(MethodImplOptions.InternalCall)]
     private static extern void RestoreExecutionContext(ExecutionContext? execution);
 
-    internal static Task<T> StartTaskOf<T>(object frames)
+    // The task of a method whose caller does not await it at once. The VM calls one of these in
+    // place of the method's frame, with the contexts of the call. Completed* has an overload
+    // without them for a method that left the thread with the same ones, which most do.
+    //
+    // Activate* registers the activation while the innermost method's contexts are current, because
+    // the builder captures the execution context for the continuation.
+
+    internal static Task<T> CompletedTaskOf<T>(T result) => Task.FromResult(result);
+
+    internal static Task<T> CompletedTaskOf<T>(
+        T result, ExecutionContext? execution, SynchronizationContext? synchronization)
     {
-        var activation = new AsyncActivation<T>(frames);
-        activation.Builder.Start(ref activation);
+        LeaveVoid(execution, synchronization);
+        return Task.FromResult(result);
+    }
+
+    internal static Task<T> FaultedTaskOf<T>(
+        Exception exception, ExecutionContext? execution, SynchronizationContext? synchronization)
+    {
+        LeaveVoid(execution, synchronization);
+        return FailedTask<T>(exception);
+    }
+
+    internal static Task<T> ActivateTaskOf<T>(
+        object suspended, ExecutionContext? execution, SynchronizationContext? synchronization)
+    {
+        var activation = new AsyncActivation<T>(suspended);
+        try
+        {
+            var awaiter = new AwaitingAwaiter(
+                SimpleAwaitingOf(suspended) ?? Suspended(suspended));
+            activation.Builder.AwaitUnsafeOnCompleted(ref awaiter, ref activation);
+        }
+        catch (Exception e)
+        {
+            activation.Builder.SetException(e);
+        }
+
+        LeaveVoid(execution, synchronization);
         return activation.Builder.Task;
     }
 
-    internal static Task StartTask(object frames)
+    internal static Task CompletedTask() => Task.CompletedTask;
+
+    internal static Task CompletedTask(
+        ExecutionContext? execution, SynchronizationContext? synchronization)
     {
-        var activation = new AsyncActivation(frames);
-        activation.Builder.Start(ref activation);
+        LeaveVoid(execution, synchronization);
+        return Task.CompletedTask;
+    }
+
+    internal static Task FaultedTask(
+        Exception exception, ExecutionContext? execution, SynchronizationContext? synchronization)
+    {
+        LeaveVoid(execution, synchronization);
+        return FailedTask(exception);
+    }
+
+    internal static Task ActivateTask(
+        object suspended, ExecutionContext? execution, SynchronizationContext? synchronization)
+    {
+        var activation = new AsyncActivation(suspended);
+        try
+        {
+            var awaiter = new AwaitingAwaiter(
+                SimpleAwaitingOf(suspended) ?? Suspended(suspended));
+            activation.Builder.AwaitUnsafeOnCompleted(ref awaiter, ref activation);
+        }
+        catch (Exception e)
+        {
+            activation.Builder.SetException(e);
+        }
+
+        LeaveVoid(execution, synchronization);
         return activation.Builder.Task;
     }
 
-    // The value task holds the result of a method that returned without suspending; the builder
-    // creates a task only for a suspension or an exception.
-    internal static ValueTask<T> StartValueTaskOf<T>(object frames)
+    internal static ValueTask<T> CompletedValueTaskOf<T>(T result) => new ValueTask<T>(result);
+
+    internal static ValueTask<T> CompletedValueTaskOf<T>(
+        T result, ExecutionContext? execution, SynchronizationContext? synchronization)
     {
-        var activation = new AsyncValueTaskActivation<T>(frames);
-        activation.Builder.Start(ref activation);
+        LeaveVoid(execution, synchronization);
+        return new ValueTask<T>(result);
+    }
+
+    internal static ValueTask<T> FaultedValueTaskOf<T>(
+        Exception exception, ExecutionContext? execution, SynchronizationContext? synchronization)
+    {
+        LeaveVoid(execution, synchronization);
+        return new ValueTask<T>(FailedTask<T>(exception));
+    }
+
+    internal static ValueTask<T> ActivateValueTaskOf<T>(
+        object suspended, ExecutionContext? execution, SynchronizationContext? synchronization)
+    {
+        var activation = new AsyncValueTaskActivation<T>(suspended);
+        try
+        {
+            var awaiter = new AwaitingAwaiter(
+                SimpleAwaitingOf(suspended) ?? Suspended(suspended));
+            activation.Builder.AwaitUnsafeOnCompleted(ref awaiter, ref activation);
+        }
+        catch (Exception e)
+        {
+            activation.Builder.SetException(e);
+        }
+
+        LeaveVoid(execution, synchronization);
         return activation.Builder.Task;
     }
 
-    internal static ValueTask StartValueTask(object frames)
+    internal static ValueTask CompletedValueTask() => default;
+
+    internal static ValueTask CompletedValueTask(
+        ExecutionContext? execution, SynchronizationContext? synchronization)
     {
-        var activation = new AsyncValueTaskActivation(frames);
-        activation.Builder.Start(ref activation);
+        LeaveVoid(execution, synchronization);
+        return default;
+    }
+
+    internal static ValueTask FaultedValueTask(
+        Exception exception, ExecutionContext? execution, SynchronizationContext? synchronization)
+    {
+        LeaveVoid(execution, synchronization);
+        return new ValueTask(FailedTask(exception));
+    }
+
+    internal static ValueTask ActivateValueTask(
+        object suspended, ExecutionContext? execution, SynchronizationContext? synchronization)
+    {
+        var activation = new AsyncValueTaskActivation(suspended);
+        try
+        {
+            var awaiter = new AwaitingAwaiter(
+                SimpleAwaitingOf(suspended) ?? Suspended(suspended));
+            activation.Builder.AwaitUnsafeOnCompleted(ref awaiter, ref activation);
+        }
+        catch (Exception e)
+        {
+            activation.Builder.SetException(e);
+        }
+
+        LeaveVoid(execution, synchronization);
         return activation.Builder.Task;
+    }
+
+    // The builder maps an OperationCanceledException to a canceled task that keeps the exception and
+    // its token, which Task.FromCanceled does not. For any other exception it would make a
+    // Task<VoidTaskResult> where the CLR has a Task.
+    private static Task FailedTask(Exception exception)
+    {
+        if (exception is not OperationCanceledException) return Task.FromException(exception);
+        var builder = AsyncTaskMethodBuilder.Create();
+        builder.SetException(exception);
+        return builder.Task;
+    }
+
+    private static Task<T> FailedTask<T>(Exception exception)
+    {
+        if (exception is not OperationCanceledException) return Task.FromException<T>(exception);
+        var builder = AsyncTaskMethodBuilder<T>.Create();
+        builder.SetException(exception);
+        return builder.Task;
     }
 }
 
@@ -388,8 +524,7 @@ internal sealed class AsyncActivation<T>(object frames) : IAsyncStateMachine
 {
     internal AsyncTaskMethodBuilder<T> Builder = AsyncTaskMethodBuilder<T>.Create();
 
-    // The invocation to run next: the one the method was started with, then the one each
-    // suspension produced. Written before the awaited operation can call MoveNext again.
+    // The invocation to run next: what the latest suspension produced, or a caller to go on with. Written before the awaited operation can call MoveNext again.
     private object _frames = frames;
 
     public void MoveNext()
@@ -481,8 +616,7 @@ internal sealed class AsyncValueTaskActivation<T>(object frames) : IAsyncStateMa
 {
     internal AsyncValueTaskMethodBuilder<T> Builder = AsyncValueTaskMethodBuilder<T>.Create();
 
-    // The invocation to run next: the one the method was started with, then the one each
-    // suspension produced. Written before the awaited operation can call MoveNext again.
+    // The invocation to run next: what the latest suspension produced, or a caller to go on with. Written before the awaited operation can call MoveNext again.
     private object _frames = frames;
 
     public void MoveNext()

@@ -13,7 +13,7 @@
 
 use dotnet_types::{
     TypeDescription, WellKnown,
-    error::{ExecutionError, TypeResolutionError, VmError},
+    error::{TypeResolutionError, VmError},
     members::MethodDescription,
 };
 use dotnet_utils::{StackSlotIndex, gc::GCHandle};
@@ -22,8 +22,8 @@ use dotnet_value::{
     string::CLRString,
 };
 use dotnet_vm_data::{
-    ExceptionState, FilterState, HandlerAddress, ManagedException, ProtectedSection, SearchState,
-    StepResult, UnwindState, UnwindTarget,
+    AsyncEntry, AsyncReceiver, ExceptionState, FilterState, FrameAddress, HandlerAddress,
+    ManagedException, ProtectedSection, SearchState, StepResult, UnwindState, UnwindTarget,
     exceptions::{Handler, HandlerKind},
 };
 use dotnet_vm_ops::ops::{ExceptionContext, ResolutionOps};
@@ -491,6 +491,24 @@ impl ExceptionHandlingSystem {
                     }
                 }
             }
+
+            match Self::becomes_a_task(ctx, exception, frame_index) {
+                Ok(true) => {
+                    *ctx.exception_mode_mut() = ExceptionState::Unwinding(UnwindState {
+                        exception: Some(exception),
+                        target: UnwindTarget::Task(caller),
+                        cursor: HandlerAddress {
+                            frame_index: ctx.frame_stack().len() - 1,
+                            section_index: 0,
+                            handler_index: 0,
+                        },
+                        nested_filter: None,
+                    });
+                    return StepResult::Exception;
+                }
+                Ok(false) => {}
+                Err(error) => return StepResult::Error(error.into()),
+            }
         }
 
         // No handler found - the exception is unhandled.
@@ -537,14 +555,36 @@ impl ExceptionHandlingSystem {
         StepResult::MethodThrew(managed_exc)
     }
 
+    /// Whether an exception that the frame's own handlers let through ends there: the caller of a
+    /// runtime-async body that gets a task gets a faulted one, as if the call were inside
+    /// `catch (Exception)`. An object of another type goes on to the caller.
+    fn becomes_a_task<'gc>(
+        ctx: &dyn ExceptionContext<'gc>,
+        exception: ObjectRef<'gc>,
+        frame_index: usize,
+    ) -> Result<bool, TypeResolutionError> {
+        let AsyncEntry::Body(receiver) = &ctx.frame_stack().frames[frame_index].async_entry else {
+            return Ok(false);
+        };
+        if !matches!(**receiver, AsyncReceiver::Task(_)) {
+            return Ok(false);
+        }
+        let exception_type = ctx.loader().corlib_wkt(WellKnown::Exception)?;
+        ctx.is_a(
+            ctx.get_heap_description(exception)?.into(),
+            exception_type.into(),
+        )
+    }
+
     fn is_exiting_section(section: &ProtectedSection, ip: usize, target: UnwindTarget) -> bool {
         let in_try = section.instructions.contains(&ip);
 
         match target {
-            // When unwinding to a catch/filter, any 'try' block we were in is being exited.
-            UnwindTarget::Handler(_) | UnwindTarget::Unhandled | UnwindTarget::Native { .. } => {
-                in_try
-            }
+            // When an exception unwinds, any 'try' block we were in is being exited.
+            UnwindTarget::Handler(_)
+            | UnwindTarget::Task(_)
+            | UnwindTarget::Unhandled
+            | UnwindTarget::Native { .. } => in_try,
             // When unwinding due to 'leave', we check if the target is outside the try block.
             UnwindTarget::Instruction(target_ip) => {
                 let handler = section.handler_containing(ip);
@@ -598,20 +638,22 @@ impl ExceptionHandlingSystem {
         cursor: HandlerAddress,
         nested_filter: Option<FilterState<'gc>>,
     ) -> StepResult {
+        let index_of = |address: FrameAddress| {
+            ctx.frame_stack().frames.iter().position(|frame| {
+                frame.segment == address.segment && frame.identity == address.frame
+            })
+        };
         let target_frame = match target {
             UnwindTarget::Handler(h) => h.frame_index,
             UnwindTarget::Unhandled => 0,
-            UnwindTarget::Native { caller, .. } => {
-                let Some(index) = ctx.frame_stack().frames.iter().position(|frame| {
-                    frame.segment == caller.segment && frame.identity == caller.frame
-                }) else {
-                    return StepResult::Error(
-                        ExecutionError::InternalError("stale native exception destination".into())
-                            .into(),
-                    );
-                };
-                index + 1
-            }
+            UnwindTarget::Native { caller, .. } => match index_of(caller) {
+                Some(index) => index + 1,
+                None => return StepResult::internal_error("stale native exception destination"),
+            },
+            UnwindTarget::Task(body) => match index_of(body) {
+                Some(index) => index,
+                None => return StepResult::internal_error("stale runtime-async body"),
+            },
             UnwindTarget::Instruction(_) | UnwindTarget::FrameExit => {
                 if let Some(nested) = nested_filter {
                     nested.handler.frame_index
@@ -785,6 +827,19 @@ impl ExceptionHandlingSystem {
             });
         }
 
+        // An unwind that was running code of a frame below goes on when the task is delivered.
+        if matches!(target, UnwindTarget::Task(_)) {
+            ctx.discard_handler_unwinds_from(target_frame);
+            *ctx.exception_mode_mut() = match ctx.resume_handler_unwind(Some((target_frame, 0))) {
+                Some(state) => ExceptionState::ExecutingHandler(state),
+                None => ExceptionState::None,
+            };
+            return match ctx.fault_task(exception.expect("a faulted task without an exception")) {
+                Ok(()) => StepResult::Exception,
+                Err(error) => StepResult::Error(error),
+            };
+        }
+
         // We have successfully unwound to the target!
         if target == UnwindTarget::FrameExit
             && let Some(nested) = nested_filter
@@ -843,6 +898,7 @@ impl ExceptionHandlingSystem {
                 StepResult::Exception
             }
             UnwindTarget::Native { .. } => unreachable!("native capture completed above"),
+            UnwindTarget::Task(_) => unreachable!("the task was faulted above"),
             UnwindTarget::Unhandled => {
                 let managed_exc =
                     extract_managed_exception(&gc, exception.expect("unhandled exception"), ctx);

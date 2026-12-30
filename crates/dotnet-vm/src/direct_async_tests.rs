@@ -1,6 +1,9 @@
-//! Which calls of a runtime-async method run its body directly, and which produce a task.
+//! Which calls of a runtime-async method run its body for the caller's await, and which run it for
+//! a task.
 use crate::{
-    Executor, ExecutorResult, stack::runtime_async::DIRECT_ASYNC_CALLS, state::SharedGlobalState,
+    Executor, ExecutorResult,
+    stack::runtime_async::{DEFERRED_ASYNC_CALLS, DIRECT_ASYNC_CALLS},
+    state::SharedGlobalState,
     sync::Arc,
 };
 use dotnet_assemblies::AssemblyLoader;
@@ -8,7 +11,7 @@ use dotnet_types::{TypeDescription, generics::GenericLookup, members::MethodDesc
 use dotnetdll::prelude::*;
 
 /// Runs `Main` of the program below, whose `M` has the body `build` returns, against the
-/// installed framework. Returns the bodies that `M`'s awaits ran directly.
+/// installed framework. Returns the bodies that `M` and its callees ran.
 ///
 /// ```text
 /// interface I { Task<int> Virtual(); }
@@ -23,11 +26,12 @@ use dotnetdll::prelude::*;
 ///     static Task<int> NotAsync() => Static();
 ///     static async Task<int> Jumps() { jmp Static; }
 ///     static async Task<int> CatchesAndJumps() { try { } catch (Exception) { } return 1; jmp Static; }
+///     static async Task<int> ThrowsObject() => throw new object();
 ///     static async Task<int> M() { ... }
 ///     static int Main() => M().Result;
 /// }
 /// ```
-fn direct_calls(build: impl FnOnce(&Program) -> body::Method) -> Vec<String> {
+fn calls(build: impl FnOnce(&Program) -> body::Method) -> Calls {
     let loader = AssemblyLoader::new(
         dotnet_assemblies::find_dotnet_app_path()
             .unwrap()
@@ -157,6 +161,19 @@ fn direct_calls(build: impl FnOnce(&Program) -> body::Method) -> Vec<String> {
         true,
         vec![jump()],
     );
+    let throws_object = {
+        let mut method = Method::new(
+            Accessibility::Public,
+            msig! { static @task_of_int () },
+            "ThrowsObject",
+            Some(make_test_method!(
+                max_stack: 1,
+                instructions: asm! { new_object object_ctor; Throw; }
+            )),
+        );
+        method.runtime_async = true;
+        resolution.push_method(target, method)
+    };
     // The `jmp` is never reached, and the handler covers the first instruction.
     let catches_and_jumps = resolution.push_method(target, {
         let mut method = Method::new(
@@ -266,6 +283,7 @@ fn direct_calls(build: impl FnOnce(&Program) -> body::Method) -> Vec<String> {
         not_async,
         jumps,
         catches_and_jumps,
+        throws_object,
         invalid_program,
         interface_method,
         virtual_method,
@@ -321,20 +339,50 @@ fn direct_calls(build: impl FnOnce(&Program) -> body::Method) -> Vec<String> {
     let shared = Arc::new(SharedGlobalState::new(Arc::new(loader)));
     let mut executor = Executor::new(shared.clone());
     executor.entrypoint(main).unwrap();
-    DIRECT_ASYNC_CALLS.with(|calls| calls.borrow_mut().clear());
+    for calls in [&DIRECT_ASYNC_CALLS, &DEFERRED_ASYNC_CALLS] {
+        calls.with(|calls| calls.borrow_mut().clear());
+    }
     let result = executor.run_entrypoint();
     executor.wait_for_foreground_workers();
     shared.shutdown_workers();
     assert!(matches!(result, ExecutorResult::Exited(42)), "{result:?}");
     // The framework's own methods are runtime-async from .NET 11 on.
     let ours = ["Target.", "Base.", "Derived.", "NotAsync."];
-    DIRECT_ASYNC_CALLS.with(|calls| {
+    let [direct, mut deferred] = [&DIRECT_ASYNC_CALLS, &DEFERRED_ASYNC_CALLS].map(|calls| {
         let calls = calls.take();
         calls
             .into_iter()
             .filter(|call| ours.iter().any(|ty| call.starts_with(ty)))
-            .collect()
-    })
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(
+        deferred.remove(0),
+        "Target.M",
+        "`Main` needs the task of `M`"
+    );
+    Calls { direct, deferred }
+}
+
+/// The runtime-async bodies that ran below `M`, in call order.
+struct Calls {
+    /// For the await of their caller.
+    direct: Vec<String>,
+    /// For a task.
+    deferred: Vec<String>,
+}
+
+impl Calls {
+    #[track_caller]
+    fn ran_directly(self, expected: &[&str]) {
+        assert_eq!(self.direct, expected);
+        assert_eq!(self.deferred, [""; 0]);
+    }
+
+    #[track_caller]
+    fn produced_tasks(self, expected: &[&str]) {
+        assert_eq!(self.deferred, expected);
+        assert_eq!(self.direct, [""; 0]);
+    }
 }
 
 struct Program {
@@ -355,6 +403,7 @@ struct Program {
     not_async: MethodIndex,
     jumps: MethodIndex,
     catches_and_jumps: MethodIndex,
+    throws_object: MethodIndex,
     invalid_program: MethodType,
     interface_method: MethodIndex,
     virtual_method: MethodIndex,
@@ -373,8 +422,8 @@ struct Program {
     value_task_of_int: MethodType,
 }
 
-fn instructions(build: impl FnOnce(&Program) -> Vec<Instruction>) -> Vec<String> {
-    direct_calls(|p| make_test_method!(max_stack: 4, instructions: build(p)))
+fn instructions(build: impl FnOnce(&Program) -> Vec<Instruction>) -> Calls {
+    calls(|p| make_test_method!(max_stack: 4, instructions: build(p)))
 }
 
 #[test]
@@ -388,7 +437,7 @@ fn a_static_call_runs_directly() {
             Return;
         }
     });
-    assert_eq!(calls, ["Target.Nothing", "Target.Static"]);
+    calls.ran_directly(&["Target.Nothing", "Target.Static"]);
 }
 
 #[test]
@@ -405,13 +454,13 @@ fn virtual_and_interface_calls_run_the_override_directly() {
                 Return;
             }
         });
-        assert_eq!(calls, ["Derived.Virtual"]);
+        calls.ran_directly(&["Derived.Virtual"]);
     }
 }
 
 #[test]
 fn a_constrained_call_runs_directly() {
-    let calls = direct_calls(|p| {
+    let calls = calls(|p| {
         make_test_method!(
             max_stack: 1,
             instructions: asm! {
@@ -425,7 +474,7 @@ fn a_constrained_call_runs_directly() {
             locals: vec![LocalVariable::new(p.derived.clone())]
         )
     });
-    assert_eq!(calls, ["Derived.Virtual"]);
+    calls.ran_directly(&["Derived.Virtual"]);
 }
 
 #[test]
@@ -440,7 +489,7 @@ fn a_delegate_with_one_target_runs_it_directly() {
             Return;
         }
     });
-    assert_eq!(open_static, ["Target.Static"]);
+    open_static.ran_directly(&["Target.Static"]);
     let closed_virtual = instructions(|p| {
         asm! {
             new_object p.derived_ctor;
@@ -452,7 +501,7 @@ fn a_delegate_with_one_target_runs_it_directly() {
             Return;
         }
     });
-    assert_eq!(closed_virtual, ["Derived.Virtual"]);
+    closed_virtual.ran_directly(&["Derived.Virtual"]);
 }
 
 /// The results of a multicast delegate's targets go to the VM's loop over them.
@@ -471,7 +520,7 @@ fn a_multicast_delegate_produces_tasks() {
             Return;
         }
     });
-    assert_eq!(calls, [""; 0]);
+    calls.produced_tasks(&["Target.Static", "Target.Static"]);
 }
 
 #[test]
@@ -490,12 +539,12 @@ fn a_reflection_call_produces_a_task() {
             Return;
         }
     });
-    assert_eq!(calls, [""; 0]);
+    calls.produced_tasks(&["Target.Static"]);
 }
 
 #[test]
 fn a_stored_task_is_produced() {
-    let calls = direct_calls(|p| {
+    let calls = calls(|p| {
         make_test_method!(
             max_stack: 1,
             instructions: asm! {
@@ -508,7 +557,7 @@ fn a_stored_task_is_produced() {
             locals: vec![LocalVariable::new(p.task_of_int.clone())]
         )
     });
-    assert_eq!(calls, [""; 0]);
+    calls.produced_tasks(&["Target.Static"]);
 }
 
 /// `Task t = Static(); await t;`: the `Await` overload takes `Task`, the method returns
@@ -523,7 +572,7 @@ fn a_discarded_result_awaited_as_task_is_produced() {
             Return;
         }
     });
-    assert_eq!(calls, [""; 0]);
+    calls.produced_tasks(&["Target.Static"]);
 }
 
 /// Neither callee is a runtime-async body, so each one's own call of `Static` returns a task to
@@ -533,7 +582,7 @@ fn a_callee_that_is_not_async_produces_its_task() {
     let calls = instructions(|p| {
         asm! { call p.not_async; call p.await_int.clone(); Return; }
     });
-    assert_eq!(calls, [""; 0]);
+    calls.produced_tasks(&["Target.Static"]);
     let calls = instructions(|p| {
         asm! {
             new_object p.plain_ctor;
@@ -542,7 +591,7 @@ fn a_callee_that_is_not_async_produces_its_task() {
             Return;
         }
     });
-    assert_eq!(calls, [""; 0]);
+    calls.produced_tasks(&["Target.Static"]);
 }
 
 #[test]
@@ -550,7 +599,7 @@ fn a_callee_that_awaits_runs_directly() {
     let calls = instructions(|p| {
         asm! { call p.awaits; call p.await_int.clone(); Return; }
     });
-    assert_eq!(calls, ["Target.Awaits", "Target.Static"]);
+    calls.ran_directly(&["Target.Awaits", "Target.Static"]);
 }
 
 #[test]
@@ -565,7 +614,7 @@ fn a_configured_task_runs_directly() {
                 Return;
             }
         });
-        assert_eq!(calls, ["Target.Awaits", "Target.Static"]);
+        calls.ran_directly(&["Target.Awaits", "Target.Static"]);
     }
 }
 
@@ -573,7 +622,7 @@ fn a_configured_task_runs_directly() {
 #[test]
 fn a_configured_value_task_runs_directly_and_leaves_its_local() {
     for continue_on_captured_context in [0, 1] {
-        let calls = direct_calls(|p| {
+        let calls = calls(|p| {
             make_test_method!(
                 max_stack: 2,
                 instructions: asm! {
@@ -591,7 +640,7 @@ fn a_configured_value_task_runs_directly_and_leaves_its_local() {
                 locals: vec![LocalVariable::new(p.value_task_of_int.clone())]
             )
         });
-        assert_eq!(calls, ["Target.Value"]);
+        calls.ran_directly(&["Target.Value"]);
     }
 }
 
@@ -610,7 +659,7 @@ fn a_configured_delegate_call_produces_a_task() {
             Return;
         }
     });
-    assert_eq!(calls, [""; 0]);
+    calls.produced_tasks(&["Target.Static"]);
 }
 
 /// `Task t = Static(); await t.ConfigureAwait(false);`, as `a_discarded_result_awaited_as_task_is_produced`.
@@ -626,7 +675,7 @@ fn a_discarded_result_awaited_as_configured_task_is_produced() {
             Return;
         }
     });
-    assert_eq!(calls, [""; 0]);
+    calls.produced_tasks(&["Target.Static"]);
 }
 
 /// `await (c ? Static() : Static())`: neither call is in the basic block of the await.
@@ -643,7 +692,7 @@ fn an_await_that_two_calls_reach_gets_a_task() {
             Return;
         }
     });
-    assert_eq!(calls, [""; 0]);
+    calls.produced_tasks(&["Target.Static"]);
     let calls = instructions(|p| {
         asm! {
             LoadConstantInt32 1;
@@ -655,14 +704,14 @@ fn an_await_that_two_calls_reach_gets_a_task() {
             Return;
         }
     });
-    assert_eq!(calls, [""; 0]);
+    calls.produced_tasks(&["Target.Static"]);
 }
 
 /// Awaits a jumping method inside `catch (InvalidProgramException)`, which makes `M` return 42.
 /// Without the exception `M` returns 0. With `stored`, the call is made and its task kept before
 /// the protected region, so an exception from the call itself is unhandled.
-fn awaits_a_jumping_method(callee: fn(&Program) -> MethodIndex, stored: bool) -> Vec<String> {
-    direct_calls(|p| {
+fn awaits_a_jumping_method(callee: fn(&Program) -> MethodIndex, stored: bool) -> Calls {
+    calls(|p| {
         let callee = callee(p);
         let await_int = p.await_int.clone();
         let mut code = if stored {
@@ -705,17 +754,54 @@ fn awaits_a_jumping_method(callee: fn(&Program) -> MethodIndex, stored: bool) ->
     })
 }
 
-/// On the task path the call returns a task, and awaiting it throws.
+type Callee = fn(&Program) -> MethodIndex;
+const JUMPING: [(Callee, &str); 2] = [
+    (|p| p.jumps, "Target.Jumps"),
+    (|p| p.catches_and_jumps, "Target.CatchesAndJumps"),
+];
+
+/// The call returns a task, and awaiting it throws. The body's own handler does not see the
+/// exception.
 #[test]
 fn a_jumping_method_returns_a_faulted_task() {
-    for callee in [|p: &Program| p.jumps, |p: &Program| p.catches_and_jumps] {
-        assert_eq!(awaits_a_jumping_method(callee, true), [""; 0]);
+    for (callee, name) in JUMPING {
+        awaits_a_jumping_method(callee, true).produced_tasks(&[name]);
     }
 }
 
 #[test]
 fn a_directly_awaited_jumping_method_throws_at_the_await() {
-    for callee in [|p: &Program| p.jumps, |p: &Program| p.catches_and_jumps] {
-        assert_eq!(awaits_a_jumping_method(callee, false), [""; 0]);
+    for (callee, name) in JUMPING {
+        awaits_a_jumping_method(callee, false).ran_directly(&[name]);
     }
+}
+
+/// Only an `Exception` ends in a faulted task. CoreCLR wraps any other object in one, a
+/// `RuntimeWrappedException`; the VM does not, so the object goes on into the caller.
+#[test]
+fn an_object_that_is_no_exception_passes_a_body_that_owes_a_task() {
+    let calls = calls(|p| {
+        make_test_method!(
+            max_stack: 1,
+            instructions: vec![
+                Instruction::call(p.throws_object),
+                Instruction::Pop,
+                Instruction::Leave(5),
+                Instruction::Pop,
+                Instruction::Leave(7),
+                Instruction::LoadConstantInt32(0),
+                Instruction::Return,
+                Instruction::LoadConstantInt32(42),
+                Instruction::Return,
+            ],
+            data_sections: vec![body::DataSection::ExceptionHandlers(vec![body::Exception {
+                kind: body::ExceptionKind::TypedException(ctype! { object }),
+                try_offset: 0,
+                try_length: 3,
+                handler_offset: 3,
+                handler_length: 2,
+            }])]
+        )
+    });
+    calls.produced_tasks(&["Target.ThrowsObject"]);
 }

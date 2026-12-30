@@ -128,8 +128,8 @@ pub struct ThreadContexts<'gc> {
     pub synchronization: ObjectRef<'gc>,
 }
 
-/// Whether another runtime-async method awaits the one a frame runs, without a task between them.
-/// The caller is boxed so that every other frame grows by one word only.
+/// Whether the VM owes someone what the body of a runtime-async method produces. The receiver is
+/// boxed so that every other frame grows by one word only.
 #[derive(Collect, Default)]
 #[collect(no_drop)]
 pub enum AsyncEntry<'gc> {
@@ -137,19 +137,24 @@ pub enum AsyncEntry<'gc> {
     /// activation, whose method builder receives the result and restores the contexts.
     #[default]
     None,
-    Awaited(Box<AwaitingCaller<'gc>>),
+    Body(Box<AsyncReceiver<'gc>>),
 }
 
-/// The method that awaits a directly called runtime-async body.
+/// Who receives what the body of a runtime-async method produces.
 #[derive(Collect)]
 #[collect(no_drop)]
-pub enum AwaitingCaller<'gc> {
-    /// The frame below, which called the body with these contexts current. They are restored when
-    /// the frame returns or unwinds.
-    Running(ThreadContexts<'gc>),
-    /// This object holds the caller, which was detached at an earlier suspension. The body runs
-    /// for `RuntimeAsync.ResumeCallee`, which receives the caller together with the result.
-    Suspended(ObjectRef<'gc>),
+pub enum AsyncReceiver<'gc> {
+    /// The frame below, which awaits the body and called it with these contexts current. They are
+    /// restored when the frame returns or unwinds.
+    Caller(ThreadContexts<'gc>),
+    /// This object holds the method that awaits the body and was detached at an earlier
+    /// suspension. The body runs for `RuntimeAsync.ResumeCallee`, which receives the caller
+    /// together with the result.
+    SuspendedCaller(ObjectRef<'gc>),
+    /// The frame's return destination, which expects the task that the method's signature names.
+    /// The task is made when the body returns, throws or suspends. These contexts were current at
+    /// the call and are restored then.
+    Task(ThreadContexts<'gc>),
 }
 
 #[derive(Collect, Default)]

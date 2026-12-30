@@ -1,23 +1,27 @@
 //! Runtime-async methods (draft ECMA-335 I.8.4.5; `docs/plans/40-runtime-async.md`).
 //!
-//! Invoking a method that carries `MethodImplAttributes.Async` normally does not run its IL.
-//! The invocation is saved in a heap object and handed to the support assembly's
-//! `DotnetRs.RuntimeAsync.Start*` method for the declared return type, which produces the task.
-//! `RuntimeAsync.Resume` runs the saved invocation.
+//! The IL of a method that carries `MethodImplAttributes.Async` returns the result of the task
+//! that its signature names. A call runs that IL at once, as an ordinary callee of its caller, and
+//! the frame records who receives what it produces ([`AsyncEntry::Body`]). What a method builder
+//! would do for the caller is left to the VM: the frame records the thread's contexts too, and they
+//! are restored when the body ends.
 //!
-//! A runtime-async caller that awaits the task at once has no use for it. The method's body then
-//! runs as an ordinary callee that returns to the `Await` call ([`AsyncInvocation::Direct`],
-//! `docs/plans/42-direct-async-calls.md`). What a method builder would do for the caller is left
-//! to the VM: the frame records the thread's contexts, and they are restored when it returns or
-//! unwinds.
+//! - A runtime-async caller that awaits the task at once has no use for it. The body returns to
+//!   the `Await` call and an exception goes on into the caller
+//!   ([`AsyncInvocation::Direct`], `docs/plans/42-direct-async-calls.md`).
+//! - Any other caller needs the task ([`AsyncInvocation::Task`],
+//!   `docs/plans/43-deferred-activation.md`). When the body returns, throws or suspends, its frame
+//!   is replaced by a call to a method of `DotnetRs.RuntimeAsync` that returns a task in that state
+//!   to the body's own destination ([`OwedTask`]). Only the one for a suspension creates an
+//!   activation.
 //!
-//! `RuntimeAsync.Suspend` ends that run early. It turns the `AsyncHelpers` frame that called it,
-//! the method below and that method's direct callers back into values, and makes the method that
-//! called `Resume` return the innermost. Each caller gets an object of its own, which the object
-//! of the method it awaits refers to. The callers continue one at a time: when `Resume` has run a
-//! method to its end, its result and its caller make the next invocation, and `Resume` on that
-//! rebuilds the caller's frame after its `Await` call. In between, managed code decides which
-//! thread and context the caller continues on.
+//! `RuntimeAsync.Suspend` turns the `AsyncHelpers` frame that called it, the method below and that
+//! method's direct callers back into values. Each caller gets an object of its own, which the object
+//! of the method it awaits refers to. The innermost goes to a new activation if the outermost
+//! method owed a task, or else is what the method that called `Resume` returns. The callers
+//! continue one at a time: when `Resume` has run a method to its end, its result and its caller make
+//! the next invocation, and `Resume` on that rebuilds the caller's frame after its `Await` call. In
+//! between, managed code decides which thread and context the caller continues on.
 //!
 //! Frames are saved as values, not moved, so their homes are released with them and allocated
 //! again on the resuming thread; no address into a frame survives.
@@ -48,7 +52,7 @@ use dotnet_value::{
     storage::FieldStorage,
 };
 use dotnet_vm_data::{
-    AsyncBody, AsyncEntry, AsyncReturn, AwaitSite, AwaitingCaller, ContinueOn, FrameAddress,
+    AsyncBody, AsyncEntry, AsyncReceiver, AsyncReturn, AwaitSite, ContinueOn, FrameAddress,
     FrameReturnDestination, StackFrame, ThreadContexts, exceptions::ExceptionState,
     stack::SynchronizedEntryState,
 };
@@ -58,17 +62,12 @@ use std::sync::Arc;
 /// What the [`OpaqueState`] of a runtime-async invocation holds beside its values. The constants
 /// name the values that come before those of the frames.
 enum AsyncRecord {
-    /// The method has not started. The values are its arguments.
-    Start {
-        method: MethodInfo<'static>,
-        generics: GenericLookup,
-    },
     /// The innermost method of a suspended chain and, above it, the `AsyncHelpers` member that
     /// called `Suspend`. It can run when the operation in [`Self::AWAITING`] has completed.
     Awaiting { frames: Box<[SavedFrame; 2]> },
     /// A suspended method that called another one directly. It can run when that one has
     /// finished, as part of a `Returned` or `Threw`.
-    AwaitingCallee { frame: SavedFrame },
+    AwaitingCallee { frame: Box<SavedFrame> },
     /// A method in [`Self::READY`] whose callee has returned. The value the callee returned
     /// follows, unless it returns none.
     Returned,
@@ -114,17 +113,57 @@ struct SavedFrame {
 /// How the invocation of a runtime-async method runs.
 #[derive(Clone, Copy)]
 pub(super) enum AsyncInvocation {
-    /// The caller awaits the task at once: the body runs as its callee and returns to the
-    /// `Await` call of this site.
+    /// The caller awaits the task at once: the body returns to the `Await` call of this site.
     Direct(AwaitSite),
-    /// Something may see the task, so a start method produces it.
-    Task(AsyncReturn),
+    /// Something may see the task, so it is made when the body ends or suspends.
+    Task,
+}
+
+/// The task that the return destination of a body with [`AsyncReceiver::Task`] expects. The
+/// method that makes it takes the place of the body's frame.
+struct OwedTask {
+    returns: AsyncReturn,
+    /// The `T` of a `Task<T>` or `ValueTask<T>`, as the method arguments of that method.
+    result: GenericLookup,
+    /// The first evaluation-stack slot of the body's frame.
+    argument_base: crate::StackSlotIndex,
+    destination: FrameReturnDestination,
+}
+
+/// The state of an [`OwedTask`].
+enum TaskOutcome<'gc> {
+    /// The body returned `value`, unless it returns none.
+    Completed {
+        value: Option<StackValue<'gc>>,
+        /// The contexts of the call, if the thread now has others.
+        restore: Option<ThreadContexts<'gc>>,
+    },
+    Faulted {
+        exception: ObjectRef<'gc>,
+        contexts: ThreadContexts<'gc>,
+    },
+    /// `suspended` is what an activation needs to go on with the body.
+    Suspended {
+        suspended: ObjectRef<'gc>,
+        contexts: ThreadContexts<'gc>,
+    },
+}
+
+/// The frames of a suspending method and its direct callers, turned into objects.
+struct DetachedChain<'gc> {
+    /// The `Awaiting` of the innermost method.
+    suspended: ObjectRef<'gc>,
+    /// What the outermost method owes and the contexts of its call, unless `Resume` ran it.
+    owed: Option<(OwedTask, ThreadContexts<'gc>)>,
 }
 
 #[cfg(test)]
 thread_local! {
     /// `Type.Method` of each body this thread ran directly, in call order.
     pub(crate) static DIRECT_ASYNC_CALLS: std::cell::RefCell<Vec<String>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    /// The same for each body that ran for a caller that needs a task.
+    pub(crate) static DEFERRED_ASYNC_CALLS: std::cell::RefCell<Vec<String>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -138,8 +177,7 @@ enum SavedAt {
 
 /// Why `RuntimeAsync.Suspend` refuses to detach the frames above it.
 enum SuspendRejection {
-    /// The caller's caller is not a runtime-async method that `RuntimeAsync.Resume` is running,
-    /// nor called directly from one.
+    /// The caller's caller is not a runtime-async method.
     OutsideAsyncMethod,
     /// A frame to detach holds state that cannot be saved as values: it is inside a handler or
     /// filter, or holds a monitor.
@@ -165,7 +203,7 @@ fn suppresses_flow(context: ObjectRef<'_>) -> bool {
         })
 }
 
-/// The last two arguments of `RuntimeAsync.Leave` and `LeaveVoid`.
+/// The last two arguments of the `RuntimeAsync` methods that restore contexts.
 fn context_arguments(contexts: ThreadContexts<'_>) -> [StackValue<'_>; 2] {
     [
         StackValue::ObjectRef(contexts.execution),
@@ -199,11 +237,19 @@ fn value_across_suspension(value: StackValue<'_>) -> StackValue<'_> {
 pub(crate) struct RuntimeAsyncMethods {
     leave: MethodDescription,
     leave_void: MethodDescription,
-    /// The start methods, one for each [`AsyncReturn`].
-    task: MethodDescription,
-    task_of: MethodDescription,
-    value_task: MethodDescription,
-    value_task_of: MethodDescription,
+    task: TaskMethods,
+    task_of: TaskMethods,
+    value_task: TaskMethods,
+    value_task_of: TaskMethods,
+}
+
+/// The methods that make a task of one [`AsyncReturn`], one for each [`TaskOutcome`].
+struct TaskMethods {
+    completed: MethodDescription,
+    /// `completed` with contexts to restore first.
+    completed_restoring: MethodDescription,
+    faulted: MethodDescription,
+    activate: MethodDescription,
 }
 
 impl RuntimeAsyncMethods {
@@ -220,37 +266,57 @@ impl RuntimeAsyncMethods {
             .find(|(_, ty)| ty.type_name() == "DotnetRs.RuntimeAsync")
             .ok_or_else(|| missing("type"))?;
         let ty = TypeDescription::new(support, index);
-        let method = |name: &str| {
+        let method = |name: &str, parameters: usize| {
             ty.definition()
                 .methods
                 .iter()
-                .position(|method| method.name == name)
-                .map(|index| {
+                .enumerate()
+                .filter(|(_, method)| method.name == name)
+                .map(|(index, _)| {
                     MethodDescription::new(
                         ty,
                         GenericLookup::default(),
                         MethodMemberIndex::Method(index),
                     )
                 })
+                .find(|method| method.signature().parameters.len() == parameters)
                 .ok_or_else(|| missing(name))
         };
+        let task_methods = |kind: &str, results: usize| {
+            let completed = format!("Completed{kind}");
+            Ok::<_, crate::error::VmError>(TaskMethods {
+                completed: method(&completed, results)?,
+                completed_restoring: method(&completed, results + 2)?,
+                faulted: method(&format!("Faulted{kind}"), 3)?,
+                activate: method(&format!("Activate{kind}"), 3)?,
+            })
+        };
         Ok(Self {
-            leave: method("Leave")?,
-            leave_void: method("LeaveVoid")?,
-            task: method("StartTask")?,
-            task_of: method("StartTaskOf")?,
-            value_task: method("StartValueTask")?,
-            value_task_of: method("StartValueTaskOf")?,
+            leave: method("Leave", 3)?,
+            leave_void: method("LeaveVoid", 2)?,
+            task: task_methods("Task", 0)?,
+            task_of: task_methods("TaskOf", 1)?,
+            value_task: task_methods("ValueTask", 0)?,
+            value_task_of: task_methods("ValueTaskOf", 1)?,
         })
     }
 
-    fn start(&self, kind: AsyncReturn) -> MethodDescription {
-        match kind {
-            AsyncReturn::Task => self.task.clone(),
-            AsyncReturn::TaskOf => self.task_of.clone(),
-            AsyncReturn::ValueTask => self.value_task.clone(),
-            AsyncReturn::ValueTaskOf => self.value_task_of.clone(),
+    fn for_task(&self, returns: AsyncReturn, outcome: &TaskOutcome<'_>) -> MethodDescription {
+        let methods = match returns {
+            AsyncReturn::Task => &self.task,
+            AsyncReturn::TaskOf => &self.task_of,
+            AsyncReturn::ValueTask => &self.value_task,
+            AsyncReturn::ValueTaskOf => &self.value_task_of,
+        };
+        match outcome {
+            TaskOutcome::Completed { restore: None, .. } => &methods.completed,
+            TaskOutcome::Completed {
+                restore: Some(_), ..
+            } => &methods.completed_restoring,
+            TaskOutcome::Faulted { .. } => &methods.faulted,
+            TaskOutcome::Suspended { .. } => &methods.activate,
         }
+        .clone()
     }
 }
 
@@ -263,8 +329,8 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
         Ok(self.shared.runtime_async_methods.get_or_init(|| methods))
     }
 
-    /// The method arguments of the start method and of `Leave` for `method`: the `T` of the `Task<T>` or
-    /// `ValueTask<T>` it declares, in the invocation's generic context.
+    /// The method arguments of `Leave` and of the [`TaskMethods`] for `method`: the `T` of the
+    /// `Task<T>` or `ValueTask<T>` it declares, in the invocation's generic context.
     fn result_generics(
         &self,
         method: &MethodInfo<'static>,
@@ -335,33 +401,43 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
         };
         match site() {
             Some(site) => AsyncInvocation::Direct(*site),
-            None => AsyncInvocation::Task(body.returns),
+            None => AsyncInvocation::Task,
         }
     }
 
-    /// Makes the frame just installed for a call at `site` return to the `Await` call, which is
-    /// where its caller now is, and records the contexts to give back.
-    pub(super) fn enter_direct_async_body(&mut self, site: AwaitSite) {
+    /// Records in the frame just installed who receives what the body produces, and the contexts
+    /// to give back. A direct body returns to the `Await` call, which is where its caller now is.
+    pub(super) fn enter_async_body(&mut self, invocation: AsyncInvocation) {
         let contexts = self.thread_contexts();
-        let [.., caller, frame] = self.frame_stack.frames.as_mut_slice() else {
-            unreachable!("a direct async call has a caller");
-        };
         #[cfg(test)]
-        DIRECT_ASYNC_CALLS.with(|calls| {
-            let method = &frame.state.info_handle.source;
+        match invocation {
+            AsyncInvocation::Direct(_) => &DIRECT_ASYNC_CALLS,
+            AsyncInvocation::Task => &DEFERRED_ASYNC_CALLS,
+        }
+        .with(|calls| {
+            let method = &self.frame_stack.current_frame().state.info_handle.source;
             calls.borrow_mut().push(format!(
                 "{}.{}",
                 method.parent.definition().name,
                 method.method().name
             ));
         });
-        caller.state.ip = site.awaited;
-        if let Some(FrameReturnDestination::Caller { instruction, .. }) =
-            &mut frame.return_destination
-        {
-            *instruction = site.awaited;
-        }
-        frame.async_entry = AsyncEntry::Awaited(Box::new(AwaitingCaller::Running(contexts)));
+        let receiver = match invocation {
+            AsyncInvocation::Direct(site) => {
+                let [.., caller, frame] = self.frame_stack.frames.as_mut_slice() else {
+                    unreachable!("a direct async call has a caller");
+                };
+                caller.state.ip = site.awaited;
+                if let Some(FrameReturnDestination::Caller { instruction, .. }) =
+                    &mut frame.return_destination
+                {
+                    *instruction = site.awaited;
+                }
+                AsyncReceiver::Caller(contexts)
+            }
+            AsyncInvocation::Task => AsyncReceiver::Task(contexts),
+        };
+        self.frame_stack.current_frame_mut().async_entry = AsyncEntry::Body(Box::new(receiver));
     }
 
     /// The current thread's contexts. A thread whose `Thread` object nothing has asked for yet
@@ -445,57 +521,111 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
         )
     }
 
-    /// Replaces the invocation of a runtime-async method, whose arguments are the top of the
-    /// evaluation stack from `argument_base`, with an invocation of its start method on an
-    /// object that holds the original. The start method returns the task the signature names,
-    /// so `return_destination` receives what it expects.
-    pub(super) fn start_async_invocation(
-        &mut self,
-        method: MethodInfo<'static>,
-        generic_inst: GenericLookup,
-        kind: AsyncReturn,
-        argument_base: crate::StackSlotIndex,
-        return_destination: FrameReturnDestination,
-        entry: FrameEntry,
-    ) -> Result<(), crate::error::VmError> {
-        let num_args = method.signature.instance as usize + method.signature.parameters.len();
-        if self.evaluation_stack.top_of_stack().as_usize() != argument_base.as_usize() + num_args {
+    /// What `frame`, a body whose receiver is a task, owes.
+    fn owed_task(&self, frame: &StackFrame<'gc>) -> Result<OwedTask, crate::error::VmError> {
+        let method = &frame.state.info_handle;
+        let (Some(body), Some(destination)) = (&method.async_body, frame.return_destination) else {
             return Err(crate::error::ExecutionError::InternalError(
-                "runtime-async invocation arguments are not the top of the stack".into(),
+                "a task is owed by a frame that is no runtime-async body or returns nowhere".into(),
             )
             .into());
-        }
-        let start = self.runtime_async_methods()?.start(kind);
-        let start_generics = self.result_generics(&method, &generic_inst)?;
-        let start = self.method_info_for_dispatch(start, &start_generics)?;
+        };
+        Ok(OwedTask {
+            returns: body.returns,
+            result: self.result_generics(method, &frame.generic_inst)?,
+            argument_base: frame.base.arguments,
+            destination,
+        })
+    }
 
-        let values = (0..num_args)
-            .map(|index| self.evaluation_stack.get_slot(argument_base + index))
-            .collect();
-        let holder = self.new_invocation(
-            AsyncRecord::Start {
-                method,
-                generics: generic_inst,
-            },
-            values,
-        );
-        self.clear_evaluation_stack_from(argument_base);
-        self.evaluation_stack.push(StackValue::ObjectRef(holder));
-        if entry == FrameEntry::Call
-            && let Some(caller) = self.frame_stack.current_frame_opt_mut()
-        {
-            // The caller's operands are now the holder alone.
-            caller.stack_height = (caller.stack_height + 1).checked_sub(num_args).expect(
-                "call argument consumption exceeded current frame stack height: VM invariant violated",
-            );
+    /// Calls the method that makes `task`. The frame that owed it has been removed, and the call
+    /// returns to that frame's destination.
+    fn deliver_task(
+        &mut self,
+        task: OwedTask,
+        outcome: TaskOutcome<'gc>,
+    ) -> Result<(), crate::error::VmError> {
+        let method = self
+            .runtime_async_methods()?
+            .for_task(task.returns, &outcome);
+        let method = self.method_info_for_dispatch(method, &task.result)?;
+        let (value, contexts) = match outcome {
+            TaskOutcome::Completed { value, restore } => (value, restore),
+            TaskOutcome::Faulted {
+                exception: object,
+                contexts,
+            }
+            | TaskOutcome::Suspended {
+                suspended: object,
+                contexts,
+            } => (Some(StackValue::ObjectRef(object)), Some(contexts)),
+        };
+        if let Some(value) = value {
+            self.push(value);
+        }
+        for context in contexts.into_iter().flat_map(context_arguments) {
+            self.push(context);
         }
         self.install_invocation_frame(
-            start,
-            start_generics,
-            argument_base,
-            return_destination,
-            entry,
+            method,
+            task.result,
+            task.argument_base,
+            task.destination,
+            FrameEntry::Call,
         )
+    }
+
+    /// Ends the current frame, a body about to return whose receiver is a task, by a call that
+    /// returns the completed task. `contexts` are those of the call.
+    pub(super) fn return_task(&mut self, contexts: ThreadContexts<'gc>) -> StepResult {
+        let frame = self.frame_stack.current_frame();
+        let returns_value = frame.state.info_handle.body_returns_value();
+        let task = dotnet_vm_ops::vm_try!(self.owed_task(frame));
+        let outcome = TaskOutcome::Completed {
+            value: returns_value.then(|| self.pop()),
+            restore: (self.thread_contexts() != contexts).then_some(contexts),
+        };
+        self.remove_body();
+        dotnet_vm_ops::vm_try!(self.deliver_task(task, outcome));
+        StepResult::FramePushed
+    }
+
+    /// The same for a body that `exception` ended, once its handlers have run and native work it
+    /// started is retired. Native work of the frame below stays: it may be what the task goes to.
+    pub(super) fn fault_task(
+        &mut self,
+        exception: ObjectRef<'gc>,
+    ) -> Result<(), crate::error::VmError> {
+        let frame = self.frame_stack.current_frame();
+        let contexts = match &frame.async_entry {
+            AsyncEntry::Body(receiver) => match **receiver {
+                AsyncReceiver::Task(contexts) => Some(contexts),
+                AsyncReceiver::Caller(_) | AsyncReceiver::SuspendedCaller(_) => None,
+            },
+            AsyncEntry::None => None,
+        };
+        let Some(contexts) = contexts else {
+            return Err(crate::error::ExecutionError::InternalError(
+                "an exception ended in a frame that owes no task".into(),
+            )
+            .into());
+        };
+        let task = self.owed_task(frame)?;
+        self.remove_body();
+        self.deliver_task(
+            task,
+            TaskOutcome::Faulted {
+                exception,
+                contexts,
+            },
+        )
+    }
+
+    /// Removes the current frame, a body that has ended.
+    fn remove_body(&mut self) {
+        let frame = self.frame_stack.pop().expect("a body that ended");
+        self.trace_method_exit_for_frame(&frame);
+        self.clear_evaluation_stack_from(frame.base.arguments);
     }
 
     /// Allocates an invocation. A suspension always makes a new one, because the object that
@@ -557,22 +687,6 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
         };
         let (values, record) = take(invocation, self.gc)?;
         let outcome = match record.downcast_ref::<AsyncRecord>() {
-            Some(AsyncRecord::Start { method, generics }) => {
-                let argument_base = self.evaluation_stack.top_of_stack();
-                let num_args = values.len();
-                for value in values {
-                    self.push(value);
-                }
-                let destination = self.redirect_destination_for_count(num_args)?;
-                self.install_invocation_frame(
-                    method.clone(),
-                    generics.clone(),
-                    argument_base,
-                    destination,
-                    FrameEntry::Resumed,
-                )?;
-                return Ok(StepResult::FramePushed);
-            }
             Some(AsyncRecord::Awaiting { frames }) => {
                 self.reinstall_frames(&**frames, values, AsyncRecord::AWAITING_FRAMES)?;
                 return Ok(StepResult::FramePushed);
@@ -590,7 +704,7 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
             return Err(invalid("the caller does not wait for a callee"));
         };
         self.reinstall_frames(
-            std::slice::from_ref(frame),
+            std::slice::from_ref(&**frame),
             caller_values,
             AsyncRecord::AWAITING_CALLEE_FRAME,
         )?;
@@ -657,7 +771,7 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
             installed.state.ip = frame.ip;
             if position == 0 && caller.0.is_some() {
                 installed.async_entry =
-                    AsyncEntry::Awaited(Box::new(AwaitingCaller::Suspended(caller)));
+                    AsyncEntry::Body(Box::new(AsyncReceiver::SuspendedCaller(caller)));
             }
         }
         Ok(())
@@ -717,30 +831,40 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
     }
 
     /// Checks that the frames of the suspending method can be detached: its `AsyncHelpers` frame,
-    /// its own and those of its direct callers down to the body that `Resume` runs. Returns the
-    /// depth the frame stack has without them.
+    /// its own and those of its direct callers down to a body that owes a task or that `Resume`
+    /// runs. Returns the depth the frame stack has without them.
     fn suspension_base(&self) -> Result<usize, SuspendRejection> {
         let frames = &self.frame_stack.frames;
         // The topmost frame is the `AsyncHelpers` member. A body that was called directly has its
         // caller below it, which is again a runtime-async body.
         let Some(base) = frames.len().checked_sub(2).and_then(|innermost| {
-            (1..=innermost).rev().find(|&index| {
-                !matches!(&frames[index].async_entry, AsyncEntry::Awaited(caller)
-                    if matches!(**caller, AwaitingCaller::Running(_)))
+            (0..=innermost).rev().find(|&index| {
+                !matches!(&frames[index].async_entry, AsyncEntry::Body(receiver)
+                    if matches!(**receiver, AsyncReceiver::Caller(_)))
             })
         }) else {
             return Err(SuspendRejection::OutsideAsyncMethod);
         };
         let body = &frames[base];
-        let resumer = &frames[base - 1];
-        let resumed_by_caller = matches!(
-            body.return_destination,
-            Some(FrameReturnDestination::Caller { address, .. })
-                if address == FrameAddress { segment: resumer.segment, frame: resumer.identity }
-        );
+        let owes_task = matches!(&body.async_entry, AsyncEntry::Body(receiver)
+            if matches!(**receiver, AsyncReceiver::Task(_)));
+        // The method that called `Resume` returns what is suspended.
+        let resumed = || {
+            base.checked_sub(1).is_some_and(|below| {
+                let resumer = &frames[below];
+                resumer.state.info_handle.body_returns_value()
+                    && matches!(
+                        body.return_destination,
+                        Some(FrameReturnDestination::Caller { address, .. })
+                            if address == FrameAddress {
+                                segment: resumer.segment,
+                                frame: resumer.identity,
+                            }
+                    )
+            })
+        };
         if body.state.info_handle.async_body.is_none()
-            || !resumed_by_caller
-            || !resumer.state.info_handle.body_returns_value()
+            || !(owes_task || resumed())
             // Native work started by a frame to detach would outlive it.
             || self.call_state.native.iter().any(|work| work.caller_depth > base)
         {
@@ -770,6 +894,72 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
             return Err(SuspendRejection::FrameNotSuspendable);
         }
         Ok(base)
+    }
+
+    /// Turns the frames from `base` up, which [`Self::suspension_base`] checked, into objects. The
+    /// innermost method waits for `awaiting`.
+    fn detach_chain(
+        &mut self,
+        base: usize,
+        awaiting: ObjectRef<'gc>,
+    ) -> Result<DetachedChain<'gc>, crate::error::VmError> {
+        let root = &self.frame_stack.frames[base];
+        let owed = match &root.async_entry {
+            AsyncEntry::Body(receiver) => match **receiver {
+                AsyncReceiver::Task(contexts) => Some((self.owed_task(root)?, contexts)),
+                AsyncReceiver::Caller(_) | AsyncReceiver::SuspendedCaller(_) => None,
+            },
+            AsyncEntry::None => None,
+        };
+
+        let (helper, helper_values, _) = self.detach_frame(SavedAt::AfterCall);
+        let (innermost, innermost_values, mut entry) = self.detach_frame(SavedAt::Call);
+
+        // An object refers to its caller's, so the outermost has to be made first.
+        let mut callers = Vec::new();
+        let mut caller = loop {
+            match entry {
+                AsyncEntry::Body(receiver) => match *receiver {
+                    AsyncReceiver::Caller(contexts) => {
+                        let (frame, values, next) = self.detach_frame(SavedAt::Call);
+                        callers.push((contexts, frame, values));
+                        entry = next;
+                    }
+                    AsyncReceiver::SuspendedCaller(caller) => break caller,
+                    AsyncReceiver::Task(_) => break ObjectRef(None),
+                },
+                AsyncEntry::None => break ObjectRef(None),
+            }
+        };
+        debug_assert_eq!(self.frame_stack.len(), base);
+        for (contexts, frame, frame_values) in callers.into_iter().rev() {
+            let mut values = vec![
+                StackValue::ObjectRef(caller),
+                StackValue::ObjectRef(contexts.execution),
+                StackValue::ObjectRef(contexts.synchronization),
+                StackValue::null(),
+            ];
+            values.extend(frame_values);
+            caller = self.new_invocation(
+                AsyncRecord::AwaitingCallee {
+                    frame: Box::new(frame),
+                },
+                values,
+            );
+        }
+        let mut values = vec![
+            StackValue::ObjectRef(caller),
+            StackValue::ObjectRef(awaiting),
+        ];
+        values.extend(innermost_values);
+        values.extend(helper_values);
+        let suspended = self.new_invocation(
+            AsyncRecord::Awaiting {
+                frames: Box::new([innermost, helper]),
+            },
+            values,
+        );
+        Ok(DetachedChain { suspended, owed })
     }
 
     /// Reads an invocation. `None` for any other object.
@@ -860,49 +1050,21 @@ impl<'a, 'gc> RuntimeAsyncOps<'gc> for VesContext<'a, 'gc> {
             }
         };
 
-        let (helper, helper_values, _) = self.detach_frame(SavedAt::AfterCall);
-        let (innermost, innermost_values, mut entry) = self.detach_frame(SavedAt::Call);
-
-        // An object refers to its caller's, so the outermost has to be made first.
-        let mut callers = Vec::new();
-        let mut caller = loop {
-            match entry {
-                AsyncEntry::Awaited(awaiting) => match *awaiting {
-                    AwaitingCaller::Running(contexts) => {
-                        let (frame, values, next) = self.detach_frame(SavedAt::Call);
-                        callers.push((contexts, frame, values));
-                        entry = next;
-                    }
-                    AwaitingCaller::Suspended(caller) => break caller,
-                },
-                AsyncEntry::None => break ObjectRef(None),
+        let DetachedChain { suspended, owed } =
+            dotnet_vm_ops::vm_try!(self.detach_chain(base, awaiting));
+        match owed {
+            Some((task, contexts)) => {
+                dotnet_vm_ops::vm_try!(self.deliver_task(
+                    task,
+                    TaskOutcome::Suspended {
+                        suspended,
+                        contexts,
+                    },
+                ));
+                StepResult::FramePushed
             }
-        };
-        debug_assert_eq!(self.frame_stack.len(), base);
-        for (contexts, frame, frame_values) in callers.into_iter().rev() {
-            let mut values = vec![
-                StackValue::ObjectRef(caller),
-                StackValue::ObjectRef(contexts.execution),
-                StackValue::ObjectRef(contexts.synchronization),
-                StackValue::null(),
-            ];
-            values.extend(frame_values);
-            caller = self.new_invocation(AsyncRecord::AwaitingCallee { frame }, values);
+            None => self.return_from_resumer(suspended),
         }
-        let mut values = vec![
-            StackValue::ObjectRef(caller),
-            StackValue::ObjectRef(awaiting),
-        ];
-        values.extend(innermost_values);
-        values.extend(helper_values);
-        let suspended = self.new_invocation(
-            AsyncRecord::Awaiting {
-                frames: Box::new([innermost, helper]),
-            },
-            values,
-        );
-
-        self.return_from_resumer(suspended)
     }
 
     fn awaiting_of(&self, invocation: ObjectRef<'gc>) -> Option<ObjectRef<'gc>> {
@@ -919,7 +1081,6 @@ impl<'a, 'gc> RuntimeAsyncOps<'gc> for VesContext<'a, 'gc> {
         }
         let caller = self.read_invocation(invocation, |record, values| {
             Some(match record {
-                AsyncRecord::Start { .. } => Caller::Known(ObjectRef(None)),
                 AsyncRecord::Awaiting { .. } | AsyncRecord::AwaitingCallee { .. } => {
                     Caller::Known(values[AsyncRecord::CALLER].as_object_ref())
                 }

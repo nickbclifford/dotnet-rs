@@ -11,10 +11,10 @@ Newest first. Each plan's own `Status:` line is the only record of its status.
 | ID | Plan | Note |
 |---|---|---|
 | 44 | [Native calls that do not return](44-native-call-threads.md) | In progress; slices 1 and 2 of 6 done: native calls run outside the arena mutation and without object locks, and a collection uses the arena of a thread that is in one. Together they add about 1,630 instructions (23%) to the cheapest call ([evidence](evidence/44-native-call-threads.md#slice-2)). Until slice 3 is done, a thread in a P/Invoke still stops exit |
-| 43 | [Deferred activation of runtime-async methods](43-deferred-activation.md) | In progress, slice 1 of 3 done (`jmp` in a runtime-async body raises `InvalidProgramException`); a call that needs a task runs the body in a frame of its own and creates an activation only if it suspends; a prototype costs 45% to 61% fewer instructions per synchronous call and 2% to 16% fewer in programs over text, files, XML and archives ([evidence](evidence/43-deferred-activation.md)); three slices, decisions recorded 2026-12-29; starts after the three framework gaps under Not yet planned |
+| 43 | [Deferred activation of runtime-async methods](43-deferred-activation.md) | In progress; slices 1 and 2 of 3 done: a call that needs a task runs the body in a frame of its own and creates an activation only if it suspends, which costs 45% to 61% fewer instructions per synchronous call and 2% to 17% fewer in programs over text, files, XML and archives ([evidence](evidence/43-deferred-activation.md#slice-2)). Slice 3, the closing review, is open |
 | 42 | [Direct async-to-async calls](42-direct-async-calls.md) | Complete; `ValueTask<T>` results without a task; support frames hidden from stack traces; a callee that is awaited at once, with or without `ConfigureAwait`, runs as an ordinary callee, and suspends and resumes together with its callers ([measurements](evidence/42-direct-async-calls.md)). Deferred activation is [plan 43](43-deferred-activation.md) |
 | 41 | [Arrays with rank and lower bounds](41-array-shapes.md) | Complete; array objects record a vector or general shape, casts and store checks respect rank, the VES-supplied `Get`, `Set`, `Address` and constructors run, the `System.Array` and `Buffer` members work for any rank, `Array.CreateInstance` creates every shape, and reflection reports and invokes the array-type members |
-| 40 | [Execute runtime-async methods](40-runtime-async.md) | Complete; suspend and resume interpreter frames for impl flag 0x2000, with `AsyncHelpers` replaced at its public surface; a call that needs a task costs more than with compiler state machines (see Not yet planned); [observations](evidence/40-runtime-async.md) |
+| 40 | [Execute runtime-async methods](40-runtime-async.md) | Complete; suspend and resume interpreter frames for impl flag 0x2000, with `AsyncHelpers` replaced at its public surface; the cost of a call that needs a task is the subject of [plan 43](43-deferred-activation.md); [observations](evidence/40-runtime-async.md) |
 | 39 | [Reflection objects shaped like the runtimes' own](39-reflection-object-model.md) | Complete; reflection overrides, events, attributes, method bodies and string members |
 | 38 | [Check the intrinsic registry against the class library](38-intrinsic-registry-boundary.md) | Complete; boundary audits, .NET 11 metadata in CI, and Enum formatting/parsing seam with an accepted direct `ToString()` handler; from the [boundary survey](evidence/bcl-boundary-survey.md) |
 | 37 | [Compact benchmark and profiling artifacts](37-compact-artifacts.md) | Complete; streamed and compressed perf post-processing, run directories packed by rule with an integrity manifest; build-tree options left to the maintainer |
@@ -205,14 +205,23 @@ Evidence and IDs (p01…, R01…) are defined in the
 - **Stack trace frames the CLR has and the VM does not:** a method the VM implements in Rust
   has no frame when it throws, so `ArgumentNullException.ThrowIfNull(null)` reports its caller as
   `TargetSite`. `StackFrame.GetNativeOffset()` returns `OFFSET_UNKNOWN`: there is no native code.
-- **Stack traces of a running async method:** `new StackTrace()` inside a runtime-async method shows
-  CoreLib's `AsyncMethodBuilderCore.Start` below an async method that has a task and, after a suspension, the
-  `AsyncStateMachineBox` and `ExecutionContext.RunInternal` frames that resumed it, where CoreCLR shows
-  only the program's methods. `StackTrace.FrameCount` of an exception counts such frames too. The trace
+- **Stack traces of a running async method:** `new StackTrace()` inside a runtime-async method that was
+  suspended and resumed shows CoreLib's `AsyncStateMachineBox` and `ExecutionContext.RunInternal` frames, where CoreCLR
+  shows only the program's methods. Before the first suspension the two agree. `StackTrace.FrameCount` of an exception counts such frames too. The trace
   of an exception that faulted a task after a suspension lacks CoreCLR's last line,
   `AsyncHelpers.RuntimeAsyncTask`1.DispatchContinuations()`
-  ([evidence](evidence/42-direct-async-calls.md#stack-traces)). Direct calls
-  ([plan 42](42-direct-async-calls.md)) remove the frames between methods that are awaited at once.
+  ([evidence](evidence/42-direct-async-calls.md#stack-traces)).
+- **Thrown objects that are not exceptions:** CoreCLR wraps an object that does not derive from `Exception` in a
+  `RuntimeWrappedException`, which `catch (Exception)` catches and which faults the task of a runtime-async method. The
+  VM throws the object itself, so only `catch (object)` or a bare `catch` sees it, and it passes a runtime-async method
+  into the caller. If the object is a `string`, the VM panics in `ObjectRef::as_object`. Only IL can throw such an
+  object ([evidence](evidence/43-deferred-activation.md#rejected-bodies)).
+- **`HResult` of exceptions the VM creates:** it is 0 for an exception that the VM raises by name, such as the
+  `InvalidProgramException` of a runtime-async method with `jmp`. On CoreCLR that one has `0x8013153A`.
+- **A `finally` that an exception enters while its frame has operands:** `try { return d + M(d); } finally { N(); }`
+  stops the VM with "invocation destination stack window is inconsistent" when `M` throws. The unwinder sets the
+  frame's stack height to zero for a `finally` or `fault` handler but leaves the operands on the evaluation stack
+  (`ExceptionHandlingSystem::unwind`, `crates/dotnet-exceptions/src/lib.rs`); for a `catch` it removes them.
 - **`Task t = M(); await t;` where the runtime-async `M` returns `Task<int>`:** CoreCLR 11.0.1 throws
   `InvalidProgramException` and the VM runs it. This is deliberate: the C# is valid, and the failure looks
   like a CoreCLR defect ([plan 42](42-direct-async-calls.md#decisions-for-the-maintainer), decision 4).
@@ -401,14 +410,11 @@ Evidence and IDs (p01…, R01…) are defined in the
   `SystemNative_LowLevelFutex_*`). CI checks registry keys and non-runnable public intrinsic
   metadata against the .NET 11.0.0 runtime pack in its no-features lane, but all fixture execution
   stays on .NET 10; CI does not run second-major fixtures.
-- **Deferred activation of runtime-async methods:** proposed as [plan 43](43-deferred-activation.md). Until it
-  is done, every call that produces a task allocates its `AsyncActivation<T>` at the call, although 98% of
-  these calls completed synchronously in twelve programs over framework async methods
-  ([evidence](evidence/42-direct-async-calls.md#slice-5)).
 - **Type names of tasks from runtime-async methods:** `GetType()` on the task of a method that suspended is
-  CoreLib's `AsyncStateMachineBox` on the VM and `RuntimeAsyncTask` on CoreCLR 11.0.1. On a faulted or canceled `Task`
+  CoreLib's `AsyncStateMachineBox` on the VM and `RuntimeAsyncTask` on CoreCLR 11.0.1. On a canceled `Task`
   without a result it is `Task<VoidTaskResult>` and `Task`. Status, result and exception agree
-  ([evidence](evidence/43-deferred-activation.md#probes)). Plan 43 would correct the faulted one.
+  ([evidence](evidence/43-deferred-activation.md#probes);
+  [plan 43](43-deferred-activation.md#decisions-for-the-maintainer), decision 3).
 - **A thread blocked in a native call stops exit:** [plan 44](44-native-call-threads.md), slices 3 to 5. Until they
   are done, a background thread inside a P/Invoke that does not return (libc `pause()`, or the `epoll_wait` of the
   thread that `SocketAsyncEngine` starts for the first `Socket`) keeps the process alive after `Main` returns.

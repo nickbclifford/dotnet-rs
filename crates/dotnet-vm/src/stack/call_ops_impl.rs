@@ -11,7 +11,6 @@ use crate::{
             LoaderOps, ThreadOps, UnifiedDispatchTarget, VmCallOps, VmLoaderOps, VmResolutionOps,
         },
         receiver_object_generics,
-        runtime_async::AsyncInvocation,
     },
 };
 use dotnet_runtime_resolver::MethodTokenTarget;
@@ -61,9 +60,9 @@ pub(super) enum FrameEntry {
     /// A segment entry point. The VM pushed the arguments itself, in the form the method
     /// expects, and no caller frame accounts for them.
     EntryPoint,
-    /// A frame built by `RuntimeAsync.Resume`: the IL of a runtime-async method, or a frame
-    /// that was detached with it. The arguments were saved in the form the method expects and
-    /// pushed back as the caller's operands.
+    /// A frame rebuilt by `RuntimeAsync.Resume`: that of a runtime-async method, or of the
+    /// `AsyncHelpers` member it was detached with. The arguments were saved in the form the
+    /// method expects and pushed back as the caller's operands.
     Resumed,
 }
 
@@ -534,16 +533,13 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
     /// `call_frame_with_invocation`, and segment entry points, through `entrypoint_frame`.
     /// Behaviour that must apply to both belongs here.
     ///
-    /// Invoking a runtime-async method installs the frame of its `RuntimeAsync.Start*` method
-    /// instead, and the method's own frame later with [`FrameEntry::Resumed`], unless
-    /// [`AsyncInvocation::Direct`] applies.
-    ///
-    /// A runtime-async body that contains `jmp` never gets a frame: installing it fails with
-    /// `InvalidProgramException`, so none of its own handlers can catch that. On the task path
-    /// the exception leaves `Resume` and faults the task; a direct caller catches it at its await.
+    /// The body of a runtime-async method returns something else than its signature says, so its
+    /// frame also records who receives that ([`AsyncInvocation`]). Such a body that the VM cannot
+    /// run gets a frame too, in which the exception that says so is raised at once: a caller that
+    /// needs a task gets a faulted one, as on CoreCLR.
     pub(super) fn install_invocation_frame(
         &mut self,
-        method: MethodInfo<'static>,
+        mut method: MethodInfo<'static>,
         generic_inst: GenericLookup,
         argument_base: crate::StackSlotIndex,
         return_destination: dotnet_vm_data::FrameReturnDestination,
@@ -559,50 +555,21 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
         if entry.takes_caller_form_of_this() && method.signature.instance {
             self.canonicalize_boxed_value_type_this(&method, argument_base)?;
         }
-        let mut direct_call = None;
-        if let (Some(body), FrameEntry::Call | FrameEntry::EntryPoint) = (&method.async_body, entry)
-        {
-            match self.async_invocation(body, return_destination, entry) {
-                AsyncInvocation::Direct(site) => direct_call = Some(site),
-                AsyncInvocation::Task(kind) => {
-                    return self.start_async_invocation(
-                        method,
-                        generic_inst,
-                        kind,
-                        argument_base,
-                        return_destination,
-                        entry,
-                    );
-                }
+        let async_invocation = match (&method.async_body, entry) {
+            (Some(body), FrameEntry::Call | FrameEntry::EntryPoint) => {
+                Some(self.async_invocation(body, return_destination, entry))
             }
-        }
-        if let Some(body) = &method.async_body
-            && body.contains_jmp
-        {
-            return Err(TypeResolutionError::InvalidAsyncMethod(
-                format!("{:?}: Async method body contains jmp", method.source).into(),
-            )
-            .into());
-        }
-        let resolution_context = ResolutionContext {
-            generics: &generic_inst,
-            state: self.shared.resolution_shared(),
-            resolution: method.source.resolution(),
-            type_owner: None,
-            method_owner: None,
+            _ => None,
         };
-        for instruction in method.instructions {
-            if let Instruction::LoadTokenType(ty) = instruction
-                && let Ok(concrete) = resolution_context.make_concrete(ty)
-                && matches!(concrete.get(), BaseType::Type { .. })
-                && matches!(
-                    self.loader().find_concrete_type(concrete),
-                    Err(TypeResolutionError::SynchronizedValueType)
-                )
-            {
-                return Err(TypeResolutionError::SynchronizedValueType.into());
+        let rejection = match (self.check_body(&method, &generic_inst), async_invocation) {
+            (Ok(()), _) => None,
+            (Err(error), None) => return Err(error.into()),
+            (Err(error), Some(_)) => {
+                // None of the body runs, so none of its handlers applies.
+                method.exceptions.clear();
+                Some(error)
             }
-        }
+        };
         self.trace_method_entry_for_call_frame(&method);
 
         let num_args = method.signature.instance as usize + method.signature.parameters.len();
@@ -640,10 +607,66 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
             pinned_locals,
             Some(return_destination),
         );
-        if let Some(site) = direct_call {
-            self.enter_direct_async_body(site);
+        if let Some(invocation) = async_invocation {
+            self.enter_async_body(invocation);
         }
-        Ok(self.install_frame_homes(homes)?)
+        self.install_frame_homes(homes)?;
+        match rejection {
+            Some(error) => self.raise_in_new_frame(error.into()),
+            None => Ok(()),
+        }
+    }
+
+    /// Checks for what the CLR's JIT compiler rejects a method body for.
+    fn check_body(
+        &self,
+        method: &MethodInfo<'static>,
+        generic_inst: &GenericLookup,
+    ) -> Result<(), TypeResolutionError> {
+        if method
+            .async_body
+            .as_ref()
+            .is_some_and(|body| body.contains_jmp)
+        {
+            return Err(TypeResolutionError::InvalidAsyncMethod(
+                "Common Language Runtime detected an invalid program.".into(),
+            ));
+        }
+        let resolution_context = ResolutionContext {
+            generics: generic_inst,
+            state: self.shared.resolution_shared(),
+            resolution: method.source.resolution(),
+            type_owner: None,
+            method_owner: None,
+        };
+        for instruction in method.instructions {
+            if let Instruction::LoadTokenType(ty) = instruction
+                && let Ok(concrete) = resolution_context.make_concrete(ty)
+                && matches!(concrete.get(), BaseType::Type { .. })
+                && matches!(
+                    self.loader().find_concrete_type(concrete),
+                    Err(TypeResolutionError::SynchronizedValueType)
+                )
+            {
+                return Err(TypeResolutionError::SynchronizedValueType);
+            }
+        }
+        Ok(())
+    }
+
+    /// Raises the managed exception that `error` stands for in the frame just installed, before
+    /// its first instruction.
+    fn raise_in_new_frame(
+        &mut self,
+        error: crate::error::VmError,
+    ) -> Result<(), crate::error::VmError> {
+        let Some((name, message)) = crate::dispatch::managed_exception_for(&error) else {
+            return Err(error);
+        };
+        match self.throw_by_name_with_message(name, &message) {
+            StepResult::Error(error) => Err(error),
+            _ => Ok(()),
+        }
     }
 
     /// A call on a boxed value type passes the box; the method expects a pointer to its data.
@@ -1508,7 +1531,8 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
         }
 
         // Avoid tail-call frame replacement for special frames that have deferred-return semantics
-        // in `return_frame()` (cctor initialization, finalizer processing, native returns, etc.).
+        // in `return_frame()` (cctor initialization, finalizer processing, native returns,
+        // runtime-async bodies, etc.).
         if frame.state.info_handle.is_cctor
             || frame.is_finalizer
             || matches!(
@@ -1516,7 +1540,7 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
                 Some(dotnet_vm_data::FrameReturnDestination::Native(_))
             )
             || frame.constructor_result.is_some()
-            || matches!(frame.async_entry, dotnet_vm_data::AsyncEntry::Awaited(_))
+            || !matches!(frame.async_entry, dotnet_vm_data::AsyncEntry::None)
         {
             return false;
         }

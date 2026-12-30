@@ -105,6 +105,8 @@ synchronization contexts around the first `MoveNext`, as CoreCLR's entry thunk d
 `Builder.Task`. The two `ValueTask` shapes wrapped that task until
 [plan 42](42-direct-async-calls.md) gave them activations over the `ValueTask` builders. The four have
 distinct names so the VM finds each by name; it caches them once per VM (`SharedGlobalState::async_start_methods`).
+[Plan 43](43-deferred-activation.md) removed them: the body now runs first, and an activation is created only when it
+suspends.
 
 `DotnetRs.AsyncHelpers` is written against public API only:
 
@@ -142,7 +144,8 @@ matching `RuntimeAsync.Start*` frame with the original return destination. Both
 Main`, a thread start, a finalizer) all behave the same. A method that has not started is a suspended
 activation with no frame yet: the holder's record is `AsyncRecord::Start { method, generics }` and its
 values are the arguments. Capturing before the frame exists avoids building a frame only to tear it
-down.
+down. Since [plan 43](43-deferred-activation.md#frame-state) such a call installs the body's frame at once, and there is
+no `Start` record.
 
 **Resume** (`T RuntimeAsync.Resume<T>(object frames)`, `void ResumeVoid(object frames)`). Takes the
 state out of the holder, pushes the arguments back and installs the body's frame with
@@ -189,7 +192,7 @@ pub struct OpaqueState<'gc> { pub values: Vec<StackValue<'gc>>, pub record: Arc<
 ```
 
 `values` is traced like any other object payload; `record` is VM-defined, holds no GC references and
-says how to read the values (`AsyncRecord`: `Start` or `Suspended`). `dotnet-value` cannot name `StackFrame`, which is why
+says how to read the values (`AsyncRecord`). `dotnet-value` cannot name `StackFrame`, which is why
 the record is erased. The `Option` is the lifecycle: `Some` while suspended, `None` once
 `ObjectRef::take_opaque` has handed the state to a `Resume`. Running and finished are not told apart
 because nothing asks. Type queries on a holder answer `System.Object`, it has no fields or bytes, and

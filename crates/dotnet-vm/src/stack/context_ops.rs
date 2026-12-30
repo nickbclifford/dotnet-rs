@@ -1259,6 +1259,13 @@ impl<'a, 'gc> VesInternals<'gc> for VesContext<'a, 'gc> {
         self.unwind_frame()
     }
 
+    fn fault_task(
+        &mut self,
+        exception: ObjectRef<'gc>,
+    ) -> Result<(), dotnet_types::error::VmError> {
+        self.fault_task(exception)
+    }
+
     fn restore_contexts_for_unwind(
         &mut self,
         contexts: dotnet_vm_data::ThreadContexts<'gc>,

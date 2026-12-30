@@ -10,8 +10,8 @@ caller continues on match `dotnet` 11.0.1 in differential fixtures.
 
 ## Problem
 
-Every call of a runtime-async method goes through `start_async_invocation`
-(`crates/dotnet-vm/src/stack/runtime_async.rs`), which allocates a holder for the arguments, an
+Before this plan, every call of a runtime-async method went through `start_async_invocation`
+(`crates/dotnet-vm/src/stack/runtime_async.rs`), which allocated a holder for the arguments, an
 `AsyncActivation<T>` and a task. The next instruction is nearly always `AsyncHelpers.Await`, which takes
 the task apart again. The [slice 5 measurements](evidence/40-runtime-async.md#slice-5) of plan 40 put a
 call that does not suspend at 395,626 instructions against 9,524 for a non-async call, and each further
@@ -197,7 +197,7 @@ Each method becomes its own holder. The chain is not saved as one block:
 
 ```rust
 enum AsyncRecord {
-    Start { method, generics },
+    Start { method, generics },   // removed by plan 43
     /// The innermost method and its AsyncHelpers frame, waiting for an `Awaiting`.
     Awaiting { frames: Box<[SavedFrame; 2]> },
     /// A caller waiting for the method it called, with the contexts it had at the call.

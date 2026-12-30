@@ -138,7 +138,9 @@ FOREIGN = {'executor::native_substring_tests::' + name for name in (
     'condition_wait_tests::dedicated_finalizer_thread_claims_runs_and_completes_collected_finalizer')}
 HANDLES_MT = {'executor::executor_collection_tests::dependent_handle_chain_survives_and_clears'}
 LENT_MT = {'executor::lent_arena_tests::a_lent_arena_is_swept_while_native_code_writes_to_its_buffer'}
-ASYNC = {'stack::runtime_async::tests::suspended_chain_survives_collection'}
+ASYNC = {'stack::runtime_async::tests::' + name for name in (
+    'suspended_chain_survives_collection',
+    'deferred_chain_survives_collection')}
 COLLECTION_MT = {'executor::executor_collection_tests::' + name for name in (
     'arena_lifetime_vm_collection_fixed_point_payload_and_reclamation',
     'arena_lifetime_vm_collection',

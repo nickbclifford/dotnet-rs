@@ -101,6 +101,10 @@ pub enum UnwindTarget {
         caller: crate::FrameAddress,
         destination: crate::NativeReturnDestination,
     },
+    /// Unwinding to the body of a runtime-async method whose caller gets a task
+    /// ([`crate::AsyncReceiver::Task`]). The body's frame goes too, and the exception faults the
+    /// task.
+    Task(crate::FrameAddress),
     /// An unhandled exception must unwind through live native boundaries.
     Unhandled,
 }

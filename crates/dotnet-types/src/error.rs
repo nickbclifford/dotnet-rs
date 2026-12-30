@@ -25,7 +25,8 @@ pub enum TypeResolutionError {
     #[error("Synchronized Method in Value Type.")]
     SynchronizedValueType,
     /// A method carries `MethodImplAttributes.Async` in a combination the runtime-async
-    /// specification calls invalid, or its body contains `jmp`. Surfaces to managed code as `InvalidProgramException`.
+    /// specification calls invalid, or its body contains `jmp`. Surfaces to managed code as
+    /// `InvalidProgramException`.
     #[error("Invalid async method: {0}")]
     InvalidAsyncMethod(Box<str>),
     #[error("Generic index {index} out of bounds (length {length})")]

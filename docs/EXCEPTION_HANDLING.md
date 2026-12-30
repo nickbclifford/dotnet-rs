@@ -64,7 +64,7 @@ flowchart LR
 ### Key Types
 
 - **`HandlerAddress`**: Cursor into the handler search space — tracks `frame_index`, `section_index` (index into the frame's `exceptions`/`ProtectedSection` list), and `handler_index`.
-- **`UnwindTarget`**: Where unwinding should stop — a `Handler(HandlerAddress)`, an `Instruction(usize)` (for `leave` targets), `Native { depth, destination: NativeReturnDestination }` for an exception captured by a native caller, or `Unhandled` for an exception escaping a transparent native boundary.
+- **`UnwindTarget`**: Where unwinding should stop — a `Handler(HandlerAddress)`, an `Instruction(usize)` (for `leave` targets), `Native { depth, destination: NativeReturnDestination }` for an exception captured by a native caller, `Task(FrameAddress)` for an exception that ends in the task of a runtime-async method, or `Unhandled` for an exception escaping a transparent native boundary.
 - **`SavedHandlerUnwind`**: An unwind suspended while its `finally`/`fault` handler, or the call that gives back the contexts of a directly called runtime-async method, runs nested control flow. `UnwindStep` says which. The saved states form the `ThreadContext::handler_unwinds` stack.
 - **`ProtectedSection`**: A try region with its associated handlers, parsed from metadata.
 - **`Handler`**: A single handler block with offset, length, and `HandlerKind`.
@@ -75,10 +75,17 @@ flowchart LR
 
 - **`handle_exception`** (`crates/dotnet-exceptions/src/lib.rs`): State dispatcher for `ExceptionState`. Called from `VesContext::handle_exception` in `crates/dotnet-vm/src/stack/context.rs`, which is invoked by `ExecutionEngine::step`/`run` in `crates/dotnet-vm/src/dispatch/mod.rs`.
 - **`begin_throwing`** (`crates/dotnet-exceptions/src/lib.rs`): Captures stack trace text (including intrinsic context), preserves existing traces for `rethrow`, resets suspended state when appropriate, and seeds `Searching(SearchState)` with a `HandlerAddress` cursor.
-- **`search_for_handler`** (`crates/dotnet-exceptions/src/lib.rs`): Scans `frame.state.info_handle.exceptions` across frames, transitions to `Unwinding` for matching catches, transitions to `Filtering` for filter clauses (suspending stacks), and begins an unhandled unwind when a native boundary is present; otherwise it returns `StepResult::MethodThrew` when no handler is found.
-- **`unwind`** (`crates/dotnet-exceptions/src/lib.rs`): Executes `finally`/`fault` handlers while exiting protected sections, pops frames via `ctx.unwind_frame()`, calls `RuntimeAsync.LeaveVoid` after popping a directly called runtime-async method that changed the thread's contexts, and finally jumps to the handler start (`UnwindTarget::Handler`), a `leave` target (`UnwindTarget::Instruction`), or reports an unhandled exception (`UnwindTarget::Unhandled`).
+- **`search_for_handler`** (`crates/dotnet-exceptions/src/lib.rs`): Scans `frame.state.info_handle.exceptions` across frames, transitions to `Unwinding` for matching catches, transitions to `Filtering` for filter clauses (suspending stacks), stops at a runtime-async body whose caller needs a task as at a `catch (Exception)` around the call, and begins an unhandled unwind when a native boundary is present; otherwise it returns `StepResult::MethodThrew` when no handler is found.
+- **`unwind`** (`crates/dotnet-exceptions/src/lib.rs`): Executes `finally`/`fault` handlers while exiting protected sections, pops frames via `ctx.unwind_frame()`, calls `RuntimeAsync.LeaveVoid` after popping a directly called runtime-async method that changed the thread's contexts, and finally jumps to the handler start (`UnwindTarget::Handler`), a `leave` target (`UnwindTarget::Instruction`), gives the caller a faulted task (`UnwindTarget::Task`, through `ctx.fault_task()`), or reports an unhandled exception (`UnwindTarget::Unhandled`).
 
 ## Non-Obvious Connections
+
+### Exceptions in a runtime-async method that owes a task
+- The body's frame has the receiver `AsyncReceiver::Task` (`crates/dotnet-vm-data/src/stack.rs`). An exception that its own handlers let through ends there, so no filter or handler of the caller sees it. After the body's `finally` blocks have run, `VesContext::fault_task` (`crates/dotnet-vm/src/stack/runtime_async.rs`) removes the frame and calls `RuntimeAsync.Faulted*`, which restores the thread's contexts and returns the task ([plan 43](plans/43-deferred-activation.md#an-exception)).
+- It does not use `unwind_frame`, which also retires the native activation that called the body. That activation (`MethodInfo.Invoke`, for example) receives the task.
+- An unwind that was running a `finally` block or an `AsyncLocal` handler in a frame below goes on after the task was delivered.
+- A body that the VM rejects, for a `jmp` for example, gets a frame without handlers in which the exception is raised at once. The task is faulted, and the trace names the body.
+- An object that is not an `Exception` passes the body and reaches the caller.
 
 ### Exceptions in a suspended runtime-async chain
 - Methods that awaited each other directly and were suspended have no frames, so an exception that ends one of them after it was resumed cannot unwind into its caller. `RuntimeAsync.ThrowInto` (`throw_into_caller`, `crates/dotnet-vm/src/stack/runtime_async.rs`) finds the first suspended caller whose await is inside a protected region, adds a trace frame for each one it passes, and rebuilds only that caller, with the exception thrown at its await. Callers that are passed are not resumed, on their own context or any other, as on CoreCLR. If there is none, the exception faults the task ([plan 42](plans/42-direct-async-calls.md#suspension)).
