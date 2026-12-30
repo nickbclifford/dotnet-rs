@@ -763,7 +763,19 @@ fn marshal_argument<'gc>(
                 ctx,
             )?);
         }
-        StackValue::NativeFloat(val) => arguments.push(TempBuffer::F64(Box::new(*val))),
+        StackValue::NativeFloat(val) => {
+            let is_float32 = match p_type {
+                ParameterType::Value(t) => {
+                    matches!(ctx.make_concrete(t).map_err(fail)?.get(), BaseType::Float32)
+                }
+                _ => false,
+            };
+            arguments.push(if is_float32 {
+                TempBuffer::F32(Box::new(*val as f32))
+            } else {
+                TempBuffer::F64(Box::new(*val))
+            });
+        }
         StackValue::UnmanagedPtr(val) => arguments.push_ptr(val.0.as_ptr()),
         StackValue::ValueType(o) => {
             // SAFETY: F10.RawMemoryAccessValid — `ffi_type` is a live libffi type.
