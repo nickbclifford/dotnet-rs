@@ -10,7 +10,8 @@ Newest first. Each plan's own `Status:` line is the only record of its status.
 
 | ID | Plan | Note |
 |---|---|---|
-| 42 | [Direct async-to-async calls](42-direct-async-calls.md) | Complete; `ValueTask<T>` results without a task; support frames hidden from stack traces; a callee that is awaited at once, with or without `ConfigureAwait`, runs as an ordinary callee, and suspends and resumes together with its callers ([measurements](evidence/42-direct-async-calls.md)). Whether deferred activation gets a plan is left to the maintainer (see Not yet planned) |
+| 43 | [Deferred activation of runtime-async methods](43-deferred-activation.md) | Proposed; a call that needs a task runs the body in a frame of its own and creates an activation only if it suspends; a prototype costs 45% to 61% fewer instructions per synchronous call and 2% to 16% fewer in programs over text, files, XML and archives ([evidence](evidence/43-deferred-activation.md)); four slices, five decisions for the maintainer |
+| 42 | [Direct async-to-async calls](42-direct-async-calls.md) | Complete; `ValueTask<T>` results without a task; support frames hidden from stack traces; a callee that is awaited at once, with or without `ConfigureAwait`, runs as an ordinary callee, and suspends and resumes together with its callers ([measurements](evidence/42-direct-async-calls.md)). Deferred activation is [plan 43](43-deferred-activation.md) |
 | 41 | [Arrays with rank and lower bounds](41-array-shapes.md) | Complete; array objects record a vector or general shape, casts and store checks respect rank, the VES-supplied `Get`, `Set`, `Address` and constructors run, the `System.Array` and `Buffer` members work for any rank, `Array.CreateInstance` creates every shape, and reflection reports and invokes the array-type members |
 | 40 | [Execute runtime-async methods](40-runtime-async.md) | Complete; suspend and resume interpreter frames for impl flag 0x2000, with `AsyncHelpers` replaced at its public surface; a call that needs a task costs more than with compiler state machines (see Not yet planned); [observations](evidence/40-runtime-async.md) |
 | 39 | [Reflection objects shaped like the runtimes' own](39-reflection-object-model.md) | Complete; reflection overrides, events, attributes, method bodies and string members |
@@ -394,13 +395,14 @@ Evidence and IDs (p01…, R01…) are defined in the
   `SystemNative_LowLevelFutex_*`). CI checks registry keys and non-runnable public intrinsic
   metadata against the .NET 11.0.0 runtime pack in its no-features lane, but all fixture execution
   stays on .NET 10; CI does not run second-major fixtures.
-- **Deferred activation of runtime-async methods:** every call that produces a task allocates its
-  `AsyncActivation<T>` at the call, where creating it at the first suspension would do. In twelve programs
-  over framework async methods, 98% of these calls completed synchronously. Each costs 275,000 to 404,000
-  instructions and could cost 104,000 to 217,000 at best, which bounds the saving at 2% to 17% of the
-  instructions of programs that read or write text, files, XML and archives
-  ([evidence](evidence/42-direct-async-calls.md#slice-5)). A plan is recommended and awaits the maintainer
-  ([plan 42](42-direct-async-calls.md#decisions-for-the-maintainer), decision 8).
+- **Deferred activation of runtime-async methods:** proposed as [plan 43](43-deferred-activation.md). Until it
+  is done, every call that produces a task allocates its `AsyncActivation<T>` at the call, although 98% of
+  these calls completed synchronously in twelve programs over framework async methods
+  ([evidence](evidence/42-direct-async-calls.md#slice-5)).
+- **Type names of tasks from runtime-async methods:** `GetType()` on the task of a method that suspended is
+  CoreLib's `AsyncStateMachineBox` on the VM and `RuntimeAsyncTask` on CoreCLR 11.0.1. On a faulted or canceled `Task`
+  without a result it is `Task<VoidTaskResult>` and `Task`. Status, result and exception agree
+  ([evidence](evidence/43-deferred-activation.md#probes)). Plan 43 would correct the faulted one.
 - **Framework gaps found by plan 42:** causes not traced.
   - `await foreach` over `ChannelReader<T>.ReadAllAsync()` stops the VM with "could not find virtual method
     implementation of T0 System.Threading.Tasks.Sources.IValueTaskSource`1::GetResult(short)" if it has to

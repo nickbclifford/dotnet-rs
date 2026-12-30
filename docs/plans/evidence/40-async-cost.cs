@@ -54,6 +54,13 @@ static class P
     static async Task<int> StoredVoidLoop(int n) { int s = 0; for (int i = 0; i < n; i++) { var t = LeafVoid(i); s++; await t; } return s; }
     static async Task<int> VoidLeafLoop(int n) { int s = 0; for (int i = 0; i < n; i++) { var t = CompletedLeaf(i); s++; await t; } return s; }
 
+    static async Task<int> Thrower(int x) { throw new Exception(); }
+    static int ThrownLoop(int n) { int s = 0; for (int i = 0; i < n; i++) if (Thrower(i).IsFaulted) s++; return s; }
+    static int PlainThrow(int x) { throw new Exception(); }
+    static int CaughtLoop(int n) { int s = 0; for (int i = 0; i < n; i++) { try { PlainThrow(i); } catch (Exception e) { if (Task.FromException<int>(e).IsFaulted) s++; } } return s; }
+    static int TaskSuspendLoop(int n) { int s = 0; for (int i = 0; i < n; i++) { var t = SuspendLeaf(i); var a = pending; pending = null; a(); s += t.Result; } return s; }
+    static int BlockingTaskLeafLoop(int n) { int s = 0; for (int i = 0; i < n; i++) s += TaskLeaf(i).GetAwaiter().GetResult(); return s; }
+
     static int Main()
     {
         string c = Environment.GetEnvironmentVariable("CASE") ?? "none";
@@ -74,6 +81,10 @@ static class P
             case "storedvt": t = StoredVTLoop(n); break;
             case "storedvoid": t = StoredVoidLoop(n); break;
             case "voidleaf": t = VoidLeafLoop(n); break;
+            case "thrown": t = Task.FromResult(ThrownLoop(n)); break;
+            case "caught": t = Task.FromResult(CaughtLoop(n)); break;
+            case "tasksuspend": t = Task.FromResult(TaskSuspendLoop(n)); break;
+            case "blockingleaf": t = Task.FromResult(BlockingTaskLeafLoop(n)); break;
             case "completed": t = CompletedLoop(n); break;
             case "suspend": t = SuspendLoop(n); break;
             case "suspendcall": t = SuspendCallLoop(n); break;

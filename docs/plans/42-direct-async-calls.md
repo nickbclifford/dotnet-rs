@@ -1,6 +1,6 @@
 # Direct async-to-async calls
 
-**Status:** Complete; whether to plan deferred activation is left to the maintainer (decision 8)
+**Status:** Complete; deferred activation is [plan 43](43-deferred-activation.md)
 **Outcome:** A runtime-async method that calls another one and awaits it at once runs it as an ordinary
 callee, with no activation and no task, whether or not it suspends. Every other way to reach the method
 still produces a task. Results, exceptions, stack traces, context flow and the thread or context each
@@ -451,7 +451,7 @@ Slice 4 raised three more, decided on 2026-12-29:
 7. **The `ValueTask` local when the callee is not runtime-async.** CoreCLR leaves it at its default; the
    VM writes it. Accepted, and under "Not yet planned".
 
-Slice 5 leaves one, which is open:
+Slice 5 raised one more. The maintainer asked for the plan, which is [plan 43](43-deferred-activation.md):
 
 8. **A plan for deferred activation.** Recommended: yes, but not ahead of correctness work. A runtime-async
    method that needs a task would run its body at once in a frame of its own. If it returns, the VM hands back a
@@ -468,7 +468,8 @@ Slice 5 leaves one, which is open:
 
 ## Not determined
 
-- What deferred activation would save in practice, and what it would add to a call that suspends.
+- What deferred activation would save in practice, and what it would add to a call that suspends. A prototype
+  has since answered both ([plan 43 evidence](evidence/43-deferred-activation.md)).
 
 Reading the two `Thread` fields by name was measured and is not worth caching. A cache saves about 1,000 of the
 12,900 instructions of a direct call, and whole programs did not change
