@@ -46,6 +46,15 @@ thread_local! {
     pub(crate) static WAIT_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::new(None);
 }
 
+#[cfg(test)]
+type NativeCallTestHook = Box<dyn FnMut(&mut Executor, &mut dotnet_pinvoke::NativeCall)>;
+#[cfg(test)]
+thread_local! {
+    /// Runs in place of every native function this thread calls.
+    pub(crate) static NATIVE_CALL_TEST_HOOK: std::cell::Cell<Option<NativeCallTestHook>> =
+        const { std::cell::Cell::new(None) };
+}
+
 #[cfg(all(test, feature = "multithreading"))]
 type WorkerStartTestHook = Box<dyn FnOnce(&mut Executor) -> ExecutorResult>;
 #[cfg(all(test, feature = "multithreading"))]
@@ -1432,6 +1441,11 @@ impl Executor {
                     );
                 }
                 DriverOutcome::Runnable | DriverOutcome::SafepointRequested => {}
+                DriverOutcome::NativeCall(call, detail) => {
+                    if let Err(error) = self.run_native_call(call, detail) {
+                        break ExecutorResult::Error(error);
+                    }
+                }
                 DriverOutcome::Parked(ticket) => {
                     parked = Some(ParkState::BeforeSleep {
                         ticket,
@@ -1463,6 +1477,39 @@ impl Executor {
     #[cfg(all(test, feature = "multithreading"))]
     pub(crate) fn test_wake_endpoint(&self) -> Arc<WakeEndpoint> {
         Arc::clone(&self.wake)
+    }
+
+    /// Runs native code for the driver, with no borrow of the arena and no object lock.
+    fn run_native_call(
+        &mut self,
+        mut call: dotnet_pinvoke::NativeCall,
+        detail: dotnet_profiler::Detail,
+    ) -> Result<(), VmError> {
+        // The guest stack does not change until the driver runs again.
+        dotnet_profiler::guest::park();
+        {
+            let _profile = dotnet_profiler::activity(dotnet_profiler::Activity::PInvoke, detail);
+            self.invoke_native(&mut call);
+        }
+        dotnet_profiler::guest::leave_driver();
+        self.with_arena(|arena| {
+            arena.mutate_root(|_, engine| {
+                engine.stack.execution.call_state.native_call_returned(call);
+            });
+        })
+    }
+
+    fn invoke_native(&mut self, call: &mut dotnet_pinvoke::NativeCall) {
+        #[cfg(test)]
+        if let Some(mut hook) = NATIVE_CALL_TEST_HOOK.take() {
+            hook(self, call);
+            NATIVE_CALL_TEST_HOOK.set(Some(hook));
+            return;
+        }
+        // SAFETY: F11.NativeCallOperandsRetained — this thread's driver just prepared the call,
+        // and `NativeCallState::Running` and the evaluation stack keep what its arguments point
+        // to until `finish_native_call`.
+        unsafe { call.invoke() };
     }
 
     fn prepare_native_waits_for_gc(&mut self) -> Result<(), VmError> {
@@ -1711,6 +1758,11 @@ mod executor_teardown_tests;
 #[cfg(test)]
 #[path = "executor_collection_tests.rs"]
 mod executor_collection_tests;
+
+// The fuzzing sandbox denies native calls.
+#[cfg(all(test, not(feature = "fuzzing")))]
+#[path = "native_call_tests.rs"]
+mod native_call_tests;
 
 #[cfg(all(test, feature = "multithreading"))]
 #[path = "canonical_homing_tests.rs"]

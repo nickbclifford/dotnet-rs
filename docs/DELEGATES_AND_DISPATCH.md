@@ -52,7 +52,7 @@ The `StepResult` enum (defined in `crates/dotnet-vm-data`; canonical path: `dotn
 - `Jump(usize)`: Branch to the specified IP (used by `br`, `brtrue`, `brfalse`, etc.).
 - `FramePushed`: A new method call frame has been pushed to the stack. Do not advance the IP (the newly pushed frame's IP starts at 0).
 - `NativeSuspended(NativeId)`: A native activation is parked while its managed child call runs; the ID identifies the activation that resumes after the child returns.
-- `InvocationQueued`: A resolved managed invocation was queued; the bounded driver dispatches it as its next transition.
+- `InvocationQueued`: A resolved managed invocation or a marshalled native call was queued; the bounded driver takes it up as its next transition.
 - `Return`: The current method has completed. Pop the frame and resume the caller.
 - `MethodThrew(ManagedException)`: Used internally when an exception propagates unhandled out of a frame.
 - `Exception`: An exception was thrown (either by a CIL instruction or explicitly). The dispatch loop must call `handle_exception`.
@@ -159,7 +159,8 @@ After initializer preflight, resolved method dispatch goes through `dispatch_res
 (`stack/call_ops_impl.rs`), in this order (owned managed initializers can skip interception):
 1. `classify_intrinsic`; an intrinsic goes to `dispatch_method_intrinsic`, which either calls a
    synchronous handler or selects and installs a native activation.
-2. P/Invoke methods go to `dotnet_pinvoke::external_call`.
+2. P/Invoke methods go to `dotnet_pinvoke::prepare_call`. The executor makes the
+   [native call](THREADING_AND_SYNCHRONIZATION.md#native-calls) outside the mutation.
 3. Body-less methods: multicast, delegate dispatch,
    `try_dispatch_no_body_abstract_virtual` (a `call` to an abstract slot is resolved like a
    `callvirt`), else a "no body" error.

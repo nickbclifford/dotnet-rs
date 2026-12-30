@@ -1,6 +1,6 @@
 # Native calls that do not return
 
-**Status:** Proposed
+**Status:** In progress; slice 1 is done
 **Outcome:** A managed thread inside a P/Invoke stops neither a collection nor the end of the process, for every
 native function and without a list of functions. The cases in
 [`44-native-calls.cs`](evidence/44-native-calls.cs) that are in scope print what they print on `dotnet` 10.
@@ -172,18 +172,32 @@ not compiled in.
 Each slice runs clippy and nextest in both configurations, `scripts/check_doc_drift.sh` and
 `scripts/check_provenance_lints.sh`. New fixtures run on `dotnet` too.
 
-1. **Native calls outside the mutation.** Prepare, call and finish, for P/Invoke and `calli`. Object locks are released, errno is
-   kept, and `marshal_and_call` loses its synchronous path.
+1. **Native calls outside the mutation.** Done, for P/Invoke and unmanaged `calli` in both configurations.
+   `prepare_call` and `prepare_indirect_call` replace `marshal_and_call`, `Executor::run_native_call` makes the call, and
+   `finish_call` reads the result. The states are `NativeCallState`: `Idle`, `Prepared`, `Running`, `Returned`. One `getpid()`
+   went from 6,928 to 8,404 instructions (+1,476, within the prediction) and one `Console.WriteLine` from 1,389,770 to
+   1,397,872 (+0.6%) ([evidence](evidence/44-native-call-threads.md#slice-1)). `array` no longer hangs.
 
-   Two defects in the code this slice rewrites are fixed first, each in its own commit:
-   - A `ref` or `out` argument passes the value it refers to as the pointer. `time(out now)` leaves `now` at 0. A nonzero
-     value would make native code write to that address.
-   - The buffer of a `TypedReference` argument lies in a `Vec` that later arguments can reallocate, after its address was
-     taken. Found by reading, not reproduced.
+   Two defects were fixed first:
+   - A `ref` or `out` argument passed the value it refers to as the pointer. It now passes the address. A target in
+     another thread's arena is still passed as a copy, and the bytes that native code changed are written back.
+   - The buffer of a `TypedReference` argument lay in a `Vec` that later arguments could reallocate. It has its own
+     allocation now. The defect was confirmed by reading, not reproduced in a program.
 
-   *Verified by:* fixtures for the `array` and `shapes` cases (without `SetLastError`), a `calli`, and a call that fails and is
-   followed by `GetErrNo`. Unit tests replace `ffi_call` with a closure that asserts the arena can be borrowed; Miri
-   cannot call libffi.
+   Differences from the design above:
+   - The outcome is `DriverOutcome::NativeCall`, because it also covers `calli`.
+   - The result is handed back to the arena in a short mutation of its own, right after the call. The executor's loop can
+     then stop for a collection or an abort without holding a call that belongs to the arena.
+   - errno is kept in `CallState`. In a build without `multithreading`, finalizers run on the thread of the code they
+     interrupt, and their native calls do not change its errno.
+   - Each native call adds a turn of the executor's loop. A build without `multithreading` collects its debt every eighth
+     turn, so its collections happen at other points than before. `net11/async/abandoned_await_collected_42` read a weak
+     reference after its target had become unreachable, and failed because of that. It now reads it earlier.
+
+   Fixtures: `ref_out_arguments_42`, `native_call_shapes_42`, `unmanaged_calli_42`, `errno_after_call_42` and, with
+   `multithreading`, `array_written_during_call_42`. `native_call_tests` puts a closure in the place of `ffi_call`: the arena
+   and the argument's lock are free, the argument keeps its address through a collection, and errno reaches the next call.
+   These tests load the framework and do not run under Miri.
 2. **Collections.** `Native`, `NativeHeld`, and the owner as an argument of GC commands.
 
    *Verified by:* fixtures for `collect`, `roots`, `return-during-gc` and `finalizer`. A `loom_stw` model of a thread that enters

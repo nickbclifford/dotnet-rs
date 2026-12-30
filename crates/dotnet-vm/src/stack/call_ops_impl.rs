@@ -420,6 +420,38 @@ impl<'a, 'gc> VmCallOps<'gc> for VesContext<'a, 'gc> {
         )
     }
 
+    unsafe fn call_unmanaged_pointer(
+        &mut self,
+        signature: &dotnetdll::resolved::signature::MaybeUnmanagedMethod<
+            dotnetdll::prelude::MethodType,
+        >,
+        target: std::ptr::NonNull<u8>,
+    ) -> StepResult {
+        let argument_count =
+            signature.parameters.len() + signature.varargs.as_ref().map_or(0, Vec::len);
+        let Some(stack_base) = self.top_of_stack().checked_sub(argument_count) else {
+            return StepResult::Error(
+                crate::error::ExecutionError::InvalidCil("calli stack underflow".into()).into(),
+            );
+        };
+        let destination =
+            dotnet_vm_ops::vm_try!(self.invocation_destination_for_count(argument_count));
+        let shared = self.shared.clone();
+        // SAFETY: F11.PInvokeAbiAgreement — this function's contract is the callee's.
+        let prepared = unsafe {
+            dotnet_pinvoke::prepare_indirect_call(self, signature, target, &shared.pinvoke)
+        };
+        match prepared {
+            Ok(prepared) => self.queue_native_call(
+                prepared,
+                dotnet_profiler::Detail::NONE,
+                destination,
+                stack_base,
+            ),
+            Err(step) => step,
+        }
+    }
+
     fn dispatch_method(&mut self, method: MethodDescription, lookup: GenericLookup) -> StepResult {
         VesContext::dispatch_method(self, method, lookup)
     }
@@ -989,7 +1021,7 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
         StepResult::FramePushed
     }
 
-    fn complete_immediate_dispatch(
+    pub(super) fn complete_immediate_dispatch(
         &self,
         destination: Option<dotnet_vm_data::FrameReturnDestination>,
         stack_base: crate::StackSlotIndex,
@@ -1142,20 +1174,14 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
             let Some(base) = self.top_of_stack().checked_sub(argument_count) else {
                 return StepResult::internal_error("P/Invoke operand underflow");
             };
-            let stack_base = base;
-            let destination = Some(invocation.destination);
-            let has_return = signature.return_type.1.is_some();
             let shared = self.shared.clone();
-            let _profile = dotnet_profiler::activity(
-                dotnet_profiler::Activity::PInvoke,
-                dotnet_profiler::Detail::method(crate::profiler_method(&method, &lookup)),
-            );
-            let result = dotnet_pinvoke::external_call(self, method, &shared.pinvoke);
-            return match result {
-                StepResult::Continue => {
-                    self.complete_immediate_dispatch(destination, stack_base, has_return)
+            let detail = dotnet_profiler::Detail::method(crate::profiler_method(&method, &lookup));
+            let _profile = dotnet_profiler::activity(dotnet_profiler::Activity::PInvoke, detail);
+            return match dotnet_pinvoke::prepare_call(self, &method, &shared.pinvoke) {
+                Ok(prepared) => {
+                    self.queue_native_call(prepared, detail, invocation.destination, base)
                 }
-                other => other,
+                Err(step) => step,
             };
         }
 

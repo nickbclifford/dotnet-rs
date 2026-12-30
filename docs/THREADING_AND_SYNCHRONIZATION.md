@@ -20,8 +20,8 @@ The `// SAFETY:` predicates for atomics, publication, lock order and per-thread 
 in the [invariant registry](INVARIANT_REGISTRY.md): `F4.WidthAligned`,
 `F6.EventWaitRegistration`, `F6.PoolPlaceholderRoot`, `F6.ThreadStaticRoot`,
 `F6.InitializerClaimLifetime`, `F7.InitializationPublished`, `F8.LockOrderRespected`,
-`F8.NoSafepointWhileHeapBorrowed`, `F11.ObjectPointerThreadSafe` and
-`F11.PInvokeLastErrorArenaLocal`.
+`F8.NoSafepointWhileHeapBorrowed`, `F11.NativeCallOperandsRetained`,
+`F11.ObjectPointerThreadSafe` and `F11.PInvokeLastErrorArenaLocal`.
 
 ## Verification
 
@@ -306,6 +306,26 @@ There are two `check_gc_safe_point` methods. `CallStack::check_gc_safe_point` is
 `is_gc_stop_requested()` load. `VesContext`'s `RawMemoryOps::check_gc_safe_point`
 (`stack/raw_memory_ops_impl/mod.rs`) also consults the `GcScopeGuard` counter.
 
+### Native calls
+
+A P/Invoke or an unmanaged `calli` runs outside the arena mutation, in both feature configurations
+(`NativeCallState` in `crates/dotnet-vm/src/stack/native_call.rs`):
+
+1. **Prepare.** The driver marshals the arguments and pins the objects they refer to
+   (`dotnet_pinvoke::prepare_call`, `prepare_indirect_call`). The call is `Prepared`, and the next
+   transition ends the segment with `DriverOutcome::NativeCall`.
+2. **Call.** `Executor::run_native_call` calls the function. The state is `Running`. The thread borrows no
+   arena and holds no object lock, so other threads can read and write the objects that native code uses.
+3. **Finish.** The call is `Returned`. The driver writes copied `ref` arguments back, unpins the objects,
+   replaces the arguments with the result and completes the invocation.
+
+The arguments stay on the evaluation stack and no frame is popped between steps 1 and 3, so what native
+code points to stays allocated. `CallState::native_errno` holds the `errno` of the last native call. It is
+restored right before the next one, because the VM's own work in between can change it.
+
+A thread in step 2 does not reach a safe point. A collection and the end of the VM still wait for it
+([plan 44](plans/44-native-call-threads.md)).
+
 ### Executor wake protocol and bounded fallback audit
 
 <a id="executor-wake-protocol-and-bounded-fallback-audit"></a>
@@ -538,7 +558,7 @@ re-executes its instruction after an initializer.
 ### Threading ↔ Executor
 Each `Executor` owns a `GCArena`: directly in ST and via a private owner-qualified TLS slot in MT. Thread creation (`threading/basic.rs`) spawns a new OS thread, which creates its own `Executor` and registers with the `ThreadManager`. Allocation identity remains the `ArenaId` used by the GC and existing pointer serialization; managed execution uses a logical owner key, and the guest-visible managed `Thread` ID is separate. In ST the finalizer segment has a distinct logical owner and rooted `Thread` from the parked caller, without changing arena ownership or pointer bytes.
 
-`CallStack` owns the executor's `ArenaLocalState`, including the cached P/Invoke last-error scalar; `VesContext` borrows it directly, so no ThreadManager lookup or shared lock is involved. Native `errno`/`GetLastError` capture at the P/Invoke boundary is not implemented.
+`CallStack` owns the executor's `ArenaLocalState`, including the cached P/Invoke last-error scalar; `VesContext` borrows it directly, so no ThreadManager lookup or shared lock is involved. `SetLastError = true` is ignored. The `errno` that a native call leaves is kept for the next one, see [Native calls](#native-calls).
 
 ### SyncBlock ↔ Object Identity
 Monitor locks are keyed by a lazily allocated sync block index stored in the object's `ObjectInner`. Sync blocks are therefore allocated on demand, and objects without a monitor carry only the zero index.

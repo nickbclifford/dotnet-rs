@@ -1,3 +1,4 @@
+use super::native_call::NativeCallState;
 use crate::{
     MethodInfo, ResolutionContext, StepResult,
     resolution::{TypeResolutionExt, ValueResolution},
@@ -193,6 +194,11 @@ pub struct CallState<'gc> {
     pub(crate) pending_invocation: Option<PendingInvocation<'gc>>,
     /// The selected synchronous invocation and its sole traced operand ownership across a yield.
     pub(crate) pending_sync_invocation: Option<PendingSyncInvocation<'gc>>,
+    pub(crate) native_call: NativeCallState<'gc>,
+    /// `errno` as this thread's last native call left it. The VM's own work between two native
+    /// calls can change the real one.
+    #[collect(require_static)]
+    pub(crate) native_errno: i32,
     pub(crate) last_native_id: u64,
     /// Active bounded engine quantum, shared by dispatch, return and native resumption work.
     #[collect(require_static)]
@@ -212,6 +218,20 @@ pub struct CallState<'gc> {
 }
 
 impl<'gc> CallState<'gc> {
+    /// Hands the prepared native call to the executor, which makes it outside the mutation.
+    pub(crate) fn start_native_call(
+        &mut self,
+    ) -> Option<(dotnet_pinvoke::NativeCall, dotnet_profiler::Detail)> {
+        let (mut call, detail) = self.native_call.start()?;
+        call.errno = self.native_errno;
+        Some((call, detail))
+    }
+
+    pub(crate) fn native_call_returned(&mut self, call: dotnet_pinvoke::NativeCall) {
+        self.native_errno = call.errno;
+        self.native_call.returned(call);
+    }
+
     pub(crate) fn debit_driver_transition(&mut self) -> bool {
         let Some(budget) = &mut self.driver_budget else {
             return true;
@@ -298,6 +318,7 @@ impl<'gc> CallState<'gc> {
     ) {
         self.pending_invocation = None;
         self.pending_sync_invocation = None;
+        self.native_call = NativeCallState::Idle;
         self.driver_budget = None;
         self.native_driver_active = false;
         self.return_pending = false;
@@ -360,6 +381,9 @@ pub(crate) enum DriverAction {
     SynchronizedEntry,
     SelectedSync,
     PendingInvocation,
+    /// Leave the mutation to run the prepared native call.
+    StartNativeCall,
+    FinishNativeCall,
     Return,
     Native,
     Instruction,
@@ -424,6 +448,7 @@ impl DriverAction {
         if call_state.pending_sync_invocation.is_none()
             && call_state.pending_invocation.is_none()
             && !call_state.return_pending
+            && matches!(call_state.native_call, NativeCallState::Idle)
             && call_state.native.is_empty()
         {
             return Self::from_exception_mode(exception_mode);
@@ -452,6 +477,13 @@ impl DriverAction {
         }
         if call_state.pending_invocation.is_some() {
             return Self::PendingInvocation;
+        }
+        match call_state.native_call {
+            NativeCallState::Idle => {}
+            NativeCallState::Prepared { .. } => return Self::StartNativeCall,
+            NativeCallState::Running(_) | NativeCallState::Returned { .. } => {
+                return Self::FinishNativeCall;
+            }
         }
         if call_state.return_pending {
             return Self::Return;
@@ -521,7 +553,14 @@ impl VesContext<'_, '_> {
                 self.call_state.return_pending = false;
                 self.handle_return()
             }
-            DriverAction::Native => unreachable!(),
+            DriverAction::FinishNativeCall => match self.finish_native_call() {
+                StepResult::Jump(target) => {
+                    self.branch(target);
+                    StepResult::Continue
+                }
+                other => other,
+            },
+            DriverAction::Native | DriverAction::StartNativeCall => unreachable!(),
             DriverAction::Instruction => self.dispatch_current_instruction(),
             DriverAction::Exception => match self.handle_exception() {
                 StepResult::Jump(target) => {

@@ -2934,7 +2934,7 @@ impl<'gc> VesContext<'_, 'gc> {
         }
     }
 
-    fn complete_retained_invocation(
+    pub(super) fn complete_retained_invocation(
         &mut self,
         destination: Option<FrameReturnDestination>,
         stack_base: crate::StackSlotIndex,

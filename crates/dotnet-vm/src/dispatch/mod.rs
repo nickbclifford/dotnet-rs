@@ -65,6 +65,9 @@ pub enum DriverOutcome {
     Runnable,
     /// A native registration remains blocked and owns one bounded sleep action.
     Parked(crate::stack::native_effects::ParkTicket),
+    /// The thread calls native code next. The executor makes the call outside the mutation and
+    /// hands it back with `CallState::native_call_returned`.
+    NativeCall(dotnet_pinvoke::NativeCall, dotnet_profiler::Detail),
     /// A stop-the-world collection must be serviced before guest execution resumes.
     SafepointRequested,
     /// The active entry segment completed and its exit value was validated.
@@ -386,7 +389,7 @@ impl<'gc> ExecutionEngine<'gc> {
                 StepResult::Yield
             }
             DriverOutcome::Runnable => StepResult::Continue,
-            DriverOutcome::Parked(_) => StepResult::Yield,
+            DriverOutcome::Parked(_) | DriverOutcome::NativeCall(..) => StepResult::Yield,
             DriverOutcome::SafepointRequested => StepResult::Yield,
             DriverOutcome::Completed(_) => StepResult::Return,
             DriverOutcome::UnhandledManagedException(exception) => {
@@ -521,6 +524,7 @@ impl<'gc> ExecutionEngine<'gc> {
         match self.run_outcome(gc) {
             DriverOutcome::Runnable
             | DriverOutcome::Parked(_)
+            | DriverOutcome::NativeCall(..)
             | DriverOutcome::SafepointRequested => StepResult::Yield,
             DriverOutcome::Completed(_) => StepResult::Return,
             DriverOutcome::UnhandledManagedException(exception) => {
@@ -709,6 +713,11 @@ pub(crate) fn drive_segment<'gc, const STOP_AFTER_INSTRUCTION: bool, T: DriverHo
         profile::transition(frames, natives, dotnet_profiler::frame_address());
 
         let action = host.driver_next_action();
+        if action == DriverAction::StartNativeCall
+            && let Some((call, detail)) = host.call_state().start_native_call()
+        {
+            break DriverOutcome::NativeCall(call, detail);
+        }
         let transition = if action == DriverAction::Native {
             match host.driver_native_action(gc) {
                 DriverTransition::Step(step) => step,

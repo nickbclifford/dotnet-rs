@@ -397,6 +397,7 @@ fn main() {
             || file_name == "thread_retired_creator_42"
             || file_name == "retired_arena_cycles_42"
             || file_name == "circular_init_mt_42"
+            || file_name == "array_written_during_call_42"
             || file_name == "cctor_wait_success_42"
             || file_name == "cctor_wait_failure_42"
             || file_name == "cctor_wait_triggers_success_42"

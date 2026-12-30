@@ -4,17 +4,21 @@ use dotnet_types::error::MemoryAccessError;
 use dotnet_utils::ByteOffset;
 use dotnet_value::pointer::PointerOrigin;
 use dotnet_vm_ops::ops::PInvokeContext;
+use gc_arena::Collect;
 use libffi::middle::Cif;
+use smallvec::{SmallVec, smallvec};
 use std::{
-    alloc::{Layout, alloc_zeroed, dealloc},
+    ffi::c_void,
     mem::{align_of, size_of},
-    ptr::NonNull,
 };
 
 /// A `ref` argument into another thread's arena. Native code receives the address of `copy`,
 /// because a lease on that arena cannot last for the whole call.
+#[derive(Collect)]
+#[collect(no_drop, gc_lifetime = 'gc)]
 pub(crate) struct CopiedRef<'gc> {
     pub(crate) origin: PointerOrigin<'gc>,
+    #[collect(require_static)]
     pub(crate) offset: ByteOffset,
     pub(crate) original: Vec<u8>,
     pub(crate) copy: Vec<u8>,
@@ -57,7 +61,7 @@ pub(crate) fn changed_runs<'a>(
 ///
 /// This is deliberately not VM storage. `value` and `type_handle` borrow the
 /// live [`TypedReferenceSlot`](dotnet_value::TypedReferenceSlot) being
-/// marshaled, and must not outlive the synchronous libffi call.
+/// marshaled, and must not outlive the native call.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) struct PInvokeTypedReferenceAbi {
@@ -78,143 +82,63 @@ pub(crate) enum TempBuffer {
 }
 
 impl TempBuffer {
-    fn kind_name(&self) -> &'static str {
-        match self {
-            TempBuffer::I32(_) => "i32",
-            TempBuffer::I64(_) => "i64",
-            TempBuffer::Isize(_) => "isize",
-            TempBuffer::F64(_) => "f64",
-            TempBuffer::Ptr(_) => "ptr",
-            TempBuffer::Bytes(_) => "bytes",
-            TempBuffer::TypedReference(_) => "typedref",
+    /// The address libffi reads the argument from. It stays the same when the buffer is moved.
+    pub(crate) fn address(&self) -> *mut c_void {
+        fn of<T>(value: &T) -> *mut c_void {
+            std::ptr::from_ref(value).cast_mut().cast()
         }
-    }
-
-    pub(crate) fn as_i32(&self) -> Result<&i32, ExecutionError> {
         match self {
-            TempBuffer::I32(val) => Ok(val),
-            _ => Err(ExecutionError::TypeMismatch {
-                expected: "P/Invoke temp buffer i32",
-                actual: self.kind_name().into(),
-            }),
-        }
-    }
-
-    pub(crate) fn as_i64(&self) -> Result<&i64, ExecutionError> {
-        match self {
-            TempBuffer::I64(val) => Ok(val),
-            _ => Err(ExecutionError::TypeMismatch {
-                expected: "P/Invoke temp buffer i64",
-                actual: self.kind_name().into(),
-            }),
-        }
-    }
-
-    pub(crate) fn as_isize(&self) -> Result<&isize, ExecutionError> {
-        match self {
-            TempBuffer::Isize(val) => Ok(val),
-            _ => Err(ExecutionError::TypeMismatch {
-                expected: "P/Invoke temp buffer isize",
-                actual: self.kind_name().into(),
-            }),
-        }
-    }
-
-    pub(crate) fn as_f64(&self) -> Result<&f64, ExecutionError> {
-        match self {
-            TempBuffer::F64(val) => Ok(val),
-            _ => Err(ExecutionError::TypeMismatch {
-                expected: "P/Invoke temp buffer f64",
-                actual: self.kind_name().into(),
-            }),
-        }
-    }
-
-    pub(crate) fn as_ptr(&self) -> Result<&*mut u8, ExecutionError> {
-        match self {
-            TempBuffer::Ptr(val) => Ok(val),
-            _ => Err(ExecutionError::TypeMismatch {
-                expected: "P/Invoke temp buffer ptr",
-                actual: self.kind_name().into(),
-            }),
-        }
-    }
-
-    pub(crate) fn as_bytes(&self) -> Result<&[u8], ExecutionError> {
-        match self {
-            TempBuffer::Bytes(buf) => Ok(buf),
-            _ => Err(ExecutionError::TypeMismatch {
-                expected: "P/Invoke temp buffer bytes",
-                actual: self.kind_name().into(),
-            }),
-        }
-    }
-
-    pub(crate) fn as_typed_reference(&self) -> Result<&PInvokeTypedReferenceAbi, ExecutionError> {
-        match self {
-            TempBuffer::TypedReference(value) => Ok(value),
-            _ => Err(ExecutionError::TypeMismatch {
-                expected: "P/Invoke temp buffer typedref",
-                actual: self.kind_name().into(),
-            }),
+            TempBuffer::I32(value) => of(&**value),
+            TempBuffer::I64(value) => of(&**value),
+            TempBuffer::Isize(value) => of(&**value),
+            TempBuffer::F64(value) => of(&**value),
+            TempBuffer::Ptr(value) => of(&**value),
+            TempBuffer::Bytes(bytes) => bytes.as_ptr().cast_mut().cast(),
+            TempBuffer::TypedReference(value) => of(&**value),
         }
     }
 }
 
-pub(crate) struct AlignedReturnBuffer {
-    ptr: NonNull<u8>,
-    len: usize,
-    layout: Layout,
+/// Where libffi writes a result: zeroed, 16-byte aligned, and without an allocation for a scalar.
+pub(crate) enum ReturnBuffer {
+    Void,
+    Value {
+        storage: SmallVec<[u128; 1]>,
+        len: usize,
+    },
 }
 
-impl AlignedReturnBuffer {
-    pub(crate) fn new_zeroed(len: usize, align: usize) -> Result<Self, ExecutionError> {
-        if align == 0 || !align.is_power_of_two() {
+impl ReturnBuffer {
+    pub(crate) fn for_value(cif: &Cif) -> Result<Self, ExecutionError> {
+        let (len, align) = ffi_cif_return_layout(cif)?;
+        if align > align_of::<u128>() {
             return Err(ExecutionError::InternalError(
-                format!("P/Invoke return buffer alignment is invalid: {}", align).into(),
+                format!("P/Invoke return type needs alignment {align}").into(),
             ));
         }
-
-        let layout = Layout::from_size_align(len.max(1), align).map_err(|e| {
-            ExecutionError::InternalError(
-                format!(
-                    "P/Invoke return buffer layout is invalid (size={}, align={}): {}",
-                    len, align, e
-                )
-                .into(),
-            )
-        })?;
-
-        // SAFETY: F10.RawMemoryAccessValid — `layout` is validated above. A null return is handled as OOM.
-        let ptr = unsafe { alloc_zeroed(layout) };
-        let ptr = NonNull::new(ptr).ok_or_else(|| {
-            ExecutionError::InternalError(
-                format!(
-                    "P/Invoke return buffer allocation failed (size={}, align={})",
-                    len, align
-                )
-                .into(),
-            )
-        })?;
-
-        Ok(Self { ptr, len, layout })
+        // At least 16 bytes: libffi widens a small integer to a whole register.
+        let blocks = len.div_ceil(size_of::<u128>()).max(1);
+        Ok(Self::Value {
+            storage: smallvec![0; blocks],
+            len,
+        })
     }
 
-    pub(crate) fn as_mut_ptr(&mut self) -> *mut u8 {
-        self.ptr.as_ptr()
+    pub(crate) fn address(&mut self) -> *mut c_void {
+        match self {
+            Self::Void => std::ptr::null_mut(),
+            Self::Value { storage, .. } => storage.as_mut_ptr().cast(),
+        }
     }
 
     pub(crate) fn as_bytes(&self) -> &[u8] {
-        // SAFETY: F10.RawMemoryAccessValid — `ptr` points to `layout.size()` bytes for this allocation; callers only read
-        // up to `len`, which is <= `layout.size()`.
-        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
-    }
-}
-
-impl Drop for AlignedReturnBuffer {
-    fn drop(&mut self) {
-        // SAFETY: F10.RawAllocationOwnership — `ptr` was allocated with `alloc_zeroed` using `layout` in `new_zeroed`.
-        unsafe { dealloc(self.ptr.as_ptr(), self.layout) };
+        match self {
+            Self::Void => &[],
+            // SAFETY: F10.RawMemoryAccessValid — `storage` holds at least `len` initialized bytes.
+            Self::Value { storage, len } => unsafe {
+                std::slice::from_raw_parts(storage.as_ptr().cast(), *len)
+            },
+        }
     }
 }
 
@@ -253,7 +177,7 @@ pub(crate) fn ffi_cif_return_layout(cif: &Cif) -> Result<(usize, usize), Executi
     // This keeps return buffers safely over-aligned even when rtype alignment is unknown.
     // SAFETY: F11.PInvokeAbiAgreement — null checked above.
     let raw = unsafe { &*rtype };
-    ffi_return_layout_from_raw(raw, 64)
+    ffi_return_layout_from_raw(raw, 16)
 }
 
 pub(crate) fn validate_typed_return_abi<T>(cif: &Cif) -> Result<(), ExecutionError> {

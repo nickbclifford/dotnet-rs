@@ -10,7 +10,7 @@ Newest first. Each plan's own `Status:` line is the only record of its status.
 
 | ID | Plan | Note |
 |---|---|---|
-| 44 | [Native calls that do not return](44-native-call-threads.md) | Proposed; a thread in a P/Invoke gives its arena to the collector and is abandoned when the VM ends, so it stops neither; a prototype matches `dotnet` in the hanging cases it covers and adds 1,377 instructions (20%) to the cheapest call ([evidence](evidence/44-native-call-threads.md)); six slices, decisions recorded 2026-12-29 |
+| 44 | [Native calls that do not return](44-native-call-threads.md) | In progress; slice 1 of 6 done: native calls run outside the arena mutation, without object locks, which adds 1,476 instructions (21%) to the cheapest call ([evidence](evidence/44-native-call-threads.md#slice-1)). Until slices 2 and 3 are done, a thread in a P/Invoke still stops collections and exit |
 | 43 | [Deferred activation of runtime-async methods](43-deferred-activation.md) | In progress, slice 1 of 3 done (`jmp` in a runtime-async body raises `InvalidProgramException`); a call that needs a task runs the body in a frame of its own and creates an activation only if it suspends; a prototype costs 45% to 61% fewer instructions per synchronous call and 2% to 16% fewer in programs over text, files, XML and archives ([evidence](evidence/43-deferred-activation.md)); three slices, decisions recorded 2026-12-29; starts after the three framework gaps under Not yet planned |
 | 42 | [Direct async-to-async calls](42-direct-async-calls.md) | Complete; `ValueTask<T>` results without a task; support frames hidden from stack traces; a callee that is awaited at once, with or without `ConfigureAwait`, runs as an ordinary callee, and suspends and resumes together with its callers ([measurements](evidence/42-direct-async-calls.md)). Deferred activation is [plan 43](43-deferred-activation.md) |
 | 41 | [Arrays with rank and lower bounds](41-array-shapes.md) | Complete; array objects record a vector or general shape, casts and store checks respect rank, the VES-supplied `Get`, `Set`, `Address` and constructors run, the `System.Array` and `Buffer` members work for any rank, `Array.CreateInstance` creates every shape, and reflection reports and invokes the array-type members |
@@ -409,8 +409,8 @@ Evidence and IDs (p01…, R01…) are defined in the
   CoreLib's `AsyncStateMachineBox` on the VM and `RuntimeAsyncTask` on CoreCLR 11.0.1. On a faulted or canceled `Task`
   without a result it is `Task<VoidTaskResult>` and `Task`. Status, result and exception agree
   ([evidence](evidence/43-deferred-activation.md#probes)). Plan 43 would correct the faulted one.
-- **A thread blocked in a native call stops exit and collections:** proposed as [plan 44](44-native-call-threads.md). Until it
-  is done, a background thread inside a P/Invoke that does not return (libc `pause()`, or the `epoll_wait` of the
+- **A thread blocked in a native call stops exit and collections:** [plan 44](44-native-call-threads.md), slices 2 to 5. Until they
+  are done, a background thread inside a P/Invoke that does not return (libc `pause()`, or the `epoll_wait` of the
   thread that `SocketAsyncEngine` starts for the first `Socket`) keeps the process alive after `Main` returns, and
   a `GC.Collect()` on another thread does not return. `dotnet` exits and collects in both cases
   ([evidence](evidence/44-native-call-threads.md#behaviour)).

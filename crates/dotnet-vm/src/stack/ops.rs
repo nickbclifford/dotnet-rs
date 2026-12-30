@@ -430,6 +430,17 @@ pub trait VmCallOps<'gc>: CallArgumentBufferOps<'gc> {
         args: Vec<StackValue<'gc>>,
     ) -> Result<(), crate::error::VmError>;
 
+    /// Call an unmanaged function pointer with the arguments on the evaluation stack.
+    ///
+    /// # Safety
+    /// `target` must identify a native function with the ABI and signature in `signature` that
+    /// stays loaded until the call has returned.
+    unsafe fn call_unmanaged_pointer(
+        &mut self,
+        signature: &dotnetdll::resolved::signature::MaybeUnmanagedMethod<MethodType>,
+        target: std::ptr::NonNull<u8>,
+    ) -> StepResult;
+
     fn dispatch_method(&mut self, method: MethodDescription, lookup: GenericLookup) -> StepResult;
 
     /// Forward the current invocation, retaining its original return destination.

@@ -103,7 +103,7 @@
 //! Stage 3: dispatch_method()
 //!   ├─→ is_intrinsic_cached() [classify_intrinsic, cached per method]
 //!   ├─→ dispatch_method_intrinsic(id, ..., mode) [if intrinsic]
-//!   ├─→ external_call() [if P/Invoke]
+//!   ├─→ prepare_call() [if P/Invoke]
 //!   └─→ call_frame() [managed CIL]
 //! ```
 use crate::{error::ExecutionError, stack::ops::VesOps};

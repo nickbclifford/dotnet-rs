@@ -58,12 +58,14 @@ static class Program
         Collect();
         Console.WriteLine("abandoned payload alive " + abandonedPayload.IsAlive);
         Console.WriteLine("abandoned task alive " + abandonedTask.IsAlive);
-        Console.WriteLine("kept payload alive " + keptPayload.IsAlive);
+        // Once `kept` has completed, nothing holds its payload.
+        bool payloadKept = keptPayload.IsAlive;
+        Console.WriteLine("kept payload alive " + payloadKept);
 
         gate.SetResult(0);
         Console.WriteLine("kept " + kept.Result + " resumed " + live[0]);
 
-        bool ok = !abandonedPayload.IsAlive && !abandonedTask.IsAlive && keptPayload.IsAlive
+        bool ok = !abandonedPayload.IsAlive && !abandonedTask.IsAlive && payloadKept
             && kept.Result == 42 && live[0] == 1;
         return ok ? 42 : 1;
     }

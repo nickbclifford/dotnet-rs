@@ -1,18 +1,14 @@
 use crate::{
-    call_types::{
-        AlignedReturnBuffer, CopiedRef, PInvokeTypedReferenceAbi, TempBuffer,
-        copy_value_type_return_data, ffi_cif_return_layout, validate_typed_return_abi,
-    },
+    call_types::{CopiedRef, PInvokeTypedReferenceAbi, ReturnBuffer, TempBuffer},
     loader::NativeLibraries,
     marshal::param_to_type,
+    native_call::{NativeCall, NativeCallCompletion, NativeReturn, PreparedCall, fail, unpin},
 };
 use dotnet_types::{
-    comparer::decompose_type_source,
     error::{ExecutionError, PInvokeError, TypeResolutionError},
     generics::ConcreteType,
     members::MethodDescription,
 };
-use dotnet_utils::gc::ThreadSafeReadGuard;
 use dotnet_value::{
     StackValue,
     object::ObjectRef,
@@ -21,65 +17,48 @@ use dotnet_value::{
 use dotnet_vm_data::StepResult;
 use dotnet_vm_ops::ops::{PInvokeContext, ResolutionOps};
 use dotnetdll::prelude::*;
-use gc_arena::Gc;
 use libffi::middle::*;
-use std::{ffi::c_void, marker::PhantomPinned, ptr::NonNull, sync::Arc};
+use std::{
+    ffi::c_void,
+    ptr::{NonNull, null_mut},
+    sync::Arc,
+};
 
-type ObjectReadGuard<'a, 'gc> = ThreadSafeReadGuard<'a, dotnet_value::object::ObjectInner<'gc>>;
-struct PinnedGuard<'gc> {
-    guard: ObjectReadGuard<'gc, 'gc>,
-    _pin: PhantomPinned,
-}
-
-impl<'gc> PinnedGuard<'gc> {
-    pub unsafe fn new(handle: dotnet_value::object::ObjectHandle<'gc>) -> Self {
-        // SAFETY: F1.GcHandleRooted — `handle` is a live GC handle supplied by the marshaling path; its object lock
-        // remains valid for `'gc`, and the resulting guard is retained by this PinnedGuard.
-        let guard = unsafe {
-            let lock_ref: &'gc dotnet_utils::gc::ThreadSafeLock<
-                dotnet_value::object::ObjectInner<'gc>,
-            > = &*Gc::as_ptr(handle);
-            lock_ref.borrow()
-        };
-        Self {
-            guard,
-            _pin: PhantomPinned,
-        }
-    }
-}
-
-pub fn external_call<'gc>(
+/// Marshals the arguments of a P/Invoke method, which stay on the evaluation stack.
+pub fn prepare_call<'gc>(
     ctx: &mut dyn PInvokeContext<'gc>,
-    method: MethodDescription,
+    method: &MethodDescription,
     libraries: &NativeLibraries,
-) -> StepResult {
+) -> Result<PreparedCall<'gc>, StepResult> {
     ctx.set_current_intrinsic(Some(method.clone()));
-    let res = external_call_impl(ctx, method, libraries);
+    let prepared = prepare_method_call(ctx, method, libraries);
     ctx.set_current_intrinsic(None);
-    res
+    prepared
 }
 
-/// Invoke an unmanaged function pointer using its standalone call-site signature.
+/// Marshals the arguments of a call through an unmanaged function pointer, using its standalone
+/// call-site signature. The arguments stay on the evaluation stack.
 ///
 /// # Safety
-/// `target` must identify a live native function with the specified ABI and signature.
-pub unsafe fn indirect_call<'gc>(
+/// `target` must identify a native function with the specified ABI and signature that stays
+/// loaded until the call has returned.
+pub unsafe fn prepare_indirect_call<'gc>(
     ctx: &mut dyn PInvokeContext<'gc>,
     signature: &dotnetdll::resolved::signature::MaybeUnmanagedMethod<MethodType>,
     target: NonNull<u8>,
     libraries: &NativeLibraries,
-) -> StepResult {
+) -> Result<PreparedCall<'gc>, StepResult> {
     use dotnetdll::resolved::signature::StandAloneCallingConvention as C;
 
     if !libraries.allows_indirect_calls() {
-        return StepResult::Error(
+        return Err(StepResult::Error(
             ExecutionError::InvalidCil("native indirect calls are disabled".into()).into(),
-        );
+        ));
     }
     if signature.instance || signature.explicit_this {
-        return StepResult::Error(
+        return Err(StepResult::Error(
             ExecutionError::NotImplemented("instance unmanaged calli".into()).into(),
-        );
+        ));
     }
     let abi = match signature.calling_convention {
         C::Cdecl => libffi::raw::ffi_abi_FFI_DEFAULT_ABI,
@@ -124,29 +103,29 @@ pub unsafe fn indirect_call<'gc>(
             }
         }
         _ => {
-            return StepResult::Error(
+            return Err(StepResult::Error(
                 ExecutionError::InvalidCil("managed calli passed to native dispatcher".into())
                     .into(),
-            );
+            ));
         }
     };
     let mut parameters = signature.parameters.clone();
     let fixed = parameters.len();
     if let Some(varargs) = &signature.varargs {
         if !varargs.is_empty() && signature.calling_convention != C::Cdecl {
-            return StepResult::Error(
+            return Err(StepResult::Error(
                 ExecutionError::InvalidCil("unmanaged varargs require cdecl".into()).into(),
-            );
+            ));
         }
         if !varargs.is_empty() && fixed == 0 {
-            return StepResult::Error(
+            return Err(StepResult::Error(
                 ExecutionError::NotImplemented("native varargs without a fixed parameter".into())
                     .into(),
-            );
+            ));
         }
         for Parameter(_, parameter) in varargs {
             if let ParameterType::Value(t) = parameter {
-                let concrete = dotnet_vm_ops::vm_try!(ctx.make_concrete(t));
+                let concrete = ctx.make_concrete(t).map_err(fail)?;
                 if matches!(
                     concrete.get(),
                     BaseType::Boolean
@@ -157,46 +136,38 @@ pub unsafe fn indirect_call<'gc>(
                         | BaseType::UInt16
                         | BaseType::Float32
                 ) {
-                    return StepResult::Error(
+                    return Err(StepResult::Error(
                         ExecutionError::InvalidCil(
                             "native varargs require default C argument promotions".into(),
                         )
                         .into(),
-                    );
+                    ));
                 }
             }
         }
         parameters.extend(varargs.iter().cloned());
     }
     if matches!(signature.return_type.1, Some(ParameterType::TypedReference)) {
-        return reject_typed_reference_pinvoke_return();
+        return Err(reject_typed_reference_pinvoke_return());
     }
-    if let Err(e) = preflight_byref_like_native_aggregates(&parameters, &signature.return_type, ctx)
-    {
-        return e;
-    }
-    if ctx.top_of_stack().as_usize() < parameters.len() {
-        return StepResult::Error(
-            ExecutionError::InvalidCil("calli stack underflow".into()).into(),
-        );
-    }
+    preflight_byref_like_native_aggregates(&parameters, &signature.return_type, ctx)?;
     #[cfg(feature = "multithreading")]
     for (i, Parameter(_, p_type)) in parameters.iter().enumerate() {
         let value = ctx.peek_stack_at(parameters.len() - 1 - i);
         if rejects_cross_arena_native_escape(&value, matches!(p_type, ParameterType::Ref(_))) {
-            return StepResult::Error(
+            return Err(StepResult::Error(
                 ExecutionError::InvalidCil(
                     "cross-arena native pointer escape is unsupported".into(),
                 )
                 .into(),
-            );
+            ));
         }
     }
     // SAFETY: F11.PInvokeAbiAgreement — the caller guarantees that this address is a live
     // function with the ABI described by `signature`; it remains live for the call.
     let target_fn: unsafe extern "C" fn() = unsafe { std::mem::transmute(target.as_ptr()) };
     let variadic = (fixed < parameters.len()).then_some(fixed);
-    marshal_and_call(
+    marshal_call(
         ctx,
         &parameters,
         &signature.return_type,
@@ -217,13 +188,11 @@ fn live_frame_home_address<'gc>(
     unsafe {
         ctx.read_bytes(
             pointer.origin().clone(),
-            pointer
-                .byte_offset()
-                .map_err(|e| StepResult::Error(e.into()))?,
+            pointer.byte_offset().map_err(fail)?,
             &mut [],
         )
     }
-    .map_err(|error| StepResult::Error(error.into()))?;
+    .map_err(fail)?;
     Ok(pointer
         .observe_address()
         .map_or(std::ptr::null_mut(), NonNull::as_ptr))
@@ -380,47 +349,13 @@ fn checked_narrow_integer(
     Ok(bytes)
 }
 
-/// Pushes pointer-valued argument storage and records its libffi argument pointer.
-///
-/// # Safety
-///
-/// `ptr` must remain valid for any access the native callee may perform for the duration of the
-/// FFI call. Any guard or pin that provides this validity must outlive the call.
-unsafe fn push_ptr_arg(
-    temp_buffers: &mut Vec<TempBuffer>,
-    arg_buffer_map: &mut [Option<usize>],
-    arg_ptrs: &mut [*mut c_void],
-    i: usize,
-    ptr: *mut u8,
-) -> Result<(), StepResult> {
-    temp_buffers.push(TempBuffer::Ptr(Box::new(ptr)));
-    let idx = temp_buffers.len() - 1;
-    arg_buffer_map[i] = Some(idx);
-    arg_ptrs[i] = temp_buffers[idx]
-        .as_ptr()
-        .map_err(|e| StepResult::Error(e.into()))? as *const *mut u8
-        as *mut *mut u8 as *mut c_void;
-    Ok(())
-}
-
-fn set_bytes_arg_ptr(temp_buffer: &TempBuffer) -> Result<*mut c_void, StepResult> {
-    temp_buffer
-        .as_bytes()
-        .map(|buf| buf.as_ptr() as *mut c_void)
-        .map_err(|e| StepResult::Error(e.into()))
-}
-
 fn marshal_integer_arg<'gc>(
     value: IntegerArgValue,
     p_type: &ParameterType<MethodType>,
     ctx: &mut dyn PInvokeContext<'gc>,
-    i: usize,
-    temp_buffers: &mut Vec<TempBuffer>,
-    arg_buffer_map: &mut [Option<usize>],
-    arg_ptrs: &mut [*mut c_void],
-) -> Result<(), StepResult> {
+) -> Result<TempBuffer, StepResult> {
     let p_base_type = resolve_parameter_base_type(p_type, ctx, value.default_parameter_base_type())
-        .map_err(|e| StepResult::Error(e.into()))?;
+        .map_err(fail)?;
 
     let narrow_target = match p_base_type {
         BaseType::Int8 => Some(IntegerNarrowTarget::I8),
@@ -432,309 +367,110 @@ fn marshal_integer_arg<'gc>(
         _ => None,
     };
 
-    if let Some(target) = narrow_target {
-        let bytes =
-            checked_narrow_integer(value, target).map_err(|e| StepResult::Error(e.into()))?;
-        temp_buffers.push(TempBuffer::Bytes(bytes));
-        let buf_idx = temp_buffers.len() - 1;
-        arg_buffer_map[i] = Some(buf_idx);
-        arg_ptrs[i] = set_bytes_arg_ptr(&temp_buffers[buf_idx])?;
-        return Ok(());
-    }
+    Ok(match (narrow_target, value) {
+        (Some(target), _) => {
+            TempBuffer::Bytes(checked_narrow_integer(value, target).map_err(fail)?)
+        }
+        (None, IntegerArgValue::Int32(val)) => TempBuffer::I32(Box::new(val)),
+        (None, IntegerArgValue::Int64(val)) => TempBuffer::I64(Box::new(val)),
+        (None, IntegerArgValue::NativeInt(val)) => TempBuffer::Isize(Box::new(val)),
+    })
+}
 
-    match value {
-        IntegerArgValue::Int32(val) => {
-            temp_buffers.push(TempBuffer::I32(Box::new(val)));
-            let idx = temp_buffers.len() - 1;
-            arg_buffer_map[i] = Some(idx);
-            arg_ptrs[i] = temp_buffers[idx]
-                .as_i32()
-                .map_err(|e| StepResult::Error(e.into()))? as *const i32
-                as *mut i32 as *mut c_void;
-        }
-        IntegerArgValue::Int64(val) => {
-            temp_buffers.push(TempBuffer::I64(Box::new(val)));
-            let idx = temp_buffers.len() - 1;
-            arg_buffer_map[i] = Some(idx);
-            arg_ptrs[i] = temp_buffers[idx]
-                .as_i64()
-                .map_err(|e| StepResult::Error(e.into()))? as *const i64
-                as *mut i64 as *mut c_void;
-        }
-        IntegerArgValue::NativeInt(val) => {
-            temp_buffers.push(TempBuffer::Isize(Box::new(val)));
-            let idx = temp_buffers.len() - 1;
-            arg_buffer_map[i] = Some(idx);
-            arg_ptrs[i] = temp_buffers[idx]
-                .as_isize()
-                .map_err(|e| StepResult::Error(e.into()))? as *const isize
-                as *mut isize as *mut c_void;
+/// Marshalled arguments, in parameter order.
+struct NativeArguments<'gc> {
+    addresses: Vec<*mut c_void>,
+    buffers: Vec<TempBuffer>,
+    pinned: Vec<ObjectRef<'gc>>,
+    copied_refs: Vec<CopiedRef<'gc>>,
+}
+
+impl<'gc> NativeArguments<'gc> {
+    fn with_capacity(count: usize) -> Self {
+        Self {
+            addresses: Vec::with_capacity(count),
+            buffers: Vec::with_capacity(count),
+            pinned: Vec::new(),
+            copied_refs: Vec::new(),
         }
     }
 
-    Ok(())
-}
-
-struct PInvokeCallData<'a, 'gc> {
-    cif: &'a Cif,
-    target_fn: unsafe extern "C" fn(),
-    arg_ptrs: &'a mut [*mut c_void],
-    copied_refs: &'a [CopiedRef<'gc>],
-}
-
-fn invoke_ffi_call_with_write_backs<'gc>(
-    ctx: &mut dyn PInvokeContext<'gc>,
-    call_data: &mut PInvokeCallData<'_, 'gc>,
-    ret_ptr: *mut c_void,
-) -> Result<(), StepResult> {
-    // SAFETY: F11.PInvokeAbiAgreement; F10.RawMemoryAccessValid —
-    // the selected native function is assumed to use the prepared CIF's calling convention and
-    // complete parameter/return ABI. `call_data.cif` is a prepared libffi CIF,
-    // `call_data.arg_ptrs` points to
-    // marshalling-owned argument storage valid for the duration of the call, and `ret_ptr`
-    // points to writable storage matching the return ABI (or is null for void returns).
-    unsafe {
-        libffi::raw::ffi_call(
-            call_data.cif.as_raw_ptr(),
-            Some(call_data.target_fn),
-            ret_ptr,
-            call_data.arg_ptrs.as_mut_ptr(),
-        );
+    fn push(&mut self, buffer: TempBuffer) {
+        self.addresses.push(buffer.address());
+        self.buffers.push(buffer);
     }
 
-    for copied in call_data.copied_refs {
-        copied
-            .write_back(ctx)
-            .map_err(|e| StepResult::Error(e.into()))?;
+    fn push_ptr(&mut self, ptr: *mut u8) {
+        self.push(TempBuffer::Ptr(Box::new(ptr)));
     }
-    Ok(())
+
+    /// Keeps `object` alive until the call is finished. Objects do not move, so the address of
+    /// its data stays valid without a lock.
+    fn pin(&mut self, ctx: &mut dyn PInvokeContext<'gc>, object: ObjectRef<'gc>) {
+        ctx.pin_object(object);
+        self.pinned.push(object);
+    }
 }
 
-fn read_pinvoke_return<'gc, T>(
+/// The address a managed pointer into the current arena, or outside every arena, refers to.
+fn native_address<'gc>(
     ctx: &mut dyn PInvokeContext<'gc>,
-    call_data: &mut PInvokeCallData<'_, 'gc>,
-) -> Result<T, StepResult> {
-    validate_typed_return_abi::<T>(call_data.cif).map_err(|e| StepResult::Error(e.into()))?;
-
-    let mut ret = std::mem::MaybeUninit::<T>::uninit();
-    invoke_ffi_call_with_write_backs(ctx, call_data, ret.as_mut_ptr() as *mut c_void)?;
-    // SAFETY: F11.PInvokeAbiAgreement; F10.RawMemoryAccessValid — `ffi_call` initialized the entire return slot after ABI validation.
-    Ok(unsafe { ret.assume_init() })
+    pointer: &ManagedPtr<'gc>,
+) -> Result<*mut u8, StepResult> {
+    let offset = pointer.byte_offset().map_err(fail)?;
+    match pointer.origin() {
+        PointerOrigin::FrameHome(_) => live_frame_home_address(ctx, pointer),
+        // Without an object the offset is an address. Native code is responsible for its use.
+        PointerOrigin::Heap(ObjectRef(None)) => {
+            // SAFETY: F10.RawMemoryAccessValid — nothing is accessed here, and the address is
+            // only handed to native code.
+            Ok(unsafe { unmanaged_ptr_from_addr(offset.as_usize()) })
+        }
+        // Null for a null byref.
+        _ => Ok(pointer
+            .observe_address()
+            .map_or(null_mut(), NonNull::as_ptr)),
+    }
 }
 
-fn narrow_and_push<'gc, T>(
-    ctx: &mut dyn PInvokeContext<'gc>,
-    call_data: &mut PInvokeCallData<'_, 'gc>,
-    arg_count: usize,
-    convert: impl FnOnce(T) -> StackValue<'gc>,
-) -> StepResult {
-    let value = match read_pinvoke_return::<T>(ctx, call_data) {
-        Ok(v) => convert(v),
-        Err(e) => return e,
-    };
-
-    ctx.drop_top(arg_count);
-    ctx.push(value);
-    StepResult::Continue
-}
-
-fn handle_pinvoke_return<'gc>(
+/// Resolves the type of the result, so that an error is reported before native code runs.
+fn native_return<'gc>(
     ctx: &mut dyn PInvokeContext<'gc>,
     return_type: &ReturnType<MethodType>,
-    arg_count: usize,
-    call_data: &mut PInvokeCallData<'_, 'gc>,
-) -> StepResult {
-    match &return_type.1 {
-        None => {
-            if let Err(e) = invoke_ffi_call_with_write_backs(ctx, call_data, std::ptr::null_mut()) {
-                return e;
-            }
-            ctx.drop_top(arg_count);
-        }
-        Some(ParameterType::Value(t)) => {
-            let t = match ctx.make_concrete(t) {
-                Ok(v) => v,
-                Err(e) => return StepResult::Error(e.into()),
-            };
-
-            let v = match t.get() {
-                BaseType::Boolean => {
-                    return narrow_and_push::<u8>(ctx, call_data, arg_count, |v| {
-                        StackValue::Int32(v as i32)
-                    });
-                }
-                BaseType::Char => {
-                    return narrow_and_push::<u16>(ctx, call_data, arg_count, |v| {
-                        StackValue::Int32(v as i32)
-                    });
-                }
-                BaseType::Int8 => {
-                    return narrow_and_push::<i8>(ctx, call_data, arg_count, |v| {
-                        StackValue::Int32(v as i32)
-                    });
-                }
-                BaseType::UInt8 => {
-                    return narrow_and_push::<u8>(ctx, call_data, arg_count, |v| {
-                        StackValue::Int32(v as i32)
-                    });
-                }
-                BaseType::Int16 => {
-                    return narrow_and_push::<i16>(ctx, call_data, arg_count, |v| {
-                        StackValue::Int32(v as i32)
-                    });
-                }
-                BaseType::UInt16 => {
-                    return narrow_and_push::<u16>(ctx, call_data, arg_count, |v| {
-                        StackValue::Int32(v as i32)
-                    });
-                }
-                BaseType::Int32 => match read_pinvoke_return::<i32>(ctx, call_data) {
-                    Ok(v) => StackValue::Int32(v),
-                    Err(e) => return e,
-                },
-                BaseType::UInt32 => {
-                    return narrow_and_push::<u32>(ctx, call_data, arg_count, |v| {
-                        StackValue::Int32(v as i32)
-                    });
-                }
-                BaseType::Int64 => match read_pinvoke_return::<i64>(ctx, call_data) {
-                    Ok(v) => StackValue::Int64(v),
-                    Err(e) => return e,
-                },
-                BaseType::UInt64 => {
-                    return narrow_and_push::<u64>(ctx, call_data, arg_count, |v| {
-                        StackValue::Int64(v as i64)
-                    });
-                }
-                BaseType::Float32 => match read_pinvoke_return::<f32>(ctx, call_data) {
-                    Ok(v) => StackValue::NativeFloat(v as f64),
-                    Err(e) => return e,
-                },
-                BaseType::Float64 => match read_pinvoke_return::<f64>(ctx, call_data) {
-                    Ok(v) => StackValue::NativeFloat(v),
-                    Err(e) => return e,
-                },
-                BaseType::IntPtr => match read_pinvoke_return::<isize>(ctx, call_data) {
-                    Ok(v) => StackValue::NativeInt(v),
-                    Err(e) => return e,
-                },
-                BaseType::UIntPtr => match read_pinvoke_return::<usize>(ctx, call_data) {
-                    Ok(v) => StackValue::NativeInt(v as isize),
-                    Err(e) => return e,
-                },
-                BaseType::ValuePointer(_, _) | BaseType::FunctionPointer(_) => {
-                    match read_pinvoke_return::<*mut u8>(ctx, call_data) {
-                        Ok(v) => StackValue::unmanaged_ptr(v),
-                        Err(e) => return e,
-                    }
-                }
-                BaseType::Type {
-                    value_kind: Some(ValueKind::ValueType),
-                    source,
-                } => {
-                    let (_, _type_generics) = decompose_type_source::<ConcreteType>(source);
-
-                    let concrete = ConcreteType::new(
-                        t.resolution(),
-                        BaseType::Type {
-                            source: source.clone(),
-                            value_kind: Some(ValueKind::ValueType),
-                        },
-                    );
-                    let td = ctx
-                        .loader()
-                        .find_concrete_type(concrete)
-                        .expect("Failed to resolve type in pinvoke interop");
-
-                    // An enum returned from native code is a value type at the
-                    // metadata level, but on the evaluation stack it must be
-                    // represented as its underlying primitive (ECMA-335 §III.1.1.1:
-                    // the CLI treats enums exactly as their underlying type).
-                    // Resolve the underlying type before `td` is consumed below.
-                    let enum_underlying = match td.is_enum() {
-                        Some(member) => {
-                            let mt: MethodType = member.clone().into();
-                            match ctx.make_concrete(&mt) {
-                                Ok(ct) => Some(ct),
-                                Err(e) => return StepResult::Error(e.into()),
-                            }
-                        }
-                        None => None,
-                    };
-
-                    let instance = match ctx.new_object(td) {
-                        Ok(inst) => inst,
-                        Err(e) => return StepResult::Error(e.into()),
-                    };
-
-                    let (ffi_size, ffi_align) = match ffi_cif_return_layout(call_data.cif) {
-                        Ok(v) => v,
-                        Err(e) => return StepResult::Error(e.into()),
-                    };
-                    let mut temp_buffer = match AlignedReturnBuffer::new_zeroed(ffi_size, ffi_align)
-                    {
-                        Ok(v) => v,
-                        Err(e) => return StepResult::Error(e.into()),
-                    };
-
-                    if let Err(e) = invoke_ffi_call_with_write_backs(
-                        ctx,
-                        call_data,
-                        temp_buffer.as_mut_ptr() as *mut c_void,
-                    ) {
-                        return e;
-                    }
-
-                    instance.instance_storage.with_data_mut(|guard| {
-                        copy_value_type_return_data(guard, temp_buffer.as_bytes());
-                    });
-
-                    match enum_underlying {
-                        Some(enum_ct) => {
-                            let cts = match instance
-                                .instance_storage
-                                .with_data(|d| ctx.read_cts_value(&enum_ct, d))
-                            {
-                                Ok(v) => v,
-                                Err(e) => return StepResult::Error(e.into()),
-                            };
-                            cts.into_stack()
-                        }
-                        None => StackValue::ValueType(Box::new(instance)),
-                    }
-                }
-                BaseType::Type { .. }
-                | BaseType::Array { .. }
-                | BaseType::Vector { .. }
-                | BaseType::Object
-                | BaseType::String => match read_pinvoke_return::<*mut u8>(ctx, call_data) {
-                    Ok(v) => StackValue::unmanaged_ptr(v),
-                    Err(e) => return e,
-                },
-            };
-            ctx.drop_top(arg_count);
-            ctx.push(v);
+) -> Result<NativeReturn, StepResult> {
+    let t = match &return_type.1 {
+        None => return Ok(NativeReturn::Void),
+        Some(ParameterType::TypedReference) => {
+            return Err(reject_typed_reference_pinvoke_return());
         }
         Some(ParameterType::Ref(t)) => {
-            let ptr = match read_pinvoke_return::<*mut u8>(ctx, call_data) {
-                Ok(v) => v,
-                Err(e) => return e,
-            };
-            let concrete = match ctx.make_concrete(t) {
-                Ok(v) => v,
-                Err(e) => return StepResult::Error(e.into()),
-            };
-            let td = ctx
-                .loader()
-                .find_concrete_type(concrete)
-                .expect("failed to resolve return type");
-            ctx.drop_top(arg_count);
-            ctx.push_managed_ptr(ManagedPtr::new(NonNull::new(ptr), td, None, false, None));
+            let target = ctx.make_concrete(t).map_err(fail)?;
+            let target = ctx.loader().find_concrete_type(target).map_err(fail)?;
+            return Ok(NativeReturn::Ref(target));
         }
-        Some(ParameterType::TypedReference) => return reject_typed_reference_pinvoke_return(),
+        Some(ParameterType::Value(t)) => ctx.make_concrete(t).map_err(fail)?,
+    };
+    if !matches!(
+        t.get(),
+        BaseType::Type {
+            value_kind: Some(ValueKind::ValueType),
+            ..
+        }
+    ) {
+        return Ok(NativeReturn::Scalar(t));
     }
-
-    StepResult::Continue
+    let description = ctx.loader().find_concrete_type(t).map_err(fail)?;
+    let underlying = match description.is_enum() {
+        Some(member) => {
+            let member: MethodType = member.clone().into();
+            Some(ctx.make_concrete(&member).map_err(fail)?)
+        }
+        None => None,
+    };
+    Ok(NativeReturn::ValueType {
+        description,
+        underlying,
+    })
 }
 
 fn reject_typed_reference_pinvoke_return() -> StepResult {
@@ -796,12 +532,12 @@ fn preflight_byref_like_native_aggregates(
     ctx: &dyn PInvokeContext<'_>,
 ) -> Result<(), StepResult> {
     for (i, Parameter(_, p_type)) in parameters.iter().enumerate() {
-        if is_byref_like_native_aggregate(p_type, ctx).map_err(|e| StepResult::Error(e.into()))? {
+        if is_byref_like_native_aggregate(p_type, ctx).map_err(fail)? {
             return Err(reject_byref_like_native_aggregate(&format!("argument {i}")));
         }
     }
     if let Some(ret) = &return_type.1
-        && is_byref_like_native_aggregate(ret, ctx).map_err(|e| StepResult::Error(e.into()))?
+        && is_byref_like_native_aggregate(ret, ctx).map_err(fail)?
     {
         return Err(reject_byref_like_native_aggregate("return type"));
     }
@@ -824,29 +560,20 @@ fn rejects_cross_arena_native_escape(value: &StackValue<'_>, is_ref: bool) -> bo
     }
 }
 
-fn external_call_impl<'gc>(
+fn prepare_method_call<'gc>(
     ctx: &mut dyn PInvokeContext<'gc>,
-    method: MethodDescription,
+    method: &MethodDescription,
     libraries: &NativeLibraries,
-) -> StepResult {
+) -> Result<PreparedCall<'gc>, StepResult> {
     let Some(p) = &method.method().pinvoke else {
         unreachable!()
     };
 
-    if matches!(
-        method.signature().return_type.1,
-        Some(ParameterType::TypedReference)
-    ) {
-        return reject_typed_reference_pinvoke_return();
-    }
-
-    if let Err(e) = preflight_byref_like_native_aggregates(
+    preflight_byref_like_native_aggregates(
         &method.signature().parameters,
         &method.signature().return_type,
         ctx,
-    ) {
-        return e;
-    }
+    )?;
 
     let arg_count = method.signature().parameters.len();
     // The former `peek_multiple(arg_count)` validated the complete range here,
@@ -861,12 +588,12 @@ fn external_call_impl<'gc>(
     for (i, Parameter(_, p_type)) in method.signature().parameters.iter().enumerate() {
         let value = ctx.peek_stack_at(arg_count - 1 - i);
         if rejects_cross_arena_native_escape(&value, matches!(p_type, ParameterType::Ref(_))) {
-            return StepResult::Error(
+            return Err(StepResult::Error(
                 ExecutionError::InvalidCil(
                     "cross-arena native pointer escape is unsupported".into(),
                 )
                 .into(),
-            );
+            ));
         }
     }
 
@@ -879,7 +606,7 @@ fn external_call_impl<'gc>(
     let function = p.import_name.as_ref();
     let type_name = method.parent.type_name();
 
-    let _pinvoke_scope = ctx.tracer().enabled_emit(ctx.indent(), |trace| {
+    let trace = ctx.tracer().enabled_emit(ctx.indent(), |trace| {
         trace.interop_span_with_exit(
             "CALL",
             &format!(
@@ -922,7 +649,7 @@ fn external_call_impl<'gc>(
             if res == StepResult::Exception {
                 ctx.drop_top(arg_count);
             }
-            return res;
+            return Err(res);
         }
     };
 
@@ -933,385 +660,199 @@ fn external_call_impl<'gc>(
             &format!("{}::{} with {} args", module, function, arg_count),
         );
     });
-    marshal_and_call(
+    let mut prepared = marshal_call(
         ctx,
         &method.signature().parameters,
         &method.signature().return_type,
         target_fn,
         libffi::raw::ffi_abi_FFI_DEFAULT_ABI,
         None,
-    )
+    )?;
+    prepared.call._trace = trace.map(Box::new);
+    Ok(prepared)
 }
 
-fn marshal_and_call<'gc>(
+fn marshal_call<'gc>(
     ctx: &mut dyn PInvokeContext<'gc>,
     parameters: &[Parameter<MethodType>],
-    return_signature: &ReturnType<MethodType>,
-    target_fn: unsafe extern "C" fn(),
+    return_type: &ReturnType<MethodType>,
+    function: unsafe extern "C" fn(),
     abi: libffi::middle::FfiAbi,
     fixed_arg_count: Option<usize>,
-) -> StepResult {
-    let arg_count = parameters.len();
-    let mut pinned_objects: Vec<ObjectRef<'gc>> = Vec::new();
-    let mut local_guards: Vec<PinnedGuard<'gc>> = Vec::new();
-    let mut args: Vec<Type> = vec![];
-    {
-        for Parameter(_, p) in parameters {
-            args.push(match param_to_type(p, ctx) {
-                Ok(v) => v,
-                Err(e) => return StepResult::Error(e.into()),
-            });
-        }
-    }
-
-    let return_type = match &return_signature.1 {
+) -> Result<PreparedCall<'gc>, StepResult> {
+    let returns = native_return(ctx, return_type)?;
+    let ffi_return = match &return_type.1 {
         None => Type::void(),
-        Some(s) => match param_to_type(s, ctx) {
-            Ok(v) => v,
-            Err(e) => return StepResult::Error(e.into()),
-        },
+        Some(t) => param_to_type(t, ctx).map_err(fail)?,
     };
-    let mut temp_buffers: Vec<TempBuffer> = vec![];
-    #[cfg_attr(
-        not(feature = "multithreading"),
-        expect(unused_mut, reason = "a single-threaded VM has no other arena")
-    )]
-    let mut copied_refs: Vec<CopiedRef<'gc>> = vec![];
-    let mut arg_buffer_map: Vec<Option<usize>> = vec![None; arg_count];
-    let mut arg_ptrs: Vec<*mut c_void> = vec![std::ptr::null_mut(); arg_count];
+    let ffi_parameters = parameters
+        .iter()
+        .map(|Parameter(_, t)| param_to_type(t, ctx))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(fail)?;
 
-    // Pass 1: Prepare buffers
+    let mut arguments = NativeArguments::with_capacity(parameters.len());
     for (i, Parameter(_, p_type)) in parameters.iter().enumerate() {
-        let v = ctx.peek_stack_at(arg_count - 1 - i);
-
-        // SAFETY: F10.RawMemoryAccessValid — `args` contains libffi Type values constructed for every signature parameter;
-        // their raw pointers remain valid for the duration of this marshaling loop.
-        let ffi_size = unsafe { (*args[i].as_raw_ptr()).size };
-        match &v {
-            StackValue::Int32(val) => {
-                if let Err(e) = marshal_integer_arg(
-                    IntegerArgValue::Int32(*val),
-                    p_type,
-                    ctx,
-                    i,
-                    &mut temp_buffers,
-                    &mut arg_buffer_map,
-                    &mut arg_ptrs,
-                ) {
-                    return e;
-                }
-            }
-            StackValue::Int64(val) => {
-                if let Err(e) = marshal_integer_arg(
-                    IntegerArgValue::Int64(*val),
-                    p_type,
-                    ctx,
-                    i,
-                    &mut temp_buffers,
-                    &mut arg_buffer_map,
-                    &mut arg_ptrs,
-                ) {
-                    return e;
-                }
-            }
-            StackValue::NativeInt(val) => {
-                if let Err(e) = marshal_integer_arg(
-                    IntegerArgValue::NativeInt(*val),
-                    p_type,
-                    ctx,
-                    i,
-                    &mut temp_buffers,
-                    &mut arg_buffer_map,
-                    &mut arg_ptrs,
-                ) {
-                    return e;
-                }
-            }
-            StackValue::NativeFloat(val) => {
-                temp_buffers.push(TempBuffer::F64(Box::new(*val)));
-                let idx = temp_buffers.len() - 1;
-                arg_buffer_map[i] = Some(idx);
-                arg_ptrs[i] = match temp_buffers[idx].as_f64() {
-                    Ok(v) => v as *const f64 as *mut f64 as *mut c_void,
-                    Err(e) => return StepResult::Error(e.into()),
-                };
-            }
-            StackValue::UnmanagedPtr(val) => {
-                // SAFETY: F10.RawMemoryAccessValid — The unmanaged pointer's validity contract is carried by StackValue;
-                // this helper only keeps the pointer-valued argument storage alive for the call.
-                if let Err(e) = unsafe {
-                    push_ptr_arg(
-                        &mut temp_buffers,
-                        &mut arg_buffer_map,
-                        &mut arg_ptrs,
-                        i,
-                        val.0.as_ptr(),
-                    )
-                } {
-                    return e;
-                }
-            }
-            StackValue::ValueType(o) => {
-                let mut data = o.with_data(|d: &[u8]| d.to_vec());
-                if data.len() < ffi_size {
-                    data.resize(ffi_size, 0);
-                }
-
-                if data.is_empty() {
-                    temp_buffers.push(TempBuffer::Bytes(vec![0]));
-                } else {
-                    temp_buffers.push(TempBuffer::Bytes(data));
-                }
-                let idx = temp_buffers.len() - 1;
-                arg_buffer_map[i] = Some(idx);
-                arg_ptrs[i] = match set_bytes_arg_ptr(&temp_buffers[idx]) {
-                    Ok(ptr) => ptr,
-                    Err(e) => return e,
-                };
-            }
-            StackValue::ObjectRef(obj) => {
-                let ptr = if let Some(h) = obj.0 {
-                    ctx.pin_object(*obj);
-                    pinned_objects.push(*obj);
-                    // SAFETY: F1.GcHandleRooted; F10.BorrowedStorageStable — `h` is pinned above for the full call duration, so the underlying
-                    // object storage address remains stable while libffi uses this pointer.
-                    let guard = unsafe { PinnedGuard::new(h) };
-                    // SAFETY: F10.BorrowedStorageStable — The pinned guard guarantees stable backing storage and a valid data
-                    // pointer for the lifetime of `guard`.
-                    let ptr = unsafe { guard.guard.storage.raw_data_ptr() };
-                    local_guards.push(guard);
-                    ptr
-                } else {
-                    std::ptr::null_mut()
-                };
-                // SAFETY: F10.RawMemoryAccessValid — Non-null object storage is pinned and its guard remains in
-                // `local_guards`; null is a valid pointer argument value.
-                if let Err(e) = unsafe {
-                    push_ptr_arg(
-                        &mut temp_buffers,
-                        &mut arg_buffer_map,
-                        &mut arg_ptrs,
-                        i,
-                        ptr,
-                    )
-                } {
-                    return e;
-                }
-            }
-            StackValue::TypedRef(slot) => {
-                let p = slot.value();
-                let value = match p.origin() {
-                    PointerOrigin::Heap(ObjectRef(Some(handle))) => {
-                        ctx.pin_object(ObjectRef(Some(*handle)));
-                        pinned_objects.push(ObjectRef(Some(*handle)));
-                        // SAFETY: F1.GcHandleRooted; F10.BorrowedStorageStable — The heap owner is pinned above, and this guard is retained in
-                        // `local_guards` for the whole synchronous native call.
-                        let guard = unsafe { PinnedGuard::new(*handle) };
-                        // `guard` keeps the pinned object storage stable through the native call.
-                        // Observation uses the retained allocation base; the resulting address itself
-                        // retains no root or guard and grants no access right. The pin and guard are
-                        // retained separately in `pinned_objects`/`local_guards`.
-                        let value = guard
-                            .guard
-                            .storage
-                            .observe_address(dotnet_vm_ops::vm_try!(p.byte_offset()).as_usize())
-                            .map_or(std::ptr::null_mut(), NonNull::as_ptr);
-                        local_guards.push(guard);
-                        value
-                    }
-                    PointerOrigin::Heap(ObjectRef(None)) => {
-                        return StepResult::Error(
-                            ExecutionError::InvalidCil(
-                                "cannot marshal a typedref with a null heap origin".into(),
-                            )
-                            .into(),
-                        );
-                    }
-                    #[cfg(feature = "multithreading")]
-                    PointerOrigin::CrossArenaObjectRef(_) => {
-                        // A scoped lease cannot protect a pointer throughout arbitrary FFI.
-                        // Not yet handled: cross-arena native-call lifetime and callbacks.
-                        // See docs/plans/README.md.
-                        return StepResult::Error(
-                            ExecutionError::InvalidCil(
-                                "cross-arena typedrefs cannot escape to native code".into(),
-                            )
-                            .into(),
-                        );
-                    }
-                    PointerOrigin::FrameHome(_) => match live_frame_home_address(ctx, p) {
-                        Ok(address) => address,
-                        Err(error) => return error,
-                    },
-                    _ => {
-                        dotnet_vm_ops::vm_try!(p.byte_offset());
-                        // SAFETY: F10.RawMemoryAccessValid — a zero-length window only reads
-                        // the cached address of a non-heap origin; no payload bytes are accessed
-                        // here. The address retains no owner or guard: for Stack, Static and
-                        // Unmanaged origins the P/Invoke caller supplies its lifetime; Transient
-                        // clones share their owner.
-                        unsafe { p.with_data(0, |data| data.as_ptr().cast_mut()) }
-                    }
-                };
-                let abi = PInvokeTypedReferenceAbi {
-                    value,
-                    // The frame slot remains on `ctx` until the call returns, retaining this Arc.
-                    type_handle: Arc::as_ptr(slot.type_desc()),
-                };
-
-                temp_buffers.push(TempBuffer::TypedReference(Box::new(abi)));
-                let idx = temp_buffers.len() - 1;
-                arg_buffer_map[i] = Some(idx);
-                arg_ptrs[i] = match temp_buffers[idx].as_typed_reference() {
-                    Ok(abi) => {
-                        abi as *const PInvokeTypedReferenceAbi as *mut PInvokeTypedReferenceAbi
-                            as *mut c_void
-                    }
-                    Err(e) => return StepResult::Error(e.into()),
-                };
-            }
-            StackValue::ManagedPtr(p) => {
-                #[cfg(feature = "multithreading")]
-                if matches!(p.origin(), PointerOrigin::CrossArenaObjectRef(_)) {
-                    if !matches!(p_type, ParameterType::Ref(_)) {
-                        return StepResult::Error(
-                            ExecutionError::InvalidCil(
-                                "cross-arena pointers cannot escape to native code".into(),
-                            )
-                            .into(),
-                        );
-                    }
-                    // Native code can index past the referenced element, as with
-                    // `ref buffer[0]`, so the copy extends to the end of the object.
-                    // SAFETY: F10.RawMemoryAccessValid — a cross-arena read is clamped to the
-                    // payload while its lease and read guard are held.
-                    let original = unsafe { p.with_data_up_to(usize::MAX, <[u8]>::to_vec) };
-                    let mut copy = original.clone();
-                    let ptr = copy.as_mut_ptr();
-                    copied_refs.push(CopiedRef {
-                        origin: p.origin().clone(),
-                        offset: dotnet_vm_ops::vm_try!(p.byte_offset()),
-                        original,
-                        copy,
-                    });
-                    // SAFETY: F10.RawMemoryAccessValid — `copied_refs` keeps the copy allocated
-                    // until its changes are written back after the call.
-                    if let Err(e) = unsafe {
-                        push_ptr_arg(
-                            &mut temp_buffers,
-                            &mut arg_buffer_map,
-                            &mut arg_ptrs,
-                            i,
-                            ptr,
-                        )
-                    } {
-                        return e;
-                    }
-                    continue;
-                }
-                if let Some(owner) = p.owner() {
-                    ctx.pin_object(owner);
-                    pinned_objects.push(owner);
-                }
-                let frame_home_address = match p.origin() {
-                    PointerOrigin::FrameHome(_) => match live_frame_home_address(ctx, p) {
-                        Ok(address) => Some(address),
-                        Err(error) => return error,
-                    },
-                    _ => None,
-                };
-
-                #[expect(
-                    clippy::multiple_unsafe_ops_per_block,
-                    reason = "heap observation and cached-address forwarding share one managed-pointer marshaling proof"
-                )]
-                let ptr =
-                    // SAFETY: F10.RawMemoryAccessValid — The explicit Heap-owner branch
-                    // observes the retained allocation base; that address itself is not a
-                    // root/guard or access right. Its pin/guard is retained separately in
-                    // `local_guards`. A frame-home address was checked against its live
-                    // frame above. Other accepted origins forward their cached address,
-                    // whose lifetime the P/Invoke caller supplies. CrossArena escape is
-                    // rejected above; Transient clones share their owner.
-                    unsafe {
-                    if let Some(address) = frame_home_address {
-                        address
-                    } else if let PointerOrigin::Heap(obj) = p.origin() {
-                        if let Some(h) = obj.0 {
-                            let guard = PinnedGuard::new(h);
-                            let ptr = guard
-                                .guard
-                                .storage
-                                .observe_address(dotnet_vm_ops::vm_try!(p.byte_offset()).as_usize())
-                                .map_or(std::ptr::null_mut(), NonNull::as_ptr);
-                            local_guards.push(guard);
-                            ptr
-                        } else {
-                            // SAFETY: F10.RawMemoryAccessValid — A handle-less Heap origin
-                            // reaches this raw-address fallback only. Rebuilding
-                            // its address from integer bits does not root an allocation or grant
-                            // access; native-call validity remains the caller's contract.
-                            unmanaged_ptr_from_addr(dotnet_vm_ops::vm_try!(p.byte_offset()).as_usize())
-                        }
-                    } else {
-                        dotnet_vm_ops::vm_try!(p.byte_offset());
-                        // Null for a null byref.
-                        p.observe_address().map_or(std::ptr::null_mut(), NonNull::as_ptr)
-                    }
-                };
-
-                // SAFETY: F10.RawMemoryAccessValid — The explicit Heap owner is pinned
-                // and its guard remains in `local_guards`; the raw address itself does
-                // not provide that lifetime or an access right. For other origins the
-                // P/Invoke caller supplies native-call validity. Transient clones share
-                // their owner; CrossArena escape is rejected above.
-                if let Err(e) = unsafe {
-                    push_ptr_arg(
-                        &mut temp_buffers,
-                        &mut arg_buffer_map,
-                        &mut arg_ptrs,
-                        i,
-                        ptr,
-                    )
-                } {
-                    return e;
-                }
-            }
-            StackValue::UninitializedTypedRef => {
-                return StepResult::Error(
-                    ExecutionError::InvalidCil(
-                        "cannot marshal an uninitialized typedref local".into(),
-                    )
-                    .into(),
-                );
-            }
+        let value = ctx.peek_stack_at(parameters.len() - 1 - i);
+        if let Err(step) = marshal_argument(ctx, &value, p_type, &ffi_parameters[i], &mut arguments)
+        {
+            unpin(ctx, &arguments.pinned);
+            return Err(step);
         }
     }
 
     let cif = match fixed_arg_count {
-        Some(fixed) => Cif::new_variadic_with_abi(args, fixed, return_type, abi),
-        None => Cif::new_with_abi(args, return_type, abi),
+        Some(fixed) => Cif::new_variadic_with_abi(ffi_parameters, fixed, ffi_return, abi),
+        None => Cif::new_with_abi(ffi_parameters, ffi_return, abi),
     };
-
-    let mut call_data = PInvokeCallData {
-        cif: &cif,
-        target_fn,
-        arg_ptrs: arg_ptrs.as_mut_slice(),
-        copied_refs: &copied_refs,
+    let result = match returns {
+        NativeReturn::Void => ReturnBuffer::Void,
+        _ => match ReturnBuffer::for_value(&cif) {
+            Ok(result) => result,
+            Err(error) => {
+                unpin(ctx, &arguments.pinned);
+                return Err(fail(error));
+            }
+        },
     };
+    Ok(PreparedCall {
+        call: NativeCall {
+            cif,
+            function,
+            arguments: arguments.addresses,
+            _buffers: arguments.buffers,
+            result,
+            _trace: None,
+            errno: 0,
+        },
+        completion: NativeCallCompletion {
+            pinned: arguments.pinned,
+            copied_refs: arguments.copied_refs,
+            argument_count: parameters.len(),
+            returns,
+        },
+    })
+}
 
-    let call_result = handle_pinvoke_return(ctx, return_signature, arg_count, &mut call_data);
-
-    for obj in pinned_objects {
-        ctx.unpin_object(obj);
+fn marshal_argument<'gc>(
+    ctx: &mut dyn PInvokeContext<'gc>,
+    value: &StackValue<'gc>,
+    p_type: &ParameterType<MethodType>,
+    ffi_type: &Type,
+    arguments: &mut NativeArguments<'gc>,
+) -> Result<(), StepResult> {
+    match value {
+        StackValue::Int32(val) => {
+            arguments.push(marshal_integer_arg(
+                IntegerArgValue::Int32(*val),
+                p_type,
+                ctx,
+            )?);
+        }
+        StackValue::Int64(val) => {
+            arguments.push(marshal_integer_arg(
+                IntegerArgValue::Int64(*val),
+                p_type,
+                ctx,
+            )?);
+        }
+        StackValue::NativeInt(val) => {
+            arguments.push(marshal_integer_arg(
+                IntegerArgValue::NativeInt(*val),
+                p_type,
+                ctx,
+            )?);
+        }
+        StackValue::NativeFloat(val) => arguments.push(TempBuffer::F64(Box::new(*val))),
+        StackValue::UnmanagedPtr(val) => arguments.push_ptr(val.0.as_ptr()),
+        StackValue::ValueType(o) => {
+            // SAFETY: F10.RawMemoryAccessValid — `ffi_type` is a live libffi type.
+            let ffi_size = unsafe { (*ffi_type.as_raw_ptr()).size };
+            let mut data = o.with_data(|d: &[u8]| d.to_vec());
+            if data.len() < ffi_size.max(1) {
+                data.resize(ffi_size.max(1), 0);
+            }
+            arguments.push(TempBuffer::Bytes(data));
+        }
+        StackValue::ObjectRef(ObjectRef(None)) => arguments.push_ptr(null_mut()),
+        StackValue::ObjectRef(object @ ObjectRef(Some(handle))) => {
+            arguments.pin(ctx, *object);
+            // SAFETY: F11.NativeCallOperandsRetained — the object is pinned until the call is
+            // finished, and its data does not move. The read lock ends with this statement.
+            let ptr = unsafe { handle.borrow().storage.raw_data_ptr() };
+            arguments.push_ptr(ptr);
+        }
+        StackValue::TypedRef(slot) => {
+            let p = slot.value();
+            match p.origin() {
+                PointerOrigin::Heap(object @ ObjectRef(Some(_))) => arguments.pin(ctx, *object),
+                PointerOrigin::Heap(ObjectRef(None)) => {
+                    return Err(fail(ExecutionError::InvalidCil(
+                        "cannot marshal a typedref with a null heap origin".into(),
+                    )));
+                }
+                #[cfg(feature = "multithreading")]
+                PointerOrigin::CrossArenaObjectRef(_) => {
+                    // A scoped lease cannot protect a pointer throughout arbitrary FFI.
+                    // Not yet handled: cross-arena native-call lifetime and callbacks.
+                    // See docs/plans/README.md.
+                    return Err(fail(ExecutionError::InvalidCil(
+                        "cross-arena typedrefs cannot escape to native code".into(),
+                    )));
+                }
+                _ => {}
+            }
+            arguments.push(TempBuffer::TypedReference(Box::new(
+                PInvokeTypedReferenceAbi {
+                    value: native_address(ctx, p)?,
+                    // The slot stays on the evaluation stack until the call is finished,
+                    // retaining this Arc.
+                    type_handle: Arc::as_ptr(slot.type_desc()),
+                },
+            )));
+        }
+        #[cfg(feature = "multithreading")]
+        StackValue::ManagedPtr(p)
+            if matches!(p.origin(), PointerOrigin::CrossArenaObjectRef(_)) =>
+        {
+            if !matches!(p_type, ParameterType::Ref(_)) {
+                return Err(fail(ExecutionError::InvalidCil(
+                    "cross-arena pointers cannot escape to native code".into(),
+                )));
+            }
+            // Native code can index past the referenced element, as with `ref buffer[0]`, so
+            // the copy extends to the end of the object.
+            // SAFETY: F10.RawMemoryAccessValid — a cross-arena read is clamped to the payload
+            // while its lease and read guard are held.
+            let original = unsafe { p.with_data_up_to(usize::MAX, <[u8]>::to_vec) };
+            let mut copy = original.clone();
+            arguments.push_ptr(copy.as_mut_ptr());
+            arguments.copied_refs.push(CopiedRef {
+                origin: p.origin().clone(),
+                offset: p.byte_offset().map_err(fail)?,
+                original,
+                copy,
+            });
+        }
+        StackValue::ManagedPtr(p) => {
+            if let Some(owner) = p.owner() {
+                arguments.pin(ctx, owner);
+            }
+            arguments.push_ptr(native_address(ctx, p)?);
+        }
+        StackValue::UninitializedTypedRef => {
+            return Err(fail(ExecutionError::InvalidCil(
+                "cannot marshal an uninitialized typedref local".into(),
+            )));
+        }
     }
-
-    call_result
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::call_types::{copy_value_type_return_data, validate_typed_return_abi};
     use std::mem::{align_of, size_of};
 
     /// Native escape is
@@ -1388,16 +929,6 @@ mod tests {
             align_of::<PInvokeTypedReferenceAbi>(),
             align_of::<*mut u8>(),
         );
-
-        let temporary = TempBuffer::TypedReference(Box::new(PInvokeTypedReferenceAbi {
-            value: std::ptr::null_mut(),
-            type_handle: std::ptr::null(),
-        }));
-        let abi = temporary
-            .as_typed_reference()
-            .expect("typedref temporary must retain its ABI pair");
-        assert!(abi.value.is_null());
-        assert!(abi.type_handle.is_null());
     }
 
     #[test]
@@ -1408,14 +939,11 @@ mod tests {
                 type_handle: std::ptr::null(),
             },
         ))];
-        let address = |buffers: &[TempBuffer]| {
-            std::ptr::from_ref(buffers[0].as_typed_reference().unwrap()).addr()
-        };
-        let before = address(&buffers);
+        let before = buffers[0].address();
         buffers.reserve_exact(1000);
-        assert_eq!(address(&buffers), before);
+        assert_eq!(buffers[0].address(), before);
         let list = buffers.as_ptr_range();
-        assert!(!(list.start.addr()..list.end.addr()).contains(&before));
+        assert!(!(list.start.addr()..list.end.addr()).contains(&before.addr()));
     }
 
     #[test]
@@ -1427,11 +955,12 @@ mod tests {
     }
 
     #[test]
-    fn value_type_return_buffer_honors_alignment_and_zero_init() {
-        let mut buffer =
-            AlignedReturnBuffer::new_zeroed(32, 16).expect("buffer allocation should succeed");
-        assert_eq!(buffer.as_mut_ptr().addr() % 16, 0);
-        assert!(buffer.as_bytes().iter().all(|b| *b == 0));
+    fn return_buffer_is_aligned_zeroed_and_as_long_as_the_result() {
+        for (ty, len) in [(Type::u8(), 1), (Type::structure(vec![Type::f64(); 5]), 40)] {
+            let mut buffer = ReturnBuffer::for_value(&Cif::new(Vec::new(), ty)).unwrap();
+            assert_eq!(buffer.address().addr() % 16, 0);
+            assert_eq!(buffer.as_bytes(), vec![0; len]);
+        }
     }
 
     #[test]

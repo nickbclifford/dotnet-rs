@@ -101,3 +101,32 @@ Read in `dotnet/runtime` at `f5645e2af5f`:
   there.
 - `FinalizerThread::RaiseShutdownEvents` (`src/coreclr/vm/finalizerthread.cpp`) waits for the finalizer thread without a
   limit. This agrees with the hang in `finalizer-in-native`.
+
+## Slice 1
+
+Collected on 2026-12-30 in the same environment. "Before" is `main` at `2dbdb410`; "after" is slice 1 with the two fixes
+before it. User-space instructions from `perf stat -e instructions:u`, release mode. A call is
+(N = 20,000 − N = 0) / 20,000 of the cases `loop` and `empty` of [`44-native-calls.cs`](44-native-calls.cs), three runs each. The
+`Console.WriteLine` program uses N = 2,000, two runs.
+
+| | Before | After | Change |
+|---|---:|---:|---:|
+| `getpid()` with its loop | 12,892, 12,883, 12,918 | 14,406, 14,378, 14,410 | |
+| the loop alone | 5,964, 5,972, 5,972 | 5,996, 5,989, 5,997 | |
+| one `getpid()` call | 6,928 | 8,404 | +1,476 (+21%) |
+| one `Console.WriteLine` | 1,389,682, 1,389,857 | 1,397,643, 1,398,100 | +0.6% |
+
+| Case | `dotnet` | Before | After |
+|---|---|---|---|
+| `array` | 0 | hangs before `wrote` | 0, same output |
+| `shapes` | `-1 9`, `True True` | `-1 0`, `True False` | `-1 0`, `True True` |
+| `return-during-gc` | 0 | 0 | 0 |
+
+The other errno in `shapes` is `SetLastError`, which is outside the plan. The remaining cases belong to later slices and were
+not run.
+
+Two gaps that slice 1 did not cause appeared while its fixtures were written. Both also fail before it:
+
+- `MethodInfo.Invoke` of a P/Invoke that returns a structure panics in libffi (`prep_cif: Typedef`). The same call without
+  reflection works.
+- `NativeLibrary.Load` throws `DllNotFoundException` for the library `QCall`. The `calli` fixture uses `dlopen` and `dlsym`.

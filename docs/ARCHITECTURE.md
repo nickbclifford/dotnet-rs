@@ -14,7 +14,8 @@ The `// SAFETY:` predicates for layout, evaluation-stack, raw-memory and P/Invok
 in the [invariant registry](INVARIANT_REGISTRY.md): `F2.DescriptorMatchesEcmaLayout`,
 `F3.StableFrameHomes`, `F10.RawMemoryAccessValid`,
 `F10.RawAllocationOwnership`, `F10.BorrowedStorageStable`, `F10.ArchIntrinsicPrecondition`,
-`F11.CliLoadKindMatchesStorage`, `F11.PInvokeAbiAgreement` and `F11.NativeLibraryLoadTrusted`.
+`F11.CliLoadKindMatchesStorage`, `F11.PInvokeAbiAgreement`, `F11.NativeCallOperandsRetained` and
+`F11.NativeLibraryLoadTrusted`.
 
 ## Crate Responsibilities
 
@@ -114,7 +115,7 @@ synchronized-entry callers; synchronized entry publishes frame ownership on acqu
 reflection/Activator calls retain their resolved invocation through initializer waits. The shared
 engine driver consumes handler transitions such as `Continue`, branch, frame installation, child
 suspension and exception search internally. At a segment boundary it reports a `DriverOutcome`:
-`Runnable`, `SafepointRequested`, `Parked(ParkTicket)`, `Completed`,
+`Runnable`, `SafepointRequested`, `Parked(ParkTicket)`, `NativeCall`, `Completed`,
 `UnhandledManagedException`, or `HostFailure`. Return-value validation and consumption happen while
 the engine's arena mutation and roots are live; a managed exception is kept distinct from a host
 error. Single-step and batched execution use the same transition consumer, and ordinary instructions

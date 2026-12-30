@@ -13,8 +13,10 @@ dotnet-vm-data = { workspace = true }
 dotnet-vm-ops = { workspace = true, default-features = false }
 dotnetdll = { workspace = true }
 gc-arena = { workspace = true }
+errno = "0.3"
 libffi = "5.0.0"
 libloading = "0.9.0"
+smallvec = { workspace = true }
 
 [features]
 default = ["multithreading"]

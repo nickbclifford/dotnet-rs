@@ -69,6 +69,7 @@ mod enum_info_cache_ops;
 mod exception_ops_impl;
 mod managed_ptr_decode_cache;
 mod memory_ops_impl;
+pub(crate) mod native_call;
 pub(crate) mod native_effects;
 pub mod ops;
 mod raw_memory_ops_impl;

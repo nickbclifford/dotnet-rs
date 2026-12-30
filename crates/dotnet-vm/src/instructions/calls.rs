@@ -136,15 +136,14 @@ pub fn calli<'gc, T: VesOps<'gc>>(
                 ACCESS_VIOLATION_MSG,
             );
         };
-        let shared = ctx.shared().clone();
-        if !shared.pinvoke.allows_indirect_calls() {
+        if !ctx.shared().pinvoke.allows_indirect_calls() {
             return unsupported();
         }
         ctx.pop();
         // SAFETY: F11.PInvokeAbiAgreement — unmanaged `calli` requires the IL caller to supply
         // a live native function pointer with the ABI and signature in `param0`. The P/Invoke
         // sandbox explicitly permits indirect calls before the pointer can be invoked.
-        return unsafe { dotnet_pinvoke::indirect_call(ctx, param0, target, &shared.pinvoke) };
+        return unsafe { ctx.call_unmanaged_pointer(param0, target) };
     }
     if param0.calling_convention == StandAloneCallingConvention::Vararg {
         return ctx.throw_by_name_with_message(
