@@ -45,10 +45,10 @@ Out:
 - **CoreCLR's continuation protocol.** Its sources (`~/Desktop/runtime` at `f5645e2a`, June 2026) are
   used for semantics only. Nothing here runs or models `Continuation`, `AsyncSuspend` or `TailAwait`.
 - **Deferred activation**, until slice 5 has measured what is left for it.
-- **`ConfigureAwait(ConfigureAwaitOptions)`** and a `ConfigureAwait` whose argument is not a constant.
-  They keep the task path, which handles every option. CoreCLR 11.0.1 does run a call awaited with the
-  constant `ConfigureAwaitOptions.None` or `ContinueOnCapturedContext` directly; the difference is under
-  "Not yet planned".
+- **`ConfigureAwait(ConfigureAwaitOptions)` with any option but the constants `None` and
+  `ContinueOnCapturedContext`**, and a `ConfigureAwait` whose argument is not a constant. They keep the
+  task path, which handles every option. The two constants mean the same as `ConfigureAwait(false)` and
+  `(true)` and run directly, as on CoreCLR 11.0.1.
 - **State-machine and non-async callees.** They return a real task, and there is nothing to skip.
 - **`Exception.StackTrace` as a string.** It loses the captured frames at any `ExceptionDispatchInfo`
   rethrow, a separate entry under "Not yet planned". Fixtures here compare `new StackTrace(e)`.
@@ -65,6 +65,9 @@ which dotnetdll folds into the instruction.
 | `await M()`, any of the four return types | `M; call Await` | `M` + 1 |
 | `await TaskM().ConfigureAwait(false)` | `M; ldc.i4.0; callvirt ConfigureAwait(bool); call Await` | `M` + 3 |
 | `await ValueTaskM().ConfigureAwait(false)` | `M; stloc x; ldloca x; ldc.i4.0; call ConfigureAwait(bool); call Await` | `M` + 5 |
+
+The second row also holds for `ConfigureAwait(ConfigureAwaitOptions)` with the constant 0 (`None`) or 1
+(`ContinueOnCapturedContext`); only `Task` and `Task<T>` have that overload.
 
 Slice 4 compiled each kind of call with and without optimization and got these shapes in both.
 
@@ -430,6 +433,16 @@ The maintainer accepted all four recommendations on 2026-12-29.
    `InvalidProgramException`. Recommended: keep running it. The C# is valid and the failure looks like a
    CoreCLR defect (inferred from the JIT matching the pattern without checking the result type). Record
    the difference in the README when slice 2 lands.
+
+Slice 4 raised three more, decided on 2026-12-29:
+
+5. **`await f()` through a delegate or function pointer.** CoreCLR gives the target a task; the VM runs
+   it directly since slice 2. Kept: a task would cost about 395,000 instructions a call against about
+   13,000, and the difference shows only in a caller's `catch when` filter. It is under "Not yet planned".
+6. **`ConfigureAwait(ConfigureAwaitOptions.None)` and `ContinueOnCapturedContext` as constants.** Brought
+   into scope after slice 4: they are sites like `ConfigureAwait(false)` and `(true)`.
+7. **The `ValueTask` local when the callee is not runtime-async.** CoreCLR leaves it at its default; the
+   VM writes it. Accepted, and under "Not yet planned".
 
 ## Not determined
 

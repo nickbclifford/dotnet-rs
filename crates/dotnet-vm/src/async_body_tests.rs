@@ -295,6 +295,29 @@ fn a_configured_task_is_a_site() {
 }
 
 #[test]
+fn a_task_configured_with_the_options_none_or_captured_context_is_a_site() {
+    use ContinueOn::{AnyContext, CapturedContext};
+    let body = scan_instructions(|t| {
+        asm! {
+            call t.task;
+            LoadConstantInt32 0;
+            call_virtual t.configure_options;
+            call t.await_configured;
+            call t.task;
+            LoadConstantInt32 1;
+            call_virtual t.configure_options;
+            call t.await_configured;
+            Return;
+        }
+    });
+    let sites = [
+        configured_site(0, AsyncReturn::Task, AnyContext),
+        configured_site(4, AsyncReturn::Task, CapturedContext),
+    ];
+    assert_eq!(*body.await_sites, sites);
+}
+
+#[test]
 fn a_configured_value_task_is_a_site() {
     use ContinueOn::{AnyContext, CapturedContext};
     let body = scan_instructions(|t| {
@@ -514,9 +537,9 @@ fn other_shapes_are_not_sites() {
                 call t.await_configured; Return;
             }
         }),
-        ("ConfigureAwaitOptions", |t| {
+        ("ConfigureAwaitOptions.SuppressThrowing", |t| {
             asm! {
-                call t.task; LoadConstantInt32 0; call_virtual t.configure_options;
+                call t.task; LoadConstantInt32 2; call_virtual t.configure_options;
                 call t.await_configured; Return;
             }
         }),

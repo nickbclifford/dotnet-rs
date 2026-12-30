@@ -215,18 +215,17 @@ Evidence and IDs (p01…, R01…) are defined in the
   `InvalidProgramException` and the VM runs it. This is deliberate: the C# is valid, and the failure looks
   like a CoreCLR defect ([plan 42](42-direct-async-calls.md#decisions-for-the-maintainer), decision 4).
   The same holds for `await t.ConfigureAwait(false)`.
-- **Awaited calls that CoreCLR and the VM run differently:** a runtime-async callee either runs directly or
-  gets a task. The choice shows in a caller's `catch when` filter, which runs before the `finally` blocks of a
-  direct callee that did not suspend and sees its `AsyncLocal` values. Observed on 11.0.1
-  ([evidence](evidence/42-direct-async-calls.md#differences-from-dotnet-that-remain)):
-  - `await f()`, where `f` is a function pointer or a delegate with one target, runs the target directly on
-    the VM; CoreCLR gives it a task. With `ConfigureAwait` both give it one.
-  - `await M().ConfigureAwait(ConfigureAwaitOptions.None)` and the same with `ContinueOnCapturedContext`
-    run `M` directly on CoreCLR; the VM gives it a task.
+- **Awaited delegate calls that CoreCLR and the VM run differently:** a runtime-async callee either runs
+  directly or gets a task. The choice shows in a caller's `catch when` filter, which runs before the `finally`
+  blocks of a direct callee that did not suspend and sees its `AsyncLocal` values. `await f()`, where `f` is a
+  function pointer or a delegate with one target, runs the target directly on the VM; CoreCLR 11.0.1 gives it
+  a task. With `ConfigureAwait` both give it one. Kept deliberately
+  ([plan 42](42-direct-async-calls.md#decisions-for-the-maintainer), decision 5;
+  [evidence](evidence/42-direct-async-calls.md#differences-from-dotnet-that-remain)).
 - **`ValueTask` local after `ConfigureAwait`:** in `var v = M(); await v.ConfigureAwait(false);` CoreCLR
   11.0.1 never writes `v`, even if `M` is a named method that is not runtime-async, so `v.Result` is then 0.
   The VM leaves `v` alone only if `M` is runtime-async. The documentation forbids reading a `ValueTask`
-  twice.
+  twice. Accepted ([plan 42](42-direct-async-calls.md#decisions-for-the-maintainer), decision 7).
 - **Reflection members on the way to a stack trace:** `MemberInfo.MetadataToken` throws
   `InvalidOperationException` and `Assembly.Location` fails with `DllNotFoundException` for `QCall`.
 - **`AppDomain.ProcessExit` when `Main` returns:** the event is raised by `Environment.Exit`

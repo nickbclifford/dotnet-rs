@@ -375,7 +375,8 @@ Which calls CoreCLR 11.0.1 runs directly was observed with a callee that sets an
 | `T().ConfigureAwait(b)`, `b` not constant | caller's, after | caller's, after | as `dotnet` |
 | `f().ConfigureAwait(false)`, `f` a delegate or function pointer | caller's, after | caller's, after | as `dotnet` |
 | `f()`, `f` a delegate or function pointer | caller's, after | callee's, before | not changed |
-| `T().ConfigureAwait(ConfigureAwaitOptions.None)` or `ContinueOnCapturedContext` | callee's, before | caller's, after | not changed |
+| `T().ConfigureAwait(ConfigureAwaitOptions.None)` or `ContinueOnCapturedContext` | callee's, before | caller's, after | as `dotnet`, in a change after slice 4 |
+| `T().ConfigureAwait(ConfigureAwaitOptions.ForceYielding)` | caller's, after | caller's, after | as `dotnet` |
 
 ### Behaviour that changed
 
@@ -392,8 +393,6 @@ fixture printed the same lines in 40 runs on `dotnet` and 40 on the VM.
 
 - A call through a delegate or function pointer, awaited without `ConfigureAwait`, runs its target directly,
   since slice 2.
-- `ConfigureAwait(ConfigureAwaitOptions)` with the constant 0 or 1 takes the task path. The JIT checks only
-  the name of `ConfigureAwait` and the constant.
 - The local after `ConfigureAwait` for a callee that is not runtime-async. Each of these left the local at its
   default on `dotnet`, and holds the value on the VM: a method that returns `new ValueTask<int>(5)`, a state
   machine, a method over an existing task, virtual overrides that are not async, `MemoryStream.ReadAsync` and

@@ -11,6 +11,7 @@ use dotnetdll::resolved::members::MethodReferenceParent;
 use std::collections::BTreeSet;
 
 const ASYNC_HELPERS: &str = "System.Runtime.CompilerServices.AsyncHelpers";
+const CONFIGURE_AWAIT_OPTIONS: &str = "System.Threading.Tasks.ConfigureAwaitOptions";
 
 /// Classifies a method that has a CIL body. `None` means the `Async` flag is absent or has no
 /// effect.
@@ -210,6 +211,9 @@ fn branch_targets(instruction: &Instruction) -> &[usize] {
 /// stloc x; ldloca x; ldc.i4.0/1; call ValueTask.ConfigureAwait(bool); call Await
 /// ```
 ///
+/// The second also with `ConfigureAwait(ConfigureAwaitOptions)`, where 0 is `None` and 1 is
+/// `ContinueOnCapturedContext`.
+///
 /// Only the first shape counts after a call through a delegate or function pointer. CoreCLR
 /// matches none of them there, so the third one writes its local.
 fn await_site(
@@ -257,7 +261,8 @@ fn await_site(
     }
 }
 
-/// The task type `instruction` configures, if it calls the `ConfigureAwait(bool)` of one.
+/// The task type `instruction` configures, if it calls the `ConfigureAwait(bool)` or
+/// `ConfigureAwait(ConfigureAwaitOptions)` of one.
 fn configured_task(instruction: &Instruction, ctx: &ResolutionContext<'_>) -> Option<AsyncReturn> {
     let (Instruction::Call { param0: source, .. }
     | Instruction::CallVirtual { param0: source, .. }) = instruction
@@ -275,7 +280,23 @@ fn configured_task(instruction: &Instruction, ctx: &ResolutionContext<'_>) -> Op
     else {
         return None;
     };
-    if !matches!(**argument, BaseType::Boolean) {
+    let configures = match &**argument {
+        BaseType::Boolean => true,
+        // `None` is 0 and `ContinueOnCapturedContext` is 1, which ask for the same as the
+        // Boolean with that value. Any other option keeps the task.
+        BaseType::Type {
+            source: TypeSource::User(options),
+            ..
+        } => {
+            let located = ctx
+                .resolver()
+                .locate_type(method.resolution(), *options)
+                .ok()?;
+            located == ctx.loader().corlib_type(CONFIGURE_AWAIT_OPTIONS).ok()?
+        }
+        _ => false,
+    };
+    if !configures {
         return None;
     }
     located_task_kind(&method.parent, &TASKS, ctx).ok()?

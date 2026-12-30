@@ -109,6 +109,20 @@ static class Program
         return 1;
     }
 
+    // The options None and ContinueOnCapturedContext are the two Booleans. Any other has a task.
+    static async Task<int> OptionsShape()
+    {
+        try { await Fails().ConfigureAwait(ConfigureAwaitOptions.None); }
+        catch (Exception e) when (Filter("None")) { Log(e.Message + " " + Local.Value); }
+        try { return await FailsOf().ConfigureAwait(ConfigureAwaitOptions.ContinueOnCapturedContext); }
+        catch (Exception e) when (Filter("ContinueOnCapturedContext")) { Log(e.Message + " " + Local.Value); }
+        try { await Fails().ConfigureAwait(ConfigureAwaitOptions.ForceYielding); }
+        catch (Exception e) when (Filter("ForceYielding")) { Log(e.Message + " " + Local.Value); }
+        await Fails().ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        return await Two().ConfigureAwait(ConfigureAwaitOptions.None)
+            + await Two().ConfigureAwait(ConfigureAwaitOptions.ContinueOnCapturedContext);
+    }
+
     // The call and the await are not in one basic block, so there is a task.
     static async Task<int> Conditional(bool fails)
     {
@@ -254,6 +268,7 @@ static class Program
     {
         bool ok = Check("task", TaskShape, 1);
         ok &= Check("value task", ValueTaskShape, 1);
+        ok &= Check("options", OptionsShape, 4);
         ok &= Check("conditional, first arm", () => Conditional(true), 30);
         ok &= Check("conditional, second arm", () => Conditional(false), 6);
         ok &= Check("awaited in a region", AwaitedInRegion, 1);
