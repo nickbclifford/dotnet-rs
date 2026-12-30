@@ -133,7 +133,8 @@ abandoned thread therefore cannot return into an unloaded library or freed metad
 An embedder leaks one VM for each VM it ends this way.
 
 **What the thread does when its call returns.** It finds `NativeAbandoned`, runs no managed code, touches no arena, and
-ends. `Executor::drop` normally abandons the execution, unregisters and drains, so this path must skip it.
+parks until the process exits, as on CoreCLR. It never reaches `Executor::drop`, which would abandon the execution,
+unregister and drain. An embedder keeps one blocked OS thread for each abandoned thread, besides the leaked VM.
 
 ### The main thread in native code
 
@@ -189,12 +190,12 @@ Each slice runs clippy and nextest in both configurations, `scripts/check_doc_dr
    and leaves native code during a stop. A Miri test where a second thread traces and sweeps a lent arena with a
    pinned buffer that the closure writes to, and the owner then reads its roots. Its selector goes into `ci.yml` and
    `scripts/tests/test_ci_cross_arena_manifest.py`.
-3. **Exit.** `NativeAbandoned`, `Leaked` workers, and the thread's way out.
+3. **Exit.** `NativeAbandoned`, `Leaked` workers, and the parked thread.
 
    *Verified by:* process tests with a timeout for `exit`, `foreground-exit`, `exit-race` and a program that creates a `Socket`.
    A `loom_workers` model of abandoning against returning, entering and collecting. Teardown tests in one process: end a VM with
    a thread in the closure, check that `shutdown_workers` returns, start and collect a second VM, then
-   release the closure and join the OS thread. The same test under Miri, whose CI jobs already ignore leaks.
+   release the closure and check that the OS thread parks without touching the arena. The same test under Miri, whose CI jobs already ignore leaks.
 4. **The canonical service on its own thread.**
 
    *Verified by:* a process test where a finalizer blocks in native code, and `Main` then loads a new literal and a
@@ -240,6 +241,9 @@ A collection does the same work for the arena, on another thread. Pause times wi
 
 ## Decisions for the maintainer
 
+Decided on 2026-12-29: the recommendation for 1, 3, 4, 5 and 6; for 2 the alternative, so an abandoned thread parks
+when its call returns. The design and slice 3 above say so.
+
 1. **A transition on every native call.** Recommended: yes. The cost is 20% of the cheapest call and 0.6% of programs
    that do I/O. CoreCLR lets the declaration opt out with `[SuppressGCTransition]`. Honouring it would save the
    transition, but not the extra driver turn, and is not worth a second path now.
@@ -262,8 +266,6 @@ A collection does the same work for the arena, on another thread. Pause times wi
 
 - Whether the service thread of slice 4 has a startup cost that matters. It was not prototyped.
 - The prototype under Miri, loom, clippy and `--no-default-features`.
-- What an abandoned thread does as it ends. The prototype parks it, so the path that skips `Executor::drop` and the
-  thread-local destructors has not run.
 - Whether errno is lost in practice without the save. Inferred from the added lock operations.
 - Wall time of real programs, and pause times with many threads in native code.
 - Other platforms. Everything was run on x86-64 Linux.
