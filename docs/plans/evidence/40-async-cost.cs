@@ -17,6 +17,7 @@ static class P
 #pragma warning disable CS1998
     static async Task<int> Leaf(int x) { return x + 1; }
     static async ValueTask<int> LeafVT(int x) { return x + 1; }
+    static async Task LeafVoid(int x) { }
 #pragma warning restore CS1998
     static async Task<int> SyncMid(int x) { return await Leaf(x) + 1; }
     static async Task<int> SyncTop(int x) { return await SyncMid(x) + 1; }
@@ -39,11 +40,19 @@ static class P
     static async Task<int> SuspendDeepLoop(int n) { int s = 0; for (int i = 0; i < n; i++) s += await SuspendTop(i); return s; }
 
     static Task<int> TaskLeaf(int x) { return Task.FromResult(x + 1); }
+    static Task CompletedLeaf(int x) { return Task.CompletedTask; }
     static ValueTask<int> VTLeaf(int x) { return new ValueTask<int>(x + 1); }
     static async Task<int> TaskLeafLoop(int n) { int s = 0; for (int i = 0; i < n; i++) s += await TaskLeaf(i); return s; }
     static async Task<int> VTLeafLoop(int n) { int s = 0; for (int i = 0; i < n; i++) s += await VTLeaf(i); return s; }
     static int PlainLeaf(int x) { return x + 1; }
     static int PlainLoop(int n) { int s = 0; for (int i = 0; i < n; i++) s += PlainLeaf(i); return s; }
+
+    // Calls whose task something other than the next await can see.
+    static int BlockingLoop(int n) { int s = 0; for (int i = 0; i < n; i++) s += Leaf(i).GetAwaiter().GetResult(); return s; }
+    static async Task<int> StoredLoop(int n) { int s = 0; for (int i = 0; i < n; i++) { var t = Leaf(i); s++; s += await t; } return s; }
+    static async Task<int> StoredVTLoop(int n) { int s = 0; for (int i = 0; i < n; i++) { var t = LeafVT(i); s++; s += await t; } return s; }
+    static async Task<int> StoredVoidLoop(int n) { int s = 0; for (int i = 0; i < n; i++) { var t = LeafVoid(i); s++; await t; } return s; }
+    static async Task<int> VoidLeafLoop(int n) { int s = 0; for (int i = 0; i < n; i++) { var t = CompletedLeaf(i); s++; await t; } return s; }
 
     static int Main()
     {
@@ -60,6 +69,11 @@ static class P
             case "syncdeep": t = SyncDeepLoop(n); break;
             case "synccfg": t = SyncConfiguredLoop(n); break;
             case "syncvtcfg": t = SyncVTConfiguredLoop(n); break;
+            case "blocking": t = Task.FromResult(BlockingLoop(n)); break;
+            case "stored": t = StoredLoop(n); break;
+            case "storedvt": t = StoredVTLoop(n); break;
+            case "storedvoid": t = StoredVoidLoop(n); break;
+            case "voidleaf": t = VoidLeafLoop(n); break;
             case "completed": t = CompletedLoop(n); break;
             case "suspend": t = SuspendLoop(n); break;
             case "suspendcall": t = SuspendCallLoop(n); break;
