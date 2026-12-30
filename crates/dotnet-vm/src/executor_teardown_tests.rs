@@ -34,7 +34,7 @@ fn shared() -> Arc<SharedGlobalState> {
     )))
 }
 
-fn allocate_witness(executor: &mut Executor, drops: StdArc<AtomicUsize>) {
+pub(super) fn allocate_witness(executor: &mut Executor, drops: StdArc<AtomicUsize>) {
     executor
         .with_arena(|arena| {
             arena.mutate(|gc, _| {

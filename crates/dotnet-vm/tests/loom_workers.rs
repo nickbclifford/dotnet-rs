@@ -7,7 +7,7 @@ pub use dotnet_vm::wake;
 use loom::{
     sync::{
         Arc, Condvar, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering, fence},
     },
     thread,
 };
@@ -505,5 +505,169 @@ fn failed_release_preserves_consumed_outcome_through_shutdown() {
         assert_eq!(completion.phase(), "leaked");
         assert!(completion.take_outcome().is_none());
         assert_eq!(registry.joins_completed(), 1);
+    });
+}
+
+/// `ManagedThread` for the registry, as far as abandoning goes. `loom_stw` has its other states.
+struct NativeThread {
+    state: AtomicUsize,
+    arena: loom::cell::UnsafeCell<usize>,
+}
+
+const RUNNING: usize = 0;
+const NATIVE: usize = 3;
+const NATIVE_HELD: usize = 4;
+const NATIVE_ABANDONED: usize = 5;
+const ABANDONED_HELD: usize = 6;
+
+// SAFETY: F1.LentArenaExclusive — as for the production `LentArena`. Loom fails the model if two
+// accesses to the cell can overlap.
+unsafe impl Sync for NativeThread {}
+
+impl NativeThread {
+    fn new() -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            state: AtomicUsize::new(RUNNING),
+            arena: loom::cell::UnsafeCell::new(0),
+        })
+    }
+
+    fn advance(&self, transitions: [(usize, usize); 2]) -> bool {
+        self.state
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |state| {
+                let transition = transitions.iter().find(|(from, _)| *from == state);
+                transition.map(|(_, to)| *to)
+            })
+            .is_ok()
+    }
+
+    /// `OwnThread::enter` and the check in `Executor::invoke_native`. Returns whether the thread
+    /// calls.
+    fn enter(&self, abort: &AtomicBool) -> bool {
+        self.state.store(NATIVE, Ordering::SeqCst);
+        fence(Ordering::SeqCst);
+        !abort.load(Ordering::SeqCst)
+    }
+
+    fn use_arena(&self) {
+        // SAFETY: F1.LentArenaExclusive — loom checks this claim in every interleaving.
+        self.arena.with_mut(|uses| unsafe { *uses += 1 });
+    }
+
+    /// Returns `false` where the production thread parks for good.
+    fn leave(&self) -> bool {
+        loop {
+            match self.state.load(Ordering::SeqCst) {
+                NATIVE => {
+                    if self.advance([(NATIVE, RUNNING), (NATIVE, RUNNING)]) {
+                        return true;
+                    }
+                }
+                NATIVE_HELD => thread::yield_now(),
+                _ => return false,
+            }
+        }
+    }
+}
+
+/// `AbortSignal::request_abort`. Loom gives sequentially consistent accesses only acquire and
+/// release semantics. The fences here and in `enter` stand for their total order.
+fn request_abort(abort: &AtomicBool) {
+    abort.store(true, Ordering::SeqCst);
+    fence(Ordering::SeqCst);
+}
+
+impl workers::NativeCaller for NativeThread {
+    fn abandon(&self) -> bool {
+        self.advance([(NATIVE, NATIVE_ABANDONED), (NATIVE_HELD, ABANDONED_HELD)])
+    }
+}
+
+/// The native call returns only after shutdown has. The worker enters native code before, during
+/// or after the search for such threads.
+#[test]
+fn shutdown_does_not_wait_for_a_native_call() {
+    use std::sync::atomic::{AtomicUsize as HostUsize, Ordering as HostOrdering};
+    static CALLED: HostUsize = HostUsize::new(0);
+    static SKIPPED: HostUsize = HostUsize::new(0);
+    check(|| {
+        let registry = WorkerRegistry::default();
+        let abort = Arc::new(AtomicBool::new(false));
+        let returned = Arc::new((Mutex::new(false), Condvar::new()));
+        let native = NativeThread::new();
+        let (worker_abort, worker_returned, worker_native) =
+            (abort.clone(), returned.clone(), native.clone());
+        let completion = registry.spawn_owner(move |running| {
+            running.attach_native_caller(worker_native.clone());
+            worker_native.use_arena();
+            if !worker_native.enter(&worker_abort) {
+                SKIPPED.fetch_add(1, HostOrdering::Relaxed);
+            } else {
+                CALLED.fetch_add(1, HostOrdering::Relaxed);
+                let mut returned = worker_returned.0.lock().unwrap();
+                while !*returned {
+                    returned = worker_returned.1.wait(returned).unwrap();
+                }
+            }
+            if worker_native.leave() {
+                worker_native.use_arena();
+                running.complete(ExecutorResult::Exited(0)).retire();
+            }
+        });
+        request_abort(&abort);
+        registry.shutdown(|| {});
+        if native.state.load(Ordering::SeqCst) == NATIVE_ABANDONED {
+            assert_eq!(completion.phase(), "leaked");
+            assert!(completion.take_outcome().is_none());
+            // Exclusive although the thread still runs.
+            native.use_arena();
+        } else {
+            assert_eq!(completion.phase(), "retired");
+        }
+        assert_eq!(registry.unjoined_count(), 0);
+        *returned.0.lock().unwrap() = true;
+        returned.1.notify_all();
+    });
+    assert!(CALLED.load(HostOrdering::Relaxed) > 0 && SKIPPED.load(HostOrdering::Relaxed) > 0);
+}
+
+/// The call returns, a collector takes and returns the arena, and the VM ends, in any order.
+#[test]
+fn shutdown_races_with_a_returning_call_and_a_collector() {
+    check(|| {
+        let registry = WorkerRegistry::default();
+        let abort = Arc::new(AtomicBool::new(false));
+        let native = NativeThread::new();
+        let (worker_abort, worker_native) = (abort.clone(), native.clone());
+        let completion = registry.spawn_owner(move |running| {
+            running.attach_native_caller(worker_native.clone());
+            // The call, if there is one, returns at once.
+            worker_native.enter(&worker_abort);
+            if worker_native.leave() {
+                worker_native.use_arena();
+                running.complete(ExecutorResult::Exited(0)).retire();
+            }
+        });
+        let collector_native = native.clone();
+        let collector = thread::spawn(move || {
+            if collector_native.advance([(NATIVE, NATIVE_HELD), (NATIVE_ABANDONED, ABANDONED_HELD)])
+            {
+                collector_native.use_arena();
+                assert!(
+                    collector_native
+                        .advance([(NATIVE_HELD, NATIVE), (ABANDONED_HELD, NATIVE_ABANDONED)])
+                );
+            }
+        });
+        request_abort(&abort);
+        registry.shutdown(|| {});
+        collector.join().unwrap();
+        match native.state.load(Ordering::SeqCst) {
+            NATIVE_ABANDONED => assert_eq!(completion.phase(), "leaked"),
+            RUNNING => assert_eq!(completion.phase(), "retired"),
+            state => panic!("unexpected state {state}"),
+        }
+        assert_eq!(registry.unjoined_count(), 0);
+        native.use_arena();
     });
 }

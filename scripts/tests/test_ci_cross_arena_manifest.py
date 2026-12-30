@@ -138,6 +138,8 @@ FOREIGN = {'executor::native_substring_tests::' + name for name in (
     'condition_wait_tests::dedicated_finalizer_thread_claims_runs_and_completes_collected_finalizer')}
 HANDLES_MT = {'executor::executor_collection_tests::dependent_handle_chain_survives_and_clears'}
 LENT_MT = {'executor::lent_arena_tests::a_lent_arena_is_swept_while_native_code_writes_to_its_buffer'}
+ABANDONED_MT = {'executor::abandoned_thread_tests::'
+                'the_end_of_the_vm_abandons_a_thread_and_keeps_what_its_native_code_uses'}
 ASYNC = {'stack::runtime_async::tests::' + name for name in (
     'suspended_chain_survives_collection',
     'deferred_chain_survives_collection')}
@@ -286,6 +288,9 @@ class CrossArenaManifestTests(unittest.TestCase):
             lent = {selector for crate, selector in seen[config]
                     if crate == 'dotnet-vm' and selector.startswith('executor::lent_arena_tests::')}
             self.assertEqual(lent, LENT_MT if config == 'multithreading' else set())
+            abandoned = {selector for crate, selector in seen[config]
+                         if crate == 'dotnet-vm' and selector.startswith('executor::abandoned_thread_tests::')}
+            self.assertEqual(abandoned, ABANDONED_MT if config == 'multithreading' else set())
             suspended = {selector for crate, selector in seen[config]
                          if crate == 'dotnet-vm' and selector.startswith('stack::runtime_async::')}
             self.assertEqual(suspended, ASYNC)

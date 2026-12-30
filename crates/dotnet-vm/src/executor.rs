@@ -541,6 +541,7 @@ impl Executor {
         worker: crate::threading::workers::RunningWorker,
     ) {
         let mut executor = Self::new(shared);
+        worker.attach_native_caller(executor.own_thread.native_caller());
         let tls_guard = ManagedThreadStaticsGuard {
             shared: executor.shared.clone(),
             owner: executor.thread_id.as_u64(),
@@ -594,6 +595,7 @@ impl Executor {
         use crate::stack::ops::TypedStackOps;
         use dotnet_intrinsics_threading::ManagedThreadHost;
         let mut executor = Self::new(shared);
+        worker.attach_native_caller(executor.own_thread.native_caller());
         executor.shared.pool.worker_started();
         #[cfg(feature = "memory-validation")]
         let thread_id = executor.thread_id;
@@ -951,6 +953,10 @@ impl Executor {
             let wake_ticket = WakeTicket::observe(&self.wake, None);
             #[cfg(feature = "multithreading")]
             self.shared.workers.reap_released();
+            #[cfg(feature = "multithreading")]
+            if self.shared.is_abort_requested() {
+                self.shared.workers.abandon_native_callers();
+            }
             let idle = || true;
             if stopping_background {
                 if self.shared.workers.is_quiescent(idle) {
@@ -1484,7 +1490,7 @@ impl Executor {
     }
 
     /// Runs `f` while this thread counts as being in native code: a collector may take the arena
-    /// meanwhile, and `with_arena` fails.
+    /// meanwhile, and `with_arena` fails. Never returns if the VM ends meanwhile.
     #[cfg(feature = "multithreading")]
     fn in_native<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> Result<R, VmError> {
         struct InNative<'a>(&'a mut Executor);
@@ -1530,6 +1536,12 @@ impl Executor {
     }
 
     fn invoke_native(&mut self, call: &mut dotnet_pinvoke::NativeCall) {
+        // The end of the VM requests the abort before it looks for threads in native code. If
+        // it missed this one, the request is visible here, and `run_inner` stops before anything
+        // reads the result.
+        if self.shared.is_abort_requested() {
+            return;
+        }
         #[cfg(test)]
         if let Some(mut hook) = NATIVE_CALL_TEST_HOOK.take() {
             hook(self, call);
@@ -1679,11 +1691,16 @@ impl RetainedArena {
 
     fn drain(self, registration: Option<dotnet_utils::gc::ArenaRegistration>) -> bool {
         // INVARIANT: F1.ExecutorArenaRetained — only an exact, completed drain
-        // disarms retention. Missing handles and interrupted drains leak.
+        // disarms retention. Missing handles and interrupted drains leak. So does every arena
+        // of a VM with an abandoned thread, whose native code may still write to its objects.
         if let Some(registration) = registration {
             #[cfg(test)]
             ownership_checkpoint("drain");
-            if registration.unregister_and_drain() == dotnet_utils::gc::TeardownOutcome::Drained {
+            let drained = registration.unregister_and_drain();
+            let abandoned = self
+                .0
+                .mutate(|_, c| c.stack.shared.thread_manager.has_abandoned_thread());
+            if drained == dotnet_utils::gc::TeardownOutcome::Drained && !abandoned {
                 drop(std::mem::ManuallyDrop::into_inner(self.0));
                 return true;
             }
@@ -1792,6 +1809,10 @@ mod executor_collection_tests;
 #[cfg(all(test, feature = "multithreading"))]
 #[path = "lent_arena_tests.rs"]
 mod lent_arena_tests;
+
+#[cfg(all(test, feature = "multithreading"))]
+#[path = "abandoned_thread_tests.rs"]
+mod abandoned_thread_tests;
 
 // The fuzzing sandbox denies native calls.
 #[cfg(all(test, not(feature = "fuzzing")))]

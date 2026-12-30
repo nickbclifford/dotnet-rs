@@ -20,9 +20,19 @@ use std::thread::{self, JoinHandle};
 
 type Outcome = std::thread::Result<ExecutorResult>;
 
+/// A worker's thread as the end of the VM sees it.
+#[cfg(feature = "multithreading")]
+pub(crate) trait NativeCaller: Send + Sync {
+    /// Gives the thread up if it is in native code, and returns whether it was. The thread then
+    /// never runs managed code or uses its arena again.
+    fn abandon(&self) -> bool;
+}
+
 #[cfg(feature = "multithreading")]
 enum Lifecycle {
-    Running,
+    /// The thread is absent until it has an executor. A worker that runs finalizers never sets
+    /// it, because exit waits for a finalizer in native code.
+    Running(Option<Arc<dyn NativeCaller>>),
     Completed(Option<Outcome>),
     Retired(Option<Outcome>),
     Finalizing(Option<Outcome>),
@@ -109,7 +119,7 @@ impl WorkerCompletion {
 
     pub(crate) fn take_outcome(&self) -> Option<Outcome> {
         match &mut self.state.lock().entries[self.index].lifecycle {
-            Lifecycle::Running => None,
+            Lifecycle::Running(_) => None,
             Lifecycle::Completed(outcome)
             | Lifecycle::Retired(outcome)
             | Lifecycle::Finalizing(outcome)
@@ -135,7 +145,7 @@ impl WorkerCompletion {
     #[cfg(test)]
     pub(crate) fn phase(&self) -> &'static str {
         match self.state.lock().entries[self.index].lifecycle {
-            Lifecycle::Running => "running",
+            Lifecycle::Running(_) => "running",
             Lifecycle::Completed(_) => "completed",
             Lifecycle::Retired(_) => "retired",
             Lifecycle::Finalizing(_) => "finalizing",
@@ -184,7 +194,7 @@ impl WorkerRegistry {
         let metadata = state.threads.get(&thread)?;
         Some(match metadata.completion_index {
             _ if !metadata.started => ThreadPhase::Unstarted,
-            Some(index) if !matches!(state.entries[index].lifecycle, Lifecycle::Running) => {
+            Some(index) if !matches!(state.entries[index].lifecycle, Lifecycle::Running(_)) => {
                 ThreadPhase::Stopped
             }
             // The entry thread has no worker, and a thread being started has none yet.
@@ -289,7 +299,7 @@ impl WorkerRegistry {
             if let Err(panic) = result {
                 let mut state = published.lock();
                 let outcome = match &mut state.entries[index].lifecycle {
-                    Lifecycle::Running => Some(Err(panic)),
+                    Lifecycle::Running(_) => Some(Err(panic)),
                     Lifecycle::Completed(outcome)
                     | Lifecycle::Retired(outcome)
                     | Lifecycle::Finalizing(outcome)
@@ -312,7 +322,7 @@ impl WorkerRegistry {
         // `thread::spawn` panics on failure too.
         let handle = spawned.expect("failed to spawn thread");
         state.entries.push(Entry {
-            lifecycle: Lifecycle::Running,
+            lifecycle: Lifecycle::Running(None),
             handle: Some(handle),
             background,
             finalizer,
@@ -351,7 +361,7 @@ impl WorkerRegistry {
             .lock()
             .entries
             .iter()
-            .any(|entry| matches!(entry.lifecycle, Lifecycle::Running))
+            .any(|entry| matches!(entry.lifecycle, Lifecycle::Running(_)))
     }
 
     // The included-source model uses this; the separately compiled VM lib test does not.
@@ -396,7 +406,7 @@ impl WorkerRegistry {
         if state.entries.iter().any(|entry| {
             !entry.finalizer
                 && (matches!(entry.lifecycle, Lifecycle::Finalizing(_))
-                    || matches!(entry.lifecycle, Lifecycle::Running) && !entry.background)
+                    || matches!(entry.lifecycle, Lifecycle::Running(_)) && !entry.background)
         }) || !finalizers_idle()
         {
             return false;
@@ -404,18 +414,43 @@ impl WorkerRegistry {
         if state
             .entries
             .iter()
-            .any(|entry| matches!(entry.lifecycle, Lifecycle::Running) && !entry.finalizer)
+            .any(|entry| matches!(entry.lifecycle, Lifecycle::Running(_)) && !entry.finalizer)
         {
             cancel_background();
         }
         true
     }
 
+    /// Stops waiting for the workers that are in native code: `Running → Leaked`. The caller has
+    /// requested the abort. A worker that is not in native code yet sees the request before it
+    /// calls, so it completes.
+    pub(crate) fn abandon_native_callers(&self) {
+        let wake_source = {
+            let mut state = self.state.lock();
+            let mut abandoned = false;
+            for entry in &mut state.entries {
+                if let Lifecycle::Running(Some(caller)) = &entry.lifecycle
+                    && caller.abandon()
+                {
+                    entry.lifecycle = Lifecycle::Leaked(None);
+                    // The thread stays until the process exits, so nobody may join it.
+                    entry.handle = None;
+                    abandoned = true;
+                }
+            }
+            if !abandoned {
+                return;
+            }
+            Arc::clone(&state.wake_source)
+        };
+        wake_source.notify();
+    }
+
     fn quiescent_locked(state: &RegistryState) -> bool {
         !state.entries.iter().any(|entry| {
             matches!(
                 entry.lifecycle,
-                Lifecycle::Running | Lifecycle::Finalizing(_)
+                Lifecycle::Running(_) | Lifecycle::Finalizing(_)
             )
         })
     }
@@ -455,18 +490,23 @@ impl WorkerRegistry {
         }
     }
 
-    /// Waits until no worker can run managed code, signals the retired owners, then joins every
+    /// The caller has requested the abort. Abandons the workers in native code, waits until no
+    /// other worker can run managed code, signals the retired owners, then joins every
     /// native thread, including workers that a retired owner starts while finishing finalizers
     /// after the signal. Concurrent shutdown callers also wait for each other's claimed joins.
     pub(crate) fn shutdown(&self, signal: impl FnOnce()) {
         let mut endpoint = None;
         let mut subscription = None;
+        let quiescent = || {
+            self.abandon_native_callers();
+            Self::quiescent_locked(&self.state.lock())
+        };
 
         // The caller has stopped being a GC participant before waiting here. A `Finalizing`
         // worker can start another worker, so it must finish before the handle set is final.
         loop {
             if endpoint.is_none() {
-                if Self::quiescent_locked(&self.state.lock()) {
+                if quiescent() {
                     break;
                 }
                 let (next_endpoint, next_subscription) = self.subscribe_shutdown_wake();
@@ -476,7 +516,7 @@ impl WorkerRegistry {
             }
             let endpoint = endpoint.as_ref().expect("shutdown endpoint was installed");
             let ticket = WakeTicket::observe(endpoint, None);
-            if Self::quiescent_locked(&self.state.lock()) {
+            if quiescent() {
                 break;
             }
             ticket.wait(endpoint);
@@ -560,6 +600,15 @@ pub(crate) struct RetiredWorker(RunningWorker);
 
 #[cfg(feature = "multithreading")]
 impl RunningWorker {
+    /// From here on the end of the VM can abandon this worker.
+    pub(crate) fn attach_native_caller(&self, caller: Arc<dyn NativeCaller>) {
+        let mut state = self.state.lock();
+        let Lifecycle::Running(slot) = &mut state.entries[self.index].lifecycle else {
+            panic!("a completed worker makes no native calls");
+        };
+        *slot = Some(caller);
+    }
+
     pub(crate) fn attach_pool_thread(&self, thread: ObjectPtr) {
         let mut state = self.state.lock();
         let metadata = state
@@ -583,7 +632,7 @@ impl RunningWorker {
             let mut state = self.state.lock();
             assert!(matches!(
                 state.entries[self.index].lifecycle,
-                Lifecycle::Running
+                Lifecycle::Running(_)
             ));
             state.entries[self.index].lifecycle = Lifecycle::Completed(Some(Ok(result)));
             // Completion is not observable while this lock covers owner cleanup.
@@ -891,7 +940,7 @@ mod tests {
         for (index, result) in results.into_iter().enumerate() {
             let state = Arc::new(Mutex::new(RegistryState {
                 entries: vec![Entry {
-                    lifecycle: Lifecycle::Running,
+                    lifecycle: Lifecycle::Running(None),
                     handle: None,
                     background: false,
                     finalizer: false,
@@ -934,7 +983,7 @@ mod tests {
     fn abort_prevents_retired_worker_from_starting_finalizers() {
         let state = Arc::new(Mutex::new(RegistryState {
             entries: vec![Entry {
-                lifecycle: Lifecycle::Running,
+                lifecycle: Lifecycle::Running(None),
                 handle: None,
                 background: false,
                 finalizer: false,
@@ -963,7 +1012,7 @@ mod tests {
     fn finalizing_preserves_managed_completion() {
         let state = Arc::new(Mutex::new(RegistryState {
             entries: vec![Entry {
-                lifecycle: Lifecycle::Running,
+                lifecycle: Lifecycle::Running(None),
                 handle: None,
                 background: false,
                 finalizer: false,
@@ -998,7 +1047,7 @@ mod tests {
     fn shutdown_requires_retirement_and_records_failed_drain() {
         let state = Arc::new(Mutex::new(RegistryState {
             entries: vec![Entry {
-                lifecycle: Lifecycle::Running,
+                lifecycle: Lifecycle::Running(None),
                 handle: None,
                 background: false,
                 finalizer: false,
@@ -1037,7 +1086,7 @@ mod tests {
     fn quiescence_requires_no_running_or_finalizing_worker_and_idle_finalizers() {
         let registry = WorkerRegistry::default();
         registry.state.lock().entries.push(Entry {
-            lifecycle: Lifecycle::Running,
+            lifecycle: Lifecycle::Running(None),
             handle: None,
             background: false,
             finalizer: false,
@@ -1069,7 +1118,7 @@ mod tests {
 
         let registry = WorkerRegistry::default();
         registry.state.lock().entries.push(Entry {
-            lifecycle: Lifecycle::Running,
+            lifecycle: Lifecycle::Running(None),
             handle: None,
             background: false,
             finalizer: false,
@@ -1090,7 +1139,7 @@ mod tests {
         use std::cell::Cell;
         let registry = WorkerRegistry::default();
         registry.state.lock().entries.push(Entry {
-            lifecycle: Lifecycle::Running,
+            lifecycle: Lifecycle::Running(None),
             handle: None,
             background: true,
             finalizer: true,

@@ -28,14 +28,14 @@ use std::{
     time::Duration,
 };
 
-fn recv<T>(receiver: &mpsc::Receiver<T>) -> T {
+pub(super) fn recv<T>(receiver: &mpsc::Receiver<T>) -> T {
     receiver
         .recv_timeout(reply_wait(Duration::from_secs(30)))
         .unwrap()
 }
 
 /// Collects from the executor's thread and returns how many arenas it took from native code.
-fn collect(executor: &Executor) -> usize {
+pub(super) fn collect(executor: &Executor) -> usize {
     let shared = Arc::clone(&executor.shared);
     let session = shared.gc_coordinator.begin_collection().unwrap();
     let mut stw = shared.thread_manager.request_stop_the_world();
@@ -46,7 +46,7 @@ fn collect(executor: &Executor) -> usize {
 }
 
 /// Allocates a zeroed array and a handle of `kind` to it.
-fn allocate_array(
+pub(super) fn allocate_array(
     executor: &mut Executor,
     element: BaseType<ConcreteType>,
     scalar: Scalar,
@@ -77,7 +77,7 @@ fn allocate_array(
 }
 
 /// Calls `f` with the object of a handle.
-fn with_target<R>(
+pub(super) fn with_target<R>(
     executor: &mut Executor,
     handle: usize,
     f: impl for<'gc> FnOnce(GCHandle<'gc>, ObjectRef<'gc>) -> R,
@@ -94,7 +94,7 @@ fn with_target<R>(
         .unwrap()
 }
 
-fn root(executor: &mut Executor, handle: usize) -> usize {
+pub(super) fn root(executor: &mut Executor, handle: usize) -> usize {
     let shared = Arc::clone(&executor.shared);
     with_target(executor, handle, |_, object| {
         shared.gc_handles.alloc(object, GCHandleType::Normal)

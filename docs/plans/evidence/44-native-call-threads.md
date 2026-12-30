@@ -154,3 +154,29 @@ Collected on 2026-12-30 with the method of slice 1. "Before" is `main` at `72cf9
 100 runs of each new fixture gave 42. `exit` and `main-in-native` still hang. The other exit cases were not run.
 
 Pause times with many threads in native code were not measured.
+
+## Slice 3
+
+Collected on 2026-12-30 with the method of slice 1. "Before" is `main` at `051a581a`. Each value is one of three runs.
+
+| | Before | After | Change |
+|---|---:|---:|---:|
+| `getpid()` with its loop | 14,551, 14,555, 14,559 | 14,556, 14,558, 14,577 | |
+| the loop alone | 6,006, 6,009, 6,021 | 5,995, 5,997, 6,006 | |
+| one `getpid()` call | 8,546 | 8,561 | within the spread |
+| one `Console.WriteLine` | 1,397,972, 1,398,436, 1,398,485 | 1,396,719, 1,398,206, 1,399,171 | within the spread |
+
+| Case | `dotnet` | After |
+|---|---|---|
+| `exit` | 0 | 0, same output |
+| `collect` | 0 | 0, same output |
+| `foreground-exit` | 3 | 3, same output |
+| `finalizer` | 0 | 0, same output |
+| `roots`, `array`, `return-during-gc`, `exit-race` | 0 | 0, same output |
+| a program that waits for a connection on a `Socket` and returns | 0 | 0, same output |
+| `main-in-native`, `throw-main-in-native` | 4, 134 | hang (slice 5) |
+| `finalizer-in-native` | prints `done`, hangs | hangs, no `done` (slice 4) |
+| `shapes` | `-1 9`, `True True` | `-1 0`, `True True` (`SetLastError` is outside the plan) |
+
+100 runs of each case in the first five rows gave one output and exit code. 100 runs of each new fixture gave 42.
+`callback` was not run.

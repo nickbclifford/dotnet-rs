@@ -1123,7 +1123,7 @@ fn retired_wait_rechecks_shutdown_lifecycle_and_exclusion_release() {
 /// Mirrors `ManagedThread` for one thread that makes native calls, and the parts of
 /// `ThreadManager` that a stop uses.
 struct NativeThread {
-    /// A `ThreadState`: `RUNNING`, `NATIVE` or `NATIVE_HELD`.
+    /// A `ThreadState`: one of the constants below.
     state: AtomicUsize,
     /// The arena. Loom fails the model if two accesses can overlap.
     arena: loom::cell::UnsafeCell<usize>,
@@ -1135,8 +1135,34 @@ struct NativeThread {
 const RUNNING: usize = 0;
 const NATIVE: usize = 3;
 const NATIVE_HELD: usize = 4;
+const NATIVE_ABANDONED: usize = 5;
+const ABANDONED_HELD: usize = 6;
 
 impl NativeThread {
+    fn new() -> Self {
+        Self {
+            state: AtomicUsize::new(RUNNING),
+            arena: loom::cell::UnsafeCell::new(0),
+            stop_requested: AtomicBool::new(false),
+            at_safepoint: AtomicUsize::new(0),
+            exited: AtomicBool::new(false),
+        }
+    }
+
+    /// Mirrors `ManagedThread::advance` for two alternative transitions.
+    fn advance(&self, transitions: [(usize, usize); 2]) -> bool {
+        self.state
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |state| {
+                let transition = transitions.iter().find(|(from, _)| *from == state);
+                transition.map(|(_, to)| *to)
+            })
+            .is_ok()
+    }
+
+    fn abandon(&self) -> bool {
+        self.advance([(NATIVE, NATIVE_ABANDONED), (NATIVE_HELD, ABANDONED_HELD)])
+    }
+
     fn transition(&self, from: usize, to: usize) -> bool {
         self.state
             .compare_exchange(from, to, Ordering::SeqCst, Ordering::Acquire)
@@ -1148,12 +1174,21 @@ impl NativeThread {
         self.arena.with_mut(|uses| unsafe { *uses += 1 });
     }
 
-    /// A native call between two mutations, then a safe point.
-    fn call_native(&self) {
+    /// A native call between two mutations, then a safe point. Returns `false` where the
+    /// production thread finds that it was abandoned and parks for good.
+    fn call_native(&self) -> bool {
         self.use_arena();
         self.state.store(NATIVE, Ordering::SeqCst);
         while !self.transition(NATIVE, RUNNING) {
-            thread::park();
+            if matches!(
+                self.state.load(Ordering::Acquire),
+                NATIVE_ABANDONED | ABANDONED_HELD
+            ) {
+                return false;
+            }
+            while self.state.load(Ordering::Acquire) == NATIVE_HELD {
+                thread::park();
+            }
         }
         self.use_arena();
         if self.stop_requested.load(Ordering::Acquire) {
@@ -1163,6 +1198,7 @@ impl NativeThread {
             }
             self.at_safepoint.fetch_sub(1, Ordering::AcqRel);
         }
+        true
     }
 
     /// A stop as in `request_stop_the_world`, and the release in `StopTheWorldGuard::drop`.
@@ -1170,7 +1206,7 @@ impl NativeThread {
     fn collect(&self, owner: &thread::Thread) -> bool {
         self.stop_requested.store(true, Ordering::SeqCst);
         let held = loop {
-            if self.transition(NATIVE, NATIVE_HELD) {
+            if self.advance([(NATIVE, NATIVE_HELD), (NATIVE_ABANDONED, ABANDONED_HELD)]) {
                 break true;
             }
             if self.at_safepoint.load(Ordering::Acquire) == 1 || self.exited.load(Ordering::Acquire)
@@ -1185,7 +1221,7 @@ impl NativeThread {
         }
         self.stop_requested.store(false, Ordering::Release);
         if held {
-            assert!(self.transition(NATIVE_HELD, NATIVE));
+            assert!(self.advance([(NATIVE_HELD, NATIVE), (ABANDONED_HELD, NATIVE_ABANDONED)]));
             owner.unpark();
         }
         held
@@ -1209,18 +1245,12 @@ fn check_native_transitions(calls: usize, collections: usize) {
     builder.max_branches = 20_000;
     let (model_held, model_stopped) = (HostArc::clone(&any_held), HostArc::clone(&any_stopped));
     builder.check(move || {
-        let shared = Arc::new(NativeThread {
-            state: AtomicUsize::new(RUNNING),
-            arena: loom::cell::UnsafeCell::new(0),
-            stop_requested: AtomicBool::new(false),
-            at_safepoint: AtomicUsize::new(0),
-            exited: AtomicBool::new(false),
-        });
+        let shared = Arc::new(NativeThread::new());
         let caller = {
             let shared = Arc::clone(&shared);
             thread::spawn(move || {
                 for _ in 0..calls {
-                    shared.call_native();
+                    assert!(shared.call_native());
                 }
                 shared.exited.store(true, Ordering::Release);
             })
@@ -1251,4 +1281,60 @@ fn a_stop_and_a_thread_that_enters_and_leaves_native_code_share_its_arena_exclus
 #[test]
 fn a_thread_in_native_code_is_held_by_consecutive_stops() {
     check_native_transitions(1, 2);
+}
+
+/// The end of the VM gives up a thread at any point of its native call and of two stops. If it
+/// succeeds, the thread never uses the arena again, and each later stop still gets it. Otherwise
+/// the thread carries on.
+#[test]
+fn an_abandoned_thread_leaves_its_arena_to_the_collectors() {
+    use std::sync::{Arc as HostArc, Mutex as HostMutex};
+    let outcomes = HostArc::new(HostMutex::new(std::collections::HashSet::new()));
+    let mut builder = loom::model::Builder::new();
+    builder.max_threads = 3;
+    builder.preemption_bound = Some(3);
+    builder.max_permutations = None;
+    builder.max_duration = None;
+    builder.max_branches = 20_000;
+    let seen = HostArc::clone(&outcomes);
+    builder.check(move || {
+        let shared = Arc::new(NativeThread::new());
+        let caller = {
+            let shared = Arc::clone(&shared);
+            thread::spawn(move || {
+                let returned = shared.call_native();
+                if returned {
+                    shared.exited.store(true, Ordering::Release);
+                }
+                returned
+            })
+        };
+        let collector = {
+            let shared = Arc::clone(&shared);
+            let owner = caller.thread().clone();
+            thread::spawn(move || [shared.collect(&owner), shared.collect(&owner)])
+        };
+        let abandoned = shared.abandon();
+        let held = collector.join().unwrap();
+        assert_eq!(caller.join().unwrap(), !abandoned);
+        assert_eq!(
+            shared.state.load(Ordering::Acquire),
+            if abandoned { NATIVE_ABANDONED } else { RUNNING }
+        );
+        // SAFETY: F1.LentArenaExclusive — the other threads have ended.
+        let uses = shared.arena.with(|uses| unsafe { *uses });
+        let held_count = held.iter().filter(|held| **held).count();
+        assert_eq!(uses, held_count + if abandoned { 1 } else { 2 });
+        seen.lock().unwrap().insert((abandoned, held));
+    });
+    let outcomes = outcomes.lock().unwrap();
+    // A stop that does not get the arena comes after the call, so the thread was not abandoned.
+    for expected in [
+        (true, [true, true]),
+        (false, [true, true]),
+        (false, [true, false]),
+        (false, [false, false]),
+    ] {
+        assert!(outcomes.contains(&expected), "{expected:?}: {outcomes:?}");
+    }
 }

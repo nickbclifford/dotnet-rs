@@ -26,8 +26,10 @@
 //! - `Exited`: Thread has terminated
 //! - `Native`: In a native call, with its arena in the thread registry. A stop does not wait for it.
 //! - `NativeHeld`: In a native call or back from one, while a collector uses its arena
+//! - `NativeAbandoned`: In a native call when the VM ended. It never runs managed code again.
+//! - `AbandonedHeld`: Abandoned, while a collector uses its arena
 //!
-//! The last two exist only with `multithreading`.
+//! The last four exist only with `multithreading`.
 //!
 //! ## Safe Points
 //!
@@ -102,6 +104,10 @@ pub enum ThreadState {
     Native = 3,
     #[cfg(feature = "multithreading")]
     NativeHeld = 4,
+    #[cfg(feature = "multithreading")]
+    NativeAbandoned = 5,
+    #[cfg(feature = "multithreading")]
+    AbandonedHeld = 6,
 }
 
 impl TryFrom<u64> for ThreadState {
@@ -116,6 +122,10 @@ impl TryFrom<u64> for ThreadState {
             3 => Ok(ThreadState::Native),
             #[cfg(feature = "multithreading")]
             4 => Ok(ThreadState::NativeHeld),
+            #[cfg(feature = "multithreading")]
+            5 => Ok(ThreadState::NativeAbandoned),
+            #[cfg(feature = "multithreading")]
+            6 => Ok(ThreadState::AbandonedHeld),
             _ => Err(value),
         }
     }

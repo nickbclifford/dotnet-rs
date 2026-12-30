@@ -10,7 +10,7 @@ Newest first. Each plan's own `Status:` line is the only record of its status.
 
 | ID | Plan | Note |
 |---|---|---|
-| 44 | [Native calls that do not return](44-native-call-threads.md) | In progress; slices 1 and 2 of 6 done: native calls run outside the arena mutation and without object locks, and a collection uses the arena of a thread that is in one. Together they add about 1,630 instructions (23%) to the cheapest call ([evidence](evidence/44-native-call-threads.md#slice-2)). Until slice 3 is done, a thread in a P/Invoke still stops exit |
+| 44 | [Native calls that do not return](44-native-call-threads.md) | In progress; slices 1 to 3 of 6 done: native calls run outside the arena mutation and without object locks, a collection uses the arena of a thread that is in one, and exit abandons such a thread. Together they add about 1,630 instructions (23%) to the cheapest call ([evidence](evidence/44-native-call-threads.md#slice-2)). The entry thread or a finalizer in a P/Invoke still stops exit |
 | 43 | [Deferred activation of runtime-async methods](43-deferred-activation.md) | In progress; slices 1 and 2 of 3 done: a call that needs a task runs the body in a frame of its own and creates an activation only if it suspends, which costs 45% to 61% fewer instructions per synchronous call and 2% to 17% fewer in programs over text, files, XML and archives ([evidence](evidence/43-deferred-activation.md#slice-2)). Slice 3, the closing review, is open |
 | 42 | [Direct async-to-async calls](42-direct-async-calls.md) | Complete; `ValueTask<T>` results without a task; support frames hidden from stack traces; a callee that is awaited at once, with or without `ConfigureAwait`, runs as an ordinary callee, and suspends and resumes together with its callers ([measurements](evidence/42-direct-async-calls.md)). Deferred activation is [plan 43](43-deferred-activation.md) |
 | 41 | [Arrays with rank and lower bounds](41-array-shapes.md) | Complete; array objects record a vector or general shape, casts and store checks respect rank, the VES-supplied `Get`, `Set`, `Address` and constructors run, the `System.Array` and `Buffer` members work for any rank, `Array.CreateInstance` creates every shape, and reflection reports and invokes the array-type members |
@@ -415,10 +415,11 @@ Evidence and IDs (p01…, R01…) are defined in the
   without a result it is `Task<VoidTaskResult>` and `Task`. Status, result and exception agree
   ([evidence](evidence/43-deferred-activation.md#probes);
   [plan 43](43-deferred-activation.md#decisions-for-the-maintainer), decision 3).
-- **A thread blocked in a native call stops exit:** [plan 44](44-native-call-threads.md), slices 3 to 5. Until they
-  are done, a background thread inside a P/Invoke that does not return (libc `pause()`, or the `epoll_wait` of the
-  thread that `SocketAsyncEngine` starts for the first `Socket`) keeps the process alive after `Main` returns.
-  `dotnet` exits ([evidence](evidence/44-native-call-threads.md#behaviour)).
+- **The main thread blocked in a native call stops exit:** [plan 44](44-native-call-threads.md), slice 5. Until it
+  is done, `Environment.Exit` or an unhandled exception on another thread does not end the process while the main
+  thread is inside a P/Invoke that does not return. `dotnet` exits. While a finalizer is inside one, a thread that needs
+  a new string literal or `Type` object also waits (slice 4)
+  ([evidence](evidence/44-native-call-threads.md#behaviour)).
 - **Byrefs survive an await that does not suspend:** the runtime-async draft clears byref and
   byref-like locals after every suspension point, "even if the method continued executing
   synchronously". The VM zeroes them only when frames are detached

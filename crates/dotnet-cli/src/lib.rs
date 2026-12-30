@@ -29,8 +29,9 @@ pub struct Args {
 }
 
 /// Stops the entry executor's GC participation, shuts the workers down, and only then frees the
-/// entry arena. Statics and other arenas can still reference its objects until every retired
-/// owner has drained, so its storage must outlive them (as in the integration harness).
+/// entry arena (or leaks it, if a thread was abandoned in native code). Statics and other arenas
+/// can still reference its objects until every retired owner has drained, so its storage must
+/// outlive them (as in the integration harness).
 fn finish_executor(executor: vm::Executor, shared: &Arc<state::SharedGlobalState>) {
     {
         let _teardown = dotnet_profiler::phase(dotnet_profiler::HostPhase::Teardown);
@@ -43,7 +44,7 @@ fn finish_executor(executor: vm::Executor, shared: &Arc<state::SharedGlobalState
         // Worker traces may have been emitted after the entry executor's flush.
         shared.tracer.flush();
     }
-    // Every VM thread has stopped, so the capture is complete.
+    // Every VM thread has stopped or is abandoned in native code, so the capture is complete.
     dotnet_profiler::finish();
 }
 

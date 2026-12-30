@@ -259,6 +259,24 @@ mod other_threads {
         }
     }
 
+    /// The end of the VM looked for this thread before it had entered native code, so nobody will
+    /// abandon it if it calls now.
+    #[test]
+    fn a_thread_that_enters_native_code_after_the_abort_does_not_call() {
+        let result = run(Site::PInvoke, |executor, call| {
+            executor.shared.abort_signal().request_abort();
+            NATIVE_CALL_TEST_HOOK.set(Some(Box::new(|_, _| panic!("called after the abort"))));
+            executor.invoke_native(call);
+        });
+        assert!(
+            matches!(
+                result,
+                ExecutorResult::Error(VmError::Execution(ExecutionError::Aborted(_)))
+            ),
+            "{result:?}"
+        );
+    }
+
     #[test]
     fn a_call_that_returns_during_a_collection_waits_for_its_end() {
         fn recv(receiver: &mpsc::Receiver<()>) {

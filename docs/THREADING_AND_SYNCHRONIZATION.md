@@ -53,10 +53,12 @@ Common interface implemented by both `basic::ThreadManager` and `stub::ThreadMan
 Running → AtSafePoint → (GC runs) → Running
 Running → Native → (native code returns) → Running
 Native → NativeHeld → (GC runs) → Native
+Native → NativeAbandoned → AbandonedHeld → (GC runs) → NativeAbandoned
+NativeHeld → AbandonedHeld
 Running → Exited
 ```
 
-The `ThreadState` enum (`threading/mod.rs`) has five states:
+The `ThreadState` enum (`threading/mod.rs`) has seven states:
 
 - **`Running`**: Normal execution
 - **`AtSafePoint`**: Thread has paused for GC, waiting for resume signal
@@ -64,6 +66,8 @@ The `ThreadState` enum (`threading/mod.rs`) has five states:
 - **`Native`**: The thread is in a [native call](#native-calls) and has lent its arena
 - **`NativeHeld`**: A collector uses the arena of a thread that is in a native call, or that has returned
   from one and waits
+- **`NativeAbandoned`**: The VM ended while the thread was in a native call. It never runs managed code again.
+- **`AbandonedHeld`**: A collector uses the arena of an abandoned thread
 
 ### `ManagedThread` (`basic.rs`)
 Each thread has:
@@ -116,9 +120,9 @@ and is cleared before they resume. This distinction permits cross-arena mutator 
 stop-request propagation while still validating accesses during collection.
 
 1. **Initiation**: The acquiring thread calls `request_stop_the_world`, which acquires the main thread lock and sets `gc_stop_requested = true`. It records a `start_time` (`Instant::now()`).
-2. **Synchronization**: It loops over all registered threads, waiting on a condition variable until every other thread is `AtSafePoint`, has unregistered or is held. On each pass it moves the threads in `Native` to `NativeHeld` and takes their arenas.
+2. **Synchronization**: It loops over all registered threads, waiting on a condition variable until every other thread is `AtSafePoint`, has unregistered or is held. On each pass it moves the threads in `Native` to `NativeHeld`, and those in `NativeAbandoned` to `AbandonedHeld`, and takes their arenas.
 3. **Execution**: Returns a `StopTheWorldGuard`. The coordinator now has exclusive access to the heap and issues commands. Parked threads execute them on their own arenas. The coordinator executes them on its own arena and, one after the other, on the held ones (`execute_gc_command`).
-4. **Resumption**: When the `StopTheWorldGuard` is dropped, `gc_stop_requested` is cleared, and `resume_threads()` is called, which broadcasts a condition variable to wake all threads stuck in `safe_point`. The guard then puts the held arenas back, moves their threads to `Native` and unparks them, before it releases `gc_coordination` to the next collector. The guard's `elapsed_micros()` provides the total pause timing.
+4. **Resumption**: When the `StopTheWorldGuard` is dropped, `gc_stop_requested` is cleared, and `resume_threads()` is called, which broadcasts a condition variable to wake all threads stuck in `safe_point`. The guard then puts the held arenas back, moves their threads to `Native` or `NativeAbandoned` and unparks them, before it releases `gc_coordination` to the next collector. The guard's `elapsed_micros()` provides the total pause timing.
 
 **Panic guards**: `request_stop_the_world` arms a `ResumeOnPanic` guard before acquiring the thread lock; if a panic unwinds before `StopTheWorldGuard` is returned, `ResumeOnPanic::drop` calls `resume_threads()` so mutator threads are never permanently paused. During command execution inside `safe_point`, `CommandCompletionGuard` is typestated (`Armed`/`Disarmed`): armed drop signals `command_finished`, while `disarm(self)` transitions to a no-op drop state after the explicit manual completion signal.
 
@@ -182,6 +186,7 @@ protects each worker's lifecycle and managed result:
 Running → Completed(outcome) → Retired ⇄ Finalizing
 Retired → ShuttingDown → Drained | Leaked          (shutdown)
 Retired → Releasing → Released | Leaked            (empty ordinary owner)
+Running → Leaked                                   (abandoned in native code)
 ```
 
 A panic follows the drain-or-leak path. `Thread.Join` observes `Completed` and consumes the outcome
@@ -211,25 +216,28 @@ handles; completion entries and outcomes survive release.
 **Fatal exceptions.** An unhandled worker exception is recorded once in `SharedGlobalState` before
 worker completion is published, and requests the abort signal. Other executors stop at their next
 executor safepoint; `Join` cannot catch the exception. The entry executor returns the recorded
-exception to the CLI, which reports it as an unhandled exception. A native operation already in
-progress must return before its executor can observe the abort.
+exception to the CLI, which reports it as an unhandled exception. A worker in a native call cannot
+observe the abort. It is abandoned, see [Native calls](#native-calls).
 
 **Process exit.** After Main returns, `Executor::run` keeps the entry arena registered and services
 GC stops while foreground workers finish (`wait_for_foreground_workers`). The dedicated finalizer
 worker does not delay the exit decision, but a retired owner in `Finalizing` does, so a finalizer
 that never returns there blocks `run`. Running background workers cause an abort request; managed
 code observes it at safepoints, including in `Sleep`, and the entry executor keeps participating in
-GC until canceled workers stop. A native operation that does not return can still delay shutdown.
+GC until canceled workers stop. Workers in a native call are abandoned instead. A foreground worker in
+one delays the exit until something requests the abort, as on CoreCLR. A finalizer in a native call always
+delays it, also as on CoreCLR, and so does the entry thread
+([plan 44](plans/44-native-call-threads.md), slice 5).
 `Thread::InternalFinalize` has no native handle to release because the registry owns those handles.
 
 **Shutdown.** The CLI and in-process harness call `SharedGlobalState::shutdown_workers` after
 dropping the entry executor, retaining the extracted entry arena until shutdown returns. Shutdown
-requests abort, waits until no worker is `Running` or `Finalizing`, signals retired owners and joins
+requests abort, abandons the workers in native calls, waits until no worker is `Running` or `Finalizing`, signals retired owners and joins
 the remaining native handles, including joins already claimed by another reaper or shutdown caller.
 Each retained owner then excludes collections, rechecks quiescence and that no finalizer is queued
 (unless abort abandoned it), moves to `ShuttingDown`, unregisters its exact arena identity, drains
 outstanding leases outside the collection lock and frees its arena, or leaks it if the drain cannot
-complete. This keeps collection from tracing into freed arenas; the ordering is
+complete or a thread was abandoned. This keeps collection from tracing into freed arenas; the ordering is
 `F1.RetiredCollectionExclusion` (see also [Retired worker arenas](GC_AND_MEMORY_SAFETY.md#retired-worker-arenas)).
 
 **Single-threaded finalizers.** Without `multithreading`, finalizers run in a separate segment on
@@ -345,7 +353,24 @@ the collector neither moves nor frees. The collector reads references in objects
 shared view of the whole block. Native code that writes to other fields of such a block at the same time is a data race in
 Rust's memory model, although the collector does not use those bytes.
 
-**Exit.** The end of the VM still waits for a thread in step 2 ([plan 44](plans/44-native-call-threads.md), slice 3).
+**Exit.** The end of the VM does not wait for a worker in step 2. After the abort request,
+`WorkerRegistry::abandon_native_callers` moves its thread to `NativeAbandoned` and its entry to `Leaked`, and drops the
+join handle:
+
+- The abort request and `Native` are both sequentially consistent. A thread that enters native code after the
+  search for such threads sees the request, does not call and stops as usual (`Executor::invoke_native`).
+- If the call returns, `OwnThread::leave` finds that the thread was abandoned and parks it until the process exits. The
+  thread runs no managed code, touches no arena and does not unwind, so its executor and the buffers of the
+  call stay.
+- The arena stays in the `ManagedThread`. A collection before the VM is gone still traces it. If a collector
+  holds the arena at that moment, the state becomes `AbandonedHeld`, and the collector puts the arena back.
+- Native code may still write to an object of any thread, so every arena that is torn down
+  after that is leaked (`F1.ExecutorArenaRetained`). The abandoned executor keeps the `SharedGlobalState` with
+  its statics, metadata and native libraries.
+
+The CLI ends the process right after. An embedder keeps the VM and one parked OS thread for each abandoned
+one. The registry only knows the thread of a worker that has an executor and does not run finalizers. It never abandons
+the finalizer thread or a retired owner that is `Finalizing`.
 
 ### Executor wake protocol and bounded fallback audit
 

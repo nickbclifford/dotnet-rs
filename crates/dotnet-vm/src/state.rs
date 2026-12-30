@@ -394,7 +394,9 @@ impl std::fmt::Debug for AbortSignal {
 impl AbortSignal {
     /// Requests that the associated executor stop at its next abort check.
     pub fn request_abort(&self) {
-        self.0.requested.store(true, Ordering::Release);
+        // Sequentially consistent for `is_abort_requested` in a thread that has just entered
+        // native code: either it sees the request, or whoever ends the VM sees it there.
+        self.0.requested.store(true, Ordering::SeqCst);
         self.0.wake_source.notify();
     }
 }
@@ -652,6 +654,8 @@ impl SharedGlobalState {
     }
 
     /// Reap native workers after all executors that belong to this entry point have stopped.
+    /// A worker in native code is abandoned: its OS thread, this VM and all arenas that still exist
+    /// then stay until the process exits.
     /// Do not call while this thread is registered with the GC coordinator.
     pub fn shutdown_workers(&self) {
         #[cfg(feature = "multithreading")]
@@ -711,7 +715,7 @@ impl SharedGlobalState {
 
     /// Returns whether an abort has been requested for this executor.
     pub(crate) fn is_abort_requested(&self) -> bool {
-        self.abort_requested.requested.load(Ordering::Acquire)
+        self.abort_requested.requested.load(Ordering::SeqCst)
     }
 
     /// Ends the process for guest code: every executor stops at its next abort check, without

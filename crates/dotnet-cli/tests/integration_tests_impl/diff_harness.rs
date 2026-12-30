@@ -301,6 +301,33 @@ diff_test!(
     "tests/fixtures/strings/equality_gc_42.cs"
 );
 
+// The in-process fixture tests end the VM. These also end the process.
+#[cfg(feature = "multithreading")]
+diff_test!(
+    exit_during_call_matches_dotnet,
+    "tests/fixtures/pinvoke/exit_during_call_42.cs"
+);
+#[cfg(feature = "multithreading")]
+diff_test!(
+    environment_exit_during_call_matches_dotnet,
+    "tests/fixtures/pinvoke/environment_exit_during_call_42.cs"
+);
+#[cfg(feature = "multithreading")]
+diff_test!(
+    foreground_call_outlives_main_matches_dotnet,
+    "tests/fixtures/pinvoke/foreground_call_outlives_main_42.cs"
+);
+#[cfg(feature = "multithreading")]
+diff_test!(
+    exit_race_matches_dotnet,
+    "tests/fixtures/pinvoke/exit_race_42.cs"
+);
+#[cfg(feature = "multithreading")]
+diff_test!(
+    socket_exit_matches_dotnet,
+    "tests/fixtures/pinvoke/socket_exit_42.cs"
+);
+
 diff_test!(
     stdout_before_internal_error_matches_dotnet,
     "tests/fixtures/basic/stdout_before_internal_error_42.cs"

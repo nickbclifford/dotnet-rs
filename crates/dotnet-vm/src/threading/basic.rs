@@ -327,6 +327,15 @@ impl ThreadManager {
         }
     }
 
+    /// Whether the end of this VM left a thread in native code behind. That code can still write
+    /// to any object it was given, whichever thread allocated it.
+    pub(crate) fn has_abandoned_thread(&self) -> bool {
+        self.threads
+            .lock()
+            .values()
+            .any(|thread| thread.is_abandoned())
+    }
+
     fn get_coordinator(&self) -> Option<Arc<GCCoordinator>> {
         let guard = self.coordinator.lock();
         guard.as_ref()?.upgrade()
@@ -647,7 +656,9 @@ impl super::ThreadManagerBackend for ThreadManager {
                 for (tid, thread) in threads.iter() {
                     if !matches!(
                         thread.get_state(),
-                        Ok(ThreadState::AtSafePoint | ThreadState::NativeHeld)
+                        Ok(ThreadState::AtSafePoint
+                            | ThreadState::NativeHeld
+                            | ThreadState::AbandonedHeld)
                     ) {
                         warn!(
                             "    - Thread ID {}: {:?} (native: {:?})",
@@ -1486,9 +1497,9 @@ mod tests {
         thread.set_state(ThreadState::Exited);
         assert_eq!(thread.get_state(), Ok(ThreadState::Exited));
 
-        // Manually set to an invalid value (e.g., 3, which was Exited before refactor)
-        thread.state.store(5, Ordering::Release);
-        assert_eq!(thread.get_state(), Err(5));
+        // The first value without a state
+        thread.state.store(7, Ordering::Release);
+        assert_eq!(thread.get_state(), Err(7));
 
         // Manually set to another invalid value
         thread.state.store(255, Ordering::Release);

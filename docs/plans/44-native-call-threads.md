@@ -1,6 +1,6 @@
 # Native calls that do not return
 
-**Status:** In progress; slices 1 and 2 are done
+**Status:** In progress; slices 1 to 3 are done
 **Outcome:** A managed thread inside a P/Invoke stops neither a collection nor the end of the process, for every
 native function and without a list of functions. The cases in
 [`44-native-calls.cs`](evidence/44-native-calls.cs) that are in scope print what they print on `dotnet` 10.
@@ -223,12 +223,29 @@ Each slice runs clippy and nextest in both configurations, `scripts/check_doc_dr
    code whose arenas refer to each other, unwinding out of native code, and the Miri test in `ci.yml`: a second thread
    collects while the closure writes to a pinned buffer. `loom_stw` has two models of a thread that enters and
    leaves native code during stops. They mirror the code, as the others in that file do.
-3. **Exit.** `NativeAbandoned`, `Leaked` workers, and the parked thread.
+3. **Exit.** Done. `WorkerRegistry::abandon_native_callers` gives up the workers in native code after an abort request.
+   `Executor::wait_for_foreground_workers` and `WorkerRegistry::shutdown` call it before each check. `OwnThread::leave` parks an
+   abandoned thread. `exit`, `collect`, `foreground-exit`, `finalizer` and a program that creates a `Socket` now end as on
+   `dotnet`, and the call path costs the same ([evidence](evidence/44-native-call-threads.md#slice-3)).
 
-   *Verified by:* process tests with a timeout for `exit`, `foreground-exit`, `exit-race` and a program that creates a `Socket`.
-   A `loom_workers` model of abandoning against returning, entering and collecting. Teardown tests in one process: end a VM with
-   a thread in the closure, check that `shutdown_workers` returns, start and collect a second VM, then
-   release the closure and check that the OS thread parks without touching the arena. The same test under Miri, whose CI jobs already ignore leaks.
+   Differences from the design above:
+   - A thread whose arena a collector holds is abandoned at once: `NativeHeld → AbandonedHeld`. The collector then puts
+     the arena back as `NativeAbandoned`. The registry does not have to try again, so the end of a stop needs no wake-up for it.
+     A later collector takes the arena of an abandoned thread with `NativeAbandoned → AbandonedHeld`. Whoever holds an arena
+     is thus always visible in the state.
+   - Once a thread is abandoned, no arena of the VM is freed. The design leaks only the thread's own, but native code can
+     write to an object of another thread, such as a buffer that `Main` allocated and the thread pinned.
+   - The registry gets the thread through a trait, `NativeCaller`, which the data of `Lifecycle::Running` carries. The
+     `loom_workers` models use the production registry with a model of the thread.
+   - The finalizer thread is never abandoned, because `dotnet` waits for a finalizer in native code.
+
+   An abort that an embedder requests has the same effect: a worker that is in a native call at that moment, even
+   a short one, is abandoned, and the VM is not freed.
+
+   Fixtures, with `multithreading`: `exit_during_call_42`, `environment_exit_during_call_42`, `foreground_call_outlives_main_42`,
+   `exit_race_42` and `socket_exit_42`. Each also runs as a process, with a timeout, against `dotnet`. `abandoned_thread_tests` covers
+   a call that returns before, during and after the end of the VM, collections with an abandoned arena, and the
+   Miri test in `ci.yml`: native code writes to buffers of two threads after their VM is gone and another one has collected.
 4. **The canonical service on its own thread.**
 
    *Verified by:* a process test where a finalizer blocks in native code, and `Main` then loads a new literal and a

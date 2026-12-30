@@ -246,7 +246,8 @@ On MT Drop, retention is armed before fallible cleanup. The owner removes its co
 thread bookkeeping and, if it still owns the Box, drains the captured exact registration; the
 guard drains that registration if extracted. Removal makes the entry unavailable to new leases
 before the drain completes. Only `Drained` permits destruction; a self-held lease, missing
-registration, or interrupted drain/cleanup deliberately leaks storage. Drain waits outside registry
+registration, or interrupted drain/cleanup deliberately leaks storage. So does a thread of the same VM that
+was abandoned in native code, for every arena that is torn down after it. Drain waits outside registry
 and coordinator locks and TLS borrows. TLS destruction also leaks a residual Box (e.g. a forgotten
 Executor), not a substitute for drain. Drop may panic and incomplete cleanup can leave bookkeeping;
 retention is not a promise of non-panicking Drop or recovery. No final full GC is performed by
@@ -261,6 +262,11 @@ owner's `ArenaId`. The shared handle table and the finalizer queue also take the
 argument and not from the current thread. The states are described under
 [Native calls](THREADING_AND_SYNCHRONIZATION.md#native-calls).
 
+If the VM ends during the call, the thread is abandoned and its Box stays in the registry entry for good.
+Collections that still happen trace and sweep it. No other arena is freed either
+(`ThreadManager::has_abandoned_thread`): `fixed` or a pinned handle can give native code the address of an object that
+another thread allocated, and nothing records which arenas a native call uses.
+
 #### Retired worker arenas
 
 In `multithreading`, a completed managed worker keeps its executor: its arena stays registered with
@@ -273,7 +279,7 @@ For collection, the relevant rules are:
 - A retired owner counts as stopped for stop-the-world and never resumes ordinary managed code.
 - Releasing or freeing a retired arena first excludes collections and unregisters it, then drains
   outstanding leases outside the collection lock. Storage is freed only after the exact drain
-  completes, and leaked otherwise (`F1.RetiredCollectionExclusion`; design in
+  completes and no thread was abandoned in native code, and leaked otherwise (`F1.RetiredCollectionExclusion`; design in
   [plan 09](plans/09-retired-arena-lifetime.md#design)).
 - Shared statics, GC handles, canonical tables and finalization queues stay authoritative roots
   after retirement; the owner discards only its finished execution state and caches.
