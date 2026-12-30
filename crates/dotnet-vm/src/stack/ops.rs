@@ -498,8 +498,12 @@ pub trait RuntimeAsyncOps<'gc> {
     /// The contexts that a caller about to continue had when it was suspended.
     fn contexts_of(&self, ready: ObjectRef<'gc>) -> Option<dotnet_vm_data::ThreadContexts<'gc>>;
 
-    /// What `set_scheduler_return` stored for a caller about to continue, or null.
-    fn scheduler_return_of(&self, ready: ObjectRef<'gc>) -> Option<ObjectRef<'gc>>;
+    /// What `set_scheduler_return` stored for a caller about to continue or, if nothing, its
+    /// `SynchronizationContext`. Null if it can continue on any context.
+    fn captured_context_of(&self, ready: ObjectRef<'gc>) -> Option<ObjectRef<'gc>>;
+
+    /// Whether the suspended `caller` asked to continue on the context it had.
+    fn continues_on_captured_context(&self, caller: ObjectRef<'gc>) -> Option<bool>;
 
     /// Records how the suspended `caller` gets back to the task scheduler it was running on.
     /// `false` if `caller` is not a suspended caller.

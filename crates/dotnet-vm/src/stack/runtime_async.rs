@@ -48,7 +48,7 @@ use dotnet_value::{
     storage::FieldStorage,
 };
 use dotnet_vm_data::{
-    AsyncBody, AsyncEntry, AsyncReturn, AwaitSite, AwaitingCaller, FrameAddress,
+    AsyncBody, AsyncEntry, AsyncReturn, AwaitSite, AwaitingCaller, ContinueOn, FrameAddress,
     FrameReturnDestination, StackFrame, ThreadContexts, exceptions::ExceptionState,
     stack::SynchronizedEntryState,
 };
@@ -799,6 +799,21 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
         })
     }
 
+    /// Where the method in `caller`, an `AwaitingCallee`, asked to continue.
+    fn suspended_caller_continues_on(&self, caller: ObjectRef<'gc>) -> Option<ContinueOn> {
+        self.read_invocation(caller, |record, _| {
+            let AsyncRecord::AwaitingCallee { frame } = record else {
+                return None;
+            };
+            // The frame is at the `Await` call of the site it called from.
+            let body = frame.method.async_body.as_ref()?;
+            let site = body
+                .await_site_awaited_at(frame.ip)
+                .expect("a method that awaits a direct callee is at an await site");
+            Some(site.continue_on)
+        })
+    }
+
     /// The `AwaitingCallee` that a `Returned` or `Threw` is about to continue.
     fn ready_caller(&self, ready: ObjectRef<'gc>) -> Option<ObjectRef<'gc>> {
         self.read_invocation(ready, |record, values| {
@@ -969,8 +984,24 @@ impl<'a, 'gc> RuntimeAsyncOps<'gc> for VesContext<'a, 'gc> {
         })
     }
 
-    fn scheduler_return_of(&self, ready: ObjectRef<'gc>) -> Option<ObjectRef<'gc>> {
-        self.suspended_caller_value(self.ready_caller(ready)?, AsyncRecord::SCHEDULER)
+    fn captured_context_of(&self, ready: ObjectRef<'gc>) -> Option<ObjectRef<'gc>> {
+        let caller = self.ready_caller(ready)?;
+        match self.suspended_caller_continues_on(caller)? {
+            ContinueOn::AnyContext => Some(ObjectRef(None)),
+            ContinueOn::CapturedContext => {
+                let scheduler = self.suspended_caller_value(caller, AsyncRecord::SCHEDULER)?;
+                if scheduler.0.is_some() {
+                    Some(scheduler)
+                } else {
+                    self.suspended_caller_value(caller, AsyncRecord::SYNCHRONIZATION)
+                }
+            }
+        }
+    }
+
+    fn continues_on_captured_context(&self, caller: ObjectRef<'gc>) -> Option<bool> {
+        self.suspended_caller_continues_on(caller)
+            .map(|continue_on| continue_on == ContinueOn::CapturedContext)
     }
 
     fn set_scheduler_return(&mut self, caller: ObjectRef<'gc>, value: ObjectRef<'gc>) -> bool {

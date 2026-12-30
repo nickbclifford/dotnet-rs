@@ -11,7 +11,7 @@ use crate::{
 use dotnet_value::string::CLRString;
 use dotnetdll::prelude::*;
 
-/// The methods whose frames the test installs. None of their IL runs, but the `ldloca` in
+/// The methods whose frames the tests install. None of their IL runs, but the `ldloca` in
 /// `Caller` and `Callee` gives their first local a home.
 struct Methods {
     resumer: MethodInfo<'static>,
@@ -20,7 +20,7 @@ struct Methods {
     helper: MethodInfo<'static>,
 }
 
-fn methods(shared: &StateArc<SharedGlobalState>) -> Methods {
+fn methods(shared: &StateArc<SharedGlobalState>, continue_on: ContinueOn) -> Methods {
     let mut resolution = Resolution::new(Module::new("Chain.dll"));
     resolution.assembly = Some(Assembly::new("Chain"));
     let ty = resolution.push_type_definition(TypeDefinition::new(None, "Chain"));
@@ -64,7 +64,12 @@ fn methods(shared: &StateArc<SharedGlobalState>) -> Methods {
     let runtime_async = |index| MethodInfo {
         async_body: Some(Arc::new(AsyncBody {
             returns: AsyncReturn::TaskOf,
-            await_sites: Box::new([]),
+            await_sites: Box::new([AwaitSite {
+                call: AT - 1,
+                awaited: AT,
+                expects: AsyncReturn::TaskOf,
+                continue_on,
+            }]),
             runs_directly: true,
         })),
         ..info(index)
@@ -77,7 +82,7 @@ fn methods(shared: &StateArc<SharedGlobalState>) -> Methods {
     }
 }
 
-/// The instruction the installed frames are at.
+/// The instruction the installed frames are at. In `Caller` it stands for the `Await` call.
 const AT: usize = 2;
 
 fn string<'gc>(ctx: &VesContext<'_, 'gc>, text: &str) -> StackValue<'gc> {
@@ -144,6 +149,30 @@ fn assert_rebuilt(ctx: &VesContext<'_, '_>, name: &str, number: i32, ip: usize) 
     assert_string(operand, &format!("{name} operand"));
 }
 
+/// Suspends `Callee`, which `Caller` awaits directly, below `Helper`. The invocation is then the
+/// resumer's operand.
+fn suspend_chain(ctx: &mut VesContext<'_, '_>, methods: &Methods) {
+    ctx.entrypoint_frame(
+        methods.resumer.clone(),
+        GenericLookup::default(),
+        Vec::new(),
+    )
+    .unwrap();
+    install(ctx, &methods.caller, "caller", 7);
+    install(ctx, &methods.callee, "callee", 5);
+    let contexts = ThreadContexts {
+        execution: string(ctx, "execution").as_object_ref(),
+        synchronization: string(ctx, "synchronization").as_object_ref(),
+    };
+    ctx.frame_stack.current_frame_mut().async_entry =
+        AsyncEntry::Awaited(Box::new(AwaitingCaller::Running(contexts)));
+    install(ctx, &methods.helper, "helper", 1);
+    let awaiting = string(ctx, "awaiting").as_object_ref();
+
+    assert_eq!(ctx.suspend_async_frames(awaiting), StepResult::Return);
+    assert_eq!(ctx.frame_stack.len(), 1);
+}
+
 /// `Caller` awaits `Callee` directly, and `Callee` suspends. Both frames go into objects that only
 /// the resumer's operand keeps alive, survive collections, and are rebuilt one at a time.
 #[test]
@@ -155,32 +184,14 @@ fn suspended_chain_survives_collection() {
     let shared = StateArc::new(SharedGlobalState::new(StateArc::new(
         dotnet_assemblies::AssemblyLoader::new_bare("mock_root_chain".to_string()).unwrap(),
     )));
-    let methods = methods(&shared);
+    let methods = methods(&shared, ContinueOn::CapturedContext);
     let mut arena = new_test_arena(&shared);
 
     arena.mutate_root(|gc, engine| {
         // SAFETY: F1.GcHandleRooted — the engine is the live arena root for this mutation.
         let gc = unsafe { test_gc_handle(gc, engine) };
         let mut ctx = engine.ves_context(gc);
-        ctx.entrypoint_frame(
-            methods.resumer.clone(),
-            GenericLookup::default(),
-            Vec::new(),
-        )
-        .unwrap();
-        install(&mut ctx, &methods.caller, "caller", 7);
-        install(&mut ctx, &methods.callee, "callee", 5);
-        let contexts = ThreadContexts {
-            execution: string(&ctx, "execution").as_object_ref(),
-            synchronization: string(&ctx, "synchronization").as_object_ref(),
-        };
-        ctx.frame_stack.current_frame_mut().async_entry =
-            AsyncEntry::Awaited(Box::new(AwaitingCaller::Running(contexts)));
-        install(&mut ctx, &methods.helper, "helper", 1);
-        let awaiting = string(&ctx, "awaiting").as_object_ref();
-
-        assert_eq!(ctx.suspend_async_frames(awaiting), StepResult::Return);
-        assert_eq!(ctx.frame_stack.len(), 1);
+        suspend_chain(&mut ctx, &methods);
     });
     arena.finish_cycle();
     arena.finish_cycle();
@@ -227,8 +238,8 @@ fn suspended_chain_survives_collection() {
             StackValue::ObjectRef(contexts.synchronization),
             "synchronization",
         );
-        let scheduler = ctx.scheduler_return_of(ready).unwrap();
-        assert_string(StackValue::ObjectRef(scheduler), "awaiting");
+        let captured = ctx.captured_context_of(ready).unwrap();
+        assert_string(StackValue::ObjectRef(captured), "awaiting");
 
         assert_eq!(ctx.resume_async_frames(ready), StepResult::FramePushed);
         assert_rebuilt(&ctx, "caller", 7, AT + 1);
@@ -242,4 +253,46 @@ fn suspended_chain_survives_collection() {
             StepResult::Error(_)
         ));
     });
+}
+
+/// What a caller is to continue on: its `SynchronizationContext`, unless it is at an await with
+/// `ConfigureAwait(false)`. Its execution context is kept either way.
+#[test]
+fn a_suspended_caller_has_a_captured_context_only_if_it_asked_for_it() {
+    for (continue_on, expected) in [
+        (ContinueOn::CapturedContext, Some("synchronization")),
+        (ContinueOn::AnyContext, None),
+    ] {
+        #[allow(
+            clippy::arc_with_non_send_sync,
+            reason = "the test keeps shared state on its own thread"
+        )]
+        let shared = StateArc::new(SharedGlobalState::new(StateArc::new(
+            dotnet_assemblies::AssemblyLoader::new_bare("mock_root_chain".to_string()).unwrap(),
+        )));
+        let methods = methods(&shared, continue_on);
+        let mut arena = new_test_arena(&shared);
+        arena.mutate_root(|gc, engine| {
+            // SAFETY: F1.GcHandleRooted — the engine is the live arena root for this mutation.
+            let gc = unsafe { test_gc_handle(gc, engine) };
+            let mut ctx = engine.ves_context(gc);
+            suspend_chain(&mut ctx, &methods);
+            let suspended = ctx.pop().as_object_ref();
+            let caller = ctx.caller_of(suspended).unwrap();
+            assert_eq!(
+                ctx.continues_on_captured_context(caller),
+                Some(expected.is_some())
+            );
+            assert_eq!(ctx.continues_on_captured_context(suspended), None);
+
+            let ready = ctx.returned_to_suspended_caller(caller, None);
+            let captured = ctx.captured_context_of(ready).unwrap();
+            match expected {
+                Some(name) => assert_string(StackValue::ObjectRef(captured), name),
+                None => assert!(captured.0.is_none()),
+            }
+            let contexts = ctx.contexts_of(ready).unwrap();
+            assert_string(StackValue::ObjectRef(contexts.execution), "execution");
+        });
+    }
 }

@@ -101,16 +101,23 @@ internal static class RuntimeAsync
     internal static Awaiting Suspended(object suspended, object? known = null)
     {
         // The methods that were running until now get back to the scheduler of the current task,
-        // if it has one.
+        // if it has one and they did not say ConfigureAwait(false).
         var caller = CallerOf(suspended);
         if (caller != known && TaskScheduler.Current != TaskScheduler.Default)
         {
             for (; caller != known; caller = CallerOf(caller!))
-                SetSchedulerReturn(caller!, new SchedulerReturn());
+            {
+                if (ContinuesOnCapturedContext(caller!))
+                    SetSchedulerReturn(caller!, new SchedulerReturn());
+            }
         }
         var awaiting = AwaitingOf(suspended);
         return ExecutionContext.IsFlowSuppressed() ? new UnflowedAwaiting(awaiting) : awaiting;
     }
+
+    // Whether the suspended method `caller` awaits its callee without ConfigureAwait(false).
+    [MethodImpl(MethodImplOptions.InternalCall)]
+    private static extern bool ContinuesOnCapturedContext(object caller);
 
     // The suspended method that awaits the one in `frames` directly, or null.
     [MethodImpl(MethodImplOptions.InternalCall)]
@@ -124,7 +131,8 @@ internal static class RuntimeAsync
     // The rest is about a caller in `ready`, whose callee has finished. The contexts are those it
     // had when it was suspended.
 
-    // Its SchedulerReturn or, if it has none, its SynchronizationContext.
+    // Its SchedulerReturn or, if it has none, its SynchronizationContext. Null if it awaits with
+    // ConfigureAwait(false).
     [MethodImpl(MethodImplOptions.InternalCall)]
     internal static extern object? CapturedContextOf(object ready);
 

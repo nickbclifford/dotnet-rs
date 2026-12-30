@@ -79,22 +79,34 @@ pub enum AsyncReturn {
     ValueTaskOf,
 }
 
-/// A call whose task goes straight to an `AsyncHelpers.Await` call, so nothing else can see it.
+/// Where a method continues after an await that suspended it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContinueOn {
+    /// On the `SynchronizationContext` or `TaskScheduler` it had, if that is not the default.
+    CapturedContext,
+    /// Anywhere without one, as `ConfigureAwait(false)` asks for.
+    AnyContext,
+}
+
+/// A call whose task goes to an `AsyncHelpers.Await` call, directly or through
+/// `ConfigureAwait(bool)`. Nothing else sees the task, except that a `ValueTask` to configure is
+/// first stored in a local. A direct call leaves that local as it is, as CoreCLR does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AwaitSite {
     /// Index of the call that produces the task.
     pub call: usize,
     /// Index of the `Await` call.
     pub awaited: usize,
-    /// The task type the `Await` overload takes.
+    /// The task type that is awaited.
     pub expects: AsyncReturn,
+    pub continue_on: ContinueOn,
 }
 
 /// What the VM knows about the body of a runtime-async method.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AsyncBody {
     pub returns: AsyncReturn,
-    /// Ordered by `call`.
+    /// Ordered by `call`, and also by `awaited`: sites do not overlap.
     pub await_sites: Box<[AwaitSite]>,
     /// Whether a runtime-async caller that awaits the method at once can run the body as an
     /// ordinary callee. Not if the IL contains `jmp`, which replaces the frame that records what
@@ -107,6 +119,14 @@ impl AsyncBody {
     pub fn await_site_at(&self, ip: usize) -> Option<&AwaitSite> {
         self.await_sites
             .binary_search_by_key(&ip, |site| site.call)
+            .ok()
+            .map(|index| &self.await_sites[index])
+    }
+
+    /// The await site whose `Await` call is the instruction at `ip`.
+    pub fn await_site_awaited_at(&self, ip: usize) -> Option<&AwaitSite> {
+        self.await_sites
+            .binary_search_by_key(&ip, |site| site.awaited)
             .ok()
             .map(|index| &self.await_sites[index])
     }

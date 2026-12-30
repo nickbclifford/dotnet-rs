@@ -116,7 +116,7 @@ pub fn intrinsic_runtime_async_execution_context_of<
 }
 
 /// DotnetRs.RuntimeAsync::CapturedContextOf(object). The caller's `SchedulerReturn` if it has one,
-/// or else its `SynchronizationContext`.
+/// or else its `SynchronizationContext`; null if it can continue on any context.
 #[dotnet_intrinsic("static object DotnetRs.RuntimeAsync::CapturedContextOf(object)")]
 pub fn intrinsic_runtime_async_captured_context_of<
     'gc,
@@ -127,16 +127,29 @@ pub fn intrinsic_runtime_async_captured_context_of<
     _generics: &GenericLookup,
 ) -> StepResult {
     let ready = ctx.pop_obj();
-    let (Some(scheduler), Some(contexts)) =
-        (ctx.scheduler_return_of(ready), ctx.contexts_of(ready))
-    else {
+    let Some(context) = ctx.captured_context_of(ready) else {
         return no_invocation("CapturedContextOf");
     };
-    ctx.push_obj(if scheduler.0.is_some() {
-        scheduler
-    } else {
-        contexts.synchronization
-    });
+    ctx.push_obj(context);
+    StepResult::Continue
+}
+
+/// DotnetRs.RuntimeAsync::ContinuesOnCapturedContext(object). False for a suspended method that
+/// awaits its callee with `ConfigureAwait(false)`.
+#[dotnet_intrinsic("static bool DotnetRs.RuntimeAsync::ContinuesOnCapturedContext(object)")]
+pub fn intrinsic_runtime_async_continues_on_captured_context<
+    'gc,
+    T: TypedStackOps<'gc> + RuntimeAsyncOps<'gc>,
+>(
+    ctx: &mut T,
+    _method: MethodDescription,
+    _generics: &GenericLookup,
+) -> StepResult {
+    let caller = ctx.pop_obj();
+    let Some(captured) = ctx.continues_on_captured_context(caller) else {
+        return no_invocation("ContinuesOnCapturedContext");
+    };
+    ctx.push_i32(i32::from(captured));
     StepResult::Continue
 }
 
