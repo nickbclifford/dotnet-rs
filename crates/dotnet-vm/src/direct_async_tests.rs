@@ -18,6 +18,7 @@ use dotnetdll::prelude::*;
 /// class Target {
 ///     static async Task<int> Static() => 42;
 ///     static async ValueTask Nothing() { }
+///     static async ValueTask<int> Value() => 42;
 ///     static async Task<int> Awaits() => await Static();
 ///     static Task<int> NotAsync() => Static();
 ///     static async Task<int> M() { ... }
@@ -55,6 +56,21 @@ fn direct_calls(build: impl FnOnce(&Program) -> body::Method) -> Vec<String> {
         BaseType::valuetype(external("System.Threading.Tasks", "ValueTask")).into();
     let helpers = class(external("System.Runtime.CompilerServices", "AsyncHelpers").into());
     let func = external("System", "Func`1");
+    let value_of = |ty: TypeRefIndex, argument: MethodType| -> MethodType {
+        BaseType::valuetype(TypeSource::generic(ty, vec![argument])).into()
+    };
+    let value_task_of_int = value_of(
+        external("System.Threading.Tasks", "ValueTask`1"),
+        ctype! { int },
+    );
+    let mut service = |name: &'static str| external("System.Runtime.CompilerServices", name);
+    let configured: MethodType = BaseType::valuetype(service("ConfiguredTaskAwaitable")).into();
+    let configured_of = service("ConfiguredTaskAwaitable`1");
+    let configured_value_of = service("ConfiguredValueTaskAwaitable`1");
+    let configured_of_result = value_of(configured_of, ctype! { T0 });
+    let configured_of_t = value_of(configured_of, ctype! { M0 });
+    let configured_value_of_result = value_of(configured_value_of, ctype! { T0 });
+    let configured_value_of_t = value_of(configured_value_of, ctype! { M0 });
     let delegate = class(external("System", "Delegate").into());
     let ty = class(external("System", "Type").into());
     let method_info = class(external("System.Reflection", "MethodInfo").into());
@@ -76,6 +92,11 @@ fn direct_calls(build: impl FnOnce(&Program) -> body::Method) -> Vec<String> {
     let await_of =
         resolution.push_method_reference(method_ref! { static M0 @helpers::Await<1>(@task_of_t) });
     let await_int = GenericMethodInstantiation::new(await_of, vec![ctype! { int }]);
+    let await_configured_of = resolution
+        .push_method_reference(method_ref! { static M0 @helpers::Await<1>(@configured_of_t) });
+    let await_configured_value_of = resolution.push_method_reference(
+        method_ref! { static M0 @helpers::Await<1>(@configured_value_of_t) },
+    );
     let get_result =
         resolution.push_method_reference(method_ref! { T0 @task_of_int::get_Result() });
 
@@ -102,6 +123,13 @@ fn direct_calls(build: impl FnOnce(&Program) -> body::Method) -> Vec<String> {
         msig! { static @value_task () },
         true,
         asm! { Return; },
+    );
+    let value = push(
+        target,
+        "Value",
+        msig! { static @value_task_of_int () },
+        true,
+        asm! { LoadConstantInt32 42; Return; },
     );
     let awaits = push(
         target,
@@ -174,8 +202,26 @@ fn direct_calls(build: impl FnOnce(&Program) -> body::Method) -> Vec<String> {
         await_task,
         await_value_task,
         await_int,
+        await_configured: reference(method_ref! { static void @helpers::Await(@configured) }),
+        await_configured_int: GenericMethodInstantiation::new(
+            await_configured_of,
+            vec![ctype! { int }],
+        ),
+        await_configured_value_int: GenericMethodInstantiation::new(
+            await_configured_value_of,
+            vec![ctype! { int }],
+        ),
+        configure_task: reference(method_ref! { @configured @task::ConfigureAwait(bool) }),
+        configure_task_of: reference(
+            method_ref! { @configured_of_result @task_of_int::ConfigureAwait(bool) },
+        ),
+        configure_value_task_of: reference(
+            method_ref! { @configured_value_of_result @value_task_of_int::ConfigureAwait(bool) },
+        ),
+        value_result: reference(method_ref! { T0 @value_task_of_int::get_Result() }),
         static_method,
         nothing,
+        value,
         awaits,
         not_async,
         interface_method,
@@ -194,6 +240,7 @@ fn direct_calls(build: impl FnOnce(&Program) -> body::Method) -> Vec<String> {
         derived: class(derived.into()),
         func,
         task_of_int: task_of_int.clone(),
+        value_task_of_int: value_task_of_int.clone(),
     };
 
     let mut method = Method::new(
@@ -251,8 +298,16 @@ struct Program {
     await_task: MethodRefIndex,
     await_value_task: MethodRefIndex,
     await_int: GenericMethodInstantiation,
+    await_configured: MethodRefIndex,
+    await_configured_int: GenericMethodInstantiation,
+    await_configured_value_int: GenericMethodInstantiation,
+    configure_task: MethodRefIndex,
+    configure_task_of: MethodRefIndex,
+    configure_value_task_of: MethodRefIndex,
+    value_result: MethodRefIndex,
     static_method: MethodIndex,
     nothing: MethodIndex,
+    value: MethodIndex,
     awaits: MethodIndex,
     not_async: MethodIndex,
     interface_method: MethodIndex,
@@ -269,6 +324,7 @@ struct Program {
     derived: MethodType,
     func: MethodType,
     task_of_int: MethodType,
+    value_task_of_int: MethodType,
 }
 
 fn instructions(build: impl FnOnce(&Program) -> Vec<Instruction>) -> Vec<String> {
@@ -449,4 +505,109 @@ fn a_callee_that_awaits_runs_directly() {
         asm! { call p.awaits; call p.await_int.clone(); Return; }
     });
     assert_eq!(calls, ["Target.Awaits", "Target.Static"]);
+}
+
+#[test]
+fn a_configured_task_runs_directly() {
+    for continue_on_captured_context in [0, 1] {
+        let calls = instructions(|p| {
+            asm! {
+                call p.awaits;
+                LoadConstantInt32 continue_on_captured_context;
+                call_virtual p.configure_task_of;
+                call p.await_configured_int.clone();
+                Return;
+            }
+        });
+        assert_eq!(calls, ["Target.Awaits", "Target.Static"]);
+    }
+}
+
+/// The local that would hold the value task keeps its value, here the default: 42 + 0.
+#[test]
+fn a_configured_value_task_runs_directly_and_leaves_its_local() {
+    for continue_on_captured_context in [0, 1] {
+        let calls = direct_calls(|p| {
+            make_test_method!(
+                max_stack: 2,
+                instructions: asm! {
+                    call p.value;
+                    StoreLocal 0;
+                    LoadLocalAddress 0;
+                    LoadConstantInt32 continue_on_captured_context;
+                    call p.configure_value_task_of;
+                    call p.await_configured_value_int.clone();
+                    LoadLocalAddress 0;
+                    call p.value_result;
+                    Add;
+                    Return;
+                },
+                locals: vec![LocalVariable::new(p.value_task_of_int.clone())]
+            )
+        });
+        assert_eq!(calls, ["Target.Value"]);
+    }
+}
+
+/// CoreCLR matches no await shape after a delegate call.
+#[test]
+fn a_configured_delegate_call_produces_a_task() {
+    let calls = instructions(|p| {
+        asm! {
+            LoadNull;
+            load_method_pointer p.static_method;
+            new_object p.func_ctor;
+            call_virtual p.func_invoke;
+            LoadConstantInt32 0;
+            call_virtual p.configure_task_of;
+            call p.await_configured_int.clone();
+            Return;
+        }
+    });
+    assert_eq!(calls, [""; 0]);
+}
+
+/// `Task t = Static(); await t.ConfigureAwait(false);`, as `a_discarded_result_awaited_as_task_is_produced`.
+#[test]
+fn a_discarded_result_awaited_as_configured_task_is_produced() {
+    let calls = instructions(|p| {
+        asm! {
+            call p.static_method;
+            LoadConstantInt32 0;
+            call_virtual p.configure_task;
+            call p.await_configured;
+            LoadConstantInt32 42;
+            Return;
+        }
+    });
+    assert_eq!(calls, [""; 0]);
+}
+
+/// `await (c ? Static() : Static())`: neither call is in the basic block of the await.
+#[test]
+fn an_await_that_two_calls_reach_gets_a_task() {
+    let calls = instructions(|p| {
+        asm! {
+            LoadConstantInt32 0;
+            BranchTruthy other;
+            call p.static_method;
+            Branch join;
+            @other call p.static_method;
+            @join call p.await_int.clone();
+            Return;
+        }
+    });
+    assert_eq!(calls, [""; 0]);
+    let calls = instructions(|p| {
+        asm! {
+            LoadConstantInt32 1;
+            BranchTruthy other;
+            call p.static_method;
+            Branch join;
+            @other call p.static_method;
+            @join call p.await_int.clone();
+            Return;
+        }
+    });
+    assert_eq!(calls, [""; 0]);
 }
