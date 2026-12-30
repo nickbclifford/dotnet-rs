@@ -178,7 +178,7 @@ fn retired_shutdown_waits_for_inflight_collection_and_lease() {
     let coordinator = state.gc_coordinator.clone();
     let session = coordinator.begin_collection().unwrap();
     let stw = state.thread_manager.request_stop_the_world();
-    let cycle = GcCycleGuard::new(session, stw);
+    let mut cycle = GcCycleGuard::new(session, stw);
 
     let (signaled_tx, signaled_rx) = mpsc::channel();
     let (done_tx, done_rx) = mpsc::channel();
@@ -638,7 +638,7 @@ fn arena_lifetime_teardown_stress() {
         let coordinator = Arc::clone(&state.gc_coordinator);
         let session = coordinator.begin_collection().expect("idle coordinator");
         let stw = state.thread_manager.request_stop_the_world();
-        let cycle = GcCycleGuard::new(session, stw);
+        let mut cycle = GcCycleGuard::new(session, stw);
         cycle.collect_all_arenas(a.thread_id);
         drop(cycle);
         worker.resources().0.send(()).unwrap();

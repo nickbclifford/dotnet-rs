@@ -575,7 +575,7 @@ impl FieldStorage {
 // immutable layout. Tracing runs during STW, so `raw_data_unsynchronized` observes stable bytes.
 unsafe impl<'gc> Collect<'gc> for FieldStorage {
     fn trace<Tr: Trace<'gc>>(&self, cc: &mut Tr) {
-        // SAFETY: F1.StwParked — `trace` runs only while every mutator is parked, so nothing writes or reallocates these bytes while `data` is live.
+        // SAFETY: F1.StwParked — `trace` runs only while no managed code runs, so nothing reallocates these bytes while `data` is live. Only native code can write to them, and not to references.
         let data = unsafe { self.raw_data_unsynchronized() };
 
         if *TRACE_GC_PTR_READ {

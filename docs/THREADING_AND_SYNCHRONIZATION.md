@@ -17,7 +17,7 @@ CLI's Rayon pool, tracer, and integration-test timeout harness can do so in eith
 ## Invariants
 
 The `// SAFETY:` predicates for atomics, publication, lock order and per-thread state are stated
-in the [invariant registry](INVARIANT_REGISTRY.md): `F4.WidthAligned`,
+in the [invariant registry](INVARIANT_REGISTRY.md): `F1.LentArenaExclusive`, `F4.WidthAligned`,
 `F6.EventWaitRegistration`, `F6.PoolPlaceholderRoot`, `F6.ThreadStaticRoot`,
 `F6.InitializerClaimLifetime`, `F7.InitializationPublished`, `F8.LockOrderRespected`,
 `F8.NoSafepointWhileHeapBorrowed`, `F11.NativeCallOperandsRetained`,
@@ -26,7 +26,7 @@ in the [invariant registry](INVARIANT_REGISTRY.md): `F4.WidthAligned`,
 ## Verification
 
 Besides the multithreaded fixtures and unit tests, the CI `loom` job model-checks the
-stop-the-world handshake (`crates/dotnet-vm/tests/loom_stw.rs`), the production worker registry's
+stop-the-world handshake with parked threads and threads in native code (`crates/dotnet-vm/tests/loom_stw.rs`), the production worker registry's
 release, collection and shutdown races (`crates/dotnet-vm/tests/loom_workers.rs`), and the shared GC
 handle table and finalizer queue (`crates/dotnet-runtime-memory/tests/loom_shared_tables.rs`).
 Commands are in [CI — Loom](CI.md#loom). There is no Loom model for the intern or canonical
@@ -44,27 +44,33 @@ Common interface implemented by both `basic::ThreadManager` and `stub::ThreadMan
 - `thread_count`: Returns the number of currently active managed threads.
 - `is_gc_stop_requested`: Returns `true` if a STW pause is pending. Checked at safe points.
 - `safe_point` / `safe_point_traced`: Transitions the thread to `AtSafePoint`, waits for GC commands from the coordinator, and resumes when the STW pause ends.
-- `execute_gc_command`: Dispatches a specific `GCCommand` (`Mark(MarkPhaseCommand)` or `Sweep(SweepPhaseCommand)`) to the local arena.
+- `execute_gc_command`: Dispatches a specific `GCCommand` (`Mark(MarkPhaseCommand)` or `Sweep(SweepPhaseCommand)`) to the current thread's arena.
 - `request_stop_the_world` / `request_stop_the_world_traced`: Initiates a STW pause, waiting until all threads are suspended. Returns a `Guard` that releases threads upon drop.
 
 ### Thread State Machine (`ThreadState` in `threading/mod.rs`)
 
 ```
 Running → AtSafePoint → (GC runs) → Running
+Running → Native → (native code returns) → Running
+Native → NativeHeld → (GC runs) → Native
 Running → Exited
 ```
 
-The `ThreadState` enum (`threading/mod.rs`) has exactly three states:
+The `ThreadState` enum (`threading/mod.rs`) has five states:
 
 - **`Running`**: Normal execution
 - **`AtSafePoint`**: Thread has paused for GC, waiting for resume signal
 - **`Exited`**: Thread has completed
+- **`Native`**: The thread is in a [native call](#native-calls) and has lent its arena
+- **`NativeHeld`**: A collector uses the arena of a thread that is in a native call, or that has returned
+  from one and waits
 
 ### `ManagedThread` (`basic.rs`)
 Each thread has:
-- `native_id`: OS `ThreadId`
+- `os_thread`: the OS `Thread`
 - `managed_id`: `ArenaId` (used for arena and GC coordination; the guest-visible managed thread ID is separate)
 - Atomic `ThreadState`
+- `lent`: the thread's arena while it is in native code
 
 ### Stop-The-World Protocol (`basic.rs` → `request_stop_the_world`)
 
@@ -110,9 +116,9 @@ and is cleared before they resume. This distinction permits cross-arena mutator 
 stop-request propagation while still validating accesses during collection.
 
 1. **Initiation**: The acquiring thread calls `request_stop_the_world`, which acquires the main thread lock and sets `gc_stop_requested = true`. It records a `start_time` (`Instant::now()`).
-2. **Synchronization**: It loops over all registered threads, waiting on a condition variable until every thread's state transitions to `AtSafePoint` (or is already `Exited`).
-3. **Execution**: Returns a `StopTheWorldGuard`. The coordinator now has exclusive access to the heap and issues commands via `execute_gc_command_for_current_thread`.
-4. **Resumption**: When the `StopTheWorldGuard` is dropped, `gc_stop_requested` is cleared, and `resume_threads()` is called, which broadcasts a condition variable to wake all threads stuck in `safe_point`. The guard's `elapsed_micros()` provides the total pause timing.
+2. **Synchronization**: It loops over all registered threads, waiting on a condition variable until every other thread is `AtSafePoint`, has unregistered or is held. On each pass it moves the threads in `Native` to `NativeHeld` and takes their arenas.
+3. **Execution**: Returns a `StopTheWorldGuard`. The coordinator now has exclusive access to the heap and issues commands. Parked threads execute them on their own arenas. The coordinator executes them on its own arena and, one after the other, on the held ones (`execute_gc_command`).
+4. **Resumption**: When the `StopTheWorldGuard` is dropped, `gc_stop_requested` is cleared, and `resume_threads()` is called, which broadcasts a condition variable to wake all threads stuck in `safe_point`. The guard then puts the held arenas back, moves their threads to `Native` and unparks them, before it releases `gc_coordination` to the next collector. The guard's `elapsed_micros()` provides the total pause timing.
 
 **Panic guards**: `request_stop_the_world` arms a `ResumeOnPanic` guard before acquiring the thread lock; if a panic unwinds before `StopTheWorldGuard` is returned, `ResumeOnPanic::drop` calls `resume_threads()` so mutator threads are never permanently paused. During command execution inside `safe_point`, `CommandCompletionGuard` is typestated (`Armed`/`Disarmed`): armed drop signals `command_finished`, while `disarm(self)` transitions to a no-op drop state after the explicit manual completion signal.
 
@@ -323,8 +329,23 @@ The arguments stay on the evaluation stack and no frame is popped between steps 
 code points to stays allocated. `CallState::native_errno` holds the `errno` of the last native call. It is
 restored right before the next one, because the VM's own work in between can change it.
 
-A thread in step 2 does not reach a safe point. A collection and the end of the VM still wait for it
-([plan 44](plans/44-native-call-threads.md)).
+**Collections.** A thread in step 2 does not reach a safe point. With `multithreading` it lends its arena instead
+(`threading/native.rs`, `F1.LentArenaExclusive`), so a collection does not wait for the call:
+
+- `OwnThread::enter` puts the arena in the thread's `ManagedThread`, stores `Native` and then checks for a stop
+  request. That store and the store of the request are sequentially consistent. Either the thread sees the
+  request and notifies the collector, or the collector sees `Native`.
+- The collector claims the arena (`Native → NativeHeld`) and keeps it in the `StopTheWorldGuard`. Roots are
+  exact, because the thread left its mutation in step 1.
+- `OwnThread::leave` is `Native → Running`. If a collector holds the arena, the thread parks until the guard
+  has returned it. The code after the call then runs only after the collection.
+
+Native code keeps running during the collection. It may write to the buffers that it was given, which
+the collector neither moves nor frees. The collector reads references in objects and frame homes through a
+shared view of the whole block. Native code that writes to other fields of such a block at the same time is a data race in
+Rust's memory model, although the collector does not use those bytes.
+
+**Exit.** The end of the VM still waits for a thread in step 2 ([plan 44](plans/44-native-call-threads.md), slice 3).
 
 ### Executor wake protocol and bounded fallback audit
 
@@ -354,7 +375,8 @@ The only retained bounded timed recheck in the MT park audit is the 10 ms
 `ThreadManager::request_stop_the_world` wait for `all_threads_stopped`. It runs only while a collector
 is waiting for stop-the-world participants. Its predicate uses the thread registry and safepoint
 counter, which are updated outside `gc_coordination`: `safe_point` increments the counter and
-notifies, and `unregister_thread` removes the registry entry and notifies. A racing notification can
+notifies, `unregister_thread` removes the registry entry and notifies, and `OwnThread::enter` stores
+`Native` and notifies. A racing notification can
 therefore precede the condition-variable handoff; the 10 ms recheck bounds missed-notification
 detection to 10 ms (plus host scheduling delay). With no active stop-the-world request the wait site
 is not entered, so idle invocation overhead is zero by construction. Quiet-window captures did not

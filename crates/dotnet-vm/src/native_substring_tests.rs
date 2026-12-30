@@ -1465,7 +1465,7 @@ fn foreign_source_survives_coordinated_collections_between_chunks() {
         let coordinator = state.gc_coordinator.clone();
         let session = coordinator.begin_collection().expect("idle coordinator");
         let stop = state.thread_manager.request_stop_the_world();
-        let cycle = GcCycleGuard::new(session, stop);
+        let mut cycle = GcCycleGuard::new(session, stop);
         cycle.collect_all_arenas(executor.thread_id);
         drop(cycle);
         owner.resources().send(()).unwrap();
@@ -1690,7 +1690,7 @@ fn foreign_byref_owner_survives_collection_and_child_call(cross_origin: bool) {
     let coordinator = state.gc_coordinator.clone();
     let session = coordinator.begin_collection().expect("idle coordinator");
     let stop = state.thread_manager.request_stop_the_world();
-    let cycle = GcCycleGuard::new(session, stop);
+    let mut cycle = GcCycleGuard::new(session, stop);
     cycle.collect_all_arenas(executor.thread_id);
     drop(cycle);
     owner.resources().send(()).unwrap();
@@ -9888,7 +9888,7 @@ fn foreign_short_weak_handle_clears_before_the_owner_finalizes() {
     let coordinator = Arc::clone(&state.gc_coordinator);
     let session = coordinator.begin_collection().expect("idle coordinator");
     let stw = state.thread_manager.request_stop_the_world();
-    let cycle = GcCycleGuard::new(session, stw);
+    let mut cycle = GcCycleGuard::new(session, stw);
     cycle.collect_all_arenas(a.thread_id);
     drop(cycle);
     assert!(

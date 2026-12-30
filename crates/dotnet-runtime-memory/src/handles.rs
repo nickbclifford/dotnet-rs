@@ -1,11 +1,8 @@
 //! VM-wide GC handle slots. Mutators access slots only while their arena is active;
 //! collection accesses them after all mutators have parked.
-use dotnet_utils::{
-    gc::GCHandleType,
-    sync::{Mutex, get_current_thread_id},
-};
+use dotnet_utils::{ArenaId, gc::GCHandleType, sync::Mutex};
 use dotnet_value::object::{ObjectPtr, ObjectRef};
-use gc_arena::{Collect, Gc, collect::Trace};
+use gc_arena::{Gc, collect::Trace};
 use std::collections::HashSet;
 
 type HandleSlot = Option<(Option<ObjectPtr>, GCHandleType)>;
@@ -141,16 +138,19 @@ impl SharedGcHandles {
     }
 
     /// # Safety
-    /// The caller must collect its own arena; all other mutators must be parked.
-    pub unsafe fn activate_dependents<'gc>(&self, fc: &'gc gc_arena::Finalization<'gc>) -> bool {
-        let owner = get_current_thread_id();
+    /// `fc` must belong to the arena `owner`, and no mutator may run.
+    pub unsafe fn activate_dependents<'gc>(
+        &self,
+        owner: ArenaId,
+        fc: &'gc gc_arena::Finalization<'gc>,
+    ) -> bool {
         let mut table = self.dependents.lock();
         let mut changed = false;
         for index in 0..table.slots.len() {
             if let Some((Some(key), _)) = table.slots[index]
                 && key.owner_id() == owner
             {
-                // SAFETY: F1.StwParked; F6.NoEscapeAcrossArena — only the key's owner reads its mark color during collection.
+                // SAFETY: F1.StwParked; F6.NoEscapeAcrossArena — `fc` belongs to the key's owner, the only arena that reads its mark color.
                 let object: ObjectRef<'gc> =
                     ObjectRef(Some(unsafe { Gc::from_ptr(key.as_ptr().cast()) }));
                 let gc = object.0.unwrap();
@@ -163,9 +163,12 @@ impl SharedGcHandles {
     }
 
     /// # Safety
-    /// The caller must collect its own arena before any arena sweeps.
-    pub unsafe fn clear_dead_dependents<'gc>(&self, fc: &'gc gc_arena::Finalization<'gc>) {
-        let owner = get_current_thread_id();
+    /// `fc` must belong to the arena `owner`, no mutator may run, and no arena may have swept yet.
+    pub unsafe fn clear_dead_dependents<'gc>(
+        &self,
+        owner: ArenaId,
+        fc: &'gc gc_arena::Finalization<'gc>,
+    ) {
         let mut table = self.dependents.lock();
         for entry in table.slots.iter_mut().flatten() {
             if entry.0.is_none() {
@@ -173,7 +176,7 @@ impl SharedGcHandles {
             } else if let (Some(key), _) = *entry
                 && key.owner_id() == owner
             {
-                // SAFETY: F1.StwParked; F6.NoEscapeAcrossArena — only the key's owner reads its mark color during collection.
+                // SAFETY: F1.StwParked; F6.NoEscapeAcrossArena — `fc` belongs to the key's owner, the only arena that reads its mark color.
                 let object: ObjectRef<'gc> =
                     ObjectRef(Some(unsafe { Gc::from_ptr(key.as_ptr().cast()) }));
                 let gc = object.0.unwrap();
@@ -185,21 +188,21 @@ impl SharedGcHandles {
     }
 
     /// # Safety
-    /// The current thread must be collecting its own arena with `fc`, all other mutators
-    /// must be parked, and every slot target must remain allocated until weak clearing ends.
+    /// `fc` must belong to the arena `owner`, no mutator may run, and every slot target must
+    /// remain allocated until weak clearing ends.
     pub unsafe fn clear_dead<'gc>(
         &self,
+        owner: ArenaId,
         fc: &'gc gc_arena::Finalization<'gc>,
         kind: GCHandleType,
         resurrected: &HashSet<usize>,
     ) {
-        let owner = get_current_thread_id();
         for (ptr, entry_kind) in self.slots.lock().iter_mut().flatten() {
             if *entry_kind == kind
                 && let Some(p) = *ptr
                 && p.owner_id() == owner
             {
-                // SAFETY: F1.StwParked; F6.NoEscapeAcrossArena — STW retains the owner; only its collector reads its colors.
+                // SAFETY: F1.StwParked; F6.NoEscapeAcrossArena — STW retains the owner, and `fc` belongs to it.
                 let object: ObjectRef<'gc> =
                     ObjectRef(Some(unsafe { Gc::from_ptr(p.as_ptr().cast()) }));
                 let gc = object.0.unwrap();
@@ -211,20 +214,24 @@ impl SharedGcHandles {
     }
 }
 
-// SAFETY: F5.TracesEveryGcRef — strong slots are traced by their owner. Like the
-// shared reflection registry, MarkAll applies the root barrier after all mutators
-// park, so publications before that point are seen even if marking had begun.
-// Dependent activations are followed by a root barrier on every value owner.
-unsafe impl<'gc> Collect<'gc> for SharedGcHandles {
-    fn trace<Tr: Trace<'gc>>(&self, cc: &mut Tr) {
-        let owner = get_current_thread_id();
+impl SharedGcHandles {
+    /// Traces what the table roots in the arena `owner`: its strong slots and the values of its
+    /// active dependent pairs. Like the shared reflection registry, MarkAll applies the root
+    /// barrier after all mutators park, so publications before that point are seen even if marking
+    /// had begun. Dependent activations are followed by a root barrier on every value owner.
+    ///
+    /// # Safety
+    /// `cc` must be tracing the arena `owner`, and no mutator may run.
+    pub unsafe fn trace<'gc, Tr: Trace<'gc>>(&self, owner: ArenaId, cc: &mut Tr) {
         let table = self.dependents.lock();
         for index in &table.active {
             if let Some(Some((_, Some(value)))) = table.slots.get(*index)
                 && value.owner_id() == owner
             {
                 // SAFETY: F1.StwParked; F6.NoEscapeAcrossArena — STW retains the value's owner throughout tracing.
-                ObjectRef(Some(unsafe { Gc::from_ptr(value.as_ptr().cast()) })).trace(cc);
+                cc.trace(&ObjectRef(Some(unsafe {
+                    Gc::from_ptr(value.as_ptr().cast())
+                })));
             }
         }
         drop(table);
@@ -234,7 +241,7 @@ unsafe impl<'gc> Collect<'gc> for SharedGcHandles {
                 && p.owner_id() == owner
             {
                 // SAFETY: F1.StwParked; F6.NoEscapeAcrossArena — STW keeps owners alive and this temporary handle cannot escape.
-                ObjectRef(Some(unsafe { Gc::from_ptr(p.as_ptr().cast()) })).trace(cc);
+                cc.trace(&ObjectRef(Some(unsafe { Gc::from_ptr(p.as_ptr().cast()) })));
             }
         }
     }

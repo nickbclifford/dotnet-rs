@@ -310,8 +310,8 @@ impl FrameHomes {
             let block = &homes.block;
             // SAFETY: F10.RawMemoryAccessValid — the block is live and `payload_len` bytes long; it
             // was zero-initialized and is written only with layout encodings of its homes. Tracing
-            // runs outside instruction execution, so no write through a home address overlaps this
-            // shared view, which ends before `trace` returns.
+            // runs outside instruction execution. Only native code that was given the address of a
+            // home can write to it during this shared view, and not to references.
             let bytes =
                 unsafe { std::slice::from_raw_parts(block.base().as_ptr(), block.payload_len()) };
             // SAFETY: F10.RawMemoryAccessValid — the live block contains its layout encodings and tracing excludes concurrent instruction writes.

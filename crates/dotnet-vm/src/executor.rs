@@ -39,7 +39,7 @@ use dotnetdll::prelude::{BaseType, MethodType, ParameterType};
 use std::sync::atomic::Ordering as StdOrdering;
 
 #[cfg(feature = "multithreading")]
-use crate::gc::arena::ArenaOwner;
+use crate::{gc::arena::ArenaOwner, threading::native::OwnThread};
 
 #[cfg(test)]
 thread_local! {
@@ -111,6 +111,8 @@ pub struct Executor {
     _affinity: std::marker::PhantomData<std::rc::Rc<()>>,
     #[cfg(feature = "multithreading")]
     owner: ArenaOwner,
+    #[cfg(feature = "multithreading")]
+    own_thread: OwnThread,
     shared: Arc<SharedGlobalState>,
     /// Thread ID for this executor
     thread_id: ArenaId,
@@ -316,6 +318,8 @@ impl Executor {
 
         let mut executor = Self {
             _affinity: std::marker::PhantomData,
+            #[cfg(feature = "multithreading")]
+            own_thread: OwnThread::new(&shared.thread_manager, thread_id),
             shared,
             thread_id,
             registered: true,
@@ -1479,6 +1483,32 @@ impl Executor {
         Arc::clone(&self.wake)
     }
 
+    /// Runs `f` while this thread counts as being in native code: a collector may take the arena
+    /// meanwhile, and `with_arena` fails.
+    #[cfg(feature = "multithreading")]
+    fn in_native<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> Result<R, VmError> {
+        struct InNative<'a>(&'a mut Executor);
+        impl Drop for InNative<'_> {
+            fn drop(&mut self) {
+                self.0.owner.put_back(self.0.own_thread.leave());
+            }
+        }
+
+        let arena = self
+            .owner
+            .take()
+            .ok_or_else(Self::thread_arena_not_initialized_error)?;
+        self.own_thread.enter(arena);
+        let native = InNative(self);
+        Ok(f(native.0))
+    }
+
+    /// No other thread can want the arena.
+    #[cfg(not(feature = "multithreading"))]
+    fn in_native<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> Result<R, VmError> {
+        Ok(f(self))
+    }
+
     /// Runs native code for the driver, with no borrow of the arena and no object lock.
     fn run_native_call(
         &mut self,
@@ -1489,7 +1519,7 @@ impl Executor {
         dotnet_profiler::guest::park();
         {
             let _profile = dotnet_profiler::activity(dotnet_profiler::Activity::PInvoke, detail);
-            self.invoke_native(&mut call);
+            self.in_native(|executor| executor.invoke_native(&mut call))?;
         }
         dotnet_profiler::guest::leave_driver();
         self.with_arena(|arena| {
@@ -1565,7 +1595,7 @@ impl Executor {
             //    session cleanup before thread resume.
             let thread_manager = Arc::clone(&self.shared.thread_manager);
             let stw_guard = thread_manager.request_stop_the_world();
-            let gc_cycle = GcCycleGuard::new(session, stw_guard);
+            let mut gc_cycle = GcCycleGuard::new(session, stw_guard);
 
             // 3. Perform coordinated GC across all arenas
             gc_cycle.collect_all_arenas(self.thread_id);
@@ -1758,6 +1788,10 @@ mod executor_teardown_tests;
 #[cfg(test)]
 #[path = "executor_collection_tests.rs"]
 mod executor_collection_tests;
+
+#[cfg(all(test, feature = "multithreading"))]
+#[path = "lent_arena_tests.rs"]
+mod lent_arena_tests;
 
 // The fuzzing sandbox denies native calls.
 #[cfg(all(test, not(feature = "fuzzing")))]

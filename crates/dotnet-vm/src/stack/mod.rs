@@ -125,7 +125,7 @@ pub struct CallStack<'gc> {
 // runtime services.
 unsafe impl<'gc> Collect<'gc> for CallStack<'gc> {
     fn trace<Tr: Trace<'gc>>(&self, cc: &mut Tr) {
-        // NOTE: tracing_id is managed by execute_gc_command_for_current_thread,
+        // NOTE: tracing_id is managed by execute_gc_command,
         // NOT here. Setting/clearing it here would interfere with gc-arena's
         // deferred work list processing (StackValue traces happen AFTER this returns).
         self.execution.trace(cc);
@@ -133,7 +133,9 @@ unsafe impl<'gc> Collect<'gc> for CallStack<'gc> {
         self.heap_managed_ptr_decode_cache.trace(cc);
         self.local.trace(cc);
         self.shared.statics.trace(cc);
-        self.shared.gc_handles.trace(cc);
+        let owner = self.thread_id.get();
+        // SAFETY: F1.StwParked — `cc` traces this arena, whose ID is `owner`, during a collection.
+        unsafe { self.shared.gc_handles.trace(owner, cc) };
         for entry in self.shared.interned_strings.iter() {
             // SAFETY: F1.StwParked; F6.NoEscapeAcrossArena — this table roots each winner.
             // New literals use the long-lived service arena when active; an explicit Intern
@@ -145,7 +147,10 @@ unsafe impl<'gc> Collect<'gc> for CallStack<'gc> {
             object.trace(cc);
         }
         #[cfg(feature = "multithreading")]
-        self.shared.finalizers.trace(cc);
+        // SAFETY: F1.StwParked — `cc` traces this arena, whose ID is `owner`, during a collection.
+        unsafe {
+            self.shared.finalizers.trace(owner, cc)
+        };
         #[cfg(feature = "multithreading")]
         self.shared.reflection_registry.trace(cc);
     }
@@ -247,7 +252,12 @@ impl GCArena {
             let mut changed = false;
             marked.finalize(|fc, c| {
                 // SAFETY: F1.StwParked — the single arena is fully marked and its mutator is stopped.
-                changed = unsafe { c.stack.shared.gc_handles.activate_dependents(fc) };
+                changed = unsafe {
+                    c.stack
+                        .shared
+                        .gc_handles
+                        .activate_dependents(c.stack.thread_id.get(), fc)
+                };
             });
             if !changed {
                 break;

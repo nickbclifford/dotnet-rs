@@ -36,11 +36,13 @@ pub enum CollectionWork {
 #[cfg(feature = "multithreading")]
 pub fn clear_weak_arena(marked: MarkedArena<'_, GCArenaRoot>) {
     marked.finalize(|fc, c| {
+        let owner = c.stack.thread_id.get();
         // SAFETY: F1.StwParked — ClearWeak runs on every key owner before sweeping.
-        unsafe { c.stack.shared.gc_handles.clear_dead_dependents(fc) };
+        unsafe { c.stack.shared.gc_handles.clear_dead_dependents(owner, fc) };
         // SAFETY: F1.StwParked — ClearWeak runs on each parked owner before any arena sweeps.
         unsafe {
             c.stack.shared.gc_handles.clear_dead(
+                owner,
                 fc,
                 dotnet_utils::gc::GCHandleType::Weak,
                 &Default::default(),
@@ -53,8 +55,9 @@ pub fn clear_weak_arena(marked: MarkedArena<'_, GCArenaRoot>) {
 /// This handles object finalization by checking which objects are no longer reachable.
 pub fn finalize_arena(marked: MarkedArena<'_, GCArenaRoot>) {
     marked.finalize(|fc, c| {
+        let owner = c.stack.thread_id.get();
         #[cfg(feature = "multithreading")]
-        for (ptr, registered) in c.stack.shared.finalizers.take_registrations() {
+        for (ptr, registered) in c.stack.shared.finalizers.take_registrations(owner) {
             // SAFETY: F1.FinalizerPublication — weak registrations are drained by their owner before sweep.
             let object = dotnet_value::object::ObjectRef(Some(unsafe {
                 gc_arena::Gc::from_ptr(ptr.as_ptr().cast())
@@ -75,7 +78,7 @@ pub fn finalize_arena(marked: MarkedArena<'_, GCArenaRoot>) {
         c.stack
             .local
             .heap
-            .finalize_check(fc, c.stack.shared.as_ref(), c.stack.indent());
+            .finalize_check(owner, fc, c.stack.shared.as_ref(), c.stack.indent());
         #[cfg(feature = "multithreading")]
         if c.stack
             .shared
@@ -104,9 +107,10 @@ pub fn finalize_arena(marked: MarkedArena<'_, GCArenaRoot>) {
 /// Clear long weak handles and prune object registries after promotion has been marked.
 pub fn finish_finalization_arena(marked: MarkedArena<'_, GCArenaRoot>) {
     marked.finalize(|fc, c| {
+        let owner = c.stack.thread_id.get();
         c.stack
             .local
             .heap
-            .finish_finalization(fc, c.stack.shared.as_ref());
+            .finish_finalization(owner, fc, c.stack.shared.as_ref());
     });
 }

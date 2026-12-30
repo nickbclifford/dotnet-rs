@@ -1,6 +1,6 @@
 # Native calls that do not return
 
-**Status:** In progress; slice 1 is done
+**Status:** In progress; slices 1 and 2 are done
 **Outcome:** A managed thread inside a P/Invoke stops neither a collection nor the end of the process, for every
 native function and without a list of functions. The cases in
 [`44-native-calls.cs`](evidence/44-native-calls.cs) that are in scope print what they print on `dotnet` 10.
@@ -198,12 +198,31 @@ Each slice runs clippy and nextest in both configurations, `scripts/check_doc_dr
    `multithreading`, `array_written_during_call_42`. `native_call_tests` puts a closure in the place of `ffi_call`: the arena
    and the argument's lock are free, the argument keeps its address through a collection, and errno reaches the next call.
    These tests load the framework and do not run under Miri.
-2. **Collections.** `Native`, `NativeHeld`, and the owner as an argument of GC commands.
+2. **Collections.** Done. `threading/native.rs` has the transitions: `OwnThread::enter` and `leave` for the thread,
+   `HeldArenas` for the collector. `execute_gc_command` takes the owner and its arena. One `getpid()` went from 8,390 to
+   8,554 instructions (+164) and one `Console.WriteLine` did not change measurably
+   ([evidence](evidence/44-native-call-threads.md#slice-2)). `collect`, `roots` and `finalizer` no longer hang in the
+   collection. `collect` and `finalizer` still hang at exit, which is slice 3.
 
-   *Verified by:* fixtures for `collect`, `roots`, `return-during-gc` and `finalizer`. A `loom_stw` model of a thread that enters
-   and leaves native code during a stop. A Miri test where a second thread traces and sweeps a lent arena with a
-   pinned buffer that the closure writes to, and the owner then reads its roots. Its selector goes into `ci.yml` and
-   `scripts/tests/test_ci_cross_arena_manifest.py`.
+   Differences from the design above:
+   - The collector takes held arenas out of the `ManagedThread` and keeps them in the `StopTheWorldGuard`. The commands go to
+     them from `send_command_to_other_arenas_collecting`, after the parked threads have received theirs, and not from
+     `enqueue_command_for_arena`. The parked threads then work at the same time.
+   - A thread whose call has returned is woken with `Thread::unpark`, so `ManagedThread` keeps the OS `Thread` in place of
+     its ID.
+   - `SharedGcHandles` and `Finalizers` no longer implement `Collect`, whose `trace` has no room for the owner. They have a
+     `trace` with it, which `CallStack` calls with its own ID.
+
+   Limit: the collector reads the references in an object or a frame home through a shared view of the whole block.
+   Native code that writes to another field of it at that moment is a data race in Rust's memory model. The collector does
+   not use those bytes.
+
+   Fixtures, with `multithreading`: `collect_during_call_42` (`collect`, `roots` and `finalizer`), `allocate_during_call_42`
+   for a collection that allocation starts, and `return_during_collection_42`. `native_call_tests` covers the arguments
+   during a collection on another thread, and a call that returns during one. `lent_arena_tests` has two threads in native
+   code whose arenas refer to each other, unwinding out of native code, and the Miri test in `ci.yml`: a second thread
+   collects while the closure writes to a pinned buffer. `loom_stw` has two models of a thread that enters and
+   leaves native code during stops. They mirror the code, as the others in that file do.
 3. **Exit.** `NativeAbandoned`, `Leaked` workers, and the parked thread.
 
    *Verified by:* process tests with a timeout for `exit`, `foreground-exit`, `exit-race` and a program that creates a `Socket`.

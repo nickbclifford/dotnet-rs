@@ -130,3 +130,27 @@ Two gaps that slice 1 did not cause appeared while its fixtures were written. Bo
 - `MethodInfo.Invoke` of a P/Invoke that returns a structure panics in libffi (`prep_cif: Typedef`). The same call without
   reflection works.
 - `NativeLibrary.Load` throws `DllNotFoundException` for the library `QCall`. The `calli` fixture uses `dlopen` and `dlsym`.
+
+## Slice 2
+
+Collected on 2026-12-30 with the method of slice 1. "Before" is `main` at `72cf9f4f`. Each value is one of three runs.
+
+| | Before | After | Change |
+|---|---:|---:|---:|
+| `getpid()` with its loop | 14,392, 14,380, 14,407 | 14,547, 14,544, 14,562 | |
+| the loop alone | 6,004, 6,000, 6,005 | 6,000, 6,002, 5,989 | |
+| one `getpid()` call | 8,390 | 8,554 | +164 (+2.0%) |
+| one `Console.WriteLine` | 1,399,277, 1,396,524, 1,400,041 | 1,398,616, 1,398,072, 1,398,244 | within the spread |
+
+| Case | `dotnet` | Before | After |
+|---|---|---|---|
+| `collect` | prints `collected`, `done`, 0 | hangs in the collection | same output, hangs at exit |
+| `roots` | 0 | hangs | 0, same output |
+| `finalizer` | 0 | hangs | same output, hangs at exit |
+| `return-during-gc` | 0 | 0 | 0 |
+| `array` | 0 | 0 | 0, same output |
+
+100 runs of each of these cases on the VM gave one output. `collect` and `finalizer` were ended by `timeout 1`.
+100 runs of each new fixture gave 42. `exit` and `main-in-native` still hang. The other exit cases were not run.
+
+Pause times with many threads in native code were not measured.

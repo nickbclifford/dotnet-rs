@@ -6,7 +6,11 @@ use crate::{
     gc::coordinator::{
         CommandCompletionGuard, GCCommand, GCCoordinator, MarkPhaseCommand, SweepPhaseCommand,
     },
-    threading::{IS_PERFORMING_GC, STWGuardOps, ThreadState},
+    stack::GCArena,
+    threading::{
+        IS_PERFORMING_GC, STWGuardOps, ThreadState,
+        native::{HeldArenas, LentArena},
+    },
     wake::{WakeEndpoint, WakeSource, WakeSubscription},
 };
 use dotnet_runtime_memory::flush_write_barrier_buffer;
@@ -27,7 +31,7 @@ use std::{
     collections::HashMap,
     marker::PhantomData,
     mem::ManuallyDrop,
-    thread::{self, ThreadId},
+    thread::{self, Thread},
     time::{Duration, Instant},
 };
 use tracing::warn;
@@ -196,20 +200,23 @@ fn allocate_managed_thread_id(counter: &AtomicU64) -> u64 {
 /// Information about a managed .NET thread.
 #[derive(Debug)]
 pub(super) struct ManagedThread {
-    /// Native OS thread ID
-    pub(super) native_id: ThreadId,
+    /// The OS thread, which a collector unparks when it returns the arena
+    pub(super) os_thread: Thread,
     /// .NET managed thread ID (stable representation)
     pub(super) managed_id: ArenaId,
     /// Current state of the thread
     pub(super) state: AtomicU64, // Encoded ThreadState
+    /// This thread's arena while it is in native code
+    pub(super) lent: LentArena,
 }
 
 impl ManagedThread {
-    pub(super) fn new(native_id: ThreadId, managed_id: ArenaId) -> Self {
+    pub(super) fn new(os_thread: Thread, managed_id: ArenaId) -> Self {
         Self {
-            native_id,
+            os_thread,
             managed_id,
             state: AtomicU64::new(ThreadState::Running as u64),
+            lent: LentArena::default(),
         }
     }
 
@@ -312,6 +319,14 @@ impl ThreadManager {
         *guard = Some(coordinator);
     }
 
+    /// Called by a thread that has just become `Native`: a collector that found it `Running`
+    /// checks again.
+    pub(super) fn notify_collector_of_native_thread(&self) {
+        if self.gc_stop_requested.load(Ordering::SeqCst) {
+            self.all_threads_stopped.notify_all();
+        }
+    }
+
     fn get_coordinator(&self) -> Option<Arc<GCCoordinator>> {
         let guard = self.coordinator.lock();
         guard.as_ref()?.upgrade()
@@ -324,11 +339,10 @@ impl super::ThreadManagerBackend for ThreadManager {
     /// Register a new thread with the thread manager.
     /// Returns the managed thread ID assigned to this thread.
     fn register_thread(&self) -> ArenaId {
-        let native_id = thread::current().id();
         let managed_id_u64 = allocate_managed_thread_id(&NEXT_GLOBAL_THREAD_ID);
         let managed_id = ArenaId::new(managed_id_u64);
 
-        let thread_info = Arc::new(ManagedThread::new(native_id, managed_id));
+        let thread_info = Arc::new(ManagedThread::new(thread::current(), managed_id));
 
         // INVARIANT: F1.StwParked — a newly registering executor must not appear after the
         // collector has counted participants. A previously registered caller can still join a pending stop while
@@ -421,7 +435,7 @@ impl super::ThreadManagerBackend for ThreadManager {
         let threads = self.threads.lock();
         let managed_id = threads
             .values()
-            .find(|t| t.native_id == native_id)
+            .find(|t| t.os_thread.id() == native_id)
             .map(|t| t.managed_id);
 
         // Update cache if found
@@ -538,7 +552,7 @@ impl super::ThreadManagerBackend for ThreadManager {
         // Multiple threads might do this simultaneously, which is fine.
         {
             let _wake = self.retired_wake.lock();
-            self.gc_stop_requested.store(true, Ordering::Release);
+            self.gc_stop_requested.store(true, Ordering::SeqCst);
         }
         self.wake_source.notify();
 
@@ -583,10 +597,13 @@ impl super::ThreadManagerBackend for ThreadManager {
         // lock; re-assert it now that no other initiator can resume.
         {
             let _wake = self.retired_wake.lock();
-            self.gc_stop_requested.store(true, Ordering::Release);
+            self.gc_stop_requested.store(true, Ordering::SeqCst);
         }
         self.wake_source.notify();
 
+        // Declared after the lock, so an unwind returns the arenas before another collector can
+        // claim them.
+        let mut held = HeldArenas::default();
         loop {
             let (thread_count, current_id) = {
                 let native_id = thread::current().id();
@@ -594,11 +611,16 @@ impl super::ThreadManagerBackend for ThreadManager {
                 let current_id = MANAGED_THREAD_ID.get().or_else(|| {
                     threads
                         .values()
-                        .find(|t| t.native_id == native_id)
+                        .find(|t| t.os_thread.id() == native_id)
                         .map(|t| t.managed_id)
                 });
                 if current_id.is_some() {
                     MANAGED_THREAD_ID.set(current_id);
+                }
+                for thread in threads.values() {
+                    if Some(thread.managed_id) != current_id {
+                        held.claim(thread);
+                    }
                 }
                 (threads.len(), current_id)
             };
@@ -608,7 +630,7 @@ impl super::ThreadManagerBackend for ThreadManager {
                 thread_count
             };
 
-            if self.threads_at_safepoint.load(Ordering::Acquire) >= target_stopped {
+            if self.threads_at_safepoint.load(Ordering::Acquire) + held.len() >= target_stopped {
                 break;
             }
 
@@ -623,12 +645,15 @@ impl super::ThreadManagerBackend for ThreadManager {
                 let threads = self.threads.lock_after(guard.held_level());
                 warn!("  Threads not at safe point:");
                 for (tid, thread) in threads.iter() {
-                    if thread.get_state() != Ok(ThreadState::AtSafePoint) {
+                    if !matches!(
+                        thread.get_state(),
+                        Ok(ThreadState::AtSafePoint | ThreadState::NativeHeld)
+                    ) {
                         warn!(
                             "    - Thread ID {}: {:?} (native: {:?})",
                             tid,
                             thread.get_state(),
-                            thread.native_id
+                            thread.os_thread.id()
                         );
                     }
                 }
@@ -659,7 +684,7 @@ impl super::ThreadManagerBackend for ThreadManager {
 
         // Disarm: StopTheWorldGuard takes over responsibility for resume.
         let _disarmed_guard = panic_guard.disarm();
-        StopTheWorldGuard::new(self, guard, start_time)
+        StopTheWorldGuard::new(self, held, guard, start_time)
     }
 
     fn request_stop_the_world_traced(&self, tracer: &mut Tracer) -> Self::Guard<'_> {
@@ -673,6 +698,9 @@ impl super::ThreadManagerBackend for ThreadManager {
 
 pub struct StopTheWorldGuard<'a> {
     manager: &'a ThreadManager,
+    /// Returned after the drop below has resumed the other threads, and before the lock is
+    /// released, so no other collector claims an arena in between.
+    held: HeldArenas,
     _lock: OrderedMutexGuard<'a, levels::GcCoordination, ()>,
     start_time: Instant,
 }
@@ -680,6 +708,7 @@ pub struct StopTheWorldGuard<'a> {
 impl<'a> StopTheWorldGuard<'a> {
     pub(super) fn new(
         manager: &'a ThreadManager,
+        held: HeldArenas,
         lock: OrderedMutexGuard<'a, levels::GcCoordination, ()>,
         start_time: Instant,
     ) -> Self {
@@ -687,9 +716,14 @@ impl<'a> StopTheWorldGuard<'a> {
         manager.world_stopped.store(true, Ordering::Release);
         Self {
             manager,
+            held,
             _lock: lock,
             start_time,
         }
+    }
+
+    pub(crate) fn held_arenas(&mut self) -> &mut HeldArenas {
+        &mut self.held
     }
 }
 
@@ -805,190 +839,170 @@ fn record_found_cross_arena_refs(coordinator: &GCCoordinator) {
     }
 }
 
+/// Executes a collector's command on the current thread's own arena.
 pub fn execute_gc_command_for_current_thread(command: GCCommand, coordinator: &GCCoordinator) {
-    use crate::gc::arena::with_current;
+    let sweep = matches!(command, GCCommand::Sweep(SweepPhaseCommand::Sweep));
+    crate::gc::arena::with_current(|arena| {
+        if let Some(arena) = arena {
+            execute_gc_command(get_current_thread_id(), arena, command, coordinator);
+            if sweep {
+                COMPLETED_SWEEPS.set(COMPLETED_SWEEPS.get().wrapping_add(1));
+            }
+        }
+    });
+}
+
+/// Executes a collector's command on `arena`, which belongs to the thread `owner`. That is the
+/// current thread, or one in native code whose arena the current thread holds.
+pub(crate) fn execute_gc_command(
+    owner: ArenaId,
+    arena: &mut GCArena,
+    command: GCCommand,
+    coordinator: &GCCoordinator,
+) {
     match command {
         GCCommand::Mark(mark_command) => match mark_command {
             MarkPhaseCommand::All => {
-                with_current(|arena| {
-                    if let Some(arena) = arena {
-                        let thread_id = get_current_thread_id();
-                        set_currently_tracing(Some(thread_id));
+                set_currently_tracing(Some(owner));
 
-                        #[cfg(feature = "bench-instrumentation")]
-                        let clear_cross_arena_roots_start = Instant::now();
-                        // `cross_arena_roots` is a manually traced root, so every edit to it
-                        // goes through `mutate_root` (the root barrier).
-                        arena.mutate_root(|_, c| {
-                            c.stack.local.heap.cross_arena_roots.borrow_mut().clear();
-                            // All owners complete MarkAll before activation begins.
-                            c.stack.shared.gc_handles.reset_dependents();
-                        });
-                        #[cfg(feature = "bench-instrumentation")]
-                        dotnet_metrics::record_active_gc_trace_root_timing(
-                            "mark_all.clear_cross_arena_roots",
-                            clear_cross_arena_roots_start.elapsed(),
-                        );
-
-                        #[cfg(feature = "bench-instrumentation")]
-                        let finish_marking_start = Instant::now();
-                        let _ = arena.finish_marking();
-                        // Do not finalize or sweep yet.
-                        #[cfg(feature = "bench-instrumentation")]
-                        dotnet_metrics::record_active_gc_trace_root_timing(
-                            "mark_all.finish_marking",
-                            finish_marking_start.elapsed(),
-                        );
-
-                        set_currently_tracing(None);
-
-                        #[cfg(feature = "bench-instrumentation")]
-                        let harvest_cross_arena_refs_start = Instant::now();
-                        record_found_cross_arena_refs(coordinator);
-                        #[cfg(feature = "bench-instrumentation")]
-                        dotnet_metrics::record_active_gc_trace_root_timing(
-                            "mark_all.harvest_cross_arena_refs",
-                            harvest_cross_arena_refs_start.elapsed(),
-                        );
-                    }
+                #[cfg(feature = "bench-instrumentation")]
+                let clear_cross_arena_roots_start = Instant::now();
+                // `cross_arena_roots` is a manually traced root, so every edit to it
+                // goes through `mutate_root` (the root barrier).
+                arena.mutate_root(|_, c| {
+                    c.stack.local.heap.cross_arena_roots.borrow_mut().clear();
+                    // All owners complete MarkAll before activation begins.
+                    c.stack.shared.gc_handles.reset_dependents();
                 });
+                #[cfg(feature = "bench-instrumentation")]
+                dotnet_metrics::record_active_gc_trace_root_timing(
+                    "mark_all.clear_cross_arena_roots",
+                    clear_cross_arena_roots_start.elapsed(),
+                );
+
+                #[cfg(feature = "bench-instrumentation")]
+                let finish_marking_start = Instant::now();
+                let _ = arena.finish_marking();
+                // Do not finalize or sweep yet.
+                #[cfg(feature = "bench-instrumentation")]
+                dotnet_metrics::record_active_gc_trace_root_timing(
+                    "mark_all.finish_marking",
+                    finish_marking_start.elapsed(),
+                );
+
+                set_currently_tracing(None);
+
+                #[cfg(feature = "bench-instrumentation")]
+                let harvest_cross_arena_refs_start = Instant::now();
+                record_found_cross_arena_refs(coordinator);
+                #[cfg(feature = "bench-instrumentation")]
+                dotnet_metrics::record_active_gc_trace_root_timing(
+                    "mark_all.harvest_cross_arena_refs",
+                    harvest_cross_arena_refs_start.elapsed(),
+                );
             }
             MarkPhaseCommand::Dependents => {
-                with_current(|arena| {
-                    if let Some(arena) = arena
-                        && let Some(marked) = arena.finish_marking()
-                    {
-                        let mut changed = false;
-                        marked.finalize(|fc, c| {
-                            // SAFETY: F1.StwParked — STW has parked all mutators; this arena owns the keys checked.
-                            changed = unsafe { c.stack.shared.gc_handles.activate_dependents(fc) };
-                        });
-                        if changed {
-                            coordinator
-                                .dependents_changed
-                                .store(true, std::sync::atomic::Ordering::SeqCst);
-                        }
+                if let Some(marked) = arena.finish_marking() {
+                    let mut changed = false;
+                    marked.finalize(|fc, c| {
+                        // SAFETY: F1.StwParked — no mutator runs, and `fc` belongs to `owner`.
+                        changed =
+                            unsafe { c.stack.shared.gc_handles.activate_dependents(owner, fc) };
+                    });
+                    if changed {
+                        coordinator
+                            .dependents_changed
+                            .store(true, std::sync::atomic::Ordering::SeqCst);
                     }
-                });
+                }
             }
             MarkPhaseCommand::TraceDependents => {
-                with_current(|arena| {
-                    if let Some(arena) = arena {
-                        set_currently_tracing(Some(get_current_thread_id()));
-                        arena.mutate_root(|_, _| {});
-                        let _ = arena.finish_marking();
-                        set_currently_tracing(None);
-                        record_found_cross_arena_refs(coordinator);
-                    }
-                });
+                set_currently_tracing(Some(owner));
+                arena.mutate_root(|_, _| {});
+                let _ = arena.finish_marking();
+                set_currently_tracing(None);
+                record_found_cross_arena_refs(coordinator);
             }
             MarkPhaseCommand::Objects(ptrs) => {
-                with_current(|arena| {
-                    if let Some(arena) = arena {
-                        let thread_id = get_current_thread_id();
-                        set_currently_tracing(Some(thread_id));
+                set_currently_tracing(Some(owner));
 
-                        #[cfg(feature = "bench-instrumentation")]
-                        let install_roots_start = Instant::now();
-                        // `cross_arena_roots` is a manually traced root; publishing after
-                        // marking began must go through the root barrier or the second
-                        // `finish_marking` may not retrace it.
-                        arena.mutate_root(|_, c| {
-                            for reference in ptrs {
-                                let identity = reference.identity();
-                                if identity.arena_id != thread_id || c.stack.arena_identity != Some(identity) {
-                                    warn!("Ignoring cross-arena mark command for registration {:?} in arena {:?} (registration {:?})", identity, thread_id, c.stack.arena_identity);
-                                    continue;
-                                }
-                                let Some(_lease) = try_acquire_lease_for_identity(identity) else {
-                                    warn!("Ignoring cross-arena mark command for unavailable arena registration {:?} (generation {})", identity.arena_id, identity.generation);
-                                    continue;
-                                };
-                                // SAFETY: F1.ArenaGenerationMatch, F6.NoEscapeAcrossArena —
-                                // identity is checked against this owning arena and an exact
-                                // live lease before conversion. The retained pointer was
-                                // captured from this registration; STW excludes sweep during
-                                // fixed-point marking, and this owner executes the command in
-                                // its own arena. The lease itself is not a GC root; the root is
-                                // published through `mutate_root` (the root barrier).
-                                let ptr = unsafe { ObjectPtr::from_opaque(reference.ptr()) };
-                                c.stack.local.heap.cross_arena_roots.borrow_mut().insert(ptr);
-                            }
-                        });
-                        #[cfg(feature = "bench-instrumentation")]
-                        dotnet_metrics::record_active_gc_trace_root_timing(
-                            "mark_objects.install_cross_arena_roots",
-                            install_roots_start.elapsed(),
-                        );
-
-                        #[cfg(feature = "bench-instrumentation")]
-                        let finish_marking_start = Instant::now();
-                        let _ = arena.finish_marking();
-                        // Do not finalize or sweep yet.
-                        #[cfg(feature = "bench-instrumentation")]
-                        dotnet_metrics::record_active_gc_trace_root_timing(
-                            "mark_objects.finish_marking",
-                            finish_marking_start.elapsed(),
-                        );
-
-                        set_currently_tracing(None);
-
-                        #[cfg(feature = "bench-instrumentation")]
-                        let harvest_cross_arena_refs_start = Instant::now();
-                        record_found_cross_arena_refs(coordinator);
-                        #[cfg(feature = "bench-instrumentation")]
-                        dotnet_metrics::record_active_gc_trace_root_timing(
-                            "mark_objects.harvest_cross_arena_refs",
-                            harvest_cross_arena_refs_start.elapsed(),
-                        );
+                #[cfg(feature = "bench-instrumentation")]
+                let install_roots_start = Instant::now();
+                // `cross_arena_roots` is a manually traced root; publishing after
+                // marking began must go through the root barrier or the second
+                // `finish_marking` may not retrace it.
+                arena.mutate_root(|_, c| {
+                    for reference in ptrs {
+                        let identity = reference.identity();
+                        if identity.arena_id != owner || c.stack.arena_identity != Some(identity) {
+                            warn!("Ignoring cross-arena mark command for registration {:?} in arena {:?} (registration {:?})", identity, owner, c.stack.arena_identity);
+                            continue;
+                        }
+                        let Some(_lease) = try_acquire_lease_for_identity(identity) else {
+                            warn!("Ignoring cross-arena mark command for unavailable arena registration {:?} (generation {})", identity.arena_id, identity.generation);
+                            continue;
+                        };
+                        // SAFETY: F1.ArenaGenerationMatch, F6.NoEscapeAcrossArena —
+                        // identity is checked against this owning arena and an exact
+                        // live lease before conversion. The retained pointer was
+                        // captured from this registration; STW excludes sweep during
+                        // fixed-point marking, and `arena` is the owning arena. The lease itself is not a GC root; the root is
+                        // published through `mutate_root` (the root barrier).
+                        let ptr = unsafe { ObjectPtr::from_opaque(reference.ptr()) };
+                        c.stack.local.heap.cross_arena_roots.borrow_mut().insert(ptr);
                     }
                 });
+                #[cfg(feature = "bench-instrumentation")]
+                dotnet_metrics::record_active_gc_trace_root_timing(
+                    "mark_objects.install_cross_arena_roots",
+                    install_roots_start.elapsed(),
+                );
+
+                #[cfg(feature = "bench-instrumentation")]
+                let finish_marking_start = Instant::now();
+                let _ = arena.finish_marking();
+                // Do not finalize or sweep yet.
+                #[cfg(feature = "bench-instrumentation")]
+                dotnet_metrics::record_active_gc_trace_root_timing(
+                    "mark_objects.finish_marking",
+                    finish_marking_start.elapsed(),
+                );
+
+                set_currently_tracing(None);
+
+                #[cfg(feature = "bench-instrumentation")]
+                let harvest_cross_arena_refs_start = Instant::now();
+                record_found_cross_arena_refs(coordinator);
+                #[cfg(feature = "bench-instrumentation")]
+                dotnet_metrics::record_active_gc_trace_root_timing(
+                    "mark_objects.harvest_cross_arena_refs",
+                    harvest_cross_arena_refs_start.elapsed(),
+                );
             }
         },
         GCCommand::Sweep(sweep_command) => match sweep_command {
             SweepPhaseCommand::ClearWeak => {
-                with_current(|arena| {
-                    if let Some(arena) = arena
-                        && let Some(marked) = arena.finish_marking()
-                    {
-                        crate::gc::clear_weak_arena(marked);
-                    }
-                });
+                if let Some(marked) = arena.finish_marking() {
+                    crate::gc::clear_weak_arena(marked);
+                }
             }
             SweepPhaseCommand::Finalize => {
                 #[cfg(test)]
                 finalize_test_hook(FinalizeStage::Before);
-                with_current(|arena| {
-                    if let Some(arena) = arena {
-                        // Ensure we are in Marked phase
-                        let marked = arena.finish_marking();
-
-                        if let Some(marked) = marked {
-                            crate::gc::finalize_arena(marked);
-                        }
-                    }
-                });
+                // Ensure we are in Marked phase
+                if let Some(marked) = arena.finish_marking() {
+                    crate::gc::finalize_arena(marked);
+                }
                 #[cfg(test)]
                 finalize_test_hook(FinalizeStage::After);
             }
             SweepPhaseCommand::ClearLongWeak => {
-                with_current(|arena| {
-                    if let Some(arena) = arena
-                        && let Some(marked) = arena.finish_marking()
-                    {
-                        crate::gc::finish_finalization_arena(marked);
-                    }
-                });
+                if let Some(marked) = arena.finish_marking() {
+                    crate::gc::finish_finalization_arena(marked);
+                }
             }
-            SweepPhaseCommand::Sweep => {
-                with_current(|arena| {
-                    if let Some(arena) = arena {
-                        // Finish the collection (finalize and sweep)
-                        arena.finish_cycle();
-                        COMPLETED_SWEEPS.set(COMPLETED_SWEEPS.get().wrapping_add(1));
-                    }
-                });
-            }
+            // Finish the collection (finalize and sweep)
+            SweepPhaseCommand::Sweep => arena.finish_cycle(),
         },
     }
 }
@@ -1458,9 +1472,8 @@ mod tests {
 
     #[test]
     fn test_managed_thread_get_state_valid_and_invalid() {
-        let native_id = thread::current().id();
         let managed_id = ArenaId::new(1);
-        let thread = ManagedThread::new(native_id, managed_id);
+        let thread = ManagedThread::new(thread::current(), managed_id);
 
         // Initial state should be Running (0)
         assert_eq!(thread.get_state(), Ok(ThreadState::Running));
@@ -1474,8 +1487,8 @@ mod tests {
         assert_eq!(thread.get_state(), Ok(ThreadState::Exited));
 
         // Manually set to an invalid value (e.g., 3, which was Exited before refactor)
-        thread.state.store(3, Ordering::Release);
-        assert_eq!(thread.get_state(), Err(3));
+        thread.state.store(5, Ordering::Release);
+        assert_eq!(thread.get_state(), Err(5));
 
         // Manually set to another invalid value
         thread.state.store(255, Ordering::Release);

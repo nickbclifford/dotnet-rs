@@ -1,5 +1,5 @@
 use crate::host::MemorySharedStateHost;
-use dotnet_utils::gc::GCHandleType;
+use dotnet_utils::{ArenaId, gc::GCHandleType};
 use dotnet_value::object::{HeapStorage, ObjectRef};
 use gc_arena::{Collect, Gc, collect::Trace};
 use smallvec::SmallVec;
@@ -145,6 +145,7 @@ impl<'gc> HeapManager<'gc> {
 
     pub fn finalize_check(
         &self,
+        owner: ArenaId,
         fc: &'gc gc_arena::Finalization<'gc>,
         shared: &impl MemorySharedStateHost,
         indent: usize,
@@ -153,7 +154,7 @@ impl<'gc> HeapManager<'gc> {
         // SAFETY: F1.StwParked — the single arena is collecting itself at its fully marked
         // point, before sweeping, and no other mutator exists.
         unsafe {
-            shared.gc_handles().clear_dead_dependents(fc)
+            shared.gc_handles().clear_dead_dependents(owner, fc)
         };
         let mut queue = self.finalization_queue.borrow_mut();
         let mut resurrected = HashSet::new();
@@ -225,7 +226,7 @@ impl<'gc> HeapManager<'gc> {
         unsafe {
             shared
                 .gc_handles()
-                .clear_dead(fc, GCHandleType::Weak, &resurrected)
+                .clear_dead(owner, fc, GCHandleType::Weak, &resurrected)
         };
 
         if !to_finalize.is_empty() {
@@ -259,6 +260,7 @@ impl<'gc> HeapManager<'gc> {
     /// Called after all promoted finalization roots and their transitive edges have been marked.
     pub fn finish_finalization(
         &self,
+        owner: ArenaId,
         fc: &'gc gc_arena::Finalization<'gc>,
         shared: &impl MemorySharedStateHost,
     ) {
@@ -267,9 +269,12 @@ impl<'gc> HeapManager<'gc> {
         // These are only cleared if the object was NOT resurrected.
         // SAFETY: F1.StwParked — finalization runs in the owner arena before any sweep.
         unsafe {
-            shared
-                .gc_handles()
-                .clear_dead(fc, GCHandleType::WeakTrackResurrection, &resurrected)
+            shared.gc_handles().clear_dead(
+                owner,
+                fc,
+                GCHandleType::WeakTrackResurrection,
+                &resurrected,
+            )
         };
 
         // 3. Prune dead objects from the debugging harness

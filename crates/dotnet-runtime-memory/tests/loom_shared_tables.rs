@@ -60,21 +60,26 @@ fn rendezvous(counter: &AtomicUsize, target: usize) {
     }
 }
 
-/// An arena root whose only content is a shared table traced by the production `Collect` impl.
-struct TableRoot<T>(Arc<T>);
+/// An arena root whose only content is a shared table traced by its production `trace`.
+struct TableRoot<T> {
+    owner: ArenaId,
+    table: Arc<T>,
+}
 
-// SAFETY: F5.TracesEveryGcRef — delegates to the table's own `Collect` implementation, which
-// traces exactly the objects owned by the current collector.
+// SAFETY: F5.TracesEveryGcRef — delegates to the table's own `trace`, which
+// traces exactly the objects of the arena `owner`.
 unsafe impl<'gc> Collect<'gc> for TableRoot<SharedGcHandles> {
     fn trace<Tr: Trace<'gc>>(&self, cc: &mut Tr) {
-        self.0.trace(cc);
+        // SAFETY: F1.StwParked — the model traces only its own arena, `owner`, between rendezvous.
+        unsafe { self.table.trace(self.owner, cc) };
     }
 }
 
 // SAFETY: F5.TracesEveryGcRef — as above, for the f-reachable queue.
 unsafe impl<'gc> Collect<'gc> for TableRoot<Finalizers> {
     fn trace<Tr: Trace<'gc>>(&self, cc: &mut Tr) {
-        self.0.trace(cc);
+        // SAFETY: F1.StwParked — the model traces only its own arena, `owner`, between rendezvous.
+        unsafe { self.table.trace(self.owner, cc) };
     }
 }
 
@@ -150,7 +155,10 @@ struct HandleScenario {
 fn handle_thread(id: u16, scenario: Arc<HandleScenario>) {
     let _id = ThreadId::set(id);
     let table = scenario.table.clone();
-    let mut arena = HandlesArena::new(|_| TableRoot(table.clone()));
+    let mut arena = HandlesArena::new(|_| TableRoot {
+        owner: ArenaId::new(id.into()),
+        table: table.clone(),
+    });
     let owner = ArenaHandle::new(ArenaId::new(id.into()));
 
     // Mutator phase: concurrent alloc/set/free against the other arena's thread.
@@ -196,7 +204,10 @@ fn handle_thread(id: u16, scenario: Arc<HandleScenario>) {
         .expect("still marked")
         .finalize(|fc, root| {
             // SAFETY: F1.StwParked — every owner finished marking before any owner clears.
-            unsafe { root.0.clear_dead(fc, GCHandleType::Weak, &HashSet::new()) };
+            unsafe {
+                root.table
+                    .clear_dead(root.owner, fc, GCHandleType::Weak, &HashSet::new())
+            };
             assert!(is_dead_ptr(fc, dead), "unrooted object must be dead");
             assert!(!is_dead_ptr(fc, live), "strong handle must keep its target");
         });
@@ -293,7 +304,10 @@ fn finalizer_queue_roots_claimed_and_pending_objects_while_worker_is_parked() {
         let expected = Arc::new(Mutex::new(Vec::new()));
         let _id = ThreadId::set(1);
         let queue = scenario.queue.clone();
-        let mut arena = QueueArena::new(|_| TableRoot(queue.clone()));
+        let mut arena = QueueArena::new(|_| TableRoot {
+            owner: ArenaId::new(1),
+            table: queue.clone(),
+        });
         let owner = ArenaHandle::new(ArenaId::new(1));
 
         let worker = {

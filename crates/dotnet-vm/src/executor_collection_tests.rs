@@ -21,9 +21,9 @@ use dotnet_value::string::CLRString;
 #[cfg(feature = "multithreading")]
 use gc_arena::Gc;
 
-const PAYLOAD: &str = "executor_collection_payload";
+pub(super) const PAYLOAD: &str = "executor_collection_payload";
 
-fn shared() -> Arc<SharedGlobalState> {
+pub(super) fn shared() -> Arc<SharedGlobalState> {
     #[allow(
         clippy::arc_with_non_send_sync,
         reason = "the single-thread configuration keeps shared state on its Executor's thread"
@@ -37,7 +37,9 @@ fn shared() -> Arc<SharedGlobalState> {
 /// object pointer and shared weak-handle slot. The slot is the survival witness: the owner
 /// clears it before sweeping the object, so
 /// a missed publication is observed as a cleared handle and never as a dangling read.
-fn allocate_unrooted(executor: &mut Executor) -> (dotnet_value::object::ObjectPtr, usize) {
+pub(super) fn allocate_unrooted(
+    executor: &mut Executor,
+) -> (dotnet_value::object::ObjectPtr, usize) {
     executor
         .with_arena(|arena| {
             arena.mutate_root(|gc, engine| {
@@ -57,7 +59,7 @@ fn allocate_unrooted(executor: &mut Executor) -> (dotnet_value::object::ObjectPt
 }
 
 /// Reads the payload through the weak-handle witness; `None` means the object was swept.
-fn probe(executor: &mut Executor, index: usize) -> Option<String> {
+pub(super) fn probe(executor: &mut Executor, index: usize) -> Option<String> {
     executor
         .with_arena(|arena| {
             arena.mutate(|_, engine| {
@@ -172,7 +174,7 @@ fn run_vm_collection(root_in_a: bool) -> Vec<Option<String>> {
         let coordinator = Arc::clone(&state.gc_coordinator);
         let session = coordinator.begin_collection().expect("idle coordinator");
         let stw = state.thread_manager.request_stop_the_world();
-        let cycle = GcCycleGuard::new(session, stw);
+        let mut cycle = GcCycleGuard::new(session, stw);
         cycle.collect_all_arenas(a.thread_id);
         drop(cycle);
         owner_b.resources().send(()).unwrap();
@@ -426,7 +428,7 @@ fn arena_lifetime_vm_collection_fixed_point_payload_and_reclamation() {
         let coordinator = Arc::clone(&state.gc_coordinator);
         let session = coordinator.begin_collection().expect("idle coordinator");
         let stw = state.thread_manager.request_stop_the_world();
-        let cycle = GcCycleGuard::new(session, stw);
+        let mut cycle = GcCycleGuard::new(session, stw);
         cycle.collect_all_arenas(a.thread_id);
         drop(cycle);
     };
@@ -697,7 +699,7 @@ fn dependent_handle_chain_survives_and_clears() {
     let collect = || {
         let session = state.gc_coordinator.begin_collection().unwrap();
         let stw = state.thread_manager.request_stop_the_world();
-        let cycle = GcCycleGuard::new(session, stw);
+        let mut cycle = GcCycleGuard::new(session, stw);
         cycle.collect_all_arenas(thread_id);
     };
     collect();

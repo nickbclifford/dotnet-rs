@@ -1,8 +1,11 @@
 //! Cross-arena finalizer handoff. Entries remain rooted until execution finishes.
 use crate::wake::{WakeEndpoint, WakeSource, WakeSubscription};
-use dotnet_utils::sync::{Arc, Mutex, get_current_thread_id};
+use dotnet_utils::{
+    ArenaId,
+    sync::{Arc, Mutex},
+};
 use dotnet_value::object::{ObjectPtr, ObjectRef};
-use gc_arena::{Collect, Gc, collect::Trace};
+use gc_arena::{Gc, collect::Trace};
 use std::collections::VecDeque;
 
 #[derive(Default)]
@@ -82,9 +85,8 @@ impl Finalizers {
         state.registrations.push((ptr, registered));
     }
 
-    /// Drain weak registrations on their owner's finalization pass, before sweep.
-    pub(crate) fn take_registrations(&self) -> Vec<(ObjectPtr, bool)> {
-        let owner = get_current_thread_id();
+    /// Drain the weak registrations of `owner`'s objects on its finalization pass, before sweep.
+    pub(crate) fn take_registrations(&self, owner: ArenaId) -> Vec<(ObjectPtr, bool)> {
         let mut state = self.state.lock();
         let mut result = Vec::new();
         state.registrations.retain(|(ptr, registered)| {
@@ -97,19 +99,21 @@ impl Finalizers {
         });
         result
     }
-}
 
-// SAFETY: F1.FinalizerPublication — every owner traces its queued and active objects while mutators are parked.
-// The collector's final root barrier sees publications made during incremental marking, as for
-// the shared reflection registry. Registrations are weak and are consumed before owner sweep.
-unsafe impl<'gc> Collect<'gc> for Finalizers {
-    fn trace<Tr: Trace<'gc>>(&self, cc: &mut Tr) {
-        let owner = get_current_thread_id();
+    /// Traces the queued and active objects of the arena `owner`. The collector's final root
+    /// barrier sees publications made during incremental marking, as for the shared reflection
+    /// registry. Registrations are weak and are consumed before the owner's sweep.
+    ///
+    /// # Safety
+    /// `cc` must be tracing the arena `owner`, and no mutator may run.
+    pub(crate) unsafe fn trace<'gc, Tr: Trace<'gc>>(&self, owner: ArenaId, cc: &mut Tr) {
         let state = self.state.lock();
         for ptr in state.pending.iter().chain(state.active.iter()) {
             if ptr.owner_id() == owner {
                 // SAFETY: F1.FinalizerPublication — STW keeps the owner alive and the handle stays within tracing.
-                ObjectRef(Some(unsafe { Gc::from_ptr(ptr.as_ptr().cast()) })).trace(cc);
+                cc.trace(&ObjectRef(Some(unsafe {
+                    Gc::from_ptr(ptr.as_ptr().cast())
+                })));
             }
         }
     }

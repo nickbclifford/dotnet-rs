@@ -20,10 +20,14 @@
 //!
 //! ## Thread States
 //!
-//! Managed threads can be in one of three states ([`ThreadState`]):
+//! Managed threads can be in one of these states ([`ThreadState`]):
 //! - `Running`: Actively executing managed code
 //! - `AtSafePoint`: Paused at a GC-safe location (e.g., for GC collection)
 //! - `Exited`: Thread has terminated
+//! - `Native`: In a native call, with its arena in the thread registry. A stop does not wait for it.
+//! - `NativeHeld`: In a native call or back from one, while a collector uses its arena
+//!
+//! The last two exist only with `multithreading`.
 //!
 //! ## Safe Points
 //!
@@ -69,6 +73,8 @@ mod basic;
 pub(crate) mod canonical;
 pub(crate) mod control;
 pub(crate) mod local;
+#[cfg(feature = "multithreading")]
+pub(crate) mod native;
 pub(crate) mod pool;
 #[cfg(not(feature = "multithreading"))]
 mod stub;
@@ -92,6 +98,10 @@ pub enum ThreadState {
     Running = 0,
     AtSafePoint = 1,
     Exited = 2,
+    #[cfg(feature = "multithreading")]
+    Native = 3,
+    #[cfg(feature = "multithreading")]
+    NativeHeld = 4,
 }
 
 impl TryFrom<u64> for ThreadState {
@@ -102,6 +112,10 @@ impl TryFrom<u64> for ThreadState {
             0 => Ok(ThreadState::Running),
             1 => Ok(ThreadState::AtSafePoint),
             2 => Ok(ThreadState::Exited),
+            #[cfg(feature = "multithreading")]
+            3 => Ok(ThreadState::Native),
+            #[cfg(feature = "multithreading")]
+            4 => Ok(ThreadState::NativeHeld),
             _ => Err(value),
         }
     }

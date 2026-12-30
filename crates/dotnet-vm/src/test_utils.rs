@@ -83,6 +83,10 @@ pub(crate) fn should_break_after_step(step_result: StepResult) -> bool {
 pub(crate) fn new_test_arena(shared: &Arc<SharedGlobalState>) -> GCArena {
     GCArena::new(|_| {
         let local = ArenaLocalState::new();
-        ExecutionEngine::new(CallStack::new(shared.clone(), local))
+        let stack = CallStack::new(shared.clone(), local);
+        stack
+            .thread_id
+            .set(dotnet_utils::sync::get_current_thread_id());
+        ExecutionEngine::new(stack)
     })
 }

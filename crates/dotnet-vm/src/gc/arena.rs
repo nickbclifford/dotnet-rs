@@ -84,6 +84,17 @@ impl ArenaOwner {
         })
     }
 
+    /// Puts back the Box that `take` lent out.
+    pub(crate) fn put_back(&self, arena: Box<GCArena>) {
+        THREAD_ARENA.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let slot = slot.as_mut().expect("reserved arena slot");
+            assert_eq!(slot.identity, self.identity.get());
+            assert!(slot.arena.is_none());
+            slot.arena = Some(arena);
+        });
+    }
+
     pub(crate) fn with<R>(&self, f: impl FnOnce(Option<&mut GCArena>) -> R) -> R {
         THREAD_ARENA.with(|cell| {
             let mut slot = cell.borrow_mut();

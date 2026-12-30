@@ -1119,3 +1119,136 @@ fn retired_wait_rechecks_shutdown_lifecycle_and_exclusion_release() {
         waiter.join().unwrap();
     });
 }
+
+/// Mirrors `ManagedThread` for one thread that makes native calls, and the parts of
+/// `ThreadManager` that a stop uses.
+struct NativeThread {
+    /// A `ThreadState`: `RUNNING`, `NATIVE` or `NATIVE_HELD`.
+    state: AtomicUsize,
+    /// The arena. Loom fails the model if two accesses can overlap.
+    arena: loom::cell::UnsafeCell<usize>,
+    stop_requested: AtomicBool,
+    at_safepoint: AtomicUsize,
+    exited: AtomicBool,
+}
+
+const RUNNING: usize = 0;
+const NATIVE: usize = 3;
+const NATIVE_HELD: usize = 4;
+
+impl NativeThread {
+    fn transition(&self, from: usize, to: usize) -> bool {
+        self.state
+            .compare_exchange(from, to, Ordering::SeqCst, Ordering::Acquire)
+            .is_ok()
+    }
+
+    fn use_arena(&self) {
+        // SAFETY: F1.LentArenaExclusive — loom checks this claim in every interleaving.
+        self.arena.with_mut(|uses| unsafe { *uses += 1 });
+    }
+
+    /// A native call between two mutations, then a safe point.
+    fn call_native(&self) {
+        self.use_arena();
+        self.state.store(NATIVE, Ordering::SeqCst);
+        while !self.transition(NATIVE, RUNNING) {
+            thread::park();
+        }
+        self.use_arena();
+        if self.stop_requested.load(Ordering::Acquire) {
+            self.at_safepoint.fetch_add(1, Ordering::AcqRel);
+            while self.stop_requested.load(Ordering::Acquire) {
+                thread::yield_now();
+            }
+            self.at_safepoint.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    /// A stop as in `request_stop_the_world`, and the release in `StopTheWorldGuard::drop`.
+    /// Returns whether it held the arena.
+    fn collect(&self, owner: &thread::Thread) -> bool {
+        self.stop_requested.store(true, Ordering::SeqCst);
+        let held = loop {
+            if self.transition(NATIVE, NATIVE_HELD) {
+                break true;
+            }
+            if self.at_safepoint.load(Ordering::Acquire) == 1 || self.exited.load(Ordering::Acquire)
+            {
+                break false;
+            }
+            // Stands for the bounded wait on `all_threads_stopped`.
+            thread::yield_now();
+        };
+        if held {
+            self.use_arena();
+        }
+        self.stop_requested.store(false, Ordering::Release);
+        if held {
+            assert!(self.transition(NATIVE_HELD, NATIVE));
+            owner.unpark();
+        }
+        held
+    }
+}
+
+/// A thread enters and leaves native code during stops. A stop always ends, the collector and
+/// the thread never use the arena at once, and the thread always gets it back.
+fn check_native_transitions(calls: usize, collections: usize) {
+    use std::sync::{
+        Arc as HostArc,
+        atomic::{AtomicBool as HostBool, Ordering as HostOrdering},
+    };
+    let any_held = HostArc::new(HostBool::new(false));
+    let any_stopped = HostArc::new(HostBool::new(false));
+    let mut builder = loom::model::Builder::new();
+    builder.max_threads = 2;
+    builder.preemption_bound = None;
+    builder.max_permutations = None;
+    builder.max_duration = None;
+    builder.max_branches = 20_000;
+    let (model_held, model_stopped) = (HostArc::clone(&any_held), HostArc::clone(&any_stopped));
+    builder.check(move || {
+        let shared = Arc::new(NativeThread {
+            state: AtomicUsize::new(RUNNING),
+            arena: loom::cell::UnsafeCell::new(0),
+            stop_requested: AtomicBool::new(false),
+            at_safepoint: AtomicUsize::new(0),
+            exited: AtomicBool::new(false),
+        });
+        let caller = {
+            let shared = Arc::clone(&shared);
+            thread::spawn(move || {
+                for _ in 0..calls {
+                    shared.call_native();
+                }
+                shared.exited.store(true, Ordering::Release);
+            })
+        };
+        let mut held = 0;
+        for _ in 0..collections {
+            if shared.collect(caller.thread()) {
+                held += 1;
+                model_held.store(true, HostOrdering::Relaxed);
+            } else {
+                model_stopped.store(true, HostOrdering::Relaxed);
+            }
+        }
+        caller.join().unwrap();
+        // SAFETY: F1.LentArenaExclusive — the other thread has ended.
+        let uses = shared.arena.with(|uses| unsafe { *uses });
+        assert_eq!(uses, 2 * calls + held);
+    });
+    // Both ways to stop the thread were explored.
+    assert!(any_held.load(HostOrdering::Relaxed) && any_stopped.load(HostOrdering::Relaxed));
+}
+
+#[test]
+fn a_stop_and_a_thread_that_enters_and_leaves_native_code_share_its_arena_exclusively() {
+    check_native_transitions(2, 1);
+}
+
+#[test]
+fn a_thread_in_native_code_is_held_by_consecutive_stops() {
+    check_native_transitions(1, 2);
+}

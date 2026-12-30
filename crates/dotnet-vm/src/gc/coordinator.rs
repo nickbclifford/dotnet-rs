@@ -20,9 +20,14 @@
 //! Choose the smallest pattern that encodes the required invariant.
 
 #[cfg(feature = "multithreading")]
+use crate::stack::GCArena;
+#[cfg(feature = "multithreading")]
 use crate::{
     sync::{HeldLockLevel, OrderedMutex, OrderedMutexGuard, Ordering, levels},
-    threading::execute_gc_command_for_current_thread,
+    threading::{
+        StopTheWorldGuard, execute_gc_command, execute_gc_command_for_current_thread,
+        native::HeldArenas,
+    },
     wake::{WakeEndpoint, WakeSource, WakeSubscription},
 };
 #[cfg(feature = "multithreading")]
@@ -551,23 +556,50 @@ impl CollectionSession<'_> {
         handle.command_signal().notify_all();
     }
 
+    /// Posts the command to the parked threads, then executes it here for each held arena.
     fn send_command_to_other_arenas_collecting(
         &self,
         initiating_thread_id: dotnet_utils::ArenaId,
+        held: &mut HeldArenas,
         command: GCCommand,
     ) {
-        let handles = self.snapshot_other_arenas(initiating_thread_id);
-        for handle in handles.iter() {
-            self.enqueue_command_for_arena(handle, command.clone(), "send_command_to_other_arenas");
+        {
+            let handles = self.snapshot_other_arenas(initiating_thread_id);
+            for handle in handles.iter() {
+                if !held.contains(handle.thread_id()) {
+                    self.enqueue_command_for_arena(
+                        handle,
+                        command.clone(),
+                        "send_command_to_other_arenas",
+                    );
+                }
+            }
         }
+        for (owner, arena) in held.iter_mut() {
+            self.execute_for_held_arena(owner, arena, command.clone());
+        }
+    }
+
+    fn execute_for_held_arena(
+        &self,
+        owner: dotnet_utils::ArenaId,
+        arena: &mut GCArena,
+        command: GCCommand,
+    ) {
+        let _profile = dotnet_profiler::activity(
+            dotnet_profiler::Activity::GcPhase,
+            gc_phase_detail(&command),
+        );
+        execute_gc_command(owner, arena, command, self.coordinator);
     }
 
     fn send_command_to_all_and_wait(
         &self,
         initiating_thread_id: dotnet_utils::ArenaId,
+        held: &mut HeldArenas,
         command: GCCommand,
     ) {
-        self.send_command_to_other_arenas_collecting(initiating_thread_id, command.clone());
+        self.send_command_to_other_arenas_collecting(initiating_thread_id, held, command.clone());
         {
             let _profile = dotnet_profiler::activity(
                 dotnet_profiler::Activity::GcPhase,
@@ -578,8 +610,13 @@ impl CollectionSession<'_> {
         self.wait_on_other_arenas(initiating_thread_id);
     }
 
-    /// Perform a coordinated collection across all registered arenas.
-    pub fn collect_all_arenas(&self, initiating_thread_id: dotnet_utils::ArenaId) {
+    /// Perform a coordinated collection across all registered arenas. `held` has the arenas of
+    /// the threads in native code. All other registered threads must be parked.
+    pub(crate) fn collect_all_arenas(
+        &self,
+        initiating_thread_id: dotnet_utils::ArenaId,
+        held: &mut HeldArenas,
+    ) {
         assert!(
             self.coordinator
                 .get_arena_after_collection_lock(self.collection_lock_level(), initiating_thread_id)
@@ -601,22 +638,25 @@ impl CollectionSession<'_> {
         // Send MarkAll command to all arenas
         self.send_command_to_all_and_wait(
             initiating_thread_id,
+            held,
             GCCommand::Mark(MarkPhaseCommand::All),
         );
 
-        self.mark_cross_arena_fixed_point(initiating_thread_id);
+        self.mark_cross_arena_fixed_point(initiating_thread_id, held);
 
         // Short weak handles must observe reachability before any arena resurrects a finalizable
         // object. A handle may target an object another arena owns, and that owner's `Finalize`
         // recolors it, so clearing and finalizing cannot share one concurrent phase.
         self.send_command_to_all_and_wait(
             initiating_thread_id,
+            held,
             GCCommand::Sweep(SweepPhaseCommand::ClearWeak),
         );
 
         // Run finalizers.
         self.send_command_to_all_and_wait(
             initiating_thread_id,
+            held,
             GCCommand::Sweep(SweepPhaseCommand::Finalize),
         );
 
@@ -624,22 +664,29 @@ impl CollectionSession<'_> {
         // marking only after every owner has selected them, then propagate foreign edges.
         self.send_command_to_all_and_wait(
             initiating_thread_id,
+            held,
             GCCommand::Mark(MarkPhaseCommand::TraceDependents),
         );
-        self.mark_cross_arena_fixed_point(initiating_thread_id);
+        self.mark_cross_arena_fixed_point(initiating_thread_id, held);
         self.send_command_to_all_and_wait(
             initiating_thread_id,
+            held,
             GCCommand::Sweep(SweepPhaseCommand::ClearLongWeak),
         );
 
         // Sweep unmarked objects.
         self.send_command_to_all_and_wait(
             initiating_thread_id,
+            held,
             GCCommand::Sweep(SweepPhaseCommand::Sweep),
         );
     }
 
-    fn mark_cross_arena_fixed_point(&self, initiating_thread_id: dotnet_utils::ArenaId) {
+    fn mark_cross_arena_fixed_point(
+        &self,
+        initiating_thread_id: dotnet_utils::ArenaId,
+        held: &mut HeldArenas,
+    ) {
         // Fixed-point iteration for cross-arena resurrection.
         // Keep iterating until no new cross-arena references are found
         // Root-barrier retracing can rediscover references already dispatched in
@@ -657,12 +704,14 @@ impl CollectionSession<'_> {
                 .store(false, Ordering::SeqCst);
             self.send_command_to_all_and_wait(
                 initiating_thread_id,
+                held,
                 GCCommand::Mark(MarkPhaseCommand::Dependents),
             );
             let dependents_changed = self.coordinator.dependents_changed.load(Ordering::SeqCst);
             if dependents_changed {
                 self.send_command_to_all_and_wait(
                     initiating_thread_id,
+                    held,
                     GCCommand::Mark(MarkPhaseCommand::TraceDependents),
                 );
             }
@@ -701,6 +750,7 @@ impl CollectionSession<'_> {
             }
             // For each target arena, send MarkObjects command with the objects to resurrect
             let mut initiator_mark_objs = None;
+            let mut held_mark_objs = Vec::new();
             for (target_thread_id, ptrs) in cross_refs {
                 // The key is derived from each reference at harvest, never from
                 // the pointer. Keep the exact identity and retained pointer intact.
@@ -712,6 +762,9 @@ impl CollectionSession<'_> {
                 if target_thread_id == initiating_thread_id {
                     // Save for direct execution by initiating thread
                     initiator_mark_objs = Some(ptrs_for_mark);
+                } else if held.contains(target_thread_id) {
+                    // Executed below, once the parked threads have their commands.
+                    held_mark_objs.push((target_thread_id, ptrs_for_mark));
                 } else if let Some(handle) = self
                     .coordinator
                     .get_arena_after_collection_lock(self.collection_lock_level(), target_thread_id)
@@ -720,6 +773,16 @@ impl CollectionSession<'_> {
                         &handle,
                         GCCommand::Mark(MarkPhaseCommand::Objects(ptrs_for_mark)),
                         "collect_all_arenas fixed-point dispatch",
+                    );
+                }
+            }
+
+            for (owner, ptrs) in held_mark_objs {
+                if let Some(arena) = held.get_mut(owner) {
+                    self.execute_for_held_arena(
+                        owner,
+                        arena,
+                        GCCommand::Mark(MarkPhaseCommand::Objects(ptrs)),
                     );
                 }
             }
@@ -752,7 +815,11 @@ impl CollectionSession<'_> {
         initiating_thread_id: dotnet_utils::ArenaId,
         command: GCCommand,
     ) {
-        self.send_command_to_other_arenas_collecting(initiating_thread_id, command);
+        self.send_command_to_other_arenas_collecting(
+            initiating_thread_id,
+            &mut HeldArenas::default(),
+            command,
+        );
     }
 
     /// Finish the collection session early. `Drop` is a no-op afterwards.
@@ -791,17 +858,20 @@ impl<'coord, StwGuard> GcCycleGuard<'coord, StwGuard> {
         }
     }
 
-    pub fn collect_all_arenas(&self, initiating_thread_id: dotnet_utils::ArenaId) {
-        self.session
-            .as_ref()
-            .expect("GcCycleGuard::collect_all_arenas requires an active collection session")
-            .collect_all_arenas(initiating_thread_id);
-    }
-
     pub fn finish_collection(&mut self) {
         if let Some(session) = self.session.take() {
             session.finish();
         }
+    }
+}
+
+#[cfg(feature = "multithreading")]
+impl GcCycleGuard<'_, StopTheWorldGuard<'_>> {
+    pub fn collect_all_arenas(&mut self, initiating_thread_id: dotnet_utils::ArenaId) {
+        let (Some(session), Some(stw_guard)) = (&self.session, &mut self.stw_guard) else {
+            panic!("GcCycleGuard::collect_all_arenas requires an active collection session");
+        };
+        session.collect_all_arenas(initiating_thread_id, stw_guard.held_arenas());
     }
 }
 
@@ -1032,7 +1102,7 @@ mod tests {
             }
         });
         let session = coordinator.begin_collection().unwrap();
-        session.collect_all_arenas(initiator);
+        session.collect_all_arenas(initiator, &mut HeldArenas::default());
         session.finish();
         worker_thread.join().unwrap();
         let received: Vec<_> = rx.try_iter().collect();
@@ -1161,7 +1231,7 @@ mod tests {
         // This used to deadlock because wait_on_other_arenas held the arenas lock
         // while waiting for command_finished, which also needed the arenas lock.
         let session = coordinator.begin_collection().unwrap();
-        session.collect_all_arenas(dotnet_utils::ArenaId::new(1));
+        session.collect_all_arenas(dotnet_utils::ArenaId::new(1), &mut HeldArenas::default());
         session.finish();
 
         done.store(true, Ordering::Relaxed);
@@ -1203,7 +1273,7 @@ mod tests {
         // It will send a command to Thread 2 and wait for it.
         // If unregister_arena doesn't notify, this will hang.
         let session = coordinator.begin_collection().unwrap();
-        session.collect_all_arenas(dotnet_utils::ArenaId::new(1));
+        session.collect_all_arenas(dotnet_utils::ArenaId::new(1), &mut HeldArenas::default());
         session.finish();
 
         t.join().unwrap();
@@ -1220,7 +1290,7 @@ mod tests {
         let session = coordinator
             .begin_collection()
             .expect("collection should start");
-        session.collect_all_arenas(dotnet_utils::ArenaId::new(2));
+        session.collect_all_arenas(dotnet_utils::ArenaId::new(2), &mut HeldArenas::default());
     }
 
     #[test]
@@ -1350,7 +1420,7 @@ mod tests {
 
         for _ in 0..ROUNDS {
             if let Some(session) = coordinator.begin_collection() {
-                session.collect_all_arenas(initiator_id);
+                session.collect_all_arenas(initiator_id, &mut HeldArenas::default());
                 session.finish();
             }
             thread::yield_now();
@@ -1416,7 +1486,7 @@ mod tests {
                 .begin_collection()
                 .expect("collection session must start");
             let stw_guard = manager.request_stop_the_world();
-            let gc_cycle = GcCycleGuard::new(session, stw_guard);
+            let mut gc_cycle = GcCycleGuard::new(session, stw_guard);
             gc_cycle.collect_all_arenas(initiator_id);
             drop(gc_cycle);
 

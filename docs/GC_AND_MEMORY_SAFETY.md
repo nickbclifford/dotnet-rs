@@ -16,7 +16,7 @@ This document describes the garbage collection subsystem, memory safety invarian
 ## Invariants
 
 The `// SAFETY:` predicates this subsystem relies on are stated in the
-[invariant registry](INVARIANT_REGISTRY.md): `F1.StwParked`, `F1.ArenaGenerationMatch`,
+[invariant registry](INVARIANT_REGISTRY.md): `F1.StwParked`, `F1.LentArenaExclusive`, `F1.ArenaGenerationMatch`,
 `F1.ExecutorArenaRetained`, `F1.RetiredCollectionExclusion`, `F1.FinalizerPublication`,
 `F1.GcHandleRooted`, `F2.HandleValueOverride`, `F5.TracesEveryGcRef`,
 `F6.NoEscapeAcrossArena`, `F6.InitializerFailureRoot`, `F6.ThreadStaticRoot`,
@@ -252,6 +252,15 @@ Executor), not a substitute for drain. Drop may panic and incomplete cleanup can
 retention is not a promise of non-panicking Drop or recovery. No final full GC is performed by
 Executor Drop.
 
+#### Arenas of threads in native code
+
+In `multithreading`, a thread that calls native code moves its Box from the TLS slot to its entry in the
+thread registry, and back when the call returns. A collector takes the Box from there for the length of
+a stop and executes the thread's commands itself. `execute_gc_command` therefore receives the arena and its
+owner's `ArenaId`. The shared handle table and the finalizer queue also take the owner as an
+argument and not from the current thread. The states are described under
+[Native calls](THREADING_AND_SYNCHRONIZATION.md#native-calls).
+
 #### Retired worker arenas
 
 In `multithreading`, a completed managed worker keeps its executor: its arena stays registered with
@@ -312,6 +321,7 @@ Two implementations are selected via the `multithreading` feature flag:
   - While `CollectionSession` is alive, collecting-only operations (command dispatch / wait / fixed-point marking) flow through the session.
   - `finish()` ends the session; dropping a still-live `CollectionSession` also restores Idle state (`stw_in_progress=false`, lock released).
 - Orchestrates STW collection via `collect_all_arenas` using a phase-based approach. In `Executor::perform_full_gc` the `CollectionSession` and the `StopTheWorldGuard` are bound together into a `GcCycleGuard` (which enforces drop order: session cleanup before thread resume), and `collect_all_arenas` is invoked through that guard:
+  Below, "owner" means the owner's thread, or the initiator for an arena that it holds.
   1. **MarkAll and fixed point:** Trace local roots, propagate cross-arena edges, and repeatedly
      activate live dependent keys and trace their values in the owning arenas.
   2. **ClearWeak:** Each owner clears dead short weak targets and dependent pairs before any

@@ -6,6 +6,18 @@ use dotnet_types::{TypeDescription, generics::GenericLookup};
 use dotnetdll::prelude::*;
 use std::{cell::Cell, rc::Rc};
 
+impl Executor {
+    /// Lets a hook use the arena in the middle of a native call.
+    fn outside_native<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        #[cfg(feature = "multithreading")]
+        self.owner.put_back(self.own_thread.leave());
+        let result = f(self);
+        #[cfg(feature = "multithreading")]
+        self.own_thread.enter(self.owner.take().unwrap());
+        result
+    }
+}
+
 /// The two ways IL calls native code.
 #[derive(Clone, Copy, Debug)]
 enum Site {
@@ -124,22 +136,31 @@ fn with_argument<R>(
     f: impl for<'gc> FnOnce(&gc_arena::Mutation<'gc>, dotnet_value::object::ObjectHandle<'gc>) -> R,
 ) -> R {
     executor
-        .with_arena(|arena| {
-            arena.mutate(|gc, engine| {
-                let execution = &engine.stack.execution;
-                assert!(matches!(
-                    execution.call_state.native_call,
-                    NativeCallState::Running(_)
-                ));
-                let Some(StackValue::ObjectRef(ObjectRef(Some(array)))) =
-                    execution.evaluation_stack.stack.last()
-                else {
-                    panic!("the argument left the evaluation stack");
-                };
-                f(gc, *array)
+        .outside_native(|executor| {
+            executor.with_arena(|arena| {
+                arena.mutate(|gc, engine| {
+                    let execution = &engine.stack.execution;
+                    assert!(matches!(
+                        execution.call_state.native_call,
+                        NativeCallState::Running(_)
+                    ));
+                    let Some(StackValue::ObjectRef(ObjectRef(Some(array)))) =
+                        execution.evaluation_stack.stack.last()
+                    else {
+                        panic!("the argument left the evaluation stack");
+                    };
+                    f(gc, *array)
+                })
             })
         })
         .unwrap()
+}
+
+fn argument_address(executor: &mut Executor) -> usize {
+    with_argument(executor, |_, array| {
+        // SAFETY: F10.RawMemoryAccessValid — the address is compared, not accessed.
+        unsafe { array.borrow().storage.raw_data_ptr() }.addr()
+    })
 }
 
 #[test]
@@ -169,15 +190,9 @@ fn the_arena_and_the_arguments_are_free_during_a_native_call() {
 #[test]
 fn an_argument_keeps_its_address_through_a_collection() {
     let result = run(Site::PInvoke, |executor, _| {
-        let address = |executor: &mut Executor| {
-            with_argument(executor, |_, array| {
-                // SAFETY: F10.RawMemoryAccessValid — the address is compared, not accessed.
-                unsafe { array.borrow().storage.raw_data_ptr() }.addr()
-            })
-        };
-        let before = address(executor);
-        executor.perform_full_gc().unwrap();
-        assert_eq!(address(executor), before);
+        let before = argument_address(executor);
+        executor.outside_native(Executor::perform_full_gc).unwrap();
+        assert_eq!(argument_address(executor), before);
     });
     assert!(matches!(result, ExecutorResult::Exited(7)), "{result:?}");
 }
@@ -192,4 +207,93 @@ fn a_native_call_sees_the_errno_of_the_one_before() {
     });
     assert!(matches!(result, ExecutorResult::Exited(7)), "{result:?}");
     assert_eq!(seen.get(), Some(9));
+}
+
+#[cfg(feature = "multithreading")]
+mod other_threads {
+    use super::*;
+    use crate::{
+        gc::coordinator::GcCycleGuard, test_utils::reply_wait,
+        threading::native::HELD_WAIT_TEST_HOOK,
+    };
+    use std::{
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        },
+        thread,
+        time::Duration,
+    };
+
+    #[test]
+    fn a_collection_on_another_thread_keeps_the_arguments() {
+        for site in [Site::PInvoke, Site::Calli] {
+            let result = run(site, |executor, _| {
+                let before = argument_address(executor);
+                let garbage = executor.outside_native(|executor| {
+                    executor_collection_tests::allocate_unrooted(executor).1
+                });
+                let shared = Arc::clone(&executor.shared);
+                thread::spawn(move || {
+                    let mut collector = Executor::new(shared);
+                    collector.perform_full_gc().unwrap();
+                })
+                .join()
+                .unwrap();
+                assert_eq!(argument_address(executor), before);
+                with_argument(executor, |gc, array| {
+                    let mut array = dotnet_utils::gc::ThreadSafeLock::borrow_mut(array, gc);
+                    let HeapStorage::Vec(array) = &mut array.storage else {
+                        panic!("not an array");
+                    };
+                    array.get_mut()[1] += 10;
+                });
+                executor.outside_native(|executor| {
+                    assert_eq!(executor_collection_tests::probe(executor, garbage), None);
+                });
+            });
+            assert!(
+                matches!(result, ExecutorResult::Exited(27)),
+                "{site:?}: {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_call_that_returns_during_a_collection_waits_for_its_end() {
+        fn recv(receiver: &mpsc::Receiver<()>) {
+            receiver
+                .recv_timeout(reply_wait(Duration::from_secs(30)))
+                .unwrap();
+        }
+
+        let collected = Arc::new(AtomicBool::new(false));
+        let mut collector = None;
+        let result = run(Site::PInvoke, move |executor, _| {
+            if let Some(collector) = collector.take() {
+                // The second call. The thread has executed IL since the first one.
+                assert!(collected.load(Ordering::Acquire));
+                thread::JoinHandle::<()>::join(collector).unwrap();
+                return;
+            }
+            let (held_tx, held_rx) = mpsc::channel();
+            let (waiting_tx, waiting_rx) = mpsc::channel();
+            let shared = Arc::clone(&executor.shared);
+            let done = Arc::clone(&collected);
+            collector = Some(thread::spawn(move || {
+                let executor = Executor::new(Arc::clone(&shared));
+                let session = shared.gc_coordinator.begin_collection().unwrap();
+                let stw = shared.thread_manager.request_stop_the_world();
+                held_tx.send(()).unwrap();
+                // The call has returned, and its thread waits for the arena.
+                recv(&waiting_rx);
+                let mut cycle = GcCycleGuard::new(session, stw);
+                cycle.collect_all_arenas(executor.thread_id);
+                done.store(true, Ordering::Release);
+            }));
+            HELD_WAIT_TEST_HOOK.set(Some(Box::new(move || waiting_tx.send(()).unwrap())));
+            recv(&held_rx);
+        });
+        assert!(matches!(result, ExecutorResult::Exited(7)), "{result:?}");
+    }
 }
