@@ -1,8 +1,7 @@
 use crate::{
     call_types::{
-        AlignedReturnBuffer, PInvokeTypedReferenceAbi, TempBuffer, WriteBackSource,
-        apply_write_backs, copy_value_type_return_data, ffi_cif_return_layout,
-        validate_typed_return_abi,
+        AlignedReturnBuffer, CopiedRef, PInvokeTypedReferenceAbi, TempBuffer,
+        copy_value_type_return_data, ffi_cif_return_layout, validate_typed_return_abi,
     },
     loader::NativeLibraries,
     marshal::param_to_type,
@@ -13,8 +12,6 @@ use dotnet_types::{
     generics::ConcreteType,
     members::MethodDescription,
 };
-#[cfg(test)]
-use dotnet_utils::ByteOffset;
 use dotnet_utils::gc::ThreadSafeReadGuard;
 use dotnet_value::{
     StackValue,
@@ -482,8 +479,7 @@ struct PInvokeCallData<'a, 'gc> {
     cif: &'a Cif,
     target_fn: unsafe extern "C" fn(),
     arg_ptrs: &'a mut [*mut c_void],
-    write_backs: &'a [(WriteBackSource<'gc>, usize, usize)],
-    temp_buffers: &'a [TempBuffer],
+    copied_refs: &'a [CopiedRef<'gc>],
 }
 
 fn invoke_ffi_call_with_write_backs<'gc>(
@@ -506,8 +502,12 @@ fn invoke_ffi_call_with_write_backs<'gc>(
         );
     }
 
-    apply_write_backs(ctx, call_data.write_backs, call_data.temp_buffers)
-        .map_err(|e| StepResult::Error(e.into()))
+    for copied in call_data.copied_refs {
+        copied
+            .write_back(ctx)
+            .map_err(|e| StepResult::Error(e.into()))?;
+    }
+    Ok(())
 }
 
 fn read_pinvoke_return<'gc, T>(
@@ -972,7 +972,11 @@ fn marshal_and_call<'gc>(
         },
     };
     let mut temp_buffers: Vec<TempBuffer> = vec![];
-    let mut write_backs: Vec<(WriteBackSource<'gc>, usize, usize)> = vec![];
+    #[cfg_attr(
+        not(feature = "multithreading"),
+        expect(unused_mut, reason = "a single-threaded VM has no other arena")
+    )]
+    let mut copied_refs: Vec<CopiedRef<'gc>> = vec![];
     let mut arg_buffer_map: Vec<Option<usize>> = vec![None; arg_count];
     let mut arg_ptrs: Vec<*mut c_void> = vec![std::ptr::null_mut(); arg_count];
 
@@ -1167,76 +1171,9 @@ fn marshal_and_call<'gc>(
                 };
             }
             StackValue::ManagedPtr(p) => {
-                let buf_len = ffi_size;
-                let mut buf = vec![0u8; buf_len];
-                if buf.is_empty() {
-                    buf.push(0);
-                }
-
-                let is_ref = matches!(p_type, ParameterType::Ref(_));
-
-                if is_ref {
-                    if matches!(p.origin(), PointerOrigin::FrameHome(_)) {
-                        // A frame-home byref is read through its frame check: the whole native
-                        // buffer must lie inside the live frame's home block.
-                        // SAFETY: F10.FrameHomeChecked — `read_bytes` resolves the frame-home
-                        // origin through its live frame and checks the range before copying.
-                        let read = unsafe {
-                            ctx.read_bytes(
-                                p.origin().clone(),
-                                dotnet_vm_ops::vm_try!(p.byte_offset()),
-                                &mut buf[..buf_len],
-                            )
-                        };
-                        if let Err(error) = read {
-                            return StepResult::Error(error.into());
-                        }
-                    } else {
-                        #[expect(
-                            clippy::multiple_unsafe_ops_per_block,
-                            reason = "the explicitly clamped managed read and copy share one bounds proof"
-                        )]
-                        // SAFETY: F10.RawMemoryAccessValid — For Heap/CrossArena origins,
-                        // `with_data_up_to` clamps to the actual payload extent (not accounting
-                        // `size_bytes()`) while the read guard is held. Other origins read through
-                        // the cached address, whose range the P/Invoke caller supplies. The
-                        // destination buffer is at least `buf_len` bytes and
-                        // its untouched tail remains zero-filled.
-                        unsafe {
-                            p.with_data_up_to(buf_len, |data| {
-                                std::ptr::copy_nonoverlapping(
-                                    data.as_ptr(),
-                                    buf.as_mut_ptr(),
-                                    data.len(),
-                                );
-                            });
-                        }
-                    }
-                    temp_buffers.push(TempBuffer::Bytes(buf));
-                    let buf_idx = temp_buffers.len() - 1;
-                    arg_buffer_map[i] = Some(buf_idx);
-
-                    if let Some(owner) = p.owner() {
-                        ctx.pin_object(owner);
-                        pinned_objects.push(owner);
-                    }
-
-                    write_backs.push((
-                        WriteBackSource::Managed(
-                            p.origin().clone(),
-                            dotnet_vm_ops::vm_try!(p.byte_offset()),
-                        ),
-                        buf_idx,
-                        buf_len,
-                    ));
-
-                    arg_ptrs[i] = match set_bytes_arg_ptr(&temp_buffers[buf_idx]) {
-                        Ok(ptr) => ptr,
-                        Err(e) => return e,
-                    };
-                } else {
-                    #[cfg(feature = "multithreading")]
-                    if matches!(p.origin(), PointerOrigin::CrossArenaObjectRef(_)) {
+                #[cfg(feature = "multithreading")]
+                if matches!(p.origin(), PointerOrigin::CrossArenaObjectRef(_)) {
+                    if !matches!(p_type, ParameterType::Ref(_)) {
                         return StepResult::Error(
                             ExecutionError::InvalidCil(
                                 "cross-arena pointers cannot escape to native code".into(),
@@ -1244,61 +1181,21 @@ fn marshal_and_call<'gc>(
                             .into(),
                         );
                     }
-                    if let Some(owner) = p.owner() {
-                        ctx.pin_object(owner);
-                        pinned_objects.push(owner);
-                    }
-                    let frame_home_address = match p.origin() {
-                        PointerOrigin::FrameHome(_) => match live_frame_home_address(ctx, p) {
-                            Ok(address) => Some(address),
-                            Err(error) => return error,
-                        },
-                        _ => None,
-                    };
-
-                    #[expect(
-                        clippy::multiple_unsafe_ops_per_block,
-                        reason = "heap observation and cached-address forwarding share one managed-pointer marshaling proof"
-                    )]
-                    let ptr =
-                        // SAFETY: F10.RawMemoryAccessValid — The explicit Heap-owner branch
-                        // observes the retained allocation base; that address itself is not a
-                        // root/guard or access right. Its pin/guard is retained separately in
-                        // `local_guards`. A frame-home address was checked against its live
-                        // frame above. Other accepted origins forward their cached address,
-                        // whose lifetime the P/Invoke caller supplies. CrossArena escape is
-                        // rejected above; Transient clones share their owner.
-                        unsafe {
-                        if let Some(address) = frame_home_address {
-                            address
-                        } else if let PointerOrigin::Heap(obj) = p.origin() {
-                            if let Some(h) = obj.0 {
-                                let guard = PinnedGuard::new(h);
-                                let ptr = guard
-                                    .guard
-                                    .storage
-                                    .observe_address(dotnet_vm_ops::vm_try!(p.byte_offset()).as_usize())
-                                    .map_or(std::ptr::null_mut(), NonNull::as_ptr);
-                                local_guards.push(guard);
-                                ptr
-                            } else {
-                                // SAFETY: F10.RawMemoryAccessValid — A handle-less Heap origin
-                                // reaches this raw-address fallback only. Rebuilding
-                                // its address from integer bits does not root an allocation or grant
-                                // access; native-call validity remains the caller's contract.
-                                unmanaged_ptr_from_addr(dotnet_vm_ops::vm_try!(p.byte_offset()).as_usize())
-                            }
-                        } else {
-                            dotnet_vm_ops::vm_try!(p.byte_offset());
-                            p.with_data(0, |data| data.as_ptr().cast_mut())
-                        }
-                    };
-
-                    // SAFETY: F10.RawMemoryAccessValid — The explicit Heap owner is pinned
-                    // and its guard remains in `local_guards`; the raw address itself does
-                    // not provide that lifetime or an access right. For other origins the
-                    // P/Invoke caller supplies native-call validity. Transient clones share
-                    // their owner; CrossArena escape is rejected above.
+                    // Native code can index past the referenced element, as with
+                    // `ref buffer[0]`, so the copy extends to the end of the object.
+                    // SAFETY: F10.RawMemoryAccessValid — a cross-arena read is clamped to the
+                    // payload while its lease and read guard are held.
+                    let original = unsafe { p.with_data_up_to(usize::MAX, <[u8]>::to_vec) };
+                    let mut copy = original.clone();
+                    let ptr = copy.as_mut_ptr();
+                    copied_refs.push(CopiedRef {
+                        origin: p.origin().clone(),
+                        offset: dotnet_vm_ops::vm_try!(p.byte_offset()),
+                        original,
+                        copy,
+                    });
+                    // SAFETY: F10.RawMemoryAccessValid — `copied_refs` keeps the copy allocated
+                    // until its changes are written back after the call.
                     if let Err(e) = unsafe {
                         push_ptr_arg(
                             &mut temp_buffers,
@@ -1310,6 +1207,74 @@ fn marshal_and_call<'gc>(
                     } {
                         return e;
                     }
+                    continue;
+                }
+                if let Some(owner) = p.owner() {
+                    ctx.pin_object(owner);
+                    pinned_objects.push(owner);
+                }
+                let frame_home_address = match p.origin() {
+                    PointerOrigin::FrameHome(_) => match live_frame_home_address(ctx, p) {
+                        Ok(address) => Some(address),
+                        Err(error) => return error,
+                    },
+                    _ => None,
+                };
+
+                #[expect(
+                    clippy::multiple_unsafe_ops_per_block,
+                    reason = "heap observation and cached-address forwarding share one managed-pointer marshaling proof"
+                )]
+                let ptr =
+                    // SAFETY: F10.RawMemoryAccessValid — The explicit Heap-owner branch
+                    // observes the retained allocation base; that address itself is not a
+                    // root/guard or access right. Its pin/guard is retained separately in
+                    // `local_guards`. A frame-home address was checked against its live
+                    // frame above. Other accepted origins forward their cached address,
+                    // whose lifetime the P/Invoke caller supplies. CrossArena escape is
+                    // rejected above; Transient clones share their owner.
+                    unsafe {
+                    if let Some(address) = frame_home_address {
+                        address
+                    } else if let PointerOrigin::Heap(obj) = p.origin() {
+                        if let Some(h) = obj.0 {
+                            let guard = PinnedGuard::new(h);
+                            let ptr = guard
+                                .guard
+                                .storage
+                                .observe_address(dotnet_vm_ops::vm_try!(p.byte_offset()).as_usize())
+                                .map_or(std::ptr::null_mut(), NonNull::as_ptr);
+                            local_guards.push(guard);
+                            ptr
+                        } else {
+                            // SAFETY: F10.RawMemoryAccessValid — A handle-less Heap origin
+                            // reaches this raw-address fallback only. Rebuilding
+                            // its address from integer bits does not root an allocation or grant
+                            // access; native-call validity remains the caller's contract.
+                            unmanaged_ptr_from_addr(dotnet_vm_ops::vm_try!(p.byte_offset()).as_usize())
+                        }
+                    } else {
+                        dotnet_vm_ops::vm_try!(p.byte_offset());
+                        // Null for a null byref.
+                        p.observe_address().map_or(std::ptr::null_mut(), NonNull::as_ptr)
+                    }
+                };
+
+                // SAFETY: F10.RawMemoryAccessValid — The explicit Heap owner is pinned
+                // and its guard remains in `local_guards`; the raw address itself does
+                // not provide that lifetime or an access right. For other origins the
+                // P/Invoke caller supplies native-call validity. Transient clones share
+                // their owner; CrossArena escape is rejected above.
+                if let Err(e) = unsafe {
+                    push_ptr_arg(
+                        &mut temp_buffers,
+                        &mut arg_buffer_map,
+                        &mut arg_ptrs,
+                        i,
+                        ptr,
+                    )
+                } {
+                    return e;
                 }
             }
             StackValue::UninitializedTypedRef => {
@@ -1332,8 +1297,7 @@ fn marshal_and_call<'gc>(
         cif: &cif,
         target_fn,
         arg_ptrs: arg_ptrs.as_mut_slice(),
-        write_backs: &write_backs,
-        temp_buffers: &temp_buffers,
+        copied_refs: &copied_refs,
     };
 
     let call_result = handle_pinvoke_return(ctx, return_signature, arg_count, &mut call_data);
@@ -1346,12 +1310,8 @@ fn marshal_and_call<'gc>(
 }
 
 #[cfg(test)]
-use crate::call_types::apply_write_backs_with;
-
-#[cfg(test)]
 mod tests {
     use super::*;
-    use dotnet_types::error::MemoryAccessError;
     use std::mem::{align_of, size_of};
 
     /// Native escape is
@@ -1360,7 +1320,7 @@ mod tests {
     #[test]
     fn arena_identity_native_escape_preflight() {
         use dotnet_utils::{
-            ArenaId,
+            ArenaId, ByteOffset,
             gc::{ThreadSafeLock, register_arena, try_acquire_lease, unregister_arena},
             sync::{Arc, AtomicBool},
         };
@@ -1406,45 +1366,16 @@ mod tests {
     }
 
     #[test]
-    fn by_ref_write_back_propagates_managed_write_failures() {
-        let temp_buffers = vec![TempBuffer::Bytes(vec![1, 2, 3, 4])];
-        let write_backs = vec![(
-            WriteBackSource::Managed(PointerOrigin::Unmanaged, ByteOffset::new(0)),
-            0usize,
-            4usize,
-        )];
-
-        let err = apply_write_backs_with(&write_backs, &temp_buffers, |_origin, _offset, _data| {
-            Err(MemoryAccessError::InvalidOrigin)
-        })
-        .expect_err("managed write-back failure should be surfaced");
-
-        assert_eq!(err, MemoryAccessError::InvalidOrigin);
-    }
-
-    #[test]
-    fn by_ref_write_back_sends_managed_bytes_and_offset_to_writer() {
-        let temp_buffers = vec![TempBuffer::Bytes(vec![9, 8, 7, 6])];
-        let origin = PointerOrigin::Unmanaged;
-        let offset = ByteOffset::new(12);
-        let write_backs = vec![(
-            WriteBackSource::Managed(origin.clone(), offset),
-            0usize,
-            4usize,
-        )];
-        let mut observed = None;
-
-        apply_write_backs_with(
-            &write_backs,
-            &temp_buffers,
-            |actual_origin, actual_offset, data| {
-                observed = Some((actual_origin.clone(), actual_offset, data.to_vec()));
-                Ok(())
-            },
-        )
-        .expect("managed write-back should reach the writer");
-
-        assert_eq!(observed, Some((origin, offset, vec![9, 8, 7, 6])));
+    fn only_bytes_changed_by_native_code_are_written_back() {
+        use crate::call_types::changed_runs;
+        let runs = |current: &[u8]| {
+            changed_runs(&[1, 2, 3, 4, 5], current)
+                .map(|(start, bytes)| (start, bytes.to_vec()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(runs(&[1, 2, 3, 4, 5]), []);
+        assert_eq!(runs(&[9, 2, 8, 7, 5]), [(0, vec![9]), (2, vec![8, 7])]);
+        assert_eq!(runs(&[1, 2, 3, 4, 6]), [(4, vec![6])]);
     }
 
     #[test]

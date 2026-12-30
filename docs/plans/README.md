@@ -270,9 +270,14 @@ Evidence and IDs (p01…, R01…) are defined in the
   `stind.i8` into a 4-byte homed local) is unverified: natively it fails the frame-home bounds
   check with an `AccessViolationException` the mock CoreLib cannot resolve, and its Miri outcome is
   unknown.
-- **Native call boundary:** payload addresses, ABI returns, by-ref/out copy-back and pinned
-  lifetime for P/Invoke (R06/R07). The current cross-arena raw-escape and by-value
-  managed-pointer aggregate rejections stay until this is done.
+- **Native call boundary:** payload addresses, ABI returns, conversion of by-ref arguments and
+  pinned lifetime for P/Invoke (R06/R07). The current cross-arena raw-escape and by-value
+  managed-pointer aggregate rejections stay until this is done. A `ref` or `out` argument passes the
+  address of the variable. `dotnet` converts some types instead: native code that writes a 4-byte
+  `BOOL` to an `out bool` overwrites the three bytes after it here, and `ref string` passes the address
+  of the reference (from the code, not reproduced). A `ref` into an object of another thread's arena
+  passes a copy of the object from that address on; native code cannot keep the pointer, and other
+  threads see its writes when the call returns.
 - **Shared raw-memory access:** one protocol for competing plain, volatile, atomic, block and
   raw-alias accesses to shared storage (heap, statics) under `multithreading` (R09/R12).
   `FieldStorage`'s aligned byte-to-integer atomic path also discards pointer provenance when

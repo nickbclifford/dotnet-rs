@@ -1,5 +1,6 @@
 use dotnet_types::TypeDescription;
 use dotnet_types::error::ExecutionError;
+use dotnet_types::error::MemoryAccessError;
 use dotnet_utils::ByteOffset;
 use dotnet_value::pointer::PointerOrigin;
 use dotnet_vm_ops::ops::PInvokeContext;
@@ -10,8 +11,46 @@ use std::{
     ptr::NonNull,
 };
 
-pub(crate) enum WriteBackSource<'gc> {
-    Managed(PointerOrigin<'gc>, ByteOffset),
+/// A `ref` argument into another thread's arena. Native code receives the address of `copy`,
+/// because a lease on that arena cannot last for the whole call.
+pub(crate) struct CopiedRef<'gc> {
+    pub(crate) origin: PointerOrigin<'gc>,
+    pub(crate) offset: ByteOffset,
+    pub(crate) original: Vec<u8>,
+    pub(crate) copy: Vec<u8>,
+}
+
+impl<'gc> CopiedRef<'gc> {
+    /// Writes back only the bytes native code changed, so that a concurrent write to the rest
+    /// of the object is not undone.
+    pub(crate) fn write_back(
+        &self,
+        ctx: &mut dyn PInvokeContext<'gc>,
+    ) -> Result<(), MemoryAccessError> {
+        for (start, bytes) in changed_runs(&self.original, &self.copy) {
+            let offset = self.offset + ByteOffset::new(start);
+            // SAFETY: F10.RawMemoryAccessValid — the origin owns its storage, and the memory
+            // layer checks the range against it.
+            unsafe { ctx.write_bytes(self.origin.clone(), offset, bytes) }?;
+        }
+        Ok(())
+    }
+}
+
+/// The maximal runs of bytes in `current` that differ from `original`, with their offsets.
+pub(crate) fn changed_runs<'a>(
+    original: &'a [u8],
+    current: &'a [u8],
+) -> impl Iterator<Item = (usize, &'a [u8])> {
+    let changed = move |i: &usize| original[*i] != current[*i];
+    let mut next = 0;
+    std::iter::from_fn(move || {
+        let start = (next..current.len()).find(changed)?;
+        next = (start..current.len())
+            .find(|i| !changed(i))
+            .unwrap_or(current.len());
+        Some((start, &current[start..next]))
+    })
 }
 
 /// Native, call-scoped representation of a `typedref` input parameter.
@@ -234,66 +273,4 @@ pub(crate) fn validate_typed_return_abi<T>(cif: &Cif) -> Result<(), ExecutionErr
 pub(crate) fn copy_value_type_return_data(dest: &mut [u8], src: &[u8]) {
     let copy_len = std::cmp::min(dest.len(), src.len());
     dest[..copy_len].copy_from_slice(&src[..copy_len]);
-}
-
-pub(crate) fn apply_write_backs_with<'gc, F>(
-    write_backs: &[(WriteBackSource<'gc>, usize, usize)],
-    temp_buffers: &[TempBuffer],
-    mut write_managed: F,
-) -> Result<(), dotnet_types::error::MemoryAccessError>
-where
-    F: FnMut(
-        &PointerOrigin<'gc>,
-        ByteOffset,
-        &[u8],
-    ) -> Result<(), dotnet_types::error::MemoryAccessError>,
-{
-    for (source, buf_idx, len) in write_backs {
-        let Some(temp) = temp_buffers.get(*buf_idx) else {
-            return Err(dotnet_types::error::MemoryAccessError::BoundsCheck {
-                offset: *buf_idx,
-                size: 1,
-                len: temp_buffers.len(),
-            });
-        };
-        let buf = match temp {
-            TempBuffer::Bytes(buf) => buf.as_slice(),
-            _ => {
-                return Err(dotnet_types::error::MemoryAccessError::TypeMismatch(
-                    format!(
-                        "P/Invoke temp buffer bytes expected, got {}",
-                        temp.kind_name()
-                    )
-                    .into(),
-                ));
-            }
-        };
-        if *len > buf.len() {
-            return Err(dotnet_types::error::MemoryAccessError::BoundsCheck {
-                offset: 0,
-                size: *len,
-                len: buf.len(),
-            });
-        }
-
-        match source {
-            WriteBackSource::Managed(origin, offset) => {
-                write_managed(origin, *offset, &buf[..*len])?;
-            }
-        }
-    }
-
-    Ok(())
-}
-
-pub(crate) fn apply_write_backs<'gc>(
-    ctx: &mut dyn PInvokeContext<'gc>,
-    write_backs: &[(WriteBackSource<'gc>, usize, usize)],
-    temp_buffers: &[TempBuffer],
-) -> Result<(), dotnet_types::error::MemoryAccessError> {
-    apply_write_backs_with(write_backs, temp_buffers, |origin, offset, data| {
-        // SAFETY: F10.RawMemoryAccessValid — `origin` and `offset` were captured from validated managed pointers and `data`
-        // references owned temporary storage.
-        unsafe { ctx.write_bytes(origin.clone(), offset, data) }
-    })
 }
