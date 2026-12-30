@@ -312,3 +312,99 @@ A method that awaits an incomplete `Task<int>` by invoking a `Func<Task<int>, in
   those that are not in the table.
 - Miri does not run a chain that is resumed in another arena. `suspended_chain_survives_collection` passed
   under Miri with tree borrows, with and without `multithreading`, in one arena.
+
+## Slice 4
+
+A call awaited with `ConfigureAwait(false)` costs the same as one without it: about 12,800 instructions if
+the callee does not suspend, down from more than 410,000, and about 1.086 million if it does, down from more
+than 2.5 million.
+
+### Instructions
+
+Method as for slice 1, with builds of `67f91611` and of this slice. Two runs each in alternating order,
+2026-12-29. Four cases were added to [`40-async-cost.cs`](40-async-cost.cs): `synccfg`, `syncvtcfg`,
+`suspendcfg` and `suspendvtcfg` await the callee of `sync`, `syncvt` or `suspendcall`, or a `ValueTask<int>`
+version of the last, with `ConfigureAwait(false)`.
+
+| Case | Before | After | Change | Spread |
+|---|---:|---:|---:|---:|
+| `plain` | 9,569 | 9,618 | +0.51% | 0.31% |
+| `completed` | 108,213 | 108,302 | +0.08% | 0.23% |
+| `taskleaf` | 217,116 | 217,260 | +0.07% | 0.06% |
+| `vtleaf` | 126,700 | 126,728 | +0.02% | 0.06% |
+| `sync` | 13,030 | 12,915 | −0.89% | 0.36% |
+| `syncvt` | 12,865 | 12,977 | +0.87% | 2.91% |
+| `syncdeep` | 29,148 | 29,330 | +0.62% | 0.74% |
+| `synccfg` | 440,106 | 12,787 | −97.09% | 0.18% |
+| `syncvtcfg` | 412,247 | 12,826 | −96.89% | 1.15% |
+| `suspend` | 794,036 | 794,588 | +0.07% | 0.10% |
+| `suspendcall` | 1,084,757 | 1,086,254 | +0.14% | 0.13% |
+| `suspenddeep` | 1,381,390 | 1,384,560 | +0.23% | 0.06% |
+| `suspendcfg` | 2,502,176 | 1,085,547 | −56.62% | 0.23% |
+| `suspendvtcfg` | 2,728,355 | 1,086,183 | −60.19% | 0.07% |
+
+Three of the increases are larger than their spread or close to it, so those cases were run six more times
+with each build, one after the other. The ranges do not overlap:
+
+| Case | Before | After |
+|---|---:|---:|
+| `plain` | 9,556 to 9,599 | 9,609 to 9,649 |
+| `suspendcall` | 1,082,898 to 1,084,353 | 1,084,621 to 1,086,932 |
+| `suspenddeep` | 1,381,219 to 1,383,598 | 1,384,425 to 1,385,775 |
+
+`plain` runs no code that this slice changed. A profile of both builds shows different inlining: the `stloc`
+handler calls `set_local` in the new build and had it inlined in the old one. That accounts for some of the
+50 instructions; the rest is spread over many functions. In the other two the VM now looks up the await site
+of a suspended caller to see where it continues, which is the likely cause; it was not isolated.
+
+### What Roslyn and CoreCLR do
+
+SDK 11.0.101 emits the shapes in the plan for `Task`, `Task<T>`, `ValueTask` and `ValueTask<T>`, with and
+without optimization, for static, generic, virtual, interface, `constrained.`, static abstract and delegate
+calls.
+
+Which calls CoreCLR 11.0.1 runs directly was observed with a callee that sets an `AsyncLocal`, throws and has a
+`finally`, and a caller with a filter that prints the value:
+
+| Await | Filter sees | VM before | VM after |
+|---|---|---|---|
+| `T().ConfigureAwait(false)` or `(true)`, `Task` and `ValueTask` | callee's value, before `finally` | caller's, after | as `dotnet` |
+| `(c ? T() : T2())`, arm that falls through | caller's, after `finally` | callee's, before | as `dotnet` |
+| `(c ? T() : T2()).ConfigureAwait(false)`, either arm | caller's, after | caller's, after | as `dotnet` |
+| `var v = V(); try { await v.ConfigureAwait(false); }` | caller's, after | caller's, after | as `dotnet` |
+| `T().ConfigureAwait(b)`, `b` not constant | caller's, after | caller's, after | as `dotnet` |
+| `f().ConfigureAwait(false)`, `f` a delegate or function pointer | caller's, after | caller's, after | as `dotnet` |
+| `f()`, `f` a delegate or function pointer | caller's, after | callee's, before | not changed |
+| `T().ConfigureAwait(ConfigureAwaitOptions.None)` or `ContinueOnCapturedContext` | callee's, before | caller's, after | not changed |
+
+### Behaviour that changed
+
+| Observation | `dotnet` and VM after | VM before |
+|---|---|---|
+| `var v = M(); await v.ConfigureAwait(false); v.Result`, `M` returning 2 | 0 | 2 |
+| `AsyncLocal` notifications when nested methods that set 1, 2 and 3 and await with `ConfigureAwait(false)` suspend | `3->0` | `3->2`, `2->1`, `1->0` |
+| Where a caller with `ConfigureAwait(false)` continues if its callee finished on a custom `TaskScheduler` | the thread pool, default scheduler | that scheduler |
+
+The third row is from `pool/configure_await_leaves_context_42.cs`; the scheduler there runs tasks inline. The
+fixture printed the same lines in 40 runs on `dotnet` and 40 on the VM.
+
+### Differences from `dotnet` that remain
+
+- A call through a delegate or function pointer, awaited without `ConfigureAwait`, runs its target directly,
+  since slice 2.
+- `ConfigureAwait(ConfigureAwaitOptions)` with the constant 0 or 1 takes the task path. The JIT checks only
+  the name of `ConfigureAwait` and the constant.
+- The local after `ConfigureAwait` for a callee that is not runtime-async. Each of these left the local at its
+  default on `dotnet`, and holds the value on the VM: a method that returns `new ValueTask<int>(5)`, a state
+  machine, a method over an existing task, virtual overrides that are not async, `MemoryStream.ReadAsync` and
+  `ValueTask.FromResult`. For a delegate call, a constructor and a generic method that returns its argument
+  both write it.
+- `Task t = M(); await t.ConfigureAwait(false);` with `M` returning `Task<int>` throws
+  `InvalidProgramException` on `dotnet` and runs on the VM (decision 4).
+
+### Not measured or tested
+
+- Wall time and other programs. No code outside the await-site scan and the queries about suspended callers
+  changed.
+- Miri runs `suspended_chain_survives_collection`, whose caller now has an await site, but no caller with
+  `ConfigureAwait(false)`.

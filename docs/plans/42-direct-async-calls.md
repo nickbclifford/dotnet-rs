@@ -1,6 +1,6 @@
 # Direct async-to-async calls
 
-**Status:** In progress; slices 1, 2 and 3 done
+**Status:** In progress; slices 1 to 4 done
 **Outcome:** A runtime-async method that calls another one and awaits it at once runs it as an ordinary
 callee, with no activation and no task, whether or not it suspends. Every other way to reach the method
 still produces a task. Results, exceptions, stack traces, context flow and the thread or context each
@@ -46,7 +46,9 @@ Out:
   used for semantics only. Nothing here runs or models `Continuation`, `AsyncSuspend` or `TailAwait`.
 - **Deferred activation**, until slice 5 has measured what is left for it.
 - **`ConfigureAwait(ConfigureAwaitOptions)`** and a `ConfigureAwait` whose argument is not a constant.
-  They keep the task path, which handles every option.
+  They keep the task path, which handles every option. CoreCLR 11.0.1 does run a call awaited with the
+  constant `ConfigureAwaitOptions.None` or `ContinueOnCapturedContext` directly; the difference is under
+  "Not yet planned".
 - **State-machine and non-async callees.** They return a real task, and there is nothing to skip.
 - **`Exception.StackTrace` as a string.** It loses the captured frames at any `ExceptionDispatchInfo`
   rethrow, a separate entry under "Not yet planned". Fixtures here compare `new StackTrace(e)`.
@@ -64,13 +66,24 @@ which dotnetdll folds into the instruction.
 | `await TaskM().ConfigureAwait(false)` | `M; ldc.i4.0; callvirt ConfigureAwait(bool); call Await` | `M` + 3 |
 | `await ValueTaskM().ConfigureAwait(false)` | `M; stloc x; ldloca x; ldc.i4.0; call ConfigureAwait(bool); call Await` | `M` + 5 |
 
-Generic, virtual, interface, static abstract, struct-receiver and delegate calls all produce the first
-row. A task kept in a local (`var t = M(); return await t;`) also does in Release, because Roslyn removes
-the local; in Debug the `stloc`/`ldloc` pair stays and the site is not recognised. In `await (c ? M(1) :
-M(2))` only the arm that falls through to `Await` is recognised. The other branches to it with a task on
-the stack, which stays valid because the `Await` instruction is not changed.
+Slice 4 compiled each kind of call with and without optimization and got these shapes in both.
 
-CoreCLR's JIT matches the same three shapes (`impMatchTaskAwaitPattern`, `jit/importer.cpp`).
+Generic, virtual, interface, static abstract, struct-receiver and delegate calls all produce the same
+rows. A task kept in a local (`var t = M(); return await t;`) also does in Release, because Roslyn removes
+the local; in Debug the `stloc`/`ldloc` pair stays and the site is not recognised. A `ValueTask` kept in a
+local before `ConfigureAwait` has the third row in both.
+
+CoreCLR's JIT matches the same three shapes (`impMatchTaskAwaitPattern`, `jit/importer.cpp`), and only
+within one basic block. So a site is not recorded if a branch leads into it, or if a protected region or
+handler begins or ends inside it. Two cases follow, and probes on 11.0.1 show a task in both:
+
+- In `await (c ? M(1) : M(2))` one arm falls through to the await and the other branches to it. Neither is
+  recognised. Slice 2 recognised the first.
+- In `var v = M(); try { await v.ConfigureAwait(false); } catch { }` the region begins at the `ldloca`.
+
+After a call through a delegate or a function pointer CoreCLR recognises nothing: the filter of a caller
+runs after the callee's `finally`, and the local of the third row gets the value task. The last two rows
+follow it. The first row does not since slice 2, which is under "Not yet planned".
 
 **When.** `build_method_info` scans the instructions of a runtime-async method
 (`crates/dotnet-vm/src/async_body.rs`) and stores the result in `MethodInfo::async_body`, which the VM
@@ -86,8 +99,8 @@ struct AsyncBody {
 struct AwaitSite {
     call: usize,            // index of M
     awaited: usize,         // index of the Await call
-    expects: AsyncReturn,   // the task kind that the Await overload takes
-    continue_on: ContinueOn, // added by slice 4
+    expects: AsyncReturn,   // the task kind that is awaited
+    continue_on: ContinueOn,
 }
 enum ContinueOn { CapturedContext, AnyContext }
 ```
@@ -95,9 +108,10 @@ enum ContinueOn { CapturedContext, AnyContext }
 `runs_directly` is false for a body that contains `jmp`, which replaces the frame that holds the contexts.
 In slice 2 it was also false for a body that names an `AsyncHelpers` member. A `tail.` call from a direct callee runs as an ordinary call for the same reason.
 
-`Await` and `ConfigureAwait` are identified by resolving their tokens, after a check on the member name.
-`locate_method` already sends every reference to `AsyncHelpers` to the replacement type, so there is one
-type to compare with. A site inside a `catch`, `filter`, `finally` or `fault` handler is not recorded: a
+`Await` and `ConfigureAwait` are identified by resolving their tokens, after a check on the name of the
+declaring type or of the member. `locate_method` already sends every reference to `AsyncHelpers` to the
+replacement type, so there is one type to compare with. `ConfigureAwait` must take a `bool`, and the
+`Await` overload must take what that `ConfigureAwait` returns. A site inside a `catch`, `filter`, `finally` or `fault` handler is not recorded: a
 suspension is invalid there, and the task path reports it from the right method.
 
 **At the call.** `install_invocation_frame` is where every dispatch path meets and where a runtime-async
@@ -126,7 +140,8 @@ The VM moves the caller's instruction index from the call to the `Await` and ins
 frame with that instruction as its return destination. The callee's IL already returns the bare `T`, or
 nothing, which is what the `Await` call would return. So `ret` is an ordinary return, an exception
 unwinds by the ordinary rules, and no filter or `finally` needs special handling. The call and its
-`Await` cannot be in different protected regions, because the stack is empty where a region begins.
+`Await` are in the same protected regions, because a site lies in one basic block. The local of the
+value-task shape is not written and keeps what it held before (decision 3).
 
 One thing does need work. A callee's changes to `ExecutionContext` and `SynchronizationContext` must not
 reach its caller. `AsyncMethodBuilderCore.Start` ensures that today. A frame therefore records how it
@@ -241,6 +256,11 @@ because a caller that is passed over is never posted to its context.
 | A non-default `TaskScheduler` | never decided here | the scheduler, which may run it inline |
 | Neither, or `AnyContext` | no derived context and no scheduler is current | the thread pool, local queue |
 
+`AnyContext` is not saved with the caller. A saved caller is at its `Await` instruction, so the VM finds the
+site again from the instruction index (`AsyncBody::await_site_awaited_at`). `CapturedContextOf` returns null
+for such a caller, and `Suspended` makes no `SchedulerReturn` for it. The caller's execution context is
+restored as for any other.
+
 For the scheduler row the activation registers with a `TaskCompletionSource` when it suspends
 (`SchedulerReturn`), and completes it to continue. CoreLib's own awaiter then makes the choice, including
 the `TryExecuteTaskInline` call that the probe observed. `Task.RunSynchronously` would block and
@@ -330,8 +350,26 @@ every suspension 1.3% slower, so they are repeated too.
    `async/abandoned_chain_collected_42.cs` and `pool/chain_changes_threads_42.cs`. `direct_async_tests.rs`
    asserts that a callee with an await runs directly, and `stack/runtime_async_tests.rs` suspends, collects
    and resumes a two-method chain without a framework, so that Miri can run it.
-4. **`ConfigureAwait(bool)`.** The other two shapes and `ContinueOn::AnyContext`. The local that the
-   value-task shape writes is left at its default, as on CoreCLR (decision 3).
+4. **`ConfigureAwait(bool)`.** Done: the other two shapes and `ContinueOn::AnyContext`, as described under
+   "Recognising the call site" and "Suspension". A callee that does not suspend went from 440,106 to 12,787
+   instructions (`Task<int>`) and from 412,247 to 12,826 (`ValueTask<int>`); one that suspends from
+   2,502,176 to 1,085,547 and from 2,728,355 to 1,086,183. These are the costs of the same calls without
+   `ConfigureAwait` ([evidence](evidence/42-direct-async-calls.md#slice-4)).
+
+   Differences from the design as it was: a site has to lie in one basic block, which also corrects the
+   conditional expression that slice 2 recognised; calls through a delegate or function pointer are left out
+   of the two new shapes; and `AnyContext` is derived from the saved instruction index.
+
+   The local of the value-task shape keeps its earlier value, which is the default for a local assigned once.
+   CoreCLR 11.0.1 leaves the local alone for a named callee that is not runtime-async too, where the VM
+   writes it ("Not yet planned" in the [plans queue](README.md)).
+
+   Fixtures: `async/configure_await_direct_42.cs` (filter order for each shape, calls that need a task, the
+   local, each kind of dispatch), `async/configure_await_chain_42.cs` (suspended chains with captured
+   contexts and schedulers, exceptions, notifications, suppressed flow) and
+   `pool/configure_await_leaves_context_42.cs` (a caller that leaves the context or scheduler its callee
+   finished on). `async_body_tests.rs` covers the recogniser, `direct_async_tests.rs` which calls ran
+   directly, and `stack/runtime_async_tests.rs` what a suspended caller captured.
 5. **Measure and decide deferred activation.** Rerun [`40-async-cost.cs`](evidence/40-async-cost.cs)
    both ways as slice 5 of plan 40 did, with two added cases: an async method called from a non-async
    one, and one whose task is stored and then awaited. Those are the calls that still create an
@@ -386,7 +424,7 @@ The maintainer accepted all four recommendations on 2026-12-29.
    the unwinder step with a small callee set, before the activation changes. Its restriction is removed
    one slice later. Merge 2 and 3 if that temporary rule is not worth a review.
 3. **The `ValueTask` local after `ConfigureAwait`.** `var v = M(); await v.ConfigureAwait(false);` then
-   `v.Result` prints 0 on CoreCLR and 42 on the VM today. Recommended: do as CoreCLR does, since storing
+   `v.Result` prints 0 on CoreCLR and printed 42 on the VM before slice 4. Recommended: do as CoreCLR does, since storing
    a value would require making a task. The documentation already forbids reading a `ValueTask` twice.
 4. **`Task t = M(); await t;` where `M` returns `Task<int>`.** CoreCLR 11.0.1 rejects it with
    `InvalidProgramException`. Recommended: keep running it. The C# is valid and the failure looks like a
@@ -408,4 +446,5 @@ Slice 2 answered two questions that were open:
 - **Delegates.** A delegate with one target passes the caller's destination on, so the target runs
   directly. `direct_async_tests.rs` asserts it for an open static and a closed virtual target; the fixture
   runs a target closed over its first argument, a lambda and an open instance target too, without
-  asserting the path. A multicast delegate's targets return to native code and produce tasks.
+  asserting the path. A multicast delegate's targets return to native code and produce tasks. Slice 4 found
+  that CoreCLR 11.0.1 gives the single target a task too; see "Recognising the call site".

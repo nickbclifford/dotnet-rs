@@ -24,13 +24,18 @@ static class P
     static async Task<int> SyncLoop(int n) { int s = 0; for (int i = 0; i < n; i++) s += await Leaf(i); return s; }
     static async Task<int> SyncVTLoop(int n) { int s = 0; for (int i = 0; i < n; i++) s += await LeafVT(i); return s; }
     static async Task<int> SyncDeepLoop(int n) { int s = 0; for (int i = 0; i < n; i++) s += await SyncTop(i); return s; }
+    static async Task<int> SyncConfiguredLoop(int n) { int s = 0; for (int i = 0; i < n; i++) s += await Leaf(i).ConfigureAwait(false); return s; }
+    static async Task<int> SyncVTConfiguredLoop(int n) { int s = 0; for (int i = 0; i < n; i++) s += await LeafVT(i).ConfigureAwait(false); return s; }
     static async Task<int> CompletedLoop(int n) { var t = Task.FromResult(1); int s = 0; for (int i = 0; i < n; i++) s += await t; return s; }
 
     static async Task<int> SuspendLoop(int n) { int s = 0; for (int i = 0; i < n; i++) { await new Yielder(); s += i; } return s; }
     static async Task<int> SuspendLeaf(int x) { await new Yielder(); return x + 1; }
+    static async ValueTask<int> SuspendLeafVT(int x) { await new Yielder(); return x + 1; }
     static async Task<int> SuspendMid(int x) { return await SuspendLeaf(x) + 1; }
     static async Task<int> SuspendTop(int x) { return await SuspendMid(x) + 1; }
     static async Task<int> SuspendCallLoop(int n) { int s = 0; for (int i = 0; i < n; i++) s += await SuspendLeaf(i); return s; }
+    static async Task<int> SuspendConfiguredLoop(int n) { int s = 0; for (int i = 0; i < n; i++) s += await SuspendLeaf(i).ConfigureAwait(false); return s; }
+    static async Task<int> SuspendVTConfiguredLoop(int n) { int s = 0; for (int i = 0; i < n; i++) s += await SuspendLeafVT(i).ConfigureAwait(false); return s; }
     static async Task<int> SuspendDeepLoop(int n) { int s = 0; for (int i = 0; i < n; i++) s += await SuspendTop(i); return s; }
 
     static Task<int> TaskLeaf(int x) { return Task.FromResult(x + 1); }
@@ -53,9 +58,13 @@ static class P
             case "sync": t = SyncLoop(n); break;
             case "syncvt": t = SyncVTLoop(n); break;
             case "syncdeep": t = SyncDeepLoop(n); break;
+            case "synccfg": t = SyncConfiguredLoop(n); break;
+            case "syncvtcfg": t = SyncVTConfiguredLoop(n); break;
             case "completed": t = CompletedLoop(n); break;
             case "suspend": t = SuspendLoop(n); break;
             case "suspendcall": t = SuspendCallLoop(n); break;
+            case "suspendcfg": t = SuspendConfiguredLoop(n); break;
+            case "suspendvtcfg": t = SuspendVTConfiguredLoop(n); break;
             case "suspenddeep": t = SuspendDeepLoop(n); break;
             default: return 2;
         }
