@@ -200,7 +200,7 @@ Each slice runs clippy and nextest in both configurations, `scripts/check_doc_dr
    These tests load the framework and do not run under Miri.
 2. **Collections.** Done. `threading/native.rs` has the transitions: `OwnThread::enter` and `leave` for the thread,
    `HeldArenas` for the collector. `execute_gc_command` takes the owner and its arena. One `getpid()` went from 8,390 to
-   8,554 instructions (+164) and one `Console.WriteLine` did not change measurably
+   8,562 instructions (+172) and one `Console.WriteLine` did not change measurably
    ([evidence](evidence/44-native-call-threads.md#slice-2)). `collect`, `roots` and `finalizer` no longer hang in the
    collection. `collect` and `finalizer` still hang at exit, which is slice 3.
 

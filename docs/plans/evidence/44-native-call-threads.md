@@ -137,10 +137,10 @@ Collected on 2026-12-30 with the method of slice 1. "Before" is `main` at `72cf9
 
 | | Before | After | Change |
 |---|---:|---:|---:|
-| `getpid()` with its loop | 14,392, 14,380, 14,407 | 14,547, 14,544, 14,562 | |
-| the loop alone | 6,004, 6,000, 6,005 | 6,000, 6,002, 5,989 | |
-| one `getpid()` call | 8,390 | 8,554 | +164 (+2.0%) |
-| one `Console.WriteLine` | 1,399,277, 1,396,524, 1,400,041 | 1,398,616, 1,398,072, 1,398,244 | within the spread |
+| `getpid()` with its loop | 14,392, 14,380, 14,407 | 14,556, 14,552, 14,556 | |
+| the loop alone | 6,004, 6,000, 6,005 | 5,993, 5,994, 5,992 | |
+| one `getpid()` call | 8,390 | 8,562 | +172 (+2.1%) |
+| one `Console.WriteLine` | 1,399,277, 1,396,524, 1,400,041 | 1,397,852, 1,396,854, 1,398,180 | within the spread |
 
 | Case | `dotnet` | Before | After |
 |---|---|---|---|
