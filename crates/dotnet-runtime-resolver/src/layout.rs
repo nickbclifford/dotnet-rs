@@ -21,6 +21,13 @@ use tracing::trace;
 
 pub struct LayoutFactory;
 
+/// Which fields of a type a layout is for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Members {
+    Instance,
+    Static,
+}
+
 impl LayoutFactory {
     fn inline_array_length<C, L>(
         resolver: &ResolverService<C, L>,
@@ -301,7 +308,7 @@ impl LayoutFactory {
         td: TypeDescription,
         resolution: ResolutionS,
         generics: &GenericLookup,
-        predicate: &mut dyn FnMut(&Field) -> bool,
+        members: Members,
         include_base: bool,
     ) -> Result<FieldLayoutManager, TypeResolutionError>
     where
@@ -328,7 +335,7 @@ impl LayoutFactory {
                 *base_td,
                 base_td.resolution,
                 &new_lookup,
-                predicate,
+                members,
                 include_base,
             )?)
         } else {
@@ -343,7 +350,7 @@ impl LayoutFactory {
         let mut current_type_fields = vec![];
 
         for (i, f) in td.definition().fields.iter().enumerate() {
-            if !predicate(f) {
+            if f.static_member != (members == Members::Static) {
                 continue;
             }
 
@@ -388,7 +395,12 @@ impl LayoutFactory {
 
         let mut result = Self::create_field_layout(
             current_type_fields,
-            td.definition().flags.layout,
+            match members {
+                Members::Instance => td.definition().flags.layout,
+                // The layout a type declares is that of its instances (ECMA-335 II.10.1.2). A
+                // static field has no offset, also in a type with explicit layout.
+                Members::Static => Layout::Automatic,
+            },
             base_size,
             base_alignment,
         )?;
@@ -453,7 +465,7 @@ impl LayoutFactory {
             td,
             td.resolution,
             generics,
-            &mut |f| !f.static_member,
+            Members::Instance,
             include_base,
         )
     }
@@ -472,7 +484,7 @@ impl LayoutFactory {
             td,
             td.resolution,
             generics,
-            &mut |f| f.static_member,
+            Members::Static,
             false,
         )
     }

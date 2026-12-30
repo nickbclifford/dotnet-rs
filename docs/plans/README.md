@@ -403,13 +403,13 @@ Evidence and IDs (p01…, R01…) are defined in the
   CoreLib's `AsyncStateMachineBox` on the VM and `RuntimeAsyncTask` on CoreCLR 11.0.1. On a faulted or canceled `Task`
   without a result it is `Task<VoidTaskResult>` and `Task`. Status, result and exception agree
   ([evidence](evidence/43-deferred-activation.md#probes)). Plan 43 would correct the faulted one.
-- **Framework gaps found by plan 42:** causes not traced.
-  - `await foreach` over `ChannelReader<T>.ReadAllAsync()` stops the VM with "could not find virtual method
-    implementation of T0 System.Threading.Tasks.Sources.IValueTaskSource`1::GetResult(short)" if it has to
-    wait for an item. It works if the items are there already.
-  - `TarWriter.WriteEntry` and `WriteEntryAsync` stop the VM with "Invalid layout: explicit field layout
-    requires all fields to have defined offsets".
-  - A process that has created a `Socket` does not exit after `Main` returns.
+- **A thread blocked in a native call stops exit and collections:** a background thread inside a
+  P/Invoke that does not return (libc `pause()`, or the `epoll_wait` of the thread that
+  `SocketAsyncEngine` starts for the first `Socket`) keeps the process alive after `Main` returns,
+  because `Executor::wait_for_foreground_workers` waits for every worker to observe the abort
+  request. A `GC.Collect()` on another thread does not return either. `dotnet` exits and collects
+  in both cases. Found by plan 42 as "a process that has created a `Socket` does not exit"; the
+  other two gaps found there (`ChannelReader<T>.ReadAllAsync()`, `TarWriter.WriteEntry`) are fixed.
 - **Byrefs survive an await that does not suspend:** the runtime-async draft clears byref and
   byref-like locals after every suspension point, "even if the method continued executing
   synchronously". The VM zeroes them only when frames are detached

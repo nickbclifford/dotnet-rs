@@ -218,6 +218,56 @@ where
         }))
     }
 
+    /// The declaration to compare candidates in `this_type` against, for a dispatch that allows
+    /// variance.
+    ///
+    /// When `this_type` implements the declaring interface, the declaration is rebound to the
+    /// instantiation `this_type` implements it with, unless that is the instantiation the call
+    /// names. `Reader<T> : ISource<bool>` called through `ISource<bool>` therefore keeps `bool`
+    /// although the receiver's own argument is another type, and `List<PropertyInfo>` called
+    /// through `ICollection<MemberInfo>` is searched as `ICollection<PropertyInfo>`.
+    ///
+    /// A type that does not list the interface (a base class whose method a derived class uses
+    /// as the implementation, or the interface itself) keeps the older rule of
+    /// [`Self::method_for_lookup`].
+    fn interface_method_for_lookup(
+        &self,
+        this_type: TypeDescription,
+        method: &MethodDescription,
+        generics: &GenericLookup,
+    ) -> Result<MethodDescription, TypeResolutionError> {
+        let declared = &method.parent_generics.type_generics;
+        let mut implemented = None;
+        for (_, interface_source) in &this_type.definition().implements {
+            let interface_type = generics.make_concrete(
+                this_type.resolution,
+                member_to_method_type(interface_source),
+                self.loader(),
+            )?;
+            if self.loader.find_concrete_type(interface_type.clone())? != method.parent {
+                continue;
+            }
+            let arguments = interface_type.make_lookup().type_generics;
+            if arguments == *declared {
+                let mut exact = method.clone();
+                exact
+                    .parent_generics
+                    .set_method_generics(generics.method_generics.clone());
+                return Ok(exact);
+            }
+            implemented.get_or_insert(arguments);
+        }
+        let Some(implemented) = implemented else {
+            return Ok(self.method_for_lookup(method, generics, true));
+        };
+        let mut rebound = method.clone();
+        rebound.parent_generics.set_type_generics(implemented);
+        rebound
+            .parent_generics
+            .set_method_generics(generics.method_generics.clone());
+        Ok(rebound)
+    }
+
     fn method_for_lookup(
         &self,
         method: &MethodDescription,
@@ -258,7 +308,11 @@ where
             return Ok(None);
         }
 
-        let method_for_lookup = self.method_for_lookup(method, generics, allow_variance);
+        let method_for_lookup = if allow_variance {
+            self.interface_method_for_lookup(this_type, method, generics)?
+        } else {
+            self.method_for_lookup(method, generics, false)
+        };
 
         let cache_key = (this_type, generics.clone());
         let overrides = if let Some(map) = self.caches.get_overrides_cached(&cache_key) {
@@ -633,7 +687,11 @@ where
         // Keep using declaration generics by default, but when arity matches and receiver
         // generics are more concrete, rebind signature-side lookup to the receiver to avoid
         // false MethodNotFound on valid implementations.
-        let method_for_lookup = self.method_for_lookup(&method, generics, allow_variance);
+        let method_for_lookup = if allow_variance {
+            self.interface_method_for_lookup(this_type, &method, generics)?
+        } else {
+            self.method_for_lookup(&method, generics, false)
+        };
 
         if let Some(impl_m) =
             self.find_override_implementation(this_type, &method, generics, allow_variance)?
