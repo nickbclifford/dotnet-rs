@@ -1,0 +1,103 @@
+# Plan 44 evidence: native calls that do not return
+
+Collected on 2026-12-29 for [plan 44](../44-native-call-threads.md), with the VM at `5471508e` in release mode and `dotnet`
+10.0.16 on x86-64 Linux. VM runs were limited by `ulimit -v 4000000` and `timeout`.
+
+## Behaviour
+
+[`44-native-calls.cs`](44-native-calls.cs), built for net10.0 in Release with `AllowUnsafeBlocks`. The environment variable
+`CASE` selects a case. "Hangs" means that `timeout 10` ended it.
+
+| Case | `dotnet` | VM | Prototype |
+|---|---|---|---|
+| `exit`: background thread in `pause()`, `Main` returns | 0 | prints `done`, hangs | 0 |
+| `collect`: the same, with `GC.Collect()` | 0 | hangs in the collection | 0 |
+| `foreground-exit`: foreground thread in `pause()`, `Environment.Exit(3)` | 3 | hangs | 3 |
+| `main-in-native`: main thread in `pause()`, another calls `Environment.Exit(4)` | 4 | hangs | 4 |
+| `throw-main-in-native`: the same, with an unhandled exception | 134 | hangs | 1, exception printed |
+| `roots`: collections while `read` fills a pinned buffer | 0 | hangs | 0, same output |
+| `array`: a write to the array that `read` is filling | 0 | hangs before `wrote` | 0, same output |
+| `return-during-gc`: three threads in short calls, 200 collections | 0 | 0 | 0 |
+| `finalizer`: finalizers run while a thread is in `pause()` | 0 | hangs | 0 |
+| `exit-race`: exit while three threads enter and leave | 0 | 0 | 0 |
+| `finalizer-in-native`: a finalizer in `pause()` | prints `done`, hangs | hangs, no `done` | hangs, no `done` |
+| `shapes`: delegate, reflection, `out`, errno | `-1 9`, `True True` | `-1 0`, `True False` | as the VM |
+| `callback`: `qsort` with a managed comparer | 0 | crashes (139) | crashes (139) |
+
+The VM reports every unhandled exception with exit code 1.
+
+A program that creates a `Socket` and returns hangs on the VM and exits with 0 on the prototype.
+
+### A finalizer in native code
+
+With `WARM=1`, `finalizer-in-native` prints the line `done` once before the finalizer runs. The VM then prints it
+again at the end. Without it, the main thread stops before it enters `Console.WriteLine("done")`. In `gdb` it is in
+`WakeEndpoint::wait` under `Executor::run_inner`, a managed wait and not a collection. With `Thread.Sleep(-1)` in
+the finalizer in place of `pause()`, `done` is printed.
+
+`Executor::service_canonical` explains all three: the finalizer thread allocates new string literals for the others, does so
+between turns and while it is parked, and cannot while it is in native code. This is inferred from the code and these runs. The
+waiting key was not inspected.
+
+### By-ref arguments
+
+`time(&a)` sets `a`, and `time(ref b)` leaves `b` at 0. For a `ref` or `out` argument, `marshal_and_call` gives libffi the
+address of the copied bytes (`set_bytes_arg_ptr`), where libffi expects the address of a pointer to them. The function
+therefore receives the value. Pointer arguments go through `push_ptr_arg`, which adds that level. `LibraryImport` stubs
+pass pointers, which is why the class library is not affected.
+
+## Prototype
+
+Fourteen files, 509 added and 158 removed lines. The patch against `5471508e` is not in the repository. It is kept on
+the development machine at `~/.cache/dnrs-research/plan44/native-call-threads-prototype.patch`.
+
+It implements the call outside the mutation, the thread states, tracing by the collector, abandoned workers and the host
+hook. It does not cover:
+
+- unmanaged `calli`, which still runs inside the mutation;
+- errno;
+- the canonical service;
+- the end of an abandoned thread, which it parks;
+- a registry that tries again when a collector holds the arena at exit. The prototype relies on other wake-ups.
+
+It swaps the managed thread ID in the thread-local while it processes another thread's arena.
+
+**Tests.** `cargo nextest run -p dotnet-vm -p dotnet-cli` with default features: 1,460 run, 1,459 passed. The failure is
+`test_managed_thread_get_state_valid_and_invalid`, which stores 3 as an invalid state. 3 is `Native` in the prototype. The
+`--no-default-features` configuration, clippy, loom and Miri were not run.
+
+**Repeated runs.** 100 runs of each of the first ten cases in the table gave the same output and exit code every time. `callback`,
+`shapes` and `finalizer-in-native` were not repeated.
+
+## Cost
+
+`perf stat -e instructions:u`, one run each. Per iteration is (count at `N=100000` − count at `N=0`) / 100,000. `loop` calls
+`getpid()`, `empty` is the same loop without the call.
+
+| | `loop` | `empty` | Difference |
+|---|---:|---:|---:|
+| VM | 12,614 | 5,695 | 6,919 |
+| Prototype | 14,047 | 5,751 | 8,296 |
+| Change | +1,433 | +56 | +1,377 (+19.9%) |
+
+An earlier version of the prototype, measured three times between `N=20000` and `N=120000`, gave +1,376. The loop took 750 to 764 ns per
+iteration on the VM and 806 to 815 ns with that version. `dotnet` takes 33 ns. A profile shows no single new hot function;
+the largest new ones are `execute_driver_action` (1.5%), `finish_call` (1.2%) and `run_inner` (1.1%).
+
+Programs that do I/O, per iteration, from `N=0` and `N=2000`, one run each, with output to `/dev/null`:
+
+| | VM | Prototype | Change |
+|---|---:|---:|---:|
+| `Console.WriteLine("line")` | 1,389,675 | 1,397,407 | +0.6% |
+| `File.WriteAllText`, then `File.ReadAllText`, 9 characters | 13,484,529 | 13,560,385 | +0.6% |
+
+## CoreCLR
+
+Read in `dotnet/runtime` at `f5645e2af5f`:
+
+- `Thread::RareDisablePreemptiveGC` (`src/coreclr/vm/threadsuspend.cpp`) is the wait of a thread that returns
+  from native code during a suspension. It keeps the last error across the wait (`PreserveLastErrorHolder`).
+- `WaitForEndOfShutdown` (`src/coreclr/vm/ceemain.cpp`) waits forever. Threads that enter the runtime during shutdown end up
+  there.
+- `FinalizerThread::RaiseShutdownEvents` (`src/coreclr/vm/finalizerthread.cpp`) waits for the finalizer thread without a
+  limit. This agrees with the hang in `finalizer-in-native`.

@@ -10,6 +10,7 @@ Newest first. Each plan's own `Status:` line is the only record of its status.
 
 | ID | Plan | Note |
 |---|---|---|
+| 44 | [Native calls that do not return](44-native-call-threads.md) | Proposed; a thread in a P/Invoke gives its arena to the collector and is abandoned when the VM ends, so it stops neither; a prototype matches `dotnet` in the hanging cases it covers and adds 1,377 instructions (20%) to the cheapest call ([evidence](evidence/44-native-call-threads.md)); six slices, six decisions for the maintainer |
 | 43 | [Deferred activation of runtime-async methods](43-deferred-activation.md) | Proposed; a call that needs a task runs the body in a frame of its own and creates an activation only if it suspends; a prototype costs 45% to 61% fewer instructions per synchronous call and 2% to 16% fewer in programs over text, files, XML and archives ([evidence](evidence/43-deferred-activation.md)); three slices, decisions recorded 2026-12-29; starts after the three framework gaps under Not yet planned |
 | 42 | [Direct async-to-async calls](42-direct-async-calls.md) | Complete; `ValueTask<T>` results without a task; support frames hidden from stack traces; a callee that is awaited at once, with or without `ConfigureAwait`, runs as an ordinary callee, and suspends and resumes together with its callers ([measurements](evidence/42-direct-async-calls.md)). Deferred activation is [plan 43](43-deferred-activation.md) |
 | 41 | [Arrays with rank and lower bounds](41-array-shapes.md) | Complete; array objects record a vector or general shape, casts and store checks respect rank, the VES-supplied `Get`, `Set`, `Address` and constructors run, the `System.Array` and `Buffer` members work for any rank, `Array.CreateInstance` creates every shape, and reflection reports and invokes the array-type members |
@@ -403,13 +404,11 @@ Evidence and IDs (p01…, R01…) are defined in the
   CoreLib's `AsyncStateMachineBox` on the VM and `RuntimeAsyncTask` on CoreCLR 11.0.1. On a faulted or canceled `Task`
   without a result it is `Task<VoidTaskResult>` and `Task`. Status, result and exception agree
   ([evidence](evidence/43-deferred-activation.md#probes)). Plan 43 would correct the faulted one.
-- **A thread blocked in a native call stops exit and collections:** a background thread inside a
-  P/Invoke that does not return (libc `pause()`, or the `epoll_wait` of the thread that
-  `SocketAsyncEngine` starts for the first `Socket`) keeps the process alive after `Main` returns,
-  because `Executor::wait_for_foreground_workers` waits for every worker to observe the abort
-  request. A `GC.Collect()` on another thread does not return either. `dotnet` exits and collects
-  in both cases. Found by plan 42 as "a process that has created a `Socket` does not exit"; the
-  other two gaps found there (`ChannelReader<T>.ReadAllAsync()`, `TarWriter.WriteEntry`) are fixed.
+- **A thread blocked in a native call stops exit and collections:** proposed as [plan 44](44-native-call-threads.md). Until it
+  is done, a background thread inside a P/Invoke that does not return (libc `pause()`, or the `epoll_wait` of the
+  thread that `SocketAsyncEngine` starts for the first `Socket`) keeps the process alive after `Main` returns, and
+  a `GC.Collect()` on another thread does not return. `dotnet` exits and collects in both cases
+  ([evidence](evidence/44-native-call-threads.md#behaviour)).
 - **Byrefs survive an await that does not suspend:** the runtime-async draft clears byref and
   byref-like locals after every suspension point, "even if the method continued executing
   synchronously". The VM zeroes them only when frames are detached
