@@ -188,34 +188,31 @@ Each slice runs the clippy and nextest lanes, `scripts/check_doc_drift.sh` and `
 
 1. **`jmp` in a runtime-async body.** It raises `InvalidProgramException`, through the task or at the direct await.
    `runs_directly` becomes `contains_jmp`. C# cannot emit `jmp`, so the test is IL in `direct_async_tests.rs`.
-2. **Returns and exceptions of methods that cannot suspend.** The frame entry, `Completed*`, `Faulted*` and the
-   unwinder target, for bodies whose IL names no `AsyncHelpers` member. Everything else keeps the up-front activation.
-   A delegate to such a member can still ask for a suspension there. Until slice 3 that throws
-   `InvalidOperationException`, as it did between slices 2 and 3 of plan 42.
+2. **Deferred bodies.** The frame entry, `Completed*`, `Faulted*`, the unwinder target, `Activate*` and the new root
+   in `suspension_base`, for every method, and the removals above. The maintainer chose one slice for returns,
+   exceptions and suspensions (decision 2).
 
-   Fixtures, both in `async/`: `deferred_results_42.cs` (each return kind, identity, contexts and notifications) and
+   Fixtures in `async/`: `deferred_results_42.cs` (each return kind, identity, contexts and notifications) and
    `deferred_exceptions_42.cs` (handler order, cancellation, traces before and after `GetResult`,
    calls in filters, handlers and `AsyncLocal` handlers, `MethodInfo.Invoke`, multicast delegates). The probe programs are
    the starting point.
 
-   Miri: a frame with receiver `Task` whose contexts nothing else refers to survives a collection.
-3. **Suspensions.** `Activate*`, the new root in `suspension_base`, every method deferred, and the removals above.
-
-   Fixtures: `async/deferred_suspends_42.cs` (a root alone and with direct callees, exceptions before and after the
+   Also `async/deferred_suspends_42.cs` (a root alone and with direct callees, exceptions before and after the
    suspension, notifications, suppressed flow, a completion inside `OnCompleted`, struct and generic
    methods, collections), `async/running_stack_trace_42.cs` (`new StackTrace()` before a suspension) and
    `pool/deferred_changes_threads_42.cs` (`Task.Yield`, `Task.Delay`, a completion that races with the return of the
    task, an `OnCompleted` that throws).
 
-   Miri: a chain with a deferred root is suspended, collected and resumed. The existing
+   Miri: a frame with receiver `Task` whose contexts nothing else refers to survives a collection, and a chain with
+   a deferred root is suspended, collected and resumed. The existing
    `suspended_chain_survives_collection` covers a root under `Resume`. Creating the activation needs CoreLib, so the VM
    operation is split: one part detaches the chain and returns the object, the contexts and the destination, and the
    test calls that part. New selectors go into the `async-chain` shards of `ci.yml` in both
    configurations, and into the `ASYNC` set of `scripts/tests/test_ci_cross_arena_manifest.py`.
-4. **Measure and close.** Repeat the tables below with the final code, and update `docs/EXCEPTION_HANDLING.md` and the README
+3. **Measure and close.** Repeat the tables below with the final code, and update `docs/EXCEPTION_HANDLING.md` and the README
    entries on deferred activation and on the stack traces of a running method.
 
-2 and 3 do not depend on 1, but 3 can remove the up-front path only after it.
+2 can remove the up-front path only after 1.
 
 ### Bounds
 
@@ -238,14 +235,13 @@ A program saves about what plan 42 calculated as its bound: `text` 16.4%, `files
 8.6%, `xlinq` 5.7%, `zip` 5.4%, `xmlread` 2.0% and `json` nothing. In a process that runs its program once, the
 range is 0% to 9%.
 
-Not included in any of these: wall time, allocation and collection, and slice 2 alone. Slice 2 leaves out every method with an
-`await`, so it will show in `stored` and `blocking` and little in the programs.
+Not included in any of these: wall time, allocation and collection.
 
 ## Verification
 
 - The net11 fixtures from plans 40 and 42 pass unchanged on both configurations.
-- A fixture could pass on the old path. Until slice 3 removes that path, `direct_async_tests.rs` asserts which bodies were
-  deferred, with a test-only log like `DIRECT_ASYNC_CALLS`. After slice 3 it asserts which were direct.
+- `direct_async_tests.rs` asserts which bodies ran directly and which were deferred, with a test-only log like
+  `DIRECT_ASYNC_CALLS`.
 - Unit tests for the unwinder: the search stops at a deferred body and not at a direct one; `finally` blocks run
   before the frame goes; a body called by native code delivers its task; an unwind that was running a `finally` resumes.
 - [`43-deferred-outcomes.cs`](evidence/43-deferred-outcomes.cs) and
@@ -253,18 +249,22 @@ Not included in any of these: wall time, allocation and collection, and slice 2 
   the type names in decision 3.
 - `plain`, `sync`, `suspend` and `suspendcall` stay within 1% of their costs before the plan, or the cause of the change is
   known. No count is a CI gate.
-- Compare interleaved wall time on the `end_to_end` benchmarks before and after slice 3, on an idle machine. A regression
+- Compare interleaved wall time on the `end_to_end` benchmarks before and after slice 2, on an idle machine. A regression
   above noise blocks it.
 
 ## Decisions for the maintainer
+
+Decided on 2026-12-29: the recommendation for 1, 3, 4 and 5; for 2 the alternative, so returns, exceptions and
+suspensions land as one slice. The slices above are numbered accordingly, and the three framework gaps under
+"Not yet planned" come before slice 1.
 
 1. **A frame state in the VM, or a managed thunk.** Recommended: the frame state. The thunk is a support method that runs
    the body in a `try`, which is close to what CoreCLR does and leaves the unwinder alone. A version without
    contexts and suspensions costs 252,882 for `stored`, against 224,000, and still allocates the object that holds the
    arguments. Choose it if another unwind target is worse than about 29,000 instructions a call, plus what the
    contexts add.
-2. **Slices 2 and 3 separately.** Recommended: yes. Slice 2 holds all of the unwinder's change with a small set of
-   callees. The price is a temporary restriction, and one slice during which a delegate to
+2. **Returns and exceptions in a slice before suspensions.** Recommended: yes. The first holds all of the unwinder's
+   change with a small set of callees. The price is a temporary restriction, and one slice during which a delegate to
    `AsyncHelpers.Await` cannot suspend a deferred body. Merge them if that is not worth a second review. The prototype did both in 258
    lines.
 3. **The type of a faulted `Task` without a result.** `t.GetType()` is `Task` on CoreCLR and `Task<VoidTaskResult>` on
@@ -282,7 +282,7 @@ Not included in any of these: wall time, allocation and collection, and slice 2 
 ## Not determined
 
 - Wall time, and what fewer allocations do to collections.
-- Why the prototype makes a direct call (`sync`) 17% cheaper. It changes nothing there on purpose. Slice 4 should not count it.
+- Why the prototype makes a direct call (`sync`) 17% cheaper. It changes nothing there on purpose. Slice 3 should not count it.
 - An exception object that does not derive from `Exception`. Only IL can throw one. The search passes a
   deferred body then, as the activation's `catch (Exception)` does today, so the unwinder has to restore the contexts of
   a `Task` receiver that it passes. CoreCLR's behaviour was not probed.
