@@ -357,6 +357,37 @@ The instructions rise in slice 1 and in slice 4. The program makes thousands of 
 ([plan 36](../36-vm-profiler.md#slice-2-results-2026-12-14)), and slice 4 added a thread that each of them wakes. That this is the cause is
 inferred. It was not profiled. Steps of about 1% between neighbouring builds are not resolved by these runs.
 
+### Profile of `EfInMemory`
+
+Measured 2026-12-30 after the plan closed, on release builds of `1cce57a3` (before slice 4) and `c7717079` (slice 4),
+one `EfInMemory` run each.
+
+| | Before slice 4 | Slice 4 |
+|---|---:|---:|
+| Instructions, main thread (`perf stat -i`) | 13,207M | 13,187M |
+| Instructions, whole process | 14,089M | 14,258M |
+| Voluntary context switches | 9,476 | 14,132 |
+| Collections | 9 | 9 |
+| Collection commands sent to all arenas | 99 | 99 |
+| Canonical requests | 4,335 | 4,323 |
+
+The main thread does the same work, and the program collects and requests as often. Two things changed.
+
+- **Wake-ups.** `CanonicalService::request` notified a wake source that every executor subscribed to. Before slice 4
+  the finalizer thread served the queue, so its wake-up was the useful one. After it, the service thread served the
+  request and the finalizer thread woke, found nothing and slept: one more switch for each request. In 30 interleaved
+  rounds on a quiet machine, slice 4 took 1.3% and 1.1% more wall time than the commit before it (two copies; medians of
+  pairs), and a build in which the finalizer thread did not subscribe took 0.3% more (quartiles −0.9% to +1.9%).
+  The service now has two wake sources: every executor hears it open and close, and only the thread that opened it
+  hears a queued request. With that, a run makes 9,932 voluntary switches. The wall time of the committed change was
+  measured once, on a loaded machine, and that round could not tell any of the builds apart.
+- **A third arena in each collection.** The 170 million instructions are on the service thread, in
+  `cross_arena::try_acquire_lease`, `StaticStorageManager::trace` and `ExecutionEngine::trace`. Each arena's root trace
+  calls `self.shared.statics.trace`, so the third arena traces the shared statics a third time. They remain after the
+  wake-up change.
+
+Slice 1's share of the wall time was not profiled.
+
 ### Creating a VM
 
 `static_fields_cold`, release mode, with `--warm-up-time 0.1 --measurement-time 0.15 --sample-size 10`, 20 pairs, alternating.

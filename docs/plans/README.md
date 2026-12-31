@@ -393,10 +393,9 @@ Evidence and IDs (p01…, R01…) are defined in the
   memory. Measure `StepResult`'s size and which variant makes it wide before changing it.
 - **Canonical-request parks in reflection:** one `ef_inmemory` run parks 8,463 times (about 3 µs
   each) for canonical requests under reflection operations in EF static constructors, each a full
-  scheduler park and wake ([plan 36](36-vm-profiler.md#slice-2-results-2026-12-14)). Each request also wakes
-  every other idle executor, the finalizer thread included, because all of them subscribe to the queue
-  (`shared.canonical.subscribe_wake`, `crates/dotnet-vm/src/executor.rs`) and only the service thread serves it. From
-  the code; the cost was not measured.
+  scheduler park and wake ([plan 36](36-vm-profiler.md#slice-2-results-2026-12-14)). A request used to wake
+  the finalizer thread as well; since 2026-12-30 only the service thread hears the queue
+  ([evidence](evidence/44-native-call-threads.md#profile-of-efinmemory)).
 - **Boxing value types for null tests:** generic `x == null` compiles to `box` plus a branch,
   which the JIT folds and the interpreter allocates
   ([plan 36's slice 3 results](36-vm-profiler.md#slice-3-results-2026-12-14); the shares measured
@@ -430,9 +429,16 @@ Evidence and IDs (p01…, R01…) are defined in the
   `runtime_type` 5.5 ms (11%) slower than ST. Skipping the lease needs a soundness argument
   ([lead 10](evidence/36-closeout-review.md#10-cross-arena-leases-on-mt)).
 - **`EfInMemory` is slower since plan 44:** it takes 3% to 5% more wall time and 1.8% more instructions than before slice 1. The
-  instructions rise in slice 1 (+0.7%) and in slice 4 (+1.2%), which moved canonical requests to a thread of their own. The cause was
-  not profiled; the wake-ups under "Canonical-request parks in reflection" are a candidate
-  ([evidence](evidence/44-native-call-threads.md#wall-time)).
+  instructions rise in slice 1 (+0.7%) and in slice 4 (+1.2%), which moved canonical requests to a thread of their own.
+  Slice 4's wall time (+1.2%) came from waking the finalizer thread on every canonical request and is fixed. Its
+  instructions remain, and slice 1's share was not profiled
+  ([evidence](evidence/44-native-call-threads.md#profile-of-efinmemory)).
+- **Every arena traces the shared statics:** each arena's root trace calls `self.shared.statics.trace`
+  (`crates/dotnet-vm/src/stack/mod.rs`), so a collection traces every static once per thread and takes a cross-arena
+  lease for each reference found. The canonical service thread added a third arena to `EfInMemory`, which cost 170
+  million instructions over 9 collections (+1.2%) and no measurable wall time, because that thread runs beside the
+  others. The cost grows with the number of threads; no program with many threads was measured
+  ([evidence](evidence/44-native-call-threads.md#profile-of-efinmemory)).
 - **`event_handoff` regression lead:** MT `event_handoff` is 4.7% slower than at plan 34
   (6.11 against 5.83 ms) while every other row is within ±2.4%. Unbisected; the A/B of b3891846
   against HEAD needs a quiet host ([lead 11](evidence/36-closeout-review.md#11-event_handoff-is-47-slower-than-at-plan-34)).

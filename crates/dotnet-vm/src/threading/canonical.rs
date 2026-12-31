@@ -119,12 +119,20 @@ struct State {
 #[derive(Default)]
 pub(crate) struct CanonicalService {
     state: Mutex<State>,
-    wake_source: Arc<WakeSource>,
+    /// Notified when the service opens or closes. Every executor listens.
+    settled: Arc<WakeSource>,
+    /// Notified when a request is queued. Only the service thread listens: a requester sleeps on
+    /// its own `Completion`, and no other executor can serve the queue.
+    work: Arc<WakeSource>,
 }
 
 impl CanonicalService {
-    pub(crate) fn subscribe_wake(&self, endpoint: &Arc<WakeEndpoint>) -> WakeSubscription {
-        self.wake_source.subscribe(endpoint)
+    pub(crate) fn subscribe_settled(&self, endpoint: &Arc<WakeEndpoint>) -> WakeSubscription {
+        self.settled.subscribe(endpoint)
+    }
+
+    pub(crate) fn subscribe_work(&self, endpoint: &Arc<WakeEndpoint>) -> WakeSubscription {
+        self.work.subscribe(endpoint)
     }
 
     /// Start admitting requests for `owner`. The owner has installed its prerequisites first.
@@ -136,7 +144,7 @@ impl CanonicalService {
                 state.open = true;
             }
         }
-        self.wake_source.notify();
+        self.settled.notify();
     }
 
     /// Whether requests are currently served. Executors fall back to local allocation when the
@@ -215,7 +223,7 @@ impl CanonicalService {
             completion: completion.clone(),
         });
         drop(state);
-        self.wake_source.notify();
+        self.work.notify();
         Ok(CanonicalWait { completion })
     }
 
@@ -260,7 +268,8 @@ impl CanonicalService {
         }
         state.pending.clear();
         drop(state);
-        self.wake_source.notify();
+        self.settled.notify();
+        self.work.notify();
     }
 }
 

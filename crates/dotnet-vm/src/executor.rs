@@ -300,7 +300,7 @@ impl Executor {
             #[cfg(feature = "multithreading")]
             let subscriptions = {
                 let mut subscriptions = subscriptions;
-                subscriptions.push(shared.canonical.subscribe_wake(&wake));
+                subscriptions.push(shared.canonical.subscribe_settled(&wake));
                 subscriptions.push(shared.finalizers.subscribe_wake(&wake));
                 subscriptions.push(shared.pool.subscribe_wake(&wake));
                 let worker_wake = Arc::clone(&wake);
@@ -1127,6 +1127,9 @@ impl Executor {
                 c.ves_context(gc).materialize_canonical_string(&[]);
             })
         })?;
+        // Before admission opens, so that the first request cannot be missed.
+        self.wake_subscriptions
+            .push(self.shared.canonical.subscribe_work(&self.wake));
         self.shared.canonical.open(self.thread_id);
         Ok(())
     }
