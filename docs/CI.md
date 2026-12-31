@@ -86,11 +86,12 @@ observations, not runtime guarantees.
 | `build-script-regression` | 20 min | Several clean builds |
 | `clippy-release` | 20 min | Release-profile workspace build per configuration |
 | `provenance-lints` | 30 min | Whole-workspace builds per configuration |
-| `test-net11` | 30 min | Two `dotnet-cli` test builds and 32 short fixtures |
+| `test-net11` | 30 min | Two `dotnet-cli` test builds and 41 short fixtures |
 | `test` | 45 min, test step 30 min | Whole-workspace build per configuration; multithreading test steps took 8–20 min on hosted runners for the same code (2026-12-17) |
 | `miri-cross-arena` | 30 min library, 45 min VM and native bridge | Exact guarded singletons, 1800 s per VM or bridge invocation |
 | `miri-pointer-controls` | 45 min | One VM Miri process per control |
 | `miri-pointer-batches` | 60 min | One support-library parse plus one batch of controls in sequence |
+| `miri.yml` `miri` | 30 min | The `dotnet-utils` suite |
 | `miri.yml` advisory shards | 70 min | Cold-cache assembly and VM singletons |
 
 ## Blocking `miri-pointer-controls` lane
@@ -156,8 +157,9 @@ Linux no-features job only, `scripts/fetch_dotnet11_boundary.sh` downloads the N
 `microsoft.netcore.app.runtime.linux-x64` 11.0.0 runtime pack, checks its pinned SHA-256, and
 extracts the `runtimes/linux-x64/lib/net11.0/` DLLs into a separate directory. The two boundary
 audits then check .NET 10 and .NET 11 metadata; their successful output identifies both directories
-and versions. The support InternalCall audit and all fixture execution remain on .NET 10. No .NET 11
-host or SDK is installed or added to `PATH`.
+and versions. The support InternalCall audit and the fixtures of the test matrix remain on .NET 10, and no
+.NET 11 host or SDK is installed or added to `PATH` there. The `test-net11` job is separate: it
+installs the 11.x SDK and runs the `fixtures_net11/` programs.
 
 To reproduce on Linux with .NET 10 selected by `DOTNET_ROOT` and `PATH`:
 

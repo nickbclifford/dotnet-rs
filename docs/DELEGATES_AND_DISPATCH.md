@@ -83,7 +83,8 @@ owns the waiting invocation so its `.cctor` can queue redirects of its own.
 
 Dispatch classification is memoized by `cached_delegate_dispatch_kind` in the global
 `delegate_dispatch_cache` (`DelegateDispatchKind::{Invoke, Constructor, BeginOrEndInvoke,
-OtherDelegateMethod, NotDelegate}`, `crates/dotnet-intrinsics-delegates/src/helpers.rs`):
+OtherDelegateMethod, NotDelegate}`, defined in `crates/dotnet-intrinsics-delegates/src/lib.rs` and
+classified in `helpers.rs`):
 - `Invoke` dispatches a single-target delegate through `invoke_delegate`.
 - `Constructor` returns `None`; the support-library stub handles it.
 - `BeginOrEndInvoke` throws `System.NotSupportedException`.
@@ -253,4 +254,4 @@ The `tail.` prefix instruction is defined in the CIL standard to indicate that t
 
 - The `tail.` flag is carried through decoding and the `call` handler dispatches via `unified_dispatch_tail`.
 - `callvirt` has a dedicated `CallVirtualTail` handler that performs the required null check / runtime type extraction and then requests tail dispatch.
-- Tail-call frame replacement is only performed when `should_honor_tail_call` allows it: the call is immediately followed by `ret`, the evaluation stack is otherwise empty, the call is not inside an exception region, the current method is not synchronized, and the frame has no deferred-return work (`.cctor`, finalizer, native return or constructor result). If the guard fails, the VM falls back to a normal call.
+- Tail-call frame replacement is only performed when `should_honor_tail_call` allows it: the call is immediately followed by `ret`, the evaluation stack is otherwise empty, the call is not inside an exception region, the current method is not synchronized and is not the body of a runtime-async method, and the frame has no deferred-return work (`.cctor`, finalizer, native return or constructor result). If the guard fails, the VM falls back to a normal call.

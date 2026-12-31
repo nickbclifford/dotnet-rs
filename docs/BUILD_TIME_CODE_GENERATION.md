@@ -324,12 +324,13 @@ pub static INTRINSIC_LOOKUP: phf::Map<&'static str, Range> = ...;
 
 ## dotnet-cli Fixture Test Generation (`crates/dotnet-cli/build.rs`)
 
-`dotnet-cli` also uses build-time generation for integration test wiring. Its `build.rs` scans `tests/fixtures/**/*.cs` and emits Rust test macros into `$OUT_DIR/tests.rs`.
+`dotnet-cli` also uses build-time generation for integration test wiring. Its `build.rs` scans `tests/fixtures/**/*.cs` and `tests/fixtures_net11/**/*.cs` and emits Rust test macros into `$OUT_DIR/tests.rs`.
 
 Generated forms:
 
-- `fixture_test!(name, dll_path, expected_exit_code)` for regular fixture runs.
-- `multi_arena_test!(name, fixture_rel_path, thread_count, expected_exit_code)` for inherently concurrent fixtures that require multiple executor arenas.
+- `fixture_test!(name, dll_path, expected_exit_code, source_path)` for regular fixture runs.
+- `multi_arena_test!(name, dll_path, thread_count, expected_exit_code, source_path)` for inherently concurrent fixtures that require multiple executor arenas.
+- `net11_diff_test!` for the `fixtures_net11/` programs, which are compared with `dotnet` 11. Without a .NET 11 SDK these tests are ignored, unless `DOTNET_REQUIRE_NET11_FIXTURES=1` makes missing assemblies a build error.
 
 The build script applies feature-aware ignore policy during generation:
 

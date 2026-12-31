@@ -28,8 +28,8 @@ cargo bench --profile bench-fat -p dotnet-benchmarks --bench end_to_end -- --sam
 ```
 
 Other bench targets in `crates/dotnet-benchmarks/Cargo.toml` are `cold_start`, `metadata_load`,
-`static_fields`, `static_fields_cold`, `substring`, `runtime_type`, `runtime_primitives` and
-`managed_ptr_serde`.
+`static_fields`, `static_fields_cold`, `substring`, `runtime_type`, `runtime_primitives`,
+`managed_ptr_serde` and `synchronized`.
 
 `static_fields` is the repeated load/store/address workload. `static_fields_cold` separates VM setup
 from one first-use load, store or address operation. Each Criterion iteration starts a fresh executor

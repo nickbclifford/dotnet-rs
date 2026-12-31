@@ -1,6 +1,6 @@
 # dotnet-rs
 
-`dotnet-rs` is an experimental Rust implementation of the ECMA-335 Virtual Execution System (VES) for loading and executing .NET assemblies. It is an active research/runtime project focused on correctness, architecture, and validation workflows, and is **not production-ready**. It runs a Newtonsoft.Json round-trip application and an EF Core InMemory application with output matching `dotnet`, and supports `DynamicMethod` but not `TypeBuilder`; see [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md).
+`dotnet-rs` is an experimental Rust implementation of the ECMA-335 Virtual Execution System (VES) for loading and executing .NET assemblies. It is an active research/runtime project focused on correctness, architecture, and validation workflows, and is **not production-ready**. It targets the .NET 10 class library, and also runs the runtime-async methods of .NET 11. It runs a Newtonsoft.Json round-trip application and an EF Core InMemory application with output matching `dotnet`, and supports `DynamicMethod` but not `TypeBuilder`; see [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md) for what is validated and what is missing.
 
 ## Quick start
 
@@ -49,7 +49,7 @@ For a subsystem-level overview, see [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.m
 ## CI and contributing
 
 See [`CONTRIBUTING.md`](CONTRIBUTING.md) for how to build, test and make changes, and
-[`docs/CI.md`](docs/CI.md) for what CI runs. Planned work is in
+[`docs/CI.md`](docs/CI.md) for what CI runs. Completed plans and known open problems are in
 [`docs/plans/README.md`](docs/plans/README.md).
 
 ## Design documentation

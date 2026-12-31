@@ -4,16 +4,17 @@
 
 ## Feature Matrix
 
-The entry points are `dotnet-cli` and `dotnet-vm`; each forwards a feature to every crate that
-defines it (see each crate's `Cargo.toml`). `multithreading` is a default feature of `dotnet-cli`
-and `dotnet-vm` only; workspace dependencies are declared with `default-features = false`.
+The entry points are `dotnet-cli` and `dotnet-vm`; a feature reaches the crates that define it through
+each crate's own forwarding (see each crate's `Cargo.toml`). Twelve crates list `multithreading`
+in `default`, `dotnet-cli` and `dotnet-vm` among them, but workspace dependencies are declared
+with `default-features = false`, so only the defaults of the package being built apply.
 
 | Feature | Description |
 |---|---|
 | `multithreading` | Enables thread-safe atomics, mutexes, and multi-threaded GC. (Default) |
 | `memory-validation` | Enables extra checks for GC-managed pointers and arena boundaries. |
 | `metadata-validation` | Validates ECMA-335 §II.22 metadata table/name constraints (non-empty module/assembly/typedef/field/method names, direct self-inheritance) during assembly load. |
-| `generic-constraint-validation` | Enforces generic type constraints during type resolution and JIT. |
+| `generic-constraint-validation` | Enforces generic type constraints during type resolution. |
 | `validation-all` | Meta-feature enabling all the above validation features. |
 | `fuzzing` | Enables `Arbitrary` implementations and fuzzing-specific instrumentation. |
 

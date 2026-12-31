@@ -214,7 +214,7 @@ Run `bash scripts/check_doc_drift.sh` and the intra-doc-link check:
 DOTNET_SKIP_BUILD=1 RUSTDOCFLAGS="-D rustdoc::broken_intra_doc_links" cargo doc --no-deps --no-default-features
 ```
 
-No runtime build, Miri or benchmarks are needed. CI's `doc-lint` job also runs the
+No runtime build, Miri or benchmarks are needed. CI's `doc-lint` job also runs most of the
 `scripts/tests/` guards; see [`docs/CI.md`](docs/CI.md#source-policy-and-docs).
 
 ## IDE inspection scope

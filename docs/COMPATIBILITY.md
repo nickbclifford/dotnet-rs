@@ -6,7 +6,9 @@ remains available for direct assembly-root selection.
 
 The host path has been validated at three levels:
 
-- the repository's managed fixture suite;
+- the repository's managed fixture suite: 527 C# programs under
+  `crates/dotnet-cli/tests/fixtures/` on .NET 10, and 41 under
+  `crates/dotnet-cli/tests/fixtures_net11/` on .NET 11 (see [.NET versions](#net-versions));
 - a Newtonsoft.Json application that serializes and deserializes an object,
   with matching output and exit status under stock `dotnet` and `dotnet-rs`
   (`crates/dotnet-cli/tests/host_projects/newtonsoft_roundtrip`);
@@ -69,6 +71,67 @@ compatibility. EF Core SQLite, broad framework coverage and networking remain ou
 validated surface. Known gaps are tracked under
 [Not yet planned](plans/README.md#not-yet-planned) in the plans README.
 
+## .NET versions
+
+The VM implements the .NET 10 class library boundary. The support library targets `net10.0`
+(`crates/dotnet-assemblies/src/support/support.csproj`), and the test and benchmark harnesses
+resolve `Microsoft.NETCore.App` 10.x (`find_dotnet_app_path`,
+`crates/dotnet-assemblies/src/host.rs`). The CLI uses the framework that the application's
+`runtimeconfig.json` names, with the CLR's roll-forward rules.
+
+.NET 11 is covered by a separate lane. The 41 programs under `fixtures_net11/` are built for
+`net11.0` with `runtime-async=on` and compared with `dotnet` 11 in the `test-net11` CI job (see
+[CI](CI.md)). Every other fixture runs on .NET 10 only. What .NET 11 support still lacks is listed
+under ".NET 11 class library" in [Not yet planned](plans/README.md#not-yet-planned).
+
+## Async methods
+
+Compiler-generated state machines run as IL over CoreLib's `Task` and thread pool
+([plan 15](plans/15-corelib-task-and-thread-pool.md)).
+
+Runtime-async methods (`MethodImplAttributes.Async`, 0x2000), which most `async` code in the
+.NET 11 framework uses, run by suspending and resuming interpreter frames. `AsyncHelpers` is
+replaced at its public surface, and none of CoreCLR's continuation internals run
+([plan 40](plans/40-runtime-async.md)). A runtime-async callee that is awaited at once runs as an
+ordinary callee ([plan 42](plans/42-direct-async-calls.md)), and a call that needs a task creates
+an activation only if the body suspends ([plan 43](plans/43-deferred-activation.md)). The
+differences from `dotnet` 11.0.1, each described under
+[Not yet planned](plans/README.md#not-yet-planned):
+
+- **Type names.** `GetType()` on the task of a method that suspended is CoreLib's
+  `AsyncStateMachineBox`, where CoreCLR has `RuntimeAsyncTask`.
+- **Stack traces.** After a suspension, a trace shows CoreLib's resumption frames.
+- **Awaited delegate and function-pointer calls** run the target directly, where CoreCLR gives it
+  a task. A `catch when` filter in the caller can observe the difference.
+- **Single-threaded builds** have no thread pool. An await that the pool or a timer completes
+  (`Task.Yield()`, `Task.Delay`) stops with an internal VM error.
+
+## Arrays
+
+Arrays of any rank and lower bound work: the `Get`, `Set` and `Address` accessors and both
+constructors that the VES supplies, casts and store checks by rank, the `System.Array` and
+`Buffer` members, `Array.CreateInstance`, and reflection over the members of an array type
+([plan 41](plans/41-array-shapes.md)). Not supported: marshalling a general array through
+P/Invoke, `ldftn` or `ldtoken` of an array accessor, and arrays above 0x40000000 elements. The
+full list is under "Array gaps" in [Not yet planned](plans/README.md#not-yet-planned).
+
+## Native calls
+
+P/Invoke methods and unmanaged `calli` call native code through `libffi`
+(`crates/dotnet-pinvoke`). A thread inside a native call does not hold up a collection or the end
+of the process ([plan 44](plans/44-native-call-threads.md)); see
+[Native calls](THREADING_AND_SYNCHRONIZATION.md#native-calls) for the mechanism. The differences
+from the CLR:
+
+- **Reverse P/Invoke.** Native code cannot call managed code. `&Method` for an
+  `UnmanagedCallersOnly` method is an index and not an address, so calling it crashes the
+  process.
+- **`SetLastError = true`** on a hand-written `DllImport` is ignored. `LibraryImport` stubs work.
+- **`ref` and `out` arguments** pass the address of the variable without converting it, so native
+  code that writes a 4-byte `BOOL` to an `out bool` overwrites the three bytes after it.
+- **`MethodInfo.Invoke`** of a P/Invoke that returns a structure panics.
+- **Builds with the `fuzzing` feature** deny native interop.
+
 ## Dynamic code and Reflection.Emit
 
 The VM reports `RuntimeFeature.IsDynamicCodeSupported` true and `IsDynamicCodeCompiled` false.
@@ -108,6 +171,18 @@ are VM-owned, and `WaitOne`, `WaitHandle.WaitAny`, `WaitHandle.WaitAll` and
   deadlock, because no other thread can signal it.
 
 See [Wait handles](THREADING_AND_SYNCHRONIZATION.md#wait-handles) for the mechanism.
+
+## Process behavior
+
+- **Program arguments.** The CLI accepts none for the program. `Main(string[] args)` receives
+  the path of the DLL as `args[0]`, where `dotnet` passes an empty array, and
+  `Environment.GetCommandLineArgs()` is empty.
+- **Unhandled exceptions.** The VM reports the exception and exits with status 1 without raising
+  `AppDomain.UnhandledException`. The CLR raises the event and aborts with status 134.
+- **`AppDomain.ProcessExit`** is raised by `Environment.Exit` only, not when `Main` returns.
+- **`Environment.FailFast`** returns to its caller.
+- **Culture.** Globalization is invariant: `CultureInfo.CurrentCulture` is the invariant culture
+  whatever `LANG` says.
 
 ## Remaining boundaries
 
