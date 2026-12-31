@@ -286,7 +286,7 @@ accesses to the `Failed` type throw it again.
 Layout computation produces `GcDesc` which the GC uses during tracing to know which bytes in an object are managed references. This connects the type system to the garbage collector.
 
 ### Resolution ↔ Reflection
-`ReflectionRegistry<'a, 'gc>` (in `state.rs`) is a view over the arena-local `ReflectionLocalState`, which caches `RuntimeType`/method/field/property/assembly → `ObjectRef` mappings for one arena. Under `multithreading` the authoritative tables are `SharedReflectionRegistry` (`SharedGlobalState::reflection_registry`): one canonical object per key, allocated in the owner (finalizer executor) arena by the canonical allocation service and rooted until shutdown, so every thread observes the same reflection object identity. See plan [14](plans/14-canonical-reflection-objects.md) and [Shared reflection roots](GC_AND_MEMORY_SAFETY.md#shared-reflection-roots).
+`ReflectionRegistry<'a, 'gc>` (in `state.rs`) is a view over the arena-local `ReflectionLocalState`, which caches `RuntimeType`/method/field/property/assembly → `ObjectRef` mappings for one arena. Under `multithreading` the authoritative tables are `SharedReflectionRegistry` (`SharedGlobalState::reflection_registry`): one canonical object per key, allocated in the arena of the canonical service thread and rooted until shutdown, so every thread observes the same reflection object identity. See plan [14](plans/14-canonical-reflection-objects.md) and [Shared reflection roots](GC_AND_MEMORY_SAFETY.md#shared-reflection-roots).
 
 ### Layout Ownership
 Layout representation and layout computation are split:

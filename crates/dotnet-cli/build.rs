@@ -406,6 +406,7 @@ fn main() {
             || file_name == "foreground_call_outlives_main_42"
             || file_name == "exit_race_42"
             || file_name == "socket_exit_42"
+            || file_name == "finalizer_in_native_call_42"
             || file_name == "cctor_wait_success_42"
             || file_name == "cctor_wait_failure_42"
             || file_name == "cctor_wait_triggers_success_42"

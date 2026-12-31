@@ -28,6 +28,10 @@ loom::lazy_static! {
     static ref NEXT_MANAGED_ID: AtomicI32 = AtomicI32::new(1);
 }
 
+/// The ID of a thread that never runs managed code. No `Thread` has it.
+#[cfg(feature = "multithreading")]
+pub(crate) const NO_MANAGED_ID: i32 = 0;
+
 pub(crate) fn next_managed_id() -> i32 {
     allocate_managed_id(&NEXT_MANAGED_ID)
 }
@@ -92,7 +96,7 @@ pub(crate) struct ManagedThreadLocalState<'gc> {
 
 impl<'gc> ManagedThreadLocalState<'gc> {
     /// State for a thread that sleeps on `wake`.
-    pub(crate) fn new(wake: &Arc<WakeEndpoint>) -> Self {
+    pub(crate) fn new(wake: &Arc<WakeEndpoint>, id: i32) -> Self {
         let control = || {
             let control = ThreadControl::default();
             control.attach(wake);
@@ -108,7 +112,7 @@ impl<'gc> ManagedThreadLocalState<'gc> {
         Self {
             records: RefCell::new(HashMap::new()),
             current: RefCell::new(None),
-            current_id: Cell::new(next_managed_id()),
+            current_id: Cell::new(id),
             control: RefCell::new(control()),
             #[cfg(not(feature = "multithreading"))]
             background: Cell::new(false),

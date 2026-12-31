@@ -328,6 +328,60 @@ diff_test!(
     "tests/fixtures/pinvoke/socket_exit_42.cs"
 );
 
+/// The finalizer thread never returns from native code. The program still loads literals and
+/// `Type` objects that it had not used before, and `Main` returns, but the process does not exit.
+#[cfg(all(feature = "multithreading", not(feature = "fuzzing")))]
+#[test]
+fn finalizer_that_never_returns_from_native_code_matches_dotnet() {
+    use crate::integration_tests_impl::harness::{TestHarness, get_test_timeout};
+    use std::{
+        io::{BufRead, BufReader},
+        path::Path,
+        process::{Child, Command, Stdio},
+        sync::mpsc,
+        time::{Duration, Instant},
+    };
+
+    struct KillOnDrop(Child);
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn output_of_running_process(mut command: Command, runtime: &str) -> Vec<String> {
+        let mut child = KillOnDrop(command.stdout(Stdio::piped()).spawn().unwrap());
+        let stdout = BufReader::new(child.0.stdout.take().unwrap());
+        let (sender, lines) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in stdout.lines().map_while(Result::ok) {
+                let _ = sender.send(line);
+            }
+        });
+        let deadline = Instant::now() + get_test_timeout(120);
+        let mut output = Vec::new();
+        while output.last().is_none_or(|line| line != "returning") {
+            match lines.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(line) => output.push(line),
+                Err(error) => panic!("{runtime} stopped printing after {output:?}: {error}"),
+            }
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        let status = child.0.try_wait().unwrap();
+        assert!(status.is_none(), "{runtime} exited: {status:?}");
+        output.extend(lines.try_iter());
+        output
+    }
+
+    let harness = TestHarness::get();
+    let dll = harness.ensure_dll(Path::new("tests/debug_fixtures/finalizer_never_returns.cs"));
+    let expected = output_of_running_process(clr_command(&dll), "CLR");
+    assert_eq!(expected.len(), 4, "{expected:?}");
+    let actual = output_of_running_process(harness.cli_command(&dll), "VM");
+    assert_eq!(actual, expected);
+}
+
 diff_test!(
     stdout_before_internal_error_matches_dotnet,
     "tests/fixtures/basic/stdout_before_internal_error_42.cs"

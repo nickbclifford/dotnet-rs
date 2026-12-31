@@ -425,16 +425,17 @@ pub struct SharedGlobalState {
     finalizer_work_wake: Arc<crate::wake::WakeSource>,
     #[cfg(feature = "multithreading")]
     pub(crate) finalizers: crate::finalizers::Finalizers,
+    /// Whether the finalizer thread and the canonical service thread were started.
     #[cfg(feature = "multithreading")]
     pub(crate) finalizer_started: AtomicBool,
-    /// Homes canonical shared objects in the finalizer executor's retained arena.
+    /// Homes canonical shared objects in the retained arena of the canonical service thread.
     #[cfg(feature = "multithreading")]
     pub(crate) canonical: crate::threading::canonical::CanonicalService,
     #[cfg(all(test, feature = "multithreading"))]
     pub(crate) collect_between_canonical_lookups: Arc<std::sync::atomic::AtomicBool>,
-    /// Test fault: the finalizer thread panics before it opens the canonical service.
+    /// Test fault: the canonical service thread panics before it opens the service.
     #[cfg(all(test, feature = "multithreading"))]
-    pub(crate) panic_finalizer_startup: AtomicBool,
+    pub(crate) panic_canonical_startup: AtomicBool,
     #[cfg(feature = "multithreading")]
     pub(crate) finalizer_shutdown: AtomicBool,
     pub metrics: Arc<RuntimeMetrics>,
@@ -630,7 +631,7 @@ impl SharedGlobalState {
             #[cfg(all(test, feature = "multithreading"))]
             collect_between_canonical_lookups: Default::default(),
             #[cfg(all(test, feature = "multithreading"))]
-            panic_finalizer_startup: AtomicBool::new(false),
+            panic_canonical_startup: AtomicBool::new(false),
             #[cfg(feature = "multithreading")]
             reflection_registry: SharedReflectionRegistry::new(),
             resolution_shared_cache: OnceLock::new(),
@@ -1008,12 +1009,15 @@ unsafe impl<'gc> Collect<'gc> for ArenaLocalState<'gc> {
 
 impl<'gc> ArenaLocalState<'gc> {
     pub fn new() -> Self {
-        Self::with_wake(Arc::new(crate::wake::WakeEndpoint::new()))
+        Self::with_wake(
+            Arc::new(crate::wake::WakeEndpoint::new()),
+            crate::threading::local::next_managed_id(),
+        )
     }
 
-    pub(crate) fn with_wake(wake: Arc<crate::wake::WakeEndpoint>) -> Self {
+    pub(crate) fn with_wake(wake: Arc<crate::wake::WakeEndpoint>, managed_id: i32) -> Self {
         Self {
-            managed_threads: ManagedThreadLocalState::new(&wake),
+            managed_threads: ManagedThreadLocalState::new(&wake, managed_id),
             wake,
             heap: HeapManager::new(),
             reflection: ReflectionLocalState::new(),

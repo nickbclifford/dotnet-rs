@@ -5,6 +5,8 @@
 //! collect; the stress recreation also drives real collections.
 
 use super::*;
+#[cfg(feature = "multithreading")]
+use crate::threading::workers::WorkerRole;
 use dotnet_assemblies::AssemblyLoader;
 #[cfg(feature = "multithreading")]
 use dotnet_value::{CLRString, HeapStorage};
@@ -1229,11 +1231,13 @@ fn retired_owner_stays_registered_while_another_owner_finalizes() {
     // The dedicated background owner is mid-finalizer when shutdown is signaled.
     let (finalizing, finalizing_rx) = mpsc::channel();
     let (release, release_rx) = mpsc::channel::<()>();
-    state.workers.spawn_finalizer_owner(move |running| {
-        finalizing.send(()).unwrap();
-        let _ = release_rx.recv();
-        running.complete(ExecutorResult::Exited(0)).retire();
-    });
+    state
+        .workers
+        .spawn_service_owner(WorkerRole::Finalizer, move |running| {
+            finalizing.send(()).unwrap();
+            let _ = release_rx.recv();
+            running.complete(ExecutorResult::Exited(0)).retire();
+        });
     finalizing_rx
         .recv_timeout(Duration::from_secs(30))
         .expect("second owner did not start finalizing");
@@ -1279,19 +1283,21 @@ fn shutdown_waits_for_finalizing_worker_and_joins_workers_it_starts() {
     let finished_late = StdArc::new(AtomicBool::new(false));
     let worker_state = state.clone();
     let (late_started, late_finished) = (started_late.clone(), finished_late.clone());
-    state.workers.spawn_finalizer_owner(move |running| {
-        finalizing.send(()).unwrap();
-        std::thread::sleep(Duration::from_millis(100));
-        // A finalizer starting a thread.
-        let (started, finished) = (late_started, late_finished);
-        worker_state.workers.spawn_owner(move |running| {
-            started.store(true, AtomicOrdering::SeqCst);
+    state
+        .workers
+        .spawn_service_owner(WorkerRole::Finalizer, move |running| {
+            finalizing.send(()).unwrap();
             std::thread::sleep(Duration::from_millis(100));
-            finished.store(true, AtomicOrdering::SeqCst);
-            let _ = running.complete(ExecutorResult::Exited(0)).retire();
+            // A finalizer starting a thread.
+            let (started, finished) = (late_started, late_finished);
+            worker_state.workers.spawn_owner(move |running| {
+                started.store(true, AtomicOrdering::SeqCst);
+                std::thread::sleep(Duration::from_millis(100));
+                finished.store(true, AtomicOrdering::SeqCst);
+                let _ = running.complete(ExecutorResult::Exited(0)).retire();
+            });
+            running.complete(ExecutorResult::Exited(0)).retire();
         });
-        running.complete(ExecutorResult::Exited(0)).retire();
-    });
     finalizing_rx
         .recv_timeout(Duration::from_secs(30))
         .expect("worker did not start finalizing");
@@ -1629,7 +1635,9 @@ fn retired_pool_and_finalizer_owners_stay_registered_when_empty() {
             executor.serve_retired(running.complete(ExecutorResult::Exited(0)));
         };
         let completion = if finalizer {
-            state.workers.spawn_finalizer_owner(run)
+            state
+                .workers
+                .spawn_service_owner(WorkerRole::Finalizer, run)
         } else {
             state.workers.spawn_pool_owner(run)
         };

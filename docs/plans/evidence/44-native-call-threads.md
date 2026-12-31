@@ -180,3 +180,43 @@ Collected on 2026-12-30 with the method of slice 1. "Before" is `main` at `051a5
 
 100 runs of each case in the first five rows gave one output and exit code. 100 runs of each new fixture gave 42.
 `callback` was not run.
+
+## Slice 4
+
+Collected on 2026-12-30 with the method of slice 1. "Before" is `main` at `d346624e`. Each value is one of three runs.
+
+| | Before | After | Change |
+|---|---:|---:|---:|
+| `getpid()` with its loop | 14,554, 14,555, 14,563 | 14,543, 14,544, 14,547 | |
+| the loop alone | 5,992, 6,005, 6,016 | 5,984, 5,993, 5,994 | |
+| one `getpid()` call | 8,551 | 8,554 | within the spread |
+| one `Console.WriteLine` | 1,396,379, 1,397,420, 1,399,144 | 1,396,098, 1,396,349, 1,397,454 | within the spread |
+
+| Case | `dotnet` | Before | After |
+|---|---|---|---|
+| `finalizer-in-native` | prints `blocking`, `done`, hangs | hangs, no `done` | prints `blocking`, `done`, hangs |
+| `finalizer`, `exit`, `collect`, `exit-race`, `roots`, `array`, `return-during-gc` | 0 | not run again | 0, same output |
+| `foreground-exit` | 3 | not run again | 3, same output |
+
+100 runs of each case, of `finalizer_in_native_call_42` and of `finalizer_never_returns` gave one output and exit code. The runs that hang
+were ended by `timeout 1`. `main-in-native` and `throw-main-in-native` (slice 5), `shapes` and `callback` were not run.
+
+A program that prints managed thread IDs gives `main 1 finalizer 2 workers 3 5 7 9` before and after, 100 times out of 100. `dotnet` gives
+`main 1 finalizer 2 workers 4 5 6 7`. The VM takes an ID for each worker's executor besides the one of its `Thread`. Slice 4
+did not cause this and leaves it.
+
+### Cost of the second service thread
+
+Wall time, release mode, alternating runs on a machine with other work.
+
+| | Before | After |
+|---|---:|---:|
+| a `Main` that returns at once, median (minimum) of 150 runs | 50.65 (47.04) ms | 50.33 (46.97) ms |
+| 5,000 new string literals, whole process, median (minimum) of 40 runs | 97.32 (86.37) ms | 100.06 (84.40) ms |
+| `static_fields_cold`, `cold_first_use_load`, median of five estimates | 33.2 µs | 36.5 µs |
+
+`cold_first_use_load` creates and drops a small VM in each iteration. All five estimates after the change (36.0 to 37.0 µs) are above all
+before it (32.8 to 33.5 µs). `cold_setup_load`, which starts no service thread, ranged from 63 to 76 µs before and from 64 to 73 µs after.
+
+With Criterion's default times, both versions of this benchmark end in "managed thread ID exhaustion". The runs above used
+`--warm-up-time 0.1 --measurement-time 0.15 --sample-size 10`.

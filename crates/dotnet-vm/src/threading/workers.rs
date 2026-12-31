@@ -28,10 +28,48 @@ pub(crate) trait NativeCaller: Send + Sync {
     fn abandon(&self) -> bool;
 }
 
+/// What a worker is for.
+#[cfg(feature = "multithreading")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WorkerRole {
+    /// Runs a managed `Thread`.
+    Thread,
+    /// Runs thread pool work.
+    Pool,
+    /// Runs the finalizers of the whole VM.
+    Finalizer,
+    /// Allocates canonical objects for the whole VM. It runs no managed code.
+    CanonicalService,
+}
+
+#[cfg(feature = "multithreading")]
+impl WorkerRole {
+    /// Shows in debuggers, panic messages and profiler captures.
+    pub(crate) fn thread_name(self) -> &'static str {
+        match self {
+            Self::Thread => "dotnet thread",
+            Self::Pool => "dotnet pool worker",
+            Self::Finalizer => "dotnet finalizer",
+            Self::CanonicalService => "dotnet canonical",
+        }
+    }
+
+    /// Whether the worker runs for as long as the VM does. The decision to exit ignores it.
+    fn is_service(self) -> bool {
+        matches!(self, Self::Finalizer | Self::CanonicalService)
+    }
+
+    /// Whether the arena can be freed before the VM ends, once it is empty.
+    fn releases_arena(self) -> bool {
+        self == Self::Thread
+    }
+}
+
 #[cfg(feature = "multithreading")]
 enum Lifecycle {
     /// The thread is absent until it has an executor. A worker that runs finalizers never sets
-    /// it, because exit waits for a finalizer in native code.
+    /// it, because exit waits for a finalizer in native code. The canonical service makes no
+    /// native calls.
     Running(Option<Arc<dyn NativeCaller>>),
     Completed(Option<Outcome>),
     Retired(Option<Outcome>),
@@ -48,8 +86,7 @@ struct Entry {
     lifecycle: Lifecycle,
     handle: Option<JoinHandle<()>>,
     background: bool,
-    finalizer: bool,
-    release_allowed: bool,
+    role: WorkerRole,
 }
 
 #[cfg(feature = "multithreading")]
@@ -241,7 +278,7 @@ impl WorkerRegistry {
         &self,
         run: impl FnOnce(RunningWorker) + Send + 'static,
     ) -> WorkerCompletion {
-        self.spawn_owner_inner(None, false, false, run)
+        self.spawn_owner_inner(None, WorkerRole::Thread, run)
     }
 
     pub(crate) fn spawn_managed_owner(
@@ -249,46 +286,41 @@ impl WorkerRegistry {
         thread: ObjectPtr,
         run: impl FnOnce(RunningWorker) + Send + 'static,
     ) -> WorkerCompletion {
-        self.spawn_owner_inner(Some(thread), false, false, run)
+        self.spawn_owner_inner(Some(thread), WorkerRole::Thread, run)
     }
 
     pub(crate) fn spawn_pool_owner(
         &self,
         run: impl FnOnce(RunningWorker) + Send + 'static,
     ) -> WorkerCompletion {
-        self.spawn_owner_inner(None, true, false, run)
+        self.spawn_owner_inner(None, WorkerRole::Pool, run)
     }
 
-    pub(crate) fn spawn_finalizer_owner(
+    pub(crate) fn spawn_service_owner(
         &self,
+        role: WorkerRole,
         run: impl FnOnce(RunningWorker) + Send + 'static,
     ) -> WorkerCompletion {
-        self.spawn_owner_inner(None, true, true, run)
+        debug_assert!(role.is_service());
+        self.spawn_owner_inner(None, role, run)
     }
 
     fn spawn_owner_inner(
         &self,
         thread: Option<ObjectPtr>,
-        pool_background: bool,
-        finalizer: bool,
+        role: WorkerRole,
         run: impl FnOnce(RunningWorker) + Send + 'static,
     ) -> WorkerCompletion {
         let mut state = self.state.lock();
         let index = state.entries.len();
-        let background = pool_background
+        let background = role != WorkerRole::Thread
             || thread.is_some_and(|thread| {
                 let metadata = state.threads.get_mut(&thread).expect("registered thread");
                 metadata.completion_index = Some(index);
                 metadata.background
             });
         let published = Arc::clone(&self.state);
-        // Names show in debuggers, panic messages and profiler captures.
-        let name = match (finalizer, thread.is_some(), pool_background) {
-            (true, _, _) => "dotnet finalizer",
-            (false, true, _) => "dotnet thread",
-            (false, false, true) => "dotnet pool worker",
-            (false, false, false) => "dotnet worker",
-        };
+        let name = role.thread_name();
         let spawned = thread::Builder::new().name(name.to_owned()).spawn(move || {
             let token = RunningWorker {
                 state: Arc::clone(&published),
@@ -325,8 +357,7 @@ impl WorkerRegistry {
             lifecycle: Lifecycle::Running(None),
             handle: Some(handle),
             background,
-            finalizer,
-            release_allowed: !pool_background && !finalizer,
+            role,
         });
         let wake_source = Arc::clone(&state.wake_source);
         drop(state);
@@ -404,18 +435,16 @@ impl WorkerRegistry {
     ) -> bool {
         let state = self.state.lock();
         if state.entries.iter().any(|entry| {
-            !entry.finalizer
+            !entry.role.is_service()
                 && (matches!(entry.lifecycle, Lifecycle::Finalizing(_))
                     || matches!(entry.lifecycle, Lifecycle::Running(_)) && !entry.background)
         }) || !finalizers_idle()
         {
             return false;
         }
-        if state
-            .entries
-            .iter()
-            .any(|entry| matches!(entry.lifecycle, Lifecycle::Running(_)) && !entry.finalizer)
-        {
+        if state.entries.iter().any(|entry| {
+            matches!(entry.lifecycle, Lifecycle::Running(_)) && !entry.role.is_service()
+        }) {
             cancel_background();
         }
         true
@@ -667,7 +696,7 @@ impl RetiredWorker {
         let (releasing, wake_source) = {
             let mut state = self.0.state.lock();
             let entry = &mut state.entries[self.0.index];
-            if !entry.release_allowed {
+            if !entry.role.releases_arena() {
                 return None;
             }
             let Lifecycle::Retired(outcome) = &mut entry.lifecycle else {
@@ -943,8 +972,7 @@ mod tests {
                     lifecycle: Lifecycle::Running(None),
                     handle: None,
                     background: false,
-                    finalizer: false,
-                    release_allowed: true,
+                    role: WorkerRole::Thread,
                 }],
                 ..RegistryState::default()
             }));
@@ -986,8 +1014,7 @@ mod tests {
                 lifecycle: Lifecycle::Running(None),
                 handle: None,
                 background: false,
-                finalizer: false,
-                release_allowed: true,
+                role: WorkerRole::Thread,
             }],
             ..RegistryState::default()
         }));
@@ -1015,8 +1042,7 @@ mod tests {
                 lifecycle: Lifecycle::Running(None),
                 handle: None,
                 background: false,
-                finalizer: false,
-                release_allowed: true,
+                role: WorkerRole::Thread,
             }],
             ..RegistryState::default()
         }));
@@ -1050,8 +1076,7 @@ mod tests {
                 lifecycle: Lifecycle::Running(None),
                 handle: None,
                 background: false,
-                finalizer: false,
-                release_allowed: true,
+                role: WorkerRole::Thread,
             }],
             ..RegistryState::default()
         }));
@@ -1089,8 +1114,7 @@ mod tests {
             lifecycle: Lifecycle::Running(None),
             handle: None,
             background: false,
-            finalizer: false,
-            release_allowed: true,
+            role: WorkerRole::Thread,
         });
         assert!(!registry.is_quiescent(|| true));
         let running = RunningWorker {
@@ -1121,8 +1145,7 @@ mod tests {
             lifecycle: Lifecycle::Running(None),
             handle: None,
             background: false,
-            finalizer: false,
-            release_allowed: true,
+            role: WorkerRole::Thread,
         });
         let canceled = Cell::new(false);
         assert!(!registry.foreground_quiescent(|| true, || canceled.set(true)));
@@ -1135,16 +1158,17 @@ mod tests {
     }
 
     #[test]
-    fn idle_finalizer_thread_does_not_cancel_other_entrypoints() {
+    fn service_threads_do_not_cancel_other_entrypoints() {
         use std::cell::Cell;
         let registry = WorkerRegistry::default();
-        registry.state.lock().entries.push(Entry {
-            lifecycle: Lifecycle::Running(None),
-            handle: None,
-            background: true,
-            finalizer: true,
-            release_allowed: false,
-        });
+        for role in [WorkerRole::Finalizer, WorkerRole::CanonicalService] {
+            registry.state.lock().entries.push(Entry {
+                lifecycle: Lifecycle::Running(None),
+                handle: None,
+                background: true,
+                role,
+            });
+        }
         let canceled = Cell::new(false);
         assert!(registry.foreground_quiescent(|| true, || canceled.set(true)));
         assert!(!canceled.get());

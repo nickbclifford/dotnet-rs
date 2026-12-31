@@ -39,6 +39,8 @@ class Program
         GC.WaitForPendingFinalizers();
         GC.Collect();
         GC.WaitForPendingFinalizers();
+        // The finalizer thread takes its ID before any other thread that guest code can see.
+        Console.WriteLine($"{allocatingThread.ManagedThreadId} {Payload.FinalizerId}");
         return Payload.Count == 2 && Payload.FirstThread == Payload.SecondThread
             && Payload.FirstThread != allocatingThread
             && Payload.FinalizerId != allocatingThread.ManagedThreadId

@@ -129,8 +129,8 @@ then carried through ticket validation and the host wait; publication between an
 therefore causes another authoritative probe rather than a lost wake. The executor drops its arena
 mutation before waiting, using the original absolute deadline or an indefinite wait. Abort, GC stop,
 canonical and finalizer publication, pool requests, worker lifecycle changes and collection-exclusion
-release notify subscribed endpoints only after publishing their state. Finalizer owner startup/idle,
-pool claim/idle, foreground teardown and retired-owner settlement use the same wake ticket boundary;
+release notify subscribed endpoints only after publishing their state. Service startup, the idle
+finalizer and canonical service threads, pool claim/idle, foreground teardown and retired-owner settlement use the same wake ticket boundary;
 retired release continues to require the existing collection exclusion and drains leases only after
 unlocking it. Native-effect waits and idle services do not clip deadlines or use a polling sleep; only
 the separate MT stop-the-world participant-count condition retains its documented 10 ms lost-notify
@@ -154,7 +154,7 @@ the substitutions live in `crates/dotnet-vm/src/intrinsics/linq_expressions.rs`,
 
 `dotnet-rs` uses a Stop-The-World (STW) garbage collector based on the `gc-arena` crate. (See [GC and Memory Safety](GC_AND_MEMORY_SAFETY.md) for an in-depth look).
 
-- **Heap Management**: `HeapManager` handles the allocation of objects. Each executor thread has its own arena. Canonical reflection objects and interned strings are homed in the owner (finalizer executor) arena through the canonical allocation service (`threading/canonical.rs`, plan [14](plans/14-canonical-reflection-objects.md)); finished worker arenas are retired and reclaimed as described in [Per-Thread Arenas](GC_AND_MEMORY_SAFETY.md#per-thread-arenas).
+- **Heap Management**: `HeapManager` handles the allocation of objects. Each executor thread has its own arena. Canonical reflection objects and interned strings are homed in the arena of the canonical service thread through the canonical allocation service (`threading/canonical.rs`, plan [14](plans/14-canonical-reflection-objects.md)); finished worker arenas are retired and reclaimed as described in [Per-Thread Arenas](GC_AND_MEMORY_SAFETY.md#per-thread-arenas).
 - **GC Roots**: The evaluation stack, local variables, and static fields serve as the primary roots for GC.
 - **STW Coordination**: When a GC is triggered, all threads are brought to a safe point (see [Safe Points](THREADING_AND_SYNCHRONIZATION.md#safe-points) for where they are polled). Once all threads are paused, the collector traces all reachable objects across all arenas. The GC is non-moving.
 - **GcScopeGuard**: To prevent deadlocks during STW, `GcScopeGuard` must be used when holding a reference to heap-allocated data. It informs the GC that the thread is currently "busy" and cannot safely pause until the guard is dropped.

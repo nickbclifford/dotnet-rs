@@ -209,9 +209,9 @@ rechecks under collection exclusion (weak clearing and finalizer promotion prece
 check excludes objects kept alive by statics, strong handles, finalizers or other arenas). It
 moves to `Releasing`, extracts its storage into a retention guard and unregisters from collection
 and thread coordination; outside those locks it drains its exact lease registration and frees the
-arena (`Released`), or retains it (`Leaked`) if the drain is incomplete. Pool and dedicated-finalizer
-owners, and owners with live objects, keep their arenas until shutdown. Live executors join released
-handles; completion entries and outcomes survive release.
+arena (`Released`), or retains it (`Leaked`) if the drain is incomplete. Pool workers, the finalizer
+thread, the canonical service thread, and owners with live objects keep their arenas until shutdown.
+Live executors join released handles; completion entries and outcomes survive release.
 
 **Fatal exceptions.** An unhandled worker exception is recorded once in `SharedGlobalState` before
 worker completion is published, and requests the abort signal. Other executors stop at their next
@@ -220,9 +220,9 @@ exception to the CLI, which reports it as an unhandled exception. A worker in a 
 observe the abort. It is abandoned, see [Native calls](#native-calls).
 
 **Process exit.** After Main returns, `Executor::run` keeps the entry arena registered and services
-GC stops while foreground workers finish (`wait_for_foreground_workers`). The dedicated finalizer
-worker does not delay the exit decision, but a retired owner in `Finalizing` does, so a finalizer
-that never returns there blocks `run`. Running background workers cause an abort request; managed
+GC stops while foreground workers finish (`wait_for_foreground_workers`). The finalizer thread and the
+canonical service thread do not delay the exit decision (`WorkerRole::is_service`), but a retired owner
+in `Finalizing` does, so a finalizer that never returns there blocks `run`. Running background workers cause an abort request; managed
 code observes it at safepoints, including in `Sleep`, and the entry executor keeps participating in
 GC until canceled workers stop. Workers in a native call are abandoned instead. A foreground worker in
 one delays the exit until something requests the abort, as on CoreCLR. A finalizer in a native call always
@@ -257,9 +257,9 @@ arena until shutdown. The design is in plans [09](plans/09-retired-arena-lifetim
 
 Under `multithreading`, canonical reflection objects (types, methods, fields, properties,
 assemblies) and canonical strings (literals, `String.Empty`, interned strings) are homed in the
-dedicated finalizer executor's arena, which is retained until shutdown. A non-owner activation that
-misses the authoritative table queues a plain-data `CanonicalKey` with `threading/canonical.rs`,
-suspends without holding its arena mutation, and re-probes the table when the service completes the
+arena of the canonical service thread (`Executor::run_canonical_thread`), which is retained until
+shutdown. An activation that misses the authoritative table queues a plain-data `CanonicalKey` with
+`threading/canonical.rs`, suspends without holding its arena mutation, and re-probes the table when the service completes the
 request; a wake is not proof of publication. The probe returns a rooted object (`Ready` carries the
 `ObjectRef`, including the owner or inactive-service case where the probing activation materializes
 the key itself), so literal, token, reflection and synchronized type-object lookups push the result
@@ -268,6 +268,14 @@ array is published. Where a miss is detected before any operand is consumed, the
 one operation that consumes the operands and owns the rest of the workflow. A request ends with `Canceled` (every waiter dropped it first), `Shutdown`
 or `Materialization` (the owner could not build the object). The tables are rooted as described in
 [Shared reflection roots](GC_AND_MEMORY_SAFETY.md#shared-reflection-roots).
+
+The service thread only serves requests and takes part in collections. It runs no managed code, so
+no managed wait and no native call can delay a request. The finalizer thread requests objects like any
+other thread. `Executor::start_service_threads` starts both before the entry point runs. It returns when
+the service accepts requests and does not wait for the finalizer thread. After the abort request the
+service closes admission, so that waiting requests end with `Shutdown`, and its thread takes part in
+collections as a retired owner until shutdown. The service thread has no managed thread ID. The finalizer
+thread has the first ID after the entry thread, 2 in a new process, as on CoreCLR.
 
 Other modules: `threading/pool.rs` (request accounting for CoreLib's work queue and the pool
 workers), `threading/wait_objects.rs` (VM-owned unnamed events, mutexes and semaphores), `threading/local.rs` (arena-local
@@ -370,7 +378,9 @@ join handle:
 
 The CLI ends the process right after. An embedder keeps the VM and one parked OS thread for each abandoned
 one. The registry only knows the thread of a worker that has an executor and does not run finalizers. It never abandons
-the finalizer thread or a retired owner that is `Finalizing`.
+the finalizer thread or a retired owner that is `Finalizing`. While a finalizer is in native code, only other
+finalizers wait for it. New string literals and reflection objects come from the
+[canonical service thread](#canonical-allocation-service).
 
 ### Executor wake protocol and bounded fallback audit
 

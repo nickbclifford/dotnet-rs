@@ -55,16 +55,13 @@ fn canonical_homing_owner_arena() {
     let state = shared();
     let _shutdown = ShutdownOnDrop(state.clone());
     let main = Executor::new(state.clone());
-    main.start_finalizer_thread();
+    main.start_service_threads();
 
     let owner = state
         .canonical
         .owner()
         .expect("service opened before start returns");
-    assert_ne!(
-        owner, main.thread_id,
-        "service owner is the finalizer arena"
-    );
+    assert_ne!(owner, main.thread_id, "the service thread owns the service");
     assert!(state.canonical.is_active());
 
     // The empty string is installed before admission, in the owner's arena.
@@ -188,7 +185,7 @@ fn canonical_homing_assembly_owner_and_race() {
     let state = Arc::new(SharedGlobalState::new(Arc::new(loader)));
     let _shutdown = ShutdownOnDrop(state.clone());
     let main = Executor::new(state.clone());
-    main.start_finalizer_thread();
+    main.start_service_threads();
     let owner = state.canonical.owner().expect("service owner");
     let key = CanonicalKey::Assembly(resolution);
     let a = state.canonical.request(&key).expect("first request");
@@ -217,7 +214,7 @@ fn canonical_homing_assembly_failure() {
     let state = shared();
     let _shutdown = ShutdownOnDrop(state.clone());
     let main = Executor::new(state.clone());
-    main.start_finalizer_thread();
+    main.start_service_threads();
     let resolution = dotnet_types::resolution::ResolutionS::NULL;
     let key = CanonicalKey::Assembly(resolution);
     let first = state.canonical.request(&key).expect("request admitted");
@@ -239,12 +236,12 @@ fn canonical_homing_assembly_failure() {
 fn canonical_homing_shutdown_closes_admission() {
     let state = shared();
     let main = Executor::new(state.clone());
-    main.start_finalizer_thread();
+    main.start_service_threads();
     assert!(state.canonical.is_active());
     state.shutdown_workers();
     assert!(
         !state.canonical.is_active(),
-        "closed with the finalizer owner"
+        "closed with the service thread"
     );
     assert!(
         state
@@ -503,7 +500,7 @@ fn canonical_homing_runtime_type_failure() {
     let state = shared();
     let _shutdown = ShutdownOnDrop(state.clone());
     let main = Executor::new(state.clone());
-    main.start_finalizer_thread();
+    main.start_service_threads();
     let key = CanonicalKey::Type(RuntimeType::Void);
     let wait = state.canonical.request(&key).expect("request admitted");
     wait_until("failed type request", || wait.ready());
@@ -535,7 +532,7 @@ fn canonical_homing_runtime_type_missing_ancestor() {
     let state = Arc::new(SharedGlobalState::new(Arc::new(loader)));
     let _shutdown = ShutdownOnDrop(state.clone());
     let main = Executor::new(state.clone());
-    main.start_finalizer_thread();
+    main.start_service_threads();
     let key = CanonicalKey::Type(RuntimeType::Void);
     let wait = state.canonical.request(&key).expect("request admitted");
     wait_until("failed type ancestry", || wait.ready());
@@ -956,28 +953,28 @@ fn canonical_homing_nested_failure() {
     );
 }
 
-/// A finalizer thread that panics before opening the service must not strand the thread that
+/// A service thread that panics before opening the service must not strand the thread that
 /// started it: the service closes, the panic becomes the VM's fatal error, and startup returns.
 #[test]
-fn finalizer_startup_panic_closes_the_service() {
+fn canonical_startup_panic_closes_the_service() {
     let state = shared();
     let _shutdown = ShutdownOnDrop(state.clone());
-    state.panic_finalizer_startup.store(true, Ordering::Release);
+    state.panic_canonical_startup.store(true, Ordering::Release);
 
     // Start on a helper thread so a regression fails this test instead of hanging it.
     let (started, returned) = std::sync::mpsc::channel();
     let starter = state.clone();
     std::thread::spawn(move || {
         let main = Executor::new(starter);
-        main.start_finalizer_thread();
+        main.start_service_threads();
         started.send(()).expect("the test is waiting");
     });
     returned
         .recv_timeout(Duration::from_secs(20))
-        .expect("start_finalizer_thread returns after the finalizer thread panics");
+        .expect("start_service_threads returns after the service thread panics");
 
     // Startup may observe the published abort before the panic handler closes admission.
-    wait_until("canonical service close after finalizer panic", || {
+    wait_until("canonical service close after the panic", || {
         state.canonical.is_settled()
     });
     assert!(state.canonical.is_settled(), "the service is closed");
@@ -989,7 +986,7 @@ fn finalizer_startup_panic_closes_the_service() {
     assert!(
         error
             .to_string()
-            .contains("the finalizer thread panicked: injected finalizer startup panic"),
+            .contains("the dotnet canonical thread panicked: injected canonical startup panic"),
         "unexpected error: {error}"
     );
 }

@@ -1,6 +1,6 @@
 # Native calls that do not return
 
-**Status:** In progress; slices 1 to 3 are done
+**Status:** In progress; slices 1 to 4 are done
 **Outcome:** A managed thread inside a P/Invoke stops neither a collection nor the end of the process, for every
 native function and without a list of functions. The cases in
 [`44-native-calls.cs`](evidence/44-native-calls.cs) that are in scope print what they print on `dotnet` 10.
@@ -246,10 +246,26 @@ Each slice runs clippy and nextest in both configurations, `scripts/check_doc_dr
    `exit_race_42` and `socket_exit_42`. Each also runs as a process, with a timeout, against `dotnet`. `abandoned_thread_tests` covers
    a call that returns before, during and after the end of the VM, collections with an abandoned arena, and the
    Miri test in `ci.yml`: native code writes to buffers of two threads after their VM is gone and another one has collected.
-4. **The canonical service on its own thread.**
+4. **The canonical service on its own thread.** Done. `Executor::start_service_threads` starts two threads.
+   `run_canonical_thread` has its own arena, serves the queue and takes part in collections, and runs no managed code. It ends
+   admission when the VM ends. `run_finalizer_thread` only runs finalizers and requests objects like any other thread.
+   `finalizer-in-native` now prints what `dotnet` prints. The call path costs the same, a program start does not take
+   measurably longer, and a VM that a benchmark creates and drops takes 3.3 µs longer
+   ([evidence](evidence/44-native-call-threads.md#slice-4)).
 
-   *Verified by:* a process test where a finalizer blocks in native code, and `Main` then loads a new literal and a
-   new `Type`. The test kills the process, as `dotnet` does not exit either.
+   Additions to the design above:
+   - The service thread takes no managed thread ID, and the entry thread reserves the ID of the finalizer thread. Otherwise the
+     IDs that a program sees would change and depend on which thread starts first. The finalizer thread keeps ID 2, as on `dotnet`.
+   - `WorkerRole` replaces the flags `finalizer` and `release_allowed` of a registry entry. The decision to exit ignores both
+     service threads.
+   - The entry thread waits until the service accepts requests, but no longer until the finalizer thread has an arena.
+
+   Each VM uses one more of the 65,535 arena IDs of a process.
+
+   Fixtures, with `multithreading`: `finalizer_in_native_call_42`, where the call returns in the end. The process test
+   `finalizer_that_never_returns_from_native_code_matches_dotnet` compares the output with `dotnet`, checks that neither process
+   has exited, and kills both. `finalizer_thread_identity_42` now prints the two IDs. Two unit tests that had the
+   finalizer thread serve requests while it slept in managed code were removed, because it no longer serves any.
 5. **The main thread in native code.** The hook, and its use in `dotnet-cli`.
 
    *Verified by:* process tests for `main-in-native` and `throw-main-in-native`, with exit code and stderr. A teardown test
@@ -314,7 +330,6 @@ when its call returns. The design and slice 3 above say so.
 
 ## Not determined
 
-- Whether the service thread of slice 4 has a startup cost that matters. It was not prototyped.
 - The prototype under Miri, loom, clippy and `--no-default-features`.
 - Whether errno is lost in practice without the save. Inferred from the added lock operations.
 - Wall time of real programs, and pause times with many threads in native code.

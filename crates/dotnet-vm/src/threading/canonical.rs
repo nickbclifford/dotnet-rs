@@ -1,10 +1,12 @@
 //! Canonical allocation service queue. Multithreaded builds only.
 //!
-//! A non-owner activation can request a shared object from the dedicated finalizer executor,
-//! whose arena is retained until shutdown. The selected producer suspends without holding its
-//! arena mutation while the service materializes the key. The queue below owns only plain data: keys, request
-//! identities and completion events. It never carries a `Gc` handle, a borrowed UTF-16 slice or
-//! an allocation; completion means "retry the rooted authoritative table lookup".
+//! An activation can request a shared object from the canonical service thread
+//! (`Executor::run_canonical_thread`), whose arena is retained until shutdown. That thread runs no
+//! managed code, so no managed wait and no native call can delay a request. The selected producer
+//! suspends without holding its arena mutation while the service materializes the key. The queue
+//! below owns only plain data: keys, request identities and completion events. It never carries a
+//! `Gc` handle, a borrowed UTF-16 slice or an allocation; completion means "retry the rooted
+//! authoritative table lookup".
 use crate::wake::{WakeEndpoint, WakeSource, WakeSubscription};
 use dotnet_utils::{
     ArenaId,
@@ -138,7 +140,7 @@ impl CanonicalService {
     }
 
     /// Whether requests are currently served. Executors fall back to local allocation when the
-    /// service never started (no finalizer thread) or has shut down.
+    /// service never started or has shut down.
     pub(crate) fn is_active(&self) -> bool {
         let state = self.state.lock();
         state.open && !state.closed

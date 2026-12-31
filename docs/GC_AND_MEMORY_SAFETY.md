@@ -668,8 +668,8 @@ next safepoint; the slot lock alone is not an arena lease or a lasting root afte
 Under `multithreading`, `SharedReflectionRegistry` publishes canonical type, method, field,
 property and assembly objects for their existing reflection cache keys. Shared reflection objects
 and canonical strings (literals, `String.Empty` and interned strings, plan
-[22](plans/22-string-interning.md)) are homed in the dedicated finalizer executor's long-lived
-arena. A non-owner activation requests a missing object from the
+[22](plans/22-string-interning.md)) are homed in the arena of the canonical service thread, which
+lives until shutdown. A non-owner activation requests a missing object from the
 [canonical allocation service](THREADING_AND_SYNCHRONIZATION.md#canonical-allocation-service) with
 a plain-data key, suspends, and retries the rooted table lookup when the service completes. Every `CallStack` traces the shared tables alongside `StaticStorageManager`.
 Its retained object pointers are converted to temporary handles for `ObjectRef::trace`, which

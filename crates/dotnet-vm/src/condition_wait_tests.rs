@@ -2621,7 +2621,7 @@ fn dedicated_finalizer_thread_claims_runs_and_completes_collected_finalizer() {
     let _cleanup = AbortAndJoin(shared.clone());
     // Collect immediately, racing the worker's registration with the thread manager: a
     // collector must not park for a thread that holds the coordination lock only to register.
-    executor.start_finalizer_thread();
+    executor.start_service_threads();
     register_collectable_finalizer(&mut executor);
     collect(&mut executor);
     let generation = shared.finalizers.snapshot();
@@ -2829,121 +2829,6 @@ fn start_sleep(
             })
         })
         .unwrap()
-}
-
-#[cfg(feature = "multithreading")]
-#[test]
-fn canonical_backlog_is_serviced_before_active_finalizer_sleep_parks() {
-    use dotnet_vm_ops::effects::{CanonicalKey, NativeInitWait};
-
-    let mut executor = executor();
-    executor.open_canonical_service().unwrap();
-    assert_eq!(
-        start_sleep(&mut executor, infinite_sleep_test_body),
-        StepResult::Yield
-    );
-    executor
-        .with_arena(|arena| {
-            arena.mutate_root(|_, engine| {
-                engine.stack.local.heap.processing_finalizer.set(true);
-            })
-        })
-        .unwrap();
-    let requests: Vec<_> = (0..65)
-        .map(|index| {
-            let key = format!("sleep-canonical-{index}").encode_utf16().collect();
-            executor
-                .shared
-                .canonical
-                .request(&CanonicalKey::String(key))
-                .unwrap()
-        })
-        .collect();
-    let abort = executor.shared.abort_signal();
-    WAIT_TEST_HOOK.with(|hook| {
-        *hook.borrow_mut() = Some(Box::new(move || {
-            assert!(
-                requests.iter().all(NativeInitWait::ready),
-                "a finalizer Sleep ticket must not park over canonical backlog"
-            );
-            abort.request_abort();
-        }));
-    });
-
-    assert!(matches!(
-        executor.run_inner(false),
-        ExecutorResult::Error(_)
-    ));
-    WAIT_TEST_HOOK.with(|hook| drop(hook.borrow_mut().take()));
-    executor.shared.canonical.close();
-}
-
-#[cfg(feature = "multithreading")]
-#[test]
-fn canonical_request_wakes_owner_while_managed_finalizer_sleep_is_active() {
-    use dotnet_vm_ops::effects::{CanonicalKey, NativeInitWait};
-    use std::{sync::mpsc, thread, time::Duration};
-
-    let mut executor = executor();
-    executor.open_canonical_service().unwrap();
-    assert_eq!(
-        start_sleep(&mut executor, infinite_sleep_test_body),
-        StepResult::Yield
-    );
-    executor
-        .with_arena(|arena| {
-            arena.mutate_root(|_, engine| {
-                engine.stack.local.heap.processing_finalizer.set(true);
-            })
-        })
-        .unwrap();
-
-    let shared = executor.shared.clone();
-    let abort = shared.abort_signal();
-    let (parked_tx, parked_rx) = mpsc::channel();
-    let requester = thread::spawn(move || {
-        parked_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("canonical owner did not reach the host wait");
-        let wait = shared
-            .canonical
-            .request(&CanonicalKey::String("wake-owner".encode_utf16().collect()))
-            .expect("canonical request admitted");
-        let endpoint = StdArc::new(crate::wake::WakeEndpoint::new());
-        let notify_endpoint = endpoint.clone();
-        let _registration = wait.subscribe(StdArc::new(move || notify_endpoint.notify()));
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        loop {
-            let observed = endpoint.observe();
-            if wait.ready() {
-                break;
-            }
-            if std::time::Instant::now() >= deadline {
-                abort.request_abort();
-                panic!("canonical owner did not service its queued request");
-            }
-            endpoint.wait(observed, Some(deadline));
-        }
-        abort.request_abort();
-        true
-    });
-    crate::wake::WAKE_WAIT_TEST_HOOK.with(|hook| {
-        let mut first_wait = true;
-        *hook.borrow_mut() = Some(Box::new(move || {
-            if first_wait {
-                first_wait = false;
-                parked_tx.send(()).unwrap();
-            }
-        }));
-    });
-
-    assert!(matches!(
-        executor.run_inner(false),
-        ExecutorResult::Error(_)
-    ));
-    crate::wake::WAKE_WAIT_TEST_HOOK.with(|hook| drop(hook.borrow_mut().take()));
-    assert!(requester.join().unwrap());
-    executor.shared.canonical.close();
 }
 
 fn next_parked_ticket(executor: &mut Executor) -> crate::stack::native_effects::ParkTicket {
@@ -4581,7 +4466,7 @@ fn event_wait_notification_to_authoritative_reprobe_latency_samples() {
     const SAMPLES: usize = 64;
     let mut executor = executor();
     // Only native event parks belong in these samples, not canonical startup wakes.
-    executor.start_finalizer_thread();
+    executor.start_service_threads();
     let id = executor
         .shared
         .wait_objects

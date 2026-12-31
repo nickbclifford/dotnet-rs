@@ -14,9 +14,9 @@ reached CoreCLR QCalls and threw `DllNotFoundException`.
 - **One process-wide intern table** keyed by UTF-16 content holds one canonical string per key,
   using the canonical-object mechanism of [plan 14](14-canonical-reflection-objects.md). Every
   arena traces it as a root; single-threaded builds use the same table. Under `multithreading`,
-  new literals and `String.Empty` are homed in the dedicated finalizer executor's arena through the
+  new literals and `String.Empty` are homed in the arena of the canonical service thread through the
   [canonical allocation service](../THREADING_AND_SYNCHRONIZATION.md#canonical-allocation-service)
-  ([plan 26](26-thread-lifecycle-and-multicast-fallback.md)).
+  ([plan 26](26-thread-lifecycle-and-multicast-fallback.md), [plan 44](44-native-call-threads.md)).
 - **`ldstr`** looks up the table by its character slice without allocating on a hit.
 - **`string.Empty`** returns the interned `""`, and so do intrinsics whose CLR counterpart returns
   `string.Empty` (for example `new string((char*)null)` and `new string('a', 0)`).

@@ -11,7 +11,7 @@ use crate::{
         ops::VmCallOps,
     },
     state::{ArenaLocalState, SharedGlobalState},
-    threading::ThreadManagerOps,
+    threading::{ThreadManagerOps, local::next_managed_id},
     wake::{WakeEndpoint, WakeSubscription, WakeTicket},
 };
 use dotnet_metrics::{CacheStats, RuntimeMetricsSnapshot};
@@ -39,7 +39,10 @@ use dotnetdll::prelude::{BaseType, MethodType, ParameterType};
 use std::sync::atomic::Ordering as StdOrdering;
 
 #[cfg(feature = "multithreading")]
-use crate::{gc::arena::ArenaOwner, threading::native::OwnThread};
+use crate::{
+    gc::arena::ArenaOwner,
+    threading::{local::NO_MANAGED_ID, native::OwnThread, workers::WorkerRole},
+};
 
 #[cfg(test)]
 thread_local! {
@@ -125,9 +128,6 @@ pub struct Executor {
     /// Whether the entry method's return value replaces `Environment.ExitCode`. A `void` one
     /// leaves the exit code to guest code.
     entry_returns_exit_code: bool,
-    /// Set on the finalizer executor, which owns the canonical allocation service.
-    #[cfg(feature = "multithreading")]
-    canonical_owner: bool,
     /// Owner-held registration; moved into `ArenaGuard` by `extract_arena`.
     #[cfg(feature = "multithreading")]
     registration: std::cell::RefCell<Option<dotnet_utils::gc::ArenaRegistration>>,
@@ -272,6 +272,10 @@ impl Executor {
     }
 
     pub fn new(shared: Arc<SharedGlobalState>) -> Self {
+        Self::with_managed_id(shared, next_managed_id())
+    }
+
+    fn with_managed_id(shared: Arc<SharedGlobalState>, managed_id: i32) -> Self {
         #[cfg(feature = "multithreading")]
         let owner = {
             let owner = ArenaOwner::reserve();
@@ -283,7 +287,7 @@ impl Executor {
         let shared_clone = Arc::clone(&shared);
         let arena_wake = Arc::clone(&wake);
         let arena = Box::new(GCArena::new(|_| {
-            let local = ArenaLocalState::with_wake(arena_wake);
+            let local = ArenaLocalState::with_wake(arena_wake, managed_id);
             ExecutionEngine::new(CallStack::new(shared_clone, local))
         }));
 
@@ -326,8 +330,6 @@ impl Executor {
             _profiling: dotnet_profiler::register_thread(),
             wake,
             wake_subscriptions,
-            #[cfg(feature = "multithreading")]
-            canonical_owner: false,
             #[cfg(feature = "multithreading")]
             owner,
             #[cfg(feature = "multithreading")]
@@ -1002,7 +1004,7 @@ impl Executor {
     /// [`Self::wait_for_foreground_workers`] before dropping the executor.
     pub fn run_entrypoint(&mut self) -> ExecutorResult {
         #[cfg(feature = "multithreading")]
-        self.start_finalizer_thread();
+        self.start_service_threads();
         let result = self.run_inner(false);
         if let ExecutorResult::Exited(code) = result
             && self.entry_returns_exit_code
@@ -1018,28 +1020,48 @@ impl Executor {
         result
     }
 
+    /// Starts the finalizer thread and the canonical service thread. Returns when the service
+    /// accepts requests.
     #[cfg(feature = "multithreading")]
-    fn start_finalizer_thread(&self) {
+    fn start_service_threads(&self) {
         if self.shared.finalizer_started.swap(true, Ordering::AcqRel) {
             return;
         }
         self.shared.notify_finalizer_service_started();
-        let shared = self.shared.clone();
-        self.shared.workers.spawn_finalizer_owner(move |worker| {
-            let service = Arc::clone(&shared);
-            let run = std::panic::AssertUnwindSafe(|| Self::run_finalizer_thread(shared, worker));
-            // A panic skips the close at the end of `run_finalizer_thread`, and an unclosed
-            // service never settles: this thread would wait in `wait_for_canonical_startup`
-            // forever and requesters would queue for an owner that is gone. Abort the VM with the
-            // panic as its error and close the service; the registry then records the worker as
-            // leaked.
-            if let Err(panic) = std::panic::catch_unwind(run) {
-                service.report_worker_error(finalizer_panic_error(panic.as_ref()));
-                service.canonical.close();
-                std::panic::resume_unwind(panic);
-            }
+        self.spawn_service_thread(WorkerRole::CanonicalService, Self::run_canonical_thread);
+        // Taken here, so that it does not depend on which thread runs first. It is 2 in a new
+        // process, as on CoreCLR.
+        let managed_id = next_managed_id();
+        self.spawn_service_thread(WorkerRole::Finalizer, move |shared, worker| {
+            Self::run_finalizer_thread(shared, worker, managed_id);
         });
         self.wait_for_canonical_startup();
+    }
+
+    /// Runs `run` on a new thread. A panic aborts the VM with the panic as its error and closes
+    /// the canonical service, which would otherwise admit requests that nobody serves. The
+    /// registry then records the worker as leaked.
+    #[cfg(feature = "multithreading")]
+    fn spawn_service_thread(
+        &self,
+        role: WorkerRole,
+        run: impl FnOnce(Arc<SharedGlobalState>, crate::threading::workers::RunningWorker)
+        + Send
+        + 'static,
+    ) {
+        let shared = self.shared.clone();
+        self.shared
+            .workers
+            .spawn_service_owner(role, move |worker| {
+                let state = Arc::clone(&shared);
+                let run = std::panic::AssertUnwindSafe(|| run(shared, worker));
+                if let Err(panic) = std::panic::catch_unwind(run) {
+                    // First, so that a request that fails with the service does not become the error.
+                    state.report_worker_error(service_panic_error(role, panic.as_ref()));
+                    state.canonical.close();
+                    std::panic::resume_unwind(panic);
+                }
+            });
     }
 
     #[cfg(feature = "multithreading")]
@@ -1065,7 +1087,6 @@ impl Executor {
     /// retained until shutdown, so every service-homed object outlives its requester.
     #[cfg(feature = "multithreading")]
     fn open_canonical_service(&mut self) -> Result<(), VmError> {
-        self.canonical_owner = true;
         #[cfg(feature = "memory-validation")]
         let thread_id = self.thread_id;
         self.with_arena(|arena| {
@@ -1085,12 +1106,12 @@ impl Executor {
     }
 
     /// Materialize a bounded batch of queued canonical requests inside this arena's own active
-    /// mutation. This is host allocation, not guest dispatch: it never enters a constructor and
-    /// acquires no guest monitor or initializer claim.
+    /// mutation, and return whether requests are left. This is host allocation, not guest
+    /// dispatch: it never enters a constructor and acquires no guest monitor or initializer claim.
     #[cfg(feature = "multithreading")]
     fn service_canonical(&mut self) -> Result<bool, VmError> {
         const BATCH: usize = 64;
-        if !self.canonical_owner || !self.shared.canonical.has_work() {
+        if !self.shared.canonical.has_work() {
             return Ok(false);
         }
         #[cfg(feature = "memory-validation")]
@@ -1107,33 +1128,70 @@ impl Executor {
                 c.ves_context(gc).service_canonical_batch(BATCH);
             })
         })?;
-        // A bounded batch is not proof that the queue is drained. Leave another scheduler turn
-        // immediately runnable rather than allowing an activation to park over canonical work.
+        // A bounded batch is not proof that the queue is drained.
         Ok(self.shared.canonical.has_work())
+    }
+
+    /// The canonical service thread. It runs no managed code, so nothing that managed code waits
+    /// for, such as a native call, can delay a request.
+    #[cfg(feature = "multithreading")]
+    fn run_canonical_thread(
+        shared: Arc<SharedGlobalState>,
+        worker: crate::threading::workers::RunningWorker,
+    ) {
+        #[cfg(test)]
+        if shared.panic_canonical_startup.load(Ordering::Acquire) {
+            panic!("injected canonical startup panic");
+        }
+        let mut executor = Self::with_managed_id(shared.clone(), NO_MANAGED_ID);
+        let served = executor
+            .open_canonical_service()
+            .and_then(|()| executor.serve_canonical_requests());
+        let result = match served {
+            Ok(()) => ExecutorResult::Exited(0),
+            Err(error) => {
+                shared.report_worker_error(error.clone());
+                ExecutorResult::Error(error)
+            }
+        };
+        // Close admission atomically with queue ownership before the arena is retired: every
+        // queued completion resolves with shutdown and sleepers wake.
+        shared.canonical.close();
+        executor.serve_retired(worker.complete(result));
+    }
+
+    /// Serves requests until the VM ends.
+    #[cfg(feature = "multithreading")]
+    fn serve_canonical_requests(&mut self) -> Result<(), VmError> {
+        loop {
+            let wake_ticket = WakeTicket::observe(&self.wake, None);
+            if self.shared.is_abort_requested() {
+                return Ok(());
+            }
+            if self.shared.thread_manager.is_gc_stop_requested() {
+                self.shared
+                    .thread_manager
+                    .safe_point(self.thread_id, &self.shared.gc_coordinator);
+            }
+            if !self.service_canonical()? {
+                wake_ticket.wait(&self.wake);
+            }
+        }
     }
 
     #[cfg(feature = "multithreading")]
     fn run_finalizer_thread(
         shared: Arc<SharedGlobalState>,
         worker: crate::threading::workers::RunningWorker,
+        managed_id: i32,
     ) {
-        #[cfg(test)]
-        if shared.panic_finalizer_startup.load(Ordering::Acquire) {
-            panic!("injected finalizer startup panic");
-        }
-        let mut executor = Self::new(shared.clone());
-        let mut service = executor.open_canonical_service().map(|()| false);
+        let mut executor = Self::with_managed_id(shared.clone(), managed_id);
         let result = loop {
             let wake_ticket = WakeTicket::observe(&executor.wake, None);
-            if let Err(error) = service {
-                shared.report_worker_error(error.clone());
-                break ExecutorResult::Error(error);
-            }
             if shared.is_abort_requested() || shared.finalizer_shutdown.load(Ordering::Acquire) {
                 break ExecutorResult::Exited(0);
             }
             shared.workers.reap_released();
-            service = executor.service_canonical();
             if shared.thread_manager.is_gc_stop_requested() {
                 shared
                     .thread_manager
@@ -1198,9 +1256,7 @@ impl Executor {
                 }
                 Ok(false) => {
                     shared.finalizers.complete();
-                    if matches!(&service, Ok(false)) && !shared.canonical.has_work() {
-                        wake_ticket.wait(&executor.wake);
-                    }
+                    wake_ticket.wait(&executor.wake);
                 }
                 Err(error) => {
                     shared.finalizers.complete();
@@ -1209,9 +1265,6 @@ impl Executor {
                 }
             }
         };
-        // Close admission atomically with queue ownership before the arena is retired: every
-        // queued completion resolves with shutdown and sleepers wake.
-        shared.canonical.close();
         executor.serve_retired(worker.complete(result));
     }
 
@@ -1344,16 +1397,6 @@ impl Executor {
                 self.shared
                     .thread_manager
                     .safe_point(self.thread_id, &self.shared.gc_coordinator);
-            }
-
-            // The owner services canonical requests on every turn, including while a guest
-            // finalizer runs or the activation is parked in a wait, so Join/monitor cycles
-            // through the allocation service cannot form.
-            #[cfg(feature = "multithreading")]
-            match self.service_canonical() {
-                Ok(true) => continue,
-                Ok(false) => {}
-                Err(error) => break ExecutorResult::Error(error),
             }
 
             #[cfg(feature = "memory-validation")]
@@ -1741,15 +1784,16 @@ impl Drop for ArenaGuard {
     }
 }
 
-/// The VM error that a panic on the finalizer thread becomes, keeping the panic's message.
+/// The VM error that a panic on a service thread becomes, keeping the panic's message.
 #[cfg(feature = "multithreading")]
-fn finalizer_panic_error(panic: &(dyn std::any::Any + Send)) -> VmError {
+fn service_panic_error(role: WorkerRole, panic: &(dyn std::any::Any + Send)) -> VmError {
     let message = panic
         .downcast_ref::<&str>()
         .copied()
         .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
         .unwrap_or("non-string panic payload");
-    ExecutionError::InternalError(format!("the finalizer thread panicked: {message}").into()).into()
+    let thread = role.thread_name();
+    ExecutionError::InternalError(format!("the {thread} thread panicked: {message}").into()).into()
 }
 
 impl Executor {

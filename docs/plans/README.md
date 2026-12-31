@@ -10,7 +10,7 @@ Newest first. Each plan's own `Status:` line is the only record of its status.
 
 | ID | Plan | Note |
 |---|---|---|
-| 44 | [Native calls that do not return](44-native-call-threads.md) | In progress; slices 1 to 3 of 6 done: native calls run outside the arena mutation and without object locks, a collection uses the arena of a thread that is in one, and exit abandons such a thread. Together they add about 1,630 instructions (23%) to the cheapest call ([evidence](evidence/44-native-call-threads.md#slice-2)). The entry thread or a finalizer in a P/Invoke still stops exit |
+| 44 | [Native calls that do not return](44-native-call-threads.md) | In progress; slices 1 to 4 of 6 done: native calls run outside the arena mutation and without object locks, a collection uses the arena of a thread that is in one, exit abandons such a thread, and string literals and reflection objects come from a thread that never makes one. Together they add about 1,630 instructions (23%) to the cheapest call ([evidence](evidence/44-native-call-threads.md#slice-2)). The entry thread in a P/Invoke still stops exit. So does a finalizer, as on `dotnet` |
 | 43 | [Deferred activation of runtime-async methods](43-deferred-activation.md) | In progress; slices 1 and 2 of 3 done: a call that needs a task runs the body in a frame of its own and creates an activation only if it suspends, which costs 45% to 61% fewer instructions per synchronous call and 2% to 17% fewer in programs over text, files, XML and archives ([evidence](evidence/43-deferred-activation.md#slice-2)). Slice 3, the closing review, is open |
 | 42 | [Direct async-to-async calls](42-direct-async-calls.md) | Complete; `ValueTask<T>` results without a task; support frames hidden from stack traces; a callee that is awaited at once, with or without `ConfigureAwait`, runs as an ordinary callee, and suspends and resumes together with its callers ([measurements](evidence/42-direct-async-calls.md)). Deferred activation is [plan 43](43-deferred-activation.md) |
 | 41 | [Arrays with rank and lower bounds](41-array-shapes.md) | Complete; array objects record a vector or general shape, casts and store checks respect rank, the VES-supplied `Get`, `Set`, `Address` and constructors run, the `System.Array` and `Buffer` members work for any rank, `Array.CreateInstance` creates every shape, and reflection reports and invokes the array-type members |
@@ -306,8 +306,9 @@ Evidence and IDs (p01…, R01…) are defined in the
   they are not recycled because owner-keyed state and pointer/registration identities may outlive
   an individual execution. Plan 26 releases eligible empty worker arenas and OS threads, but does
   not alter the ID cap or release arenas that retain live objects. A process that builds VMs in a
-  loop reaches the cap, since each MT VM starts a finalizer thread: `static_fields_cold` does in
-  Criterion's 10 s profile mode ([plan 36 closeout](evidence/36-closeout-review.md#finalizer-startup-failure-hangs-the-main-thread)).
+  loop reaches the cap after about 21,800 VMs, since each MT VM uses three IDs (entry, finalizer and
+  canonical service thread): `static_fields_cold` does with Criterion's default times and in its 10 s
+  profile mode ([plan 36 closeout](evidence/36-closeout-review.md#finalizer-startup-failure-hangs-the-main-thread)).
 - **String layout and warm instruction measurement:** the historical code-placement claim is
   unresolved at C: one layout and setup-inclusive fixed-work instructions cannot establish it.
   Design multi-layout, frontend and isolated warm-loop instruction measurements before proposing
@@ -371,11 +372,12 @@ Evidence and IDs (p01…, R01…) are defined in the
   ([call-path batch](evidence/36-closeout-review.md#call-path-batch-2026-12-22): `GenericArgs`
   keeps an empty list without an `Arc`, and the shared state owns one resolver), so what remains
   here is non-empty argument lists and `ConcreteType`'s `Arc<BaseType>`.
-- **VM construction and a finalizer thread per VM:** every VM calls `available_parallelism`
+- **VM construction and two service threads per VM:** every VM calls `available_parallelism`
   (uncached in std; 36–49% of building a VM) and allocates DashMap shards sized by it, and on MT
-  starts its own finalizer OS thread, which is most of what MT `static_fields_cold`
-  `cold_first_use_*` measures (21–25 µs against 8.5–10.5 µs on ST). The CLR does each once per
-  process ([leads 8 and 9](evidence/36-closeout-review.md#8-vm-construction)).
+  starts its own finalizer thread, which is most of what MT `static_fields_cold`
+  `cold_first_use_*` measures (21–25 µs against 8.5–10.5 µs on ST). The canonical service thread of
+  [plan 44](44-native-call-threads.md) added 3.3 µs ([evidence](evidence/44-native-call-threads.md#slice-4)).
+  The CLR does each once per process ([leads 8 and 9](evidence/36-closeout-review.md#8-vm-construction)).
 - **Cross-arena leases for canonical objects:** reading a reference to a canonical `Type` object
   takes a lease on the canonical service's arena; with other MT-only locking it makes MT
   `runtime_type` 5.5 ms (11%) slower than ST. Skipping the lease needs a soundness argument
@@ -417,8 +419,7 @@ Evidence and IDs (p01…, R01…) are defined in the
   [plan 43](43-deferred-activation.md#decisions-for-the-maintainer), decision 3).
 - **The main thread blocked in a native call stops exit:** [plan 44](44-native-call-threads.md), slice 5. Until it
   is done, `Environment.Exit` or an unhandled exception on another thread does not end the process while the main
-  thread is inside a P/Invoke that does not return. `dotnet` exits. While a finalizer is inside one, a thread that needs
-  a new string literal or `Type` object also waits (slice 4)
+  thread is inside a P/Invoke that does not return. `dotnet` exits
   ([evidence](evidence/44-native-call-threads.md#behaviour)).
 - **Byrefs survive an await that does not suspend:** the runtime-async draft clears byref and
   byref-like locals after every suspension point, "even if the method continued executing

@@ -12982,7 +12982,7 @@ fn operation_thread_static_byref_rejects_retired_owner_and_lease() {
         decoded,
         Err(PointerDeserializationError::UnresolvedStaticStorage)
     ));
-    executor.start_finalizer_thread();
+    executor.start_service_threads();
     collect(&mut executor);
     let deadline = Instant::now() + crate::test_utils::reply_wait(Duration::from_secs(30));
     while !matches!(completion.phase(), "released" | "drained") {
@@ -13149,7 +13149,7 @@ fn thread_static_gc_on_worker_exit() {
         thread_id: Some(id),
     };
     assert!(shared.statics.get_for_metadata(&metadata, id).is_err());
-    executor.start_finalizer_thread();
+    executor.start_service_threads();
     collect(&mut executor);
     let generation = shared.finalizers.snapshot();
     assert_eq!(generation, 1);

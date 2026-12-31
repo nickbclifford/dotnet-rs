@@ -26,6 +26,7 @@ This plan let the first requester allocate the object in its own arena;
 [plan 26](26-thread-lifecycle-and-multicast-fallback.md) moved canonical objects into the dedicated
 finalizer executor's arena through the
 [canonical allocation service](../THREADING_AND_SYNCHRONIZATION.md#canonical-allocation-service).
+[Plan 44](44-native-call-threads.md) gave that service its own thread and arena.
 
 Not chosen: index-based equality (fixes `==` and `Dictionary` but not `ReferenceEquals`, `ceq`,
 `lock` or `ConditionalWeakTable`) and a new type representation (the key was already correct).

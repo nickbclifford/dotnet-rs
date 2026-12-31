@@ -274,7 +274,7 @@ impl<'a, 'gc> TypedStackOps<'gc> for VesContext<'a, 'gc> {
 
     fn push_empty_string(&mut self) {
         // The service installs the empty key before it accepts requests, and without a service
-        // (single-threaded, or no finalizer thread) the local arena is the retained home.
+        // (single-threaded, or never started) the local arena is the retained home.
         let ptr = self
             .shared
             .interned_strings
