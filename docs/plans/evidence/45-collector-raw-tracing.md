@@ -136,7 +136,71 @@ cannot explain a difference of several milliseconds. Logging changes execution
 timing, so these separate runs establish counts only. The cause of the wall-time
 difference remains unknown.
 
-The maintainer's acceptance of the small-object cost depended on the whole programs
-staying within control variation. Keep the performance decision open. Compare
-time spent allocating and accessing fields against time spent collecting before
-changing the trace loop.
+### CPU samples and code placement
+
+The original binaries still differed when restricted to CPUs 3–5 on a Ryzen 9 9900X.
+In 36 interleaved triples, `perf stat` measured a median paired increase of 2.80%
+in user cycles and 0.01% in retired instructions. Wall time rose 2.52% against
+0.83% control variation. Without pinning, another 36 triples gave +1.97% cycles
+and −0.01% instructions.
+
+A separate profile sampled every 127,921 user cycles in 24 triples on the same
+three CPUs. These are mean millions of cycles estimated from samples attributed
+to the named functions. Inlined work counts toward its containing symbol.
+The groups omit unresolved symbols and do not measure inclusive call time.
+
+| Sampled symbols | Old | Old copy | New |
+|---|---:|---:|---:|
+| `gc_arena`, VM GC, tracing and sweeping | 0.35 | 0.28 | 0.42 |
+| Named allocation functions, `newobj` and `new_object` | 9.58 | 9.76 | 9.79 |
+| Field instructions, field layout lookup, `FieldStorage` and runtime memory | 96.38 | 94.92 | 99.47 |
+| VM dispatch | 55.70 | 54.65 | 58.15 |
+| Entire process | 847.74 | 839.52 | 856.79 |
+
+The samples show little time in the collector. The two builds also place
+unrelated hot functions at different addresses. For example, `stloc` moved
+from 0x4931a0 to 0x3d1360. Two experiments tested sensitivity to the build.
+
+- Relink both revisions with the same list of Rust symbols, first in the old
+  binary's address order and then in the new one's. The lists used the first
+  occurrence of each `dotnet_` text symbol from `nm -n`, excluding LLVM suffixes,
+  passed to lld with `--symbol-ordering-file`. In 24 interleaved rounds the
+  paired changes were −0.67% and −2.08%, while the original binaries in those
+  rounds differed by +2.52%. A list constrains order, not exact addresses.
+- Rebuild both revisions in each of two fresh directories with ordinary release
+  settings. Across 36 interleaved rounds the paired changes were −1.85% and
+  +0.45%. The two rebuilds of the **old** revision alone took 3.02% and 1.91%
+  longer than the original old binary.
+
+### Holding the executable fixed
+
+A temporary diagnostic build of `38997457` also included the three old layout
+trace methods and the old field, vector and frame-home trace bodies from
+`78ab6ab6`. A process-wide `LazyLock<bool>` selected the path at those three
+entry points. Two selector values used the old path and one used the new path.
+This kept the program, link layout and selector overhead common to all runs.
+The old path was used only for this experiment on fixtures without concurrent
+native writes.
+
+On CPUs 3–5, 48 triples of `AllocationPressure` gave +0.44% wall time against
+1.70% control variation and +0.38% user cycles against 1.64%. The following
+whole-program run used normal CPU scheduling and 24 fresh-process triples per
+fixture. Each order occurred four times. After an interrupted round, the last
+two rounds ran after another warm-up. Only complete rounds count. Other tests
+ran on the host during these measurements.
+
+| Program | Old (ms) | Control (ms) | New (ms) | Paired change | Control variation | Slower pairs |
+|---|---:|---:|---:|---:|---:|---:|
+| `AllocationPressure` | 189.8 | 192.8 | 190.7 | +0.72% | 2.14% | 13 |
+| `AllocationThroughput` | 227.1 | 226.2 | 227.2 | −0.69% | 1.63% | 8 |
+| `CrossArenaGcPressure` | 106.6 | 105.8 | 105.2 | −0.83% | 1.11% | 9 |
+| `ConditionalWeakTableOps` | 839.5 | 838.3 | 847.6 | +0.83% | 2.34% | 14 |
+| `LinqPipelineBenchmark` | 270.5 | 274.4 | 270.1 | −0.07% | 1.02% | 11 |
+| `EfInMemory` | 1400.9 | 1393.2 | 1403.0 | +0.26% | 1.53% | 13 |
+
+All six paired changes fell within control variation. The original release
+binaries still show a difference, but it changes sign with code placement and
+does not persist when both collectors share an executable. The measurements
+cannot identify a particular processor stall or guarantee the timing of a
+future link. Keep the collector fix and accept the measured small-object cost
+under the maintainer's whole-program condition.

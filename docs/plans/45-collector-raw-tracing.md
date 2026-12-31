@@ -1,7 +1,7 @@
 # Trace storage through its reference slots only
 
-**Status:** In progress. Implementation and local checks are complete. CI confirmation and
-the [allocation benchmark review](evidence/45-collector-raw-tracing.md#allocation-repeat) remain open.
+**Status:** Local checks and the [performance review](evidence/45-collector-raw-tracing.md#holding-the-executable-fixed)
+are complete. CI confirmation remains open.
 **Outcome:** A collection reads the reference slots of objects, arrays, statics and frame homes, and forms no Rust
 reference to any other byte of them. The Miri tests in [slice 2](#slices), in which another thread writes to a field beside a
 reference during a trace, report a data race before the change and pass after it.
