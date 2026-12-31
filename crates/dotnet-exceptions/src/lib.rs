@@ -194,14 +194,7 @@ impl ExceptionHandlingSystem {
                     dotnet_profiler::Activity::ExceptionUnwind,
                     dotnet_profiler::Detail::NONE,
                 );
-                self.unwind(
-                    ctx,
-                    gc,
-                    state.exception,
-                    state.target,
-                    state.cursor,
-                    state.nested_filter,
-                )
+                self.unwind(ctx, gc, state.exception, state.target, state.cursor)
             }
             ExceptionState::Filtering(_) | ExceptionState::ExecutingHandler(_) => {
                 StepResult::Exception
@@ -373,7 +366,6 @@ impl ExceptionHandlingSystem {
                         section_index: 0,
                         handler_index: 0,
                     },
-                    nested_filter: None,
                 });
                 return self.handle_exception(ctx, gc);
             }
@@ -448,7 +440,6 @@ impl ExceptionHandlingSystem {
                                                 section_index: 0,
                                                 handler_index: 0,
                                             },
-                                            nested_filter: None,
                                         });
                                     return StepResult::Exception;
                                 }
@@ -502,7 +493,6 @@ impl ExceptionHandlingSystem {
                             section_index: 0,
                             handler_index: 0,
                         },
-                        nested_filter: None,
                     });
                     return StepResult::Exception;
                 }
@@ -512,22 +502,19 @@ impl ExceptionHandlingSystem {
         }
 
         // No handler found - the exception is unhandled.
-        if let ExceptionState::Searching(search_state) = *ctx.exception_mode()
-            && let Some(nested) = search_state.nested_filter
-        {
+        if filter_frame.is_some() {
             // If this exception occurred during a filter, it is swallowed by the CLI.
             // We start unwinding the filter's call stack to execute any finally blocks.
             // When the unwind completes (reaching the filter's entry point), we will
             // resume the original exception search.
             *ctx.exception_mode_mut() = ExceptionState::Unwinding(UnwindState {
                 exception: Some(exception),
-                target: UnwindTarget::FrameExit,
+                target: UnwindTarget::Filter,
                 cursor: HandlerAddress {
                     frame_index: ctx.frame_stack().len() - 1,
                     section_index: 0,
                     handler_index: 0,
                 },
-                nested_filter: Some(nested),
             });
             return self.handle_exception(ctx, gc);
         }
@@ -541,7 +528,6 @@ impl ExceptionHandlingSystem {
                     section_index: 0,
                     handler_index: 0,
                 },
-                nested_filter: None,
             });
             return self.handle_exception(ctx, gc);
         }
@@ -601,6 +587,7 @@ impl ExceptionHandlingSystem {
             UnwindTarget::Handler(_)
             | UnwindTarget::Task(_)
             | UnwindTarget::Unhandled
+            | UnwindTarget::Filter
             | UnwindTarget::Native { .. } => in_try,
             // When unwinding due to 'leave', we check if the target is outside the try block.
             UnwindTarget::Instruction(target_ip) => {
@@ -619,10 +606,9 @@ impl ExceptionHandlingSystem {
         &self,
         ctx: &mut dyn ExceptionContext<'gc>,
         gc: GCHandle<'gc>,
-        nested: FilterState<'gc>,
     ) -> StepResult {
         // Resume the search the nested exception interrupted.
-        assert_eq!(ctx.resume_from_filter(), nested);
+        let nested = ctx.resume_from_filter();
 
         // Restore state of the frame where filter ran
         let frame = &mut ctx.frame_stack_mut().frames[nested.handler.frame_index];
@@ -653,7 +639,6 @@ impl ExceptionHandlingSystem {
         exception: Option<ObjectRef<'gc>>,
         target: UnwindTarget,
         cursor: HandlerAddress,
-        nested_filter: Option<FilterState<'gc>>,
     ) -> StepResult {
         let index_of = |address: FrameAddress| {
             ctx.frame_stack().frames.iter().position(|frame| {
@@ -671,17 +656,21 @@ impl ExceptionHandlingSystem {
                 Some(index) => index,
                 None => return StepResult::internal_error("stale runtime-async body"),
             },
-            UnwindTarget::Instruction(_) | UnwindTarget::FrameExit => {
-                if let Some(nested) = nested_filter {
-                    nested.handler.frame_index
-                } else {
-                    cursor.frame_index
-                }
-            }
+            UnwindTarget::Filter => match ctx.frame_stack().active_filter() {
+                Some(filter) => filter.handler.frame_index,
+                None => return StepResult::internal_error("no filter to unwind to"),
+            },
+            UnwindTarget::Instruction(_) | UnwindTarget::FrameExit => cursor.frame_index,
+        };
+        // The filter's frame is not left: the handlers around the filter protect the exception
+        // that the filter was asked about, and run when that one unwinds.
+        let last_frame = match target {
+            UnwindTarget::Filter => target_frame + 1,
+            _ => target_frame,
         };
 
-        // Unwind from the cursor's frame down to the target frame
-        for frame_index in (target_frame..=cursor.frame_index).rev() {
+        // Unwind from the cursor's frame down to the last frame
+        for frame_index in (last_frame..=cursor.frame_index).rev() {
             let (entry_failed, ip, exceptions) = {
                 let frame = &ctx.frame_stack().frames[frame_index];
                 (
@@ -774,7 +763,6 @@ impl ExceptionHandlingSystem {
                                     exception,
                                     target,
                                     cursor: next_cursor,
-                                    nested_filter,
                                 });
 
                             Self::jump_with_empty_stack(ctx, frame_index, handler_start_ip);
@@ -808,7 +796,6 @@ impl ExceptionHandlingSystem {
                             section_index: 0,
                             handler_index: 0,
                         },
-                        nested_filter,
                     });
                     return match ctx.restore_contexts_for_unwind(contexts) {
                         Ok(()) => StepResult::Exception,
@@ -856,10 +843,8 @@ impl ExceptionHandlingSystem {
         }
 
         // We have successfully unwound to the target!
-        if target == UnwindTarget::FrameExit
-            && let Some(nested) = nested_filter
-        {
-            return self.complete_nested_filter_unwind(ctx, gc, nested);
+        if target == UnwindTarget::Filter {
+            return self.complete_nested_filter_unwind(ctx, gc);
         }
 
         let destination = match target {
@@ -908,6 +893,7 @@ impl ExceptionHandlingSystem {
             }
             UnwindTarget::Native { .. } => unreachable!("native capture completed above"),
             UnwindTarget::Task(_) => unreachable!("the task was faulted above"),
+            UnwindTarget::Filter => unreachable!("the filter was completed above"),
             UnwindTarget::Unhandled => {
                 let managed_exc =
                     extract_managed_exception(&gc, exception.expect("unhandled exception"), ctx);

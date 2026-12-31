@@ -1318,6 +1318,10 @@ diff_test!(
     "tests/fixtures/exceptions/handler_entry_operands_42.cs"
 );
 diff_test!(
+    exceptions_filter_throws_inside_finally_matches_dotnet,
+    "tests/fixtures/exceptions/filter_throws_inside_finally_42.cs"
+);
+diff_test!(
     exceptions_nested_finally_replacement_matches_dotnet,
     "tests/fixtures/exceptions/nested_finally_42.cs"
 );

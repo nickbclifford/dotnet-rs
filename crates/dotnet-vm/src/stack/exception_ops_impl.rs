@@ -250,7 +250,6 @@ impl<'a, 'gc> ExceptionOps<'gc> for VesContext<'a, 'gc> {
             exception: None,
             target: UnwindTarget::Instruction(target_ip),
             cursor,
-            nested_filter: None,
         });
         self.handle_exception()
     }
@@ -304,7 +303,6 @@ impl<'a, 'gc> ExceptionOps<'gc> for VesContext<'a, 'gc> {
                     section_index: 0,
                     handler_index: 0,
                 },
-                nested_filter: None,
             });
         } else {
             // Result is 0: Continue searching after this handler.
@@ -333,7 +331,6 @@ impl<'a, 'gc> ExceptionOps<'gc> for VesContext<'a, 'gc> {
                 exception: state.exception,
                 target: UnwindTarget::FrameExit,
                 cursor: state.cursor,
-                nested_filter: state.nested_filter,
             });
             return self.handle_exception();
         }
@@ -361,7 +358,6 @@ impl<'a, 'gc> ExceptionOps<'gc> for VesContext<'a, 'gc> {
                     section_index: 0,
                     handler_index: 0,
                 },
-                nested_filter: None,
             });
             return self.handle_exception();
         }

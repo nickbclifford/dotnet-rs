@@ -6884,7 +6884,6 @@ fn handler_unwind_stack_resumes_and_discards_exited_handlers() {
                         section_index,
                         handler_index: 0,
                     },
-                    nested_filter: None,
                 };
                 ctx.current_frame_mut().state.ip = 2;
                 ctx.push_handler_unwind(state(1));
@@ -8768,7 +8767,6 @@ fn native_capture_child_catch_preserves_interrupted_handler() {
                 section_index: 0,
                 handler_index: 0,
             },
-            nested_filter: None,
         }
     }
     executor
@@ -9089,6 +9087,49 @@ fn native_capture_inside_filter_restores_outer_exception() {
         .unwrap();
     assert_eq!(boundary_handle(&mut executor, false), StepResult::Exception);
     assert_eq!(BoundaryObservation::snapshot().drops, 1);
+}
+
+/// C# cannot put a filter inside a fault block whose handler can be observed, so no fixture
+/// covers this.
+#[test]
+fn exception_leaving_filter_runs_enclosing_fault_once() {
+    use crate::stack::ops::ExceptionOps;
+    use dotnet_vm_ops::MemoryOps;
+    let (mut executor, ty) = boundary_executor(false);
+    boundary_start(&mut executor);
+    let parent = vec![
+        boundary_section(HandlerKind::Filter { clause_offset: 1 }, 0..1, 1..2),
+        boundary_section(HandlerKind::Fault, 0..2, 2..3),
+    ];
+    assert_eq!(
+        boundary_throw(&mut executor, ty, vec![], parent),
+        StepResult::Exception
+    );
+    executor
+        .with_arena(|arena| {
+            arena.mutate_root(|gc, engine| {
+                // SAFETY: F1.GcHandleRooted — the engine remains rooted for this mutation.
+                let gc = unsafe { test_gc_handle(gc, engine) };
+                let mut ctx = engine.ves_context(gc);
+                let ExceptionState::Filtering(filter) = *ctx.exception_mode else {
+                    panic!("{:?}", ctx.exception_mode);
+                };
+                let second = ctx.new_object(ty).unwrap();
+                let second = ctx.alloc_obj_ref(gc, second);
+                assert_eq!(ctx.throw(second), StepResult::Exception);
+                // The fault block runs for the exception that the filter was asked about.
+                let ExceptionState::ExecutingHandler(unwind) = *ctx.exception_mode else {
+                    panic!("{:?}", ctx.exception_mode);
+                };
+                assert_eq!(unwind.exception, Some(filter.exception));
+                assert_eq!(ctx.frame_stack.active_filter(), None);
+                assert_eq!(ctx.frame_stack.len(), 1);
+                assert_eq!(ctx.frame_stack.current_frame().state.ip, 2);
+                let result = ctx.endfinally();
+                assert!(matches!(result, StepResult::MethodThrew(_)), "{result:?}");
+            })
+        })
+        .unwrap();
 }
 
 #[test]

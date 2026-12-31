@@ -233,6 +233,7 @@ fn main() {
                         | "arrays_enum_base_array_store_42"
                         | "arrays_get_value_boxes_42"
                         | "exceptions_gc_collect_negative_count_smoke_42"
+                        | "exceptions_filter_throws_inside_finally_42"
                         | "exceptions_handler_entry_operands_42"
                         | "expressions_closure_capture_field_handle_42"
                         | "generics_alternate_lookup_42"

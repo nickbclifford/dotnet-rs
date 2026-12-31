@@ -478,9 +478,9 @@ Reading the two `Thread` fields by name was measured and is not worth caching. A
 Slice 2 answered two questions that were open:
 
 - **Nested filters.** `FrameReturnDestination::Unwind` needs nothing that `endfinally` does not.
-  `nested_filter` is part of the `UnwindState` that `ExecutingHandler` holds during the restore, so it
-  comes back with the unwind. The frame that owns the filter is always below the caller of the direct
-  call. `direct_context_restore_42.cs` runs filters whose code makes direct calls that throw, one caught
+  The `UnwindState` that `ExecutingHandler` holds during the restore says that the unwind ends at the
+  active filter (`UnwindTarget::Filter`), so that comes back with the unwind. The frame that owns the
+  filter is always below the caller of the direct call. `direct_context_restore_42.cs` runs filters whose code makes direct calls that throw, one caught
   inside the filter and one escaping it, and matches `dotnet`.
 - **Delegates.** A delegate with one target passes the caller's destination on, so the target runs
   directly. `direct_async_tests.rs` asserts it for an open static and a closed virtual target; the fixture

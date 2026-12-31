@@ -49,10 +49,6 @@ pub struct UnwindState<'gc> {
     pub exception: Option<ObjectRef<'gc>>,
     pub target: UnwindTarget,
     pub cursor: HandlerAddress,
-    /// If this unwind was triggered by an unhandled exception in a filter,
-    /// this stores the original filter state to resume searching once the
-    /// unwind completes.
-    pub nested_filter: Option<FilterState<'gc>>,
 }
 
 /// The managed code an unwind is running while its state is [`ExceptionState::ExecutingHandler`].
@@ -93,9 +89,13 @@ pub enum UnwindTarget {
     Handler(HandlerAddress),
     /// Unwinding because of a `leave` instruction to a specific IP.
     Instruction(usize),
-    /// Unwinding out of the frame: a `ret` from inside protected regions, or the frames of a
-    /// filter that threw. Runs the enclosing `finally` and `fault` handlers, then returns.
+    /// Unwinding out of the frame: a `ret` from inside protected regions. Runs the enclosing
+    /// `finally` and `fault` handlers, then returns.
     FrameExit,
+    /// Unwinding the frames that the active filter ([`crate::FrameStack::active_filter`]) called,
+    /// after an exception left the filter. No handler of the filter's own frame runs. The search
+    /// that the filter interrupted then goes on, as if the filter had declined.
+    Filter,
     /// Unwind child frames before returning the exception to a native caller.
     Native {
         caller: crate::FrameAddress,

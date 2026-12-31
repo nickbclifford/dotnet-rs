@@ -222,11 +222,15 @@ Evidence and IDs (p01…, R01…) are defined in the
   `InvalidProgramException` and `TypeLoadException` of a rejected runtime-async body. `dotnet` gives each a nonzero
   value, such as `0x80020012` for the division. An exception that a program creates with `new` has the right value
   ([evidence](evidence/43-deferred-activation.md#defects-reproduced)).
-- **An exception that leaves a filter runs the enclosing `finally` twice:** in `try { Boom(1); } catch (Exception) when
-  (Boom(2) == 0) { } finally { N(); }`, where `Boom` throws, `N` runs once when the filter fails and again when the first
-  exception unwinds. `dotnet` runs it once. The unwind that ends the filter treats its frame as one that is left, so it
-  runs each `finally` and `fault` whose protected block contains the filter (`UnwindTarget::FrameExit` with a
-  `nested_filter` in `ExceptionHandlingSystem::unwind`, `crates/dotnet-exceptions/src/lib.rs`).
+- **A filter that runs while a `finally` is running, and leaves a protected block itself:** in `try { … } finally { try {
+  Boom(1); } catch (Exception) when (F()) { } }`, where `F` contains `try { return true; } finally { }` or a `catch`
+  that handles something, the VM stops with "EndFilter called but not in Filtering mode", status 1. `dotnet` runs it. The
+  same happens when the filter is in a method that the `finally` calls, and when `Boom` is called by a `finally` below the
+  filter's method; there some programs panic with "executing handler must contain its frame instruction pointer".
+  `resume_handler_unwind` (`crates/dotnet-vm/src/stack/context_ops.rs`), which ends the `leave` or `catch` inside `F`,
+  resumes the suspended unwind of the outer `finally`, although the filter between them is still running. In an
+  experiment, not resuming an unwind of the filter's frame or one below it while the filter is active made 28 small
+  programs match `dotnet`. The unwinds of frames that the filter suspended were not examined.
 - **A failed type initializer under `MethodInfo.Invoke` with `DoNotWrapExceptions`:** when the call is inside
   `try { … } finally { … }` of the calling method, the VM stops with "native caller changed", status 1, and the `finally`
   does not run. `dotnet` runs it, and the caller catches the `TypeInitializationException`. Without the flag both agree. The
