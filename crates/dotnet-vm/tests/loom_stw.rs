@@ -9,7 +9,7 @@
 use dotnet_utils::sync::RwLock;
 use loom::sync::{
     Arc,
-    atomic::{AtomicBool, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering, fence},
     mpsc::{Receiver, Sender, channel},
 };
 use loom::thread;
@@ -1337,4 +1337,59 @@ fn an_abandoned_thread_leaves_its_arena_to_the_collectors() {
     ] {
         assert!(outcomes.contains(&expected), "{expected:?}: {outcomes:?}");
     }
+}
+
+/// A thread leaving `ThreadManager::safe_point` after one stop, against a second collector that
+/// requests the next stop and counts the stopped threads. Mirrors the sequentially consistent
+/// operations on `gc_stop_requested` and `threads_at_safepoint`. Loom gives such accesses only
+/// acquire and release semantics, so a fence after each write stands for their total order.
+#[test]
+fn thread_leaving_a_safe_point_stops_again_for_the_next_collector() {
+    struct Leaving {
+        stop_requested: AtomicBool,
+        at_safepoint: AtomicUsize,
+        runs_managed_code: AtomicBool,
+        collecting: AtomicBool,
+    }
+
+    check_stw_model(|| {
+        // The thread has seen the first stop end and is still counted.
+        let shared = Arc::new(Leaving {
+            stop_requested: AtomicBool::new(false),
+            at_safepoint: AtomicUsize::new(1),
+            runs_managed_code: AtomicBool::new(false),
+            collecting: AtomicBool::new(false),
+        });
+        let leaving = {
+            let shared = Arc::clone(&shared);
+            thread::spawn(move || {
+                shared.at_safepoint.fetch_sub(1, Ordering::SeqCst);
+                fence(Ordering::SeqCst);
+                if shared.stop_requested.load(Ordering::SeqCst) {
+                    // Stops again, as at the top of the loop in `safe_point`.
+                    shared.at_safepoint.fetch_add(1, Ordering::SeqCst);
+                    return false;
+                }
+                shared.runs_managed_code.store(true, Ordering::SeqCst);
+                assert!(
+                    !shared.collecting.load(Ordering::SeqCst),
+                    "a thread that left its safe point ran during a collection"
+                );
+                true
+            })
+        };
+        shared.stop_requested.store(true, Ordering::SeqCst);
+        fence(Ordering::SeqCst);
+        // Production waits and counts again if the thread is not stopped; the model ends here.
+        let collected = shared.at_safepoint.load(Ordering::SeqCst) == 1;
+        if collected {
+            shared.collecting.store(true, Ordering::SeqCst);
+            assert!(
+                !shared.runs_managed_code.load(Ordering::SeqCst),
+                "the collector counted a thread that runs managed code"
+            );
+        }
+        let ran = leaving.join().unwrap();
+        assert!(!(ran && collected));
+    });
 }

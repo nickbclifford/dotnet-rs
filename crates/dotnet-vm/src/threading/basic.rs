@@ -489,9 +489,12 @@ impl super::ThreadManagerBackend for ThreadManager {
             threads.get(&managed_id).cloned()
         };
 
-        if let Some(thread) = thread_info {
+        let Some(thread) = thread_info else {
+            return;
+        };
+        loop {
             thread.set_state(ThreadState::AtSafePoint);
-            self.threads_at_safepoint.fetch_add(1, Ordering::AcqRel);
+            self.threads_at_safepoint.fetch_add(1, Ordering::SeqCst);
             self.all_threads_stopped.notify_all();
 
             loop {
@@ -519,8 +522,15 @@ impl super::ThreadManagerBackend for ThreadManager {
                 coordinator.command_finished(managed_id);
             }
 
-            self.threads_at_safepoint.fetch_sub(1, Ordering::Release);
+            self.threads_at_safepoint.fetch_sub(1, Ordering::SeqCst);
             thread.set_state(ThreadState::Running);
+            // A second collector may have requested its stop after this thread saw the first
+            // one end, and counted it as stopped. Its store of the request and this subtraction
+            // are both sequentially consistent: either its count excludes this thread, or the
+            // load below sees the request and the thread stops again before it runs anything.
+            if !self.gc_stop_requested.load(Ordering::SeqCst) {
+                break;
+            }
         }
     }
 
@@ -639,7 +649,8 @@ impl super::ThreadManagerBackend for ThreadManager {
                 thread_count
             };
 
-            if self.threads_at_safepoint.load(Ordering::Acquire) + held.len() >= target_stopped {
+            // Sequentially consistent, for a thread that is leaving `safe_point`.
+            if self.threads_at_safepoint.load(Ordering::SeqCst) + held.len() >= target_stopped {
                 break;
             }
 
