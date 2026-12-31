@@ -237,12 +237,16 @@ Each slice runs clippy with `-D warnings` and nextest in both configurations, `s
 
    What could change the choice: a real program that corrupts its heap this way would justify the check now. Recommended: record the
    assumption, and handle the arguments with "Native call boundary".
+
+   **Decided 2026-12-31:** record the assumption.
 2. **Whether to narrow the managed accessors in the same plan.** `with_data` and `get_field_local` have the same defect against native code.
    - *Leave them* to "Shared raw-memory access". The data race between managed and native code stays in Rust's model until then.
    - *Narrow the field accessors here.* It removes the race for accesses to different fields. Accesses to the same field still need the protocol, which
      would touch the same functions again, on the hot path of every field access.
 
    What could change the choice: if the protocol is not going to be planned soon, narrowing is a cheap partial fix. Recommended: leave them.
+
+   **Decided 2026-12-31:** leave them to "Shared raw-memory access".
 
 ## Not determined
 
