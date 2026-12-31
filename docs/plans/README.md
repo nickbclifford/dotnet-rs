@@ -222,12 +222,16 @@ Evidence and IDs (p01…, R01…) are defined in the
   `InvalidProgramException` and `TypeLoadException` of a rejected runtime-async body. `dotnet` gives each a nonzero
   value, such as `0x80020012` for the division. An exception that a program creates with `new` has the right value
   ([evidence](evidence/43-deferred-activation.md#defects-reproduced)).
-- **A `finally` that an exception enters while its frame has operands:** `try { return d + M(d); } finally { N(); }`
-  stops the VM with "invocation destination stack window is inconsistent" when `M` throws, before `N` runs. `dotnet`
-  runs `N`, and the caller catches the exception. `return M(d) + d;` works on both, because the stack is empty during
-  the call ([evidence](evidence/43-deferred-activation.md#defects-reproduced)). The unwinder sets the
-  frame's stack height to zero for a `finally` or `fault` handler but leaves the operands on the evaluation stack
-  (`ExceptionHandlingSystem::unwind`, `crates/dotnet-exceptions/src/lib.rs`); for a `catch` it removes them.
+- **An exception that leaves a filter runs the enclosing `finally` twice:** in `try { Boom(1); } catch (Exception) when
+  (Boom(2) == 0) { } finally { N(); }`, where `Boom` throws, `N` runs once when the filter fails and again when the first
+  exception unwinds. `dotnet` runs it once. The unwind that ends the filter treats its frame as one that is left, so it
+  runs each `finally` and `fault` whose protected block contains the filter (`UnwindTarget::FrameExit` with a
+  `nested_filter` in `ExceptionHandlingSystem::unwind`, `crates/dotnet-exceptions/src/lib.rs`).
+- **A failed type initializer under `MethodInfo.Invoke` with `DoNotWrapExceptions`:** when the call is inside
+  `try { … } finally { … }` of the calling method, the VM stops with "native caller changed", status 1, and the `finally`
+  does not run. `dotnet` runs it, and the caller catches the `TypeInitializationException`. Without the flag both agree. The
+  `Invoke` activation is probably still on its frame when the handler starts: `unwind` retires a frame's activations
+  only on reaching the target or removing a frame.
 - **Cost of a faulted task:** `Task.FromException` of a new exception takes 1.4 million instructions more than the
   exception alone, on .NET 10 and 11, and reading `Task.Exception` another 0.8 million. It is what a runtime-async
   method that throws, or `catch` with `Task.FromException`, mostly costs. The throw is not: throwing one frame up and

@@ -479,10 +479,10 @@ impl ExceptionHandlingSystem {
                             *ctx.exception_mode_mut() = ExceptionState::Filtering(filter);
                             ctx.suspend_for_filter(filter);
 
-                            let frame = &mut ctx.frame_stack_mut().frames[frame_index];
-                            frame.state.ip = *clause_offset;
-                            frame.stack_height = StackSlotIndex::new(0);
-                            frame.exception_stack.push(exception);
+                            Self::jump_with_empty_stack(ctx, frame_index, *clause_offset);
+                            ctx.frame_stack_mut().frames[frame_index]
+                                .exception_stack
+                                .push(exception);
                             ctx.push_obj(exception);
 
                             return StepResult::Exception;
@@ -574,6 +574,23 @@ impl ExceptionHandlingSystem {
             ctx.get_heap_description(exception)?.into(),
             exception_type.into(),
         )
+    }
+
+    /// Continues the top frame, `frame_index`, at `ip` with an empty evaluation stack. Every
+    /// handler starts this way, and so does the target of a `leave` (ECMA-335 I.12.4.2.5 and
+    /// III.3.46). The operands that the frame had are discarded, including those of an
+    /// intrinsic that threw; a filter's have been moved to its `SuspendedFilter` before.
+    fn jump_with_empty_stack<'gc>(
+        ctx: &mut dyn ExceptionContext<'gc>,
+        frame_index: usize,
+        ip: usize,
+    ) {
+        debug_assert_eq!(frame_index + 1, ctx.frame_stack().len());
+        let frame = &mut ctx.frame_stack_mut().frames[frame_index];
+        frame.state.ip = ip;
+        frame.stack_height = StackSlotIndex::new(0);
+        let operand_base = frame.base.stack;
+        ctx.evaluation_stack_mut().truncate(operand_base);
     }
 
     fn is_exiting_section(section: &ProtectedSection, ip: usize, target: UnwindTarget) -> bool {
@@ -760,9 +777,7 @@ impl ExceptionHandlingSystem {
                                     nested_filter,
                                 });
 
-                            let frame = &mut ctx.frame_stack_mut().frames[frame_index];
-                            frame.state.ip = handler_start_ip;
-                            frame.stack_height = StackSlotIndex::new(0);
+                            Self::jump_with_empty_stack(ctx, frame_index, handler_start_ip);
 
                             return StepResult::Exception;
                         }
@@ -880,18 +895,12 @@ impl ExceptionHandlingSystem {
                     handler.instructions.start
                 };
 
-                let frame = &mut ctx.frame_stack_mut().frames[target_h.frame_index];
-                frame.state.ip = handler_start_ip;
-                frame.stack_height = StackSlotIndex::new(0);
-
-                // Exceptions discard the protected region's evaluation operands,
-                // including operands retained by an intrinsic that threw in this frame.
-                let stack_base = frame.base.stack;
-                ctx.evaluation_stack_mut().truncate(stack_base);
-                let frame = &mut ctx.frame_stack_mut().frames[target_h.frame_index];
+                Self::jump_with_empty_stack(ctx, target_h.frame_index, handler_start_ip);
                 // Push the exception object onto the stack for the catch/filter handler.
                 let exception = exception.expect("Target handler reached but no exception present");
-                frame.exception_stack.push(exception);
+                ctx.frame_stack_mut().frames[target_h.frame_index]
+                    .exception_stack
+                    .push(exception);
                 ctx.push_obj(exception);
 
                 // Continue execution at the handler
@@ -908,9 +917,7 @@ impl ExceptionHandlingSystem {
             }
             UnwindTarget::FrameExit => StepResult::Return,
             UnwindTarget::Instruction(target_ip) => {
-                let frame = &mut ctx.frame_stack_mut().frames[target_frame];
-                frame.state.ip = target_ip;
-                frame.stack_height = StackSlotIndex::new(0);
+                Self::jump_with_empty_stack(ctx, target_frame, target_ip);
 
                 StepResult::Exception
             }

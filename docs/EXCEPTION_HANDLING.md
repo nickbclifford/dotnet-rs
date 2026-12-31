@@ -99,6 +99,7 @@ flowchart LR
 - `ProtectedSection` data is parsed by `dotnet_exceptions::parse` during method-info construction in `crates/dotnet-vm/src/lib.rs` (`build_method_info`) and stored on each frame in `MethodInfo::exceptions`.
 - `StackFrame`, `FrameStack`, and `BasePointer` are defined in `dotnet-vm-data/src/stack.rs` and imported from `dotnet-vm-data` directly.
 - Frame unwinding during exception handling must properly clean up the evaluation stack — `BasePointer` tracks where each frame's stack values begin.
+- A handler starts with an empty evaluation stack, plus the exception object for a `catch` or filter; the target of a `leave` starts with an empty one. `jump_with_empty_stack` (`crates/dotnet-exceptions/src/lib.rs`) does this for every handler kind and for `leave`: it sets the frame's instruction pointer, resets `stack_height` and truncates the evaluation stack to the frame's base. The two have to agree, because a call from the handler checks them (`invocation_destination_for_count`). Before a filter starts, `suspend_for_filter` has moved the frame's operands to the `SuspendedFilter`, and `endfilter` puts them back.
 - `VesContext::unwind_frame` (`crates/dotnet-vm/src/stack/context.rs`) is called during unwind to pop a frame: it retires native activations owned at that depth (`unwind_native_at`), releases a synchronized method's lock, clears the finalizer flag, clears the evaluation stack from the frame's argument base and recycles the frame.
 
 ### Native boundaries

@@ -405,8 +405,8 @@ fixtures.
 
 ### Defects reproduced
 
-Each was reproduced once on `11ea2b7d` with a small program, and behaves the same on `2dbdb410`, so plan 43 did not cause it. None was fixed.
-All are under [Not yet planned](../README.md#not-yet-planned).
+Each was reproduced once on `11ea2b7d` with a small program, and behaves the same on `2dbdb410`, so plan 43 did not cause it. Plan 43 fixed none.
+The first was fixed afterwards; the others are under [Not yet planned](../README.md#not-yet-planned).
 
 | Trigger | `dotnet` | VM |
 |---|---|---|
