@@ -573,17 +573,20 @@ The `HeapManager` tracks object lifetimes, registration, and finalization:
 
 ## RawMemoryAccess (`dotnet-runtime-memory/src/access.rs`)
 
-A critical abstraction providing memory safety over unsafe heap storage. The core implementations are `read_value_internal` and `write_value_internal`, which handle the actual data transfer and reference tracking. Higher-level APIs like `write_to_heap` and `write_to_unmanaged` provide additional safety checks and bounds validation. Operations include:
-- **Unaligned reads/writes**: Validates reads/writes matching the `unaligned.` CIL prefix against `LayoutManager` invariants.
-- **Atomic operations**: Compare-exchange, exchange, load, store. Respects .NET memory models (`Ordering` abstractions).
-- **Bounds checking**: `check_bounds_internal` validates pointer arithmetic against `base` and `len`.
+`RawMemoryAccess` checks owned ranges before calling the layout-specific transfer code.
+Callers of unmanaged operations must supply a live, synchronized memory range.
+
+- `check_bounds` checks the offset and width against the owner's allocation. Struct stores
+  also check the length of the source value before copying from it.
+- `check_read_safety` checks each reference the result will decode against the source layout
+  when one is available. For typed writes, `validate_ref_integrity` requires every affected
+  reference to be replaced in full with the same kind. Both checks and the write barrier
+  for partial byte ranges use `LayoutRef::try_for_each_reference`.
 - **Interlocked alignment guards**: `compare_exchange_atomic`, `exchange_atomic`, and
   `exchange_add_atomic` check owned and unmanaged addresses before invoking atomic APIs.
   Misaligned Interlocked operations surface to managed code as `DataMisalignedException`.
   `load_atomic` and `store_atomic` instead retain the lock-guarded memcpy fallback required for
   valid misaligned volatile locations.
-- **Reference integrity**: `validate_ref_integrity` ensures GC reference slots aren't partially overwritten (e.g. by overlapping struct copies).
-- **Cross-arena tracking**: Checks all reference stores.
 - **`MemoryOwner`** (defined in `dotnet-runtime-memory/src/write_barrier.rs`): `Local(ObjectRef<'gc>)` or, with multithreading, `CrossArena(CrossArenaOrigin, GcLifetime<'gc>)`. The origin retains pointer, identity and token; the lifetime token comes from a real GC context, not a foreign brand or object root. Access still requires the matching lease, object liveness and appropriate storage guard.
 
 ## FieldStorage (`dotnet-value/src/storage.rs`)

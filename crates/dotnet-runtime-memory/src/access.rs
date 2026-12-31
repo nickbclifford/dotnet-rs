@@ -54,6 +54,16 @@ fn check_bounds(
     Ok(())
 }
 
+/// The destination layout determines the write width. The source is a
+/// separate stack value and can have a shorter payload.
+fn checked_struct_bytes(bytes: &[u8], size: usize) -> Result<&[u8], MemoryAccessError> {
+    bytes.get(..size).ok_or(MemoryAccessError::BoundsCheck {
+        offset: 0,
+        size,
+        len: bytes.len(),
+    })
+}
+
 /// Loads `size` bytes atomically when `ptr` is aligned for them, else by copying.
 ///
 /// # Safety
@@ -166,8 +176,8 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
                 let base = data.as_mut_ptr();
                 let len = data.len();
                 let ptr = base.wrapping_add(offset.as_usize());
-                self.check_bounds_internal(ptr, base, len, size_of::<*mut u8>())?;
-                // SAFETY: F10.RawMemoryAccessValid — `check_bounds_internal` proved a pointer-sized slot inside `data`, `with_data_mut` holds the owner's write guard, and this function's `# Safety` contract says the slot holds an initialized object reference.
+                check_bounds(ptr, base, len, size_of::<*mut u8>())?;
+                // SAFETY: F10.RawMemoryAccessValid — `check_bounds` proved a pointer-sized slot inside `data`, `with_data_mut` holds the owner's write guard, and this function's `# Safety` contract says the slot holds an initialized object reference.
                 unsafe { op.execute(ptr) }.ok_or(MemoryAccessError::UnalignedAccess(ptr.addr()))
             })??;
             if written {
@@ -236,8 +246,6 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
         layout: &LayoutManager,
     ) -> Result<(), MemoryAccessError> {
         if let Some(owner) = owner {
-            owner.as_heap_storage(|_storage| {})?; // Ensure object is valid and magic matches
-
             // Get layout before acquiring field access to avoid deadlock/borrow re-entry.
             let dest_layout = self.get_layout_from_owner(owner)?;
 
@@ -275,8 +283,6 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
         type_desc: Option<TypeDescription>,
     ) -> Result<StackValue<'gc>, MemoryAccessError> {
         if let Some(owner) = owner {
-            owner.as_heap_storage(|_storage| {})?; // Ensure object is valid and magic matches
-
             // Get layout before acquiring field access to avoid deadlock/borrow re-entry.
             let src_layout = self.get_layout_from_owner(owner)?;
 
@@ -288,16 +294,14 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
                 validate_atomic_access(ptr, false);
 
                 // 1. Bounds Check
-                self.check_bounds_internal(ptr as *mut u8, base, len, layout.size().as_usize())?;
+                check_bounds(ptr, base, len, layout.size().as_usize())?;
 
                 // 2. Read Safety Check
-                if offset.as_usize() != 0 || src_layout.is_some() {
-                    check_read_safety(
-                        layout,
-                        src_layout.as_ref().map(OwnerLayout::as_layout_ref),
-                        offset.as_usize(),
-                    )?;
-                }
+                check_read_safety(
+                    layout,
+                    src_layout.as_ref().map(OwnerLayout::as_layout_ref),
+                    offset.as_usize(),
+                )?;
 
                 // 3. Perform Read
                 // SAFETY: F10.RawMemoryAccessValid — The closure keeps `owner`'s storage stable; the preceding bounds and
@@ -333,8 +337,6 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
         data: &[u8],
     ) -> Result<(), MemoryAccessError> {
         if let Some(owner) = owner {
-            owner.as_heap_storage(|_storage| {})?;
-
             // Get layout before acquiring field access to avoid deadlock/borrow re-entry.
             #[cfg(feature = "multithreading")]
             let layout = self.get_layout_from_owner(owner)?;
@@ -353,7 +355,7 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
                     validate_atomic_access(ptr as *const u8, false);
 
                     // Bounds Check
-                    self.check_bounds_internal(ptr, base, len, data.len())?;
+                    check_bounds(ptr, base, len, data.len())?;
 
                     // Perform Write
                     // SAFETY: F10.RawMemoryAccessValid — `ptr` points into `obj_data` at an offset that was
@@ -518,12 +520,11 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
                 .with_data_mut(gc, |data| {
                     let base = data.as_mut_ptr();
                     let len = data.len();
-                    // Wrapping arithmetic: `offset` is unchecked here, and `check_bounds_internal`
+                    // Wrapping arithmetic: `offset` is unchecked here, and `check_bounds`
                     // rejects any result outside `base..base + len` before it is used.
                     let ptr = base.wrapping_add(offset.as_usize());
 
-                    self.check_bounds_internal(ptr, base, len, size)
-                        .map_err(CompareExchangeError::Bounds)?;
+                    check_bounds(ptr, base, len, size).map_err(CompareExchangeError::Bounds)?;
 
                     if !dotnet_utils::is_ptr_aligned_to_field(ptr as *const u8, size) {
                         return Err(CompareExchangeError::Bounds(
@@ -531,7 +532,7 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
                         ));
                     }
 
-                    // SAFETY: F4.WidthAligned — `check_bounds_internal` and `is_ptr_aligned_to_field` above proved `ptr` lies within `data` and is aligned for `size`; `with_data_mut` holds the owner's write guard.
+                    // SAFETY: F4.WidthAligned — `check_bounds` and `is_ptr_aligned_to_field` above proved `ptr` lies within `data` and is aligned for `size`; `with_data_mut` holds the owner's write guard.
                     unsafe {
                         StandardAtomicAccess::compare_exchange_atomic_sized(
                             ptr, size, expected, new, success, failure,
@@ -620,17 +621,17 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
             let result = owner.with_data_mut(gc, |data| {
                 let base = data.as_mut_ptr();
                 let len = data.len();
-                // Wrapping arithmetic: `offset` is unchecked here, and `check_bounds_internal`
+                // Wrapping arithmetic: `offset` is unchecked here, and `check_bounds`
                 // rejects any result outside `base..base + len` before it is used.
                 let ptr = base.wrapping_add(offset.as_usize());
 
-                self.check_bounds_internal(ptr, base, len, size)?;
+                check_bounds(ptr, base, len, size)?;
 
                 if !dotnet_utils::is_ptr_aligned_to_field(ptr as *const u8, size) {
                     return Err(MemoryAccessError::UnalignedAccess(ptr.addr()));
                 }
 
-                // SAFETY: F4.WidthAligned — `check_bounds_internal` and `is_ptr_aligned_to_field` above proved `ptr` lies within `data` and is aligned for `size`; `with_data_mut` holds the owner's write guard.
+                // SAFETY: F4.WidthAligned — `check_bounds` and `is_ptr_aligned_to_field` above proved `ptr` lies within `data` and is aligned for `size`; `with_data_mut` holds the owner's write guard.
                 Ok(unsafe {
                     StandardAtomicAccess::exchange_atomic_sized(ptr, size, value, ordering)
                 })
@@ -701,18 +702,18 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
             owner.with_data_mut(gc, |data| {
                 let base = data.as_mut_ptr();
                 let len = data.len();
-                // Wrapping arithmetic: `offset` is unchecked here, and `check_bounds_internal`
+                // Wrapping arithmetic: `offset` is unchecked here, and `check_bounds`
                 // rejects any result outside `base..base + len` before it is used.
                 let ptr = base.wrapping_add(offset.as_usize());
 
-                self.check_bounds_internal(ptr, base, len, size)?;
+                check_bounds(ptr, base, len, size)?;
 
                 if !dotnet_utils::is_ptr_aligned_to_field(ptr as *const u8, size) {
                     return Err(MemoryAccessError::UnalignedAccess(ptr.addr()));
                 }
 
                 Ok(
-                    // SAFETY: F4.WidthAligned — `check_bounds_internal` and `is_ptr_aligned_to_field` above proved `ptr` lies within `data` and is aligned for `size`; `with_data_mut` holds the owner's write guard.
+                    // SAFETY: F4.WidthAligned — `check_bounds` and `is_ptr_aligned_to_field` above proved `ptr` lies within `data` and is aligned for `size`; `with_data_mut` holds the owner's write guard.
                     unsafe {
                         StandardAtomicAccess::exchange_add_atomic_sized(ptr, size, value, ordering)
                     },
@@ -778,10 +779,10 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
             owner.with_data(|data| {
                 let base = data.as_ptr();
                 let len = data.len();
-                // Wrapping arithmetic: `offset` is unchecked here, and `check_bounds_internal`
+                // Wrapping arithmetic: `offset` is unchecked here, and `check_bounds`
                 // rejects any result outside `base..base + len` before it is used.
                 let ptr = base.wrapping_add(offset.as_usize());
-                self.check_bounds_internal(ptr, base, len, size)?;
+                check_bounds(ptr, base, len, size)?;
                 // SAFETY: F10.RawMemoryAccessValid — Bounds and the storage guard provide valid synchronized access.
                 Ok(unsafe { load_atomic_with_unaligned_fallback(ptr, size, ordering) })
             })?
@@ -837,10 +838,10 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
             let result = owner.with_data_mut(gc, |data| {
                 let base = data.as_mut_ptr();
                 let len = data.len();
-                // Wrapping arithmetic: `offset` is unchecked here, and `check_bounds_internal`
+                // Wrapping arithmetic: `offset` is unchecked here, and `check_bounds`
                 // rejects any result outside `base..base + len` before it is used.
                 let ptr = base.wrapping_add(offset.as_usize());
-                self.check_bounds_internal(ptr, base, len, size)?;
+                check_bounds(ptr, base, len, size)?;
                 // SAFETY: F10.RawMemoryAccessValid — Bounds and the storage guard provide valid synchronized access.
                 unsafe { store_atomic_with_unaligned_fallback(ptr, size, value, ordering) };
                 Ok(())
@@ -906,16 +907,6 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
         }
     }
 
-    fn check_bounds_internal(
-        &self,
-        ptr: *const u8,
-        base: *const u8,
-        len: usize,
-        size: usize,
-    ) -> Result<(), MemoryAccessError> {
-        check_bounds(ptr, base, len, size)
-    }
-
     pub fn get_layout_from_owner(
         &self,
         owner: MemoryOwner<'gc>,
@@ -950,7 +941,7 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
                 let ptr = base.wrapping_add(offset.as_usize());
                 validate_atomic_access(ptr as *const u8, false);
 
-                self.check_bounds_internal(ptr, base, len, layout.size().as_usize())?;
+                check_bounds(ptr, base, len, layout.size().as_usize())?;
                 if let Some(dest) = dest_layout {
                     validate_ref_integrity(dest.as_layout_ref(), offset.as_usize(), layout)?;
                 }
@@ -985,8 +976,6 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
         layout: &LayoutManager,
     ) -> Result<(), MemoryAccessError> {
         let owner = target.0;
-        owner.as_heap_storage(|_storage| {})?;
-
         let dest_layout = self.get_layout_from_owner(owner)?;
 
         self.write_heap_value_with_barrier(gc, owner, offset, value, layout, dest_layout)
@@ -1135,8 +1124,7 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
     /// # Safety
     ///
     /// `ptr` must be null or valid and synchronized for a write of `layout.size()` bytes.
-    /// If `owner` is `Some`, `ptr` must lie within that owner's storage. A `ValueType` value
-    /// written with a `Field` layout must have at least `layout.size()` bytes of storage.
+    /// If `owner` is `Some`, `ptr` must lie within that owner's storage.
     pub(crate) unsafe fn write_value_internal_with_recorder(
         &mut self,
         gc: GCHandle<'gc>,
@@ -1150,7 +1138,7 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
             clippy::multiple_unsafe_ops_per_block,
             reason = "the layout-dispatched writes share the caller-validated raw storage range"
         )]
-        // SAFETY: F10.RawMemoryAccessValid — null is rejected first; otherwise this function's `# Safety` contract makes `ptr` writable for `layout.size()` bytes (and a `ValueType` source readable for them), and each arm accesses at most that many bytes, unaligned.
+        // SAFETY: F10.RawMemoryAccessValid — null is rejected first; otherwise this function's `# Safety` contract makes `ptr` writable for `layout.size()` bytes, and each arm accesses at most that many bytes, unaligned.
         unsafe {
             if ptr.is_null() {
                 return Err(MemoryAccessError::NullPointer(
@@ -1242,8 +1230,12 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
                 },
                 LayoutManager::Field(flm) => {
                     if let StackValue::ValueType(src_obj) = value {
-                        let src_ptr = src_obj.instance_storage.raw_data_ptr();
-                        ptr::copy_nonoverlapping(src_ptr, ptr, flm.size().as_usize());
+                        let size = flm.size().as_usize();
+                        src_obj.instance_storage.with_data(|bytes| {
+                            let source = checked_struct_bytes(bytes, size)?;
+                            ptr::copy_nonoverlapping(source.as_ptr(), ptr, size);
+                            Ok::<_, MemoryAccessError>(())
+                        })?;
 
                         #[cfg(feature = "multithreading")]
                         if owner.is_some() {
@@ -1568,6 +1560,21 @@ mod tests {
     use dotnet_types::error::{CompareExchangeError, MemoryAccessError};
     use dotnet_utils::ArenaId;
     use dotnet_value::layout::{FieldLayoutManager, GcDesc};
+
+    #[test]
+    fn struct_store_checks_the_actual_source_length() {
+        let bytes = [1, 2, 3, 4];
+        assert_eq!(super::checked_struct_bytes(&bytes, 2).unwrap(), &[1, 2]);
+        assert_eq!(super::checked_struct_bytes(&bytes, 4).unwrap(), &bytes);
+        assert_eq!(
+            super::checked_struct_bytes(&bytes, 8),
+            Err(MemoryAccessError::BoundsCheck {
+                offset: 0,
+                size: 8,
+                len: 4
+            })
+        );
+    }
 
     #[test]
     fn owner_retention_transient_managed_ptr_store_is_rejected() {
