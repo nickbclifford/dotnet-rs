@@ -84,27 +84,81 @@ impl From<Scalar> for LayoutManager {
     }
 }
 
-impl LayoutManager {
-    pub(crate) fn scalar_at(&self, offset: usize, expected: Scalar) -> bool {
-        match self {
-            Self::Scalar(kind) => offset == 0 && *kind == expected,
-            Self::Field(fields) => fields.fields.values().any(|field| {
-                offset
-                    .checked_sub(field.position.as_usize())
-                    .is_some_and(|relative| {
-                        relative < field.layout.size().as_usize()
-                            && field.layout.scalar_at(relative, expected.clone())
-                    })
-            }),
-            Self::Array(array) => {
-                let width = array.element_layout.size().as_usize();
-                width != 0
-                    && offset / width < array.length
-                    && array.element_layout.scalar_at(offset % width, expected)
-            }
+impl LayoutRef<'_> {
+    /// Visit the full slots intersecting a byte range, including a slot that
+    /// starts before the range. Offsets are relative to this layout's base.
+    pub fn try_for_each_reference<E>(
+        self,
+        range: Range<usize>,
+        mut visit: impl FnMut(usize, &Scalar) -> Result<(), E>,
+    ) -> Result<(), E> {
+        if range.is_empty() {
+            return Ok(());
         }
+        self.walk_references(0, &range, &mut visit)
     }
 
+    fn walk_references<E>(
+        self,
+        base: usize,
+        range: &Range<usize>,
+        visit: &mut impl FnMut(usize, &Scalar) -> Result<(), E>,
+    ) -> Result<(), E> {
+        match self {
+            Self::Scalar(kind @ (Scalar::ObjectRef | Scalar::ManagedPtr)) => {
+                if base < range.end && base + kind.size_const() > range.start {
+                    visit(base, kind)?;
+                }
+            }
+            Self::Scalar(_) => {}
+            Self::Field(fields) => {
+                for field in fields.fields.values() {
+                    let start = base + field.position.as_usize();
+                    if start < range.end && start + field.layout.size().as_usize() > range.start {
+                        Self::from(field.layout.as_ref()).walk_references(start, range, visit)?;
+                    }
+                }
+            }
+            Self::Array(array) => {
+                let width = array.element_layout.size().as_usize();
+                if width == 0 || !array.element_layout.is_or_contains_refs() {
+                    return Ok(());
+                }
+                let first = range.start.saturating_sub(base) / width;
+                let end = range
+                    .end
+                    .saturating_sub(base)
+                    .div_ceil(width)
+                    .min(array.length);
+                for i in first..end {
+                    Self::from(array.element_layout.as_ref()).walk_references(
+                        base + width * i,
+                        range,
+                        visit,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn has_reference_at(self, offset: usize, expected: &Scalar) -> bool {
+        self.try_for_each_reference(offset..offset.saturating_add(1), |start, kind| {
+            if start == offset && kind == expected {
+                Err(())
+            } else {
+                Ok(())
+            }
+        })
+        .is_err()
+    }
+
+    pub fn overlaps_reference(self, range: Range<usize>) -> bool {
+        self.try_for_each_reference(range, |_, _| Err(())).is_err()
+    }
+}
+
+impl LayoutManager {
     pub fn visit_managed_ptrs(
         &self,
         offset: crate::ByteOffset,

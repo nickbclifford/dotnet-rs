@@ -1,4 +1,4 @@
-use crate::layout::{FieldLayoutManager, FieldType, HasLayout, Scalar};
+use crate::layout::{FieldLayoutManager, FieldType, HasLayout, LayoutRef, Scalar};
 
 #[cfg(any(feature = "memory-validation", debug_assertions))]
 use crate::ValidationTag;
@@ -242,23 +242,20 @@ impl FieldStorage {
 
     /// Gets a typed field reference at a layout-resolved byte offset.
     ///
-    /// Reference types require an exact scalar-kind match at the slot start,
-    /// including nested fields and array elements. Plain scalars require bounds.
+    /// Reference types require an exact scalar-kind match at the slot start.
+    /// Primitive fields must fit without overlapping any reference slot.
     pub fn field_at_offset<T: FieldType>(&self, offset: usize) -> Option<FieldRef<'_, T>> {
         let end = offset.checked_add(T::SCALAR.size_const())?;
         if end > self.layout.total_size {
             return None;
         }
-        if matches!(T::SCALAR, Scalar::ObjectRef | Scalar::ManagedPtr)
-            && !self.layout.fields.values().any(|field| {
-                offset
-                    .checked_sub(field.position.as_usize())
-                    .is_some_and(|relative| {
-                        relative < field.layout.size().as_usize()
-                            && field.layout.scalar_at(relative, T::SCALAR)
-                    })
-            })
-        {
+        let layout = LayoutRef::Field(&self.layout);
+        let valid = if matches!(T::SCALAR, Scalar::ObjectRef | Scalar::ManagedPtr) {
+            layout.has_reference_at(offset, &T::SCALAR)
+        } else {
+            !layout.overlaps_reference(offset..end)
+        };
+        if !valid {
             return None;
         }
         Some(FieldRef {
@@ -838,6 +835,8 @@ mod safe_api_tests {
         assert!(outer.field_at_offset::<ObjectRef>(width).is_some());
         assert!(outer.field_at_offset::<ObjectRef>(1).is_none());
         assert!(outer.field_at_offset::<ObjectRef>(width * 2).is_none());
+        assert!(outer.field_at_offset::<u8>(width).is_none());
+        assert!(outer.field_at_offset::<u16>(width - 1).is_none());
     }
 
     #[test]
@@ -865,5 +864,46 @@ mod safe_api_tests {
                 .is_none()
         );
         assert!(managed.field_at_offset::<ManagedPtr>(0).is_some());
+    }
+
+    #[test]
+    fn primitive_fields_cannot_overlap_reference_slots() {
+        for kind in [Scalar::ObjectRef, Scalar::ManagedPtr] {
+            let width = kind.size_const();
+            let mut storage = storage(kind);
+            let layout = Arc::make_mut(&mut storage.layout);
+            let start = 2;
+            let end = start + width;
+            layout.fields.values_mut().next().unwrap().position = start.into();
+            layout.fields.insert(
+                FieldKey {
+                    owner: TypeDescription::NULL,
+                    name: "overlapping_scalar".into(),
+                },
+                FieldLayout {
+                    position: (start - 1).into(),
+                    layout: Arc::new(LayoutManager::Scalar(Scalar::UInt16)),
+                },
+            );
+            layout.total_size = end + 2;
+            *storage.data.write() = FieldBytes::Ordinary(vec![0; layout.total_size]);
+
+            assert!(storage.field_at_offset::<u32>(0).is_none());
+            assert!(storage.field_at_offset::<u8>(start).is_none());
+            assert!(storage.field_at_offset::<u16>(end - 1).is_none());
+            assert!(storage.field_at_offset::<u64>(usize::MAX).is_none());
+            assert!(
+                storage
+                    .field::<u16>(TypeDescription::NULL, "overlapping_scalar")
+                    .is_none()
+            );
+
+            let before = storage.field_at_offset::<u16>(0).unwrap();
+            before.write(42);
+            assert_eq!(before.read(), 42);
+            let after = storage.field_at_offset::<u16>(end).unwrap();
+            after.write(43);
+            assert_eq!(after.read(), 43);
+        }
     }
 }

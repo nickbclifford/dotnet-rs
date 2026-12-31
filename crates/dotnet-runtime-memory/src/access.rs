@@ -916,31 +916,6 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
         check_bounds(ptr, base, len, size)
     }
 
-    fn check_integrity_internal_with_layout(
-        &self,
-        ptr: *const u8,
-        dest_layout: Option<OwnerLayout>,
-        base: *const u8,
-        src_layout: &LayoutManager,
-    ) -> Result<(), MemoryAccessError> {
-        if !base.is_null() {
-            let base_addr = base.addr();
-            let ptr_addr = ptr.addr();
-            let offset = ptr_addr.wrapping_sub(base_addr);
-
-            if let Some(dl) = dest_layout {
-                validate_ref_integrity(
-                    dl.as_layout_ref(),
-                    0,
-                    offset,
-                    offset + src_layout.size().as_usize(),
-                    src_layout,
-                )?;
-            }
-        }
-        Ok(())
-    }
-
     pub fn get_layout_from_owner(
         &self,
         owner: MemoryOwner<'gc>,
@@ -976,7 +951,9 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
                 validate_atomic_access(ptr as *const u8, false);
 
                 self.check_bounds_internal(ptr, base, len, layout.size().as_usize())?;
-                self.check_integrity_internal_with_layout(ptr, dest_layout, base, layout)?;
+                if let Some(dest) = dest_layout {
+                    validate_ref_integrity(dest.as_layout_ref(), offset.as_usize(), layout)?;
+                }
 
                 // SAFETY: F10.RawMemoryAccessValid — bounds/integrity are validated above; owner/data originate from
                 // a live heap object and with_data_mut guarantees exclusive access.
@@ -1433,68 +1410,12 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
         }
     }
 
-    #[cfg(feature = "multithreading")]
-    /// Records GC references that may overlap the byte range [`range_start`, `range_end`) within
-    /// `layout` rooted at `ptr`.
+    /// Record each reference slot touched by a byte write.
     ///
     /// # Safety
-    ///
-    /// The caller must ensure `ptr` is the base of a live allocation for `layout`, and that the
-    /// scanned byte range refers only to initialized field-storage bytes that may be interpreted as
-    /// GC-reference-containing fields. No concurrent mutation may race this scan; callers must
-    /// provide stop-the-world (STW) exclusion while recording.
-    unsafe fn record_refs_in_range_with_recorder(
-        &self,
-        gc: GCHandle<'gc>,
-        ptr: *const u8, // Base of the layout
-        layout: &LayoutManager,
-        range_start: usize,
-        range_end: usize,
-        recorder: &mut WriteBarrierRecorder<'_, 'gc>,
-    ) {
-        if !layout.is_or_contains_refs() {
-            return;
-        }
-        match layout {
-            LayoutManager::Scalar(Scalar::ObjectRef)
-            | LayoutManager::Scalar(Scalar::ManagedPtr) => {
-                // If the scalar overlaps at all with the written range, we should re-record it
-                // because it might have been partially or fully overwritten.
-                // SAFETY: F10.RawMemoryAccessValid — this function's `# Safety` contract makes `ptr` the base of a live, initialized allocation for this scalar `layout`, which is the recursive scan's contract.
-                unsafe { self.record_refs_recursive_with_recorder(gc, ptr, layout, recorder) };
-            }
-            // SAFETY: F10.RawMemoryAccessValid — forwarded under this function's own `# Safety` contract.
-            LayoutManager::Field(flm) => unsafe {
-                self.record_field_refs_in_range_with_recorder(
-                    gc,
-                    ptr,
-                    flm,
-                    range_start,
-                    range_end,
-                    recorder,
-                );
-            },
-            // SAFETY: F10.RawMemoryAccessValid — forwarded under this function's own `# Safety` contract.
-            LayoutManager::Array(alm) => unsafe {
-                self.record_array_refs_in_range_with_recorder(
-                    gc,
-                    ptr,
-                    alm,
-                    range_start,
-                    range_end,
-                    recorder,
-                );
-            },
-            _ => {}
-        }
-    }
-
-    /// The object-storage entry to [`Self::record_refs_in_range_with_recorder`].
-    ///
-    /// # Safety
-    ///
-    /// Same contract as [`Self::record_refs_in_range_with_recorder`], with `ptr` the base of the
-    /// storage `layout` describes.
+    /// `ptr` must be the base of live storage matching `layout`. All affected
+    /// slots must hold valid, initialized references and remain free of writes
+    /// during the scan.
     #[cfg(feature = "multithreading")]
     unsafe fn record_owner_refs_in_range_with_recorder(
         &self,
@@ -1505,115 +1426,30 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
         range_end: usize,
         recorder: &mut WriteBarrierRecorder<'_, 'gc>,
     ) {
-        match layout {
-            // SAFETY: F10.RawMemoryAccessValid — forwarded under this function's own `# Safety` contract.
-            OwnerLayout::Field(flm) => unsafe {
-                self.record_field_refs_in_range_with_recorder(
-                    gc,
-                    ptr,
-                    flm,
-                    range_start,
-                    range_end,
-                    recorder,
-                );
-            },
-            // SAFETY: F10.RawMemoryAccessValid — forwarded under this function's own `# Safety` contract.
-            OwnerLayout::Array(alm) => unsafe {
-                self.record_array_refs_in_range_with_recorder(
-                    gc,
-                    ptr,
-                    alm,
-                    range_start,
-                    range_end,
-                    recorder,
-                );
-            },
-        }
-    }
-
-    /// The struct case of [`Self::record_refs_in_range_with_recorder`].
-    ///
-    /// # Safety
-    ///
-    /// Same contract as [`Self::record_refs_in_range_with_recorder`].
-    #[cfg(feature = "multithreading")]
-    unsafe fn record_field_refs_in_range_with_recorder(
-        &self,
-        gc: GCHandle<'gc>,
-        ptr: *const u8,
-        flm: &FieldLayoutManager,
-        range_start: usize,
-        range_end: usize,
-        recorder: &mut WriteBarrierRecorder<'_, 'gc>,
-    ) {
-        for field in flm.fields.values() {
-            let f_start = field.position.as_usize();
-            // Saturation conservatively includes an overlapping field even if a
-            // malformed layout's end cannot be represented.
-            let f_end = f_start.saturating_add(field.layout.size().as_usize());
-            if f_start < range_end && f_end > range_start {
-                // SAFETY: F10.RawMemoryAccessValid — `f_start` is a layout-provided field offset within the
-                // caller-validated live struct storage.
-                let child = unsafe { ptr.add(f_start) };
-                // SAFETY: F10.RawMemoryAccessValid — `child` is the validated field base derived above.
-                unsafe {
-                    self.record_refs_in_range_with_recorder(
-                        gc,
-                        child,
-                        &field.layout,
-                        range_start.saturating_sub(f_start),
-                        range_end.saturating_sub(f_start),
-                        recorder,
-                    )
-                };
-            }
-        }
-    }
-
-    /// The array case of [`Self::record_refs_in_range_with_recorder`].
-    ///
-    /// # Safety
-    ///
-    /// Same contract as [`Self::record_refs_in_range_with_recorder`].
-    #[cfg(feature = "multithreading")]
-    unsafe fn record_array_refs_in_range_with_recorder(
-        &self,
-        gc: GCHandle<'gc>,
-        ptr: *const u8,
-        alm: &dotnet_value::layout::ArrayLayoutManager,
-        range_start: usize,
-        range_end: usize,
-        recorder: &mut WriteBarrierRecorder<'_, 'gc>,
-    ) {
-        let elem_size = alm.element_layout.size().as_usize();
-        let Some(start_idx) = range_start.checked_div(elem_size) else {
+        let owner = recorder.arena_id;
+        if owner == ArenaId::INVALID {
             return;
-        };
-        let Some(end_quot) = range_end.checked_div(elem_size) else {
-            return;
-        };
-        let end_idx = end_quot + usize::from(!range_end.is_multiple_of(elem_size));
-
-        let start_idx = start_idx.min(alm.length);
-        let end_idx = end_idx.min(alm.length);
-
-        for i in start_idx..end_idx {
-            let f_start = i * elem_size;
-            // SAFETY: F10.RawMemoryAccessValid — `f_start = i * elem_size` with `i < alm.length`, so it lies in the
-            // caller-validated live array storage.
-            let child = unsafe { ptr.add(f_start) };
-            // SAFETY: F10.RawMemoryAccessValid — `child` is the validated element base derived above.
-            unsafe {
-                self.record_refs_in_range_with_recorder(
-                    gc,
-                    child,
-                    &alm.element_layout,
-                    range_start.saturating_sub(f_start),
-                    range_end.saturating_sub(f_start),
-                    recorder,
-                )
-            };
         }
+        let Ok(()) = layout.as_layout_ref().try_for_each_reference(
+            range_start..range_end,
+            |offset, kind| {
+                // SAFETY: F10.RawMemoryAccessValid — the layout supplies a complete slot
+                // of this kind within the live, synchronized storage.
+                let slot = unsafe { ptr.add(offset) };
+                match kind {
+                    // SAFETY: F10.RawMemoryAccessValid — the visitor selected an initialized ObjectRef.
+                    Scalar::ObjectRef => unsafe {
+                        self.record_objref_at_ptr_with_recorder(gc, slot, owner, recorder)
+                    },
+                    // SAFETY: F10.RawMemoryAccessValid — the visitor selected a complete ManagedPtr.
+                    Scalar::ManagedPtr => unsafe {
+                        self.record_managedptr_at_ptr_with_recorder(gc, slot, owner, recorder)
+                    },
+                    _ => unreachable!("only reference slots are visited"),
+                }
+                Ok::<_, std::convert::Infallible>(())
+            },
+        );
     }
 
     /// Reads a value of the provided layout from `ptr` without additional bounds checks.

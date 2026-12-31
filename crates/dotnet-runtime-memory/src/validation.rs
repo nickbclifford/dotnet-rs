@@ -4,186 +4,64 @@ use dotnet_value::{
     layout::{HasLayout, LayoutManager, LayoutRef, Scalar},
 };
 
-/// Integrity Checks
+/// Every reference the result will decode must have the same representation
+/// in the source. Non-reference reads impose no such requirement.
 pub fn check_read_safety(
     result_layout: &LayoutManager,
     src_layout: Option<LayoutRef<'_>>,
     src_ptr_offset: usize,
 ) -> Result<(), MemoryAccessError> {
-    let mut err = Ok(());
-    check_refs_in_layout(result_layout, 0, &mut |ref_offset| {
-        if err.is_err() {
-            return;
-        }
-        let target_src = src_ptr_offset + ref_offset;
-
-        if let Some(sl) = src_layout {
-            if !has_ref_at(sl, target_src) {
-                err = Err(MemoryAccessError::TypeMismatch(
-                    format!(
-                        "Heap Corruption: Reading ObjectRef from non-ref memory at offset {}",
-                        target_src
-                    )
-                    .into(),
+    let Some(source) = src_layout else {
+        return Ok(());
+    };
+    LayoutRef::from(result_layout).try_for_each_reference(
+        0..result_layout.size().as_usize(),
+        |offset, kind| {
+            let start = src_ptr_offset
+                .checked_add(offset)
+                .ok_or(MemoryAccessError::InvalidOrigin)?;
+            if !source.has_reference_at(start, kind) {
+                return Err(MemoryAccessError::TypeMismatch(
+                    format!("Cannot read {kind:?} from incompatible storage at offset {start}")
+                        .into(),
                 ));
-            } else if !target_src.is_multiple_of(8) {
-                err = Err(MemoryAccessError::UnalignedAccess(target_src));
             }
-        }
-    });
-    err
-}
-
-pub fn has_ref_at(layout: LayoutRef<'_>, offset: usize) -> bool {
-    match layout {
-        LayoutRef::Scalar(s) => match s {
-            Scalar::ObjectRef | Scalar::ManagedPtr => offset == 0,
-            _ => false,
+            check_alignment(start, kind)
         },
-        LayoutRef::Field(fm) => {
-            for f in fm.fields.values() {
-                if offset >= f.position.as_usize()
-                    && offset < (f.position + f.layout.size()).as_usize()
-                {
-                    return has_ref_at(f.layout.as_ref().into(), offset - f.position.as_usize());
-                }
-            }
-            false
-        }
-        LayoutRef::Array(am) => {
-            let elem_size = am.element_layout.size();
-            if elem_size.as_usize() == 0 {
-                return false;
-            }
-            let idx = offset / elem_size.as_usize();
-            if idx >= am.length {
-                return false;
-            }
-            let rel = offset % elem_size.as_usize();
-            has_ref_at(am.element_layout.as_ref().into(), rel)
-        }
-    }
+    )
 }
 
-pub(crate) fn check_refs_in_layout<F>(layout: &LayoutManager, base: usize, callback: &mut F)
-where
-    F: FnMut(usize) + ?Sized,
-{
-    match layout {
-        LayoutManager::Scalar(s) => match s {
-            Scalar::ObjectRef | Scalar::ManagedPtr => callback(base),
-            _ => {}
-        },
-        LayoutManager::Field(fm) => {
-            for f in fm.fields.values() {
-                check_refs_in_layout(&f.layout, base + f.position.as_usize(), callback);
-            }
-        }
-        LayoutManager::Array(am) => {
-            if am.element_layout.is_or_contains_refs() {
-                let sz = am.element_layout.size();
-                for i in 0..am.length {
-                    check_refs_in_layout(&am.element_layout, base + (sz * i).as_usize(), callback);
-                }
-            }
-        }
-    }
-}
-
+/// A typed write must replace each affected reference in full, with the same kind.
 pub(crate) fn validate_ref_integrity(
-    dest_layout: LayoutRef<'_>,
-    base_offset: usize,
-    range_start: usize,
-    range_end: usize,
-    src_layout: &LayoutManager,
+    dest: LayoutRef<'_>,
+    offset: usize,
+    src: &LayoutManager,
 ) -> Result<(), MemoryAccessError> {
-    match dest_layout {
-        LayoutRef::Scalar(s) => match s {
-            Scalar::ObjectRef | Scalar::ManagedPtr => {
-                let ref_start = base_offset;
-                let ref_end = base_offset + 8;
-
-                if ref_start < range_end && ref_end > range_start {
-                    if ref_start < range_start {
-                        return Err(MemoryAccessError::TypeMismatch(
-                            format!(
-                                "Heap Corruption: Write starts in the middle of an ObjectRef at {}",
-                                ref_start
-                            )
-                            .into(),
-                        ));
-                    }
-
-                    if ref_end > range_end {
-                        return Err(MemoryAccessError::TypeMismatch(
-                            format!(
-                                "Heap Corruption: Write ends in the middle of an ObjectRef at {}",
-                                ref_start
-                            )
-                            .into(),
-                        ));
-                    }
-
-                    let src_offset = ref_start - range_start;
-                    if !has_ref_at(src_layout.into(), src_offset) {
-                        return Err(MemoryAccessError::TypeMismatch(
-                            format!(
-                                "Heap Corruption: Writing non-ref data over ObjectRef at offset {}",
-                                ref_start
-                            )
-                            .into(),
-                        ));
-                    }
-
-                    if !ref_start.is_multiple_of(8) {
-                        return Err(MemoryAccessError::UnalignedAccess(ref_start));
-                    }
-                }
-            }
-            _ => {}
-        },
-        LayoutRef::Field(fm) => {
-            for f in fm.fields.values() {
-                let f_start = base_offset + f.position.as_usize();
-                let f_end = f_start + f.layout.size().as_usize();
-                if f_start < range_end && f_end > range_start {
-                    validate_ref_integrity(
-                        f.layout.as_ref().into(),
-                        f_start,
-                        range_start,
-                        range_end,
-                        src_layout,
-                    )?;
-                }
-            }
+    let end = offset
+        .checked_add(src.size().as_usize())
+        .ok_or(MemoryAccessError::InvalidOrigin)?;
+    dest.try_for_each_reference(offset..end, |start, kind| {
+        if start < offset || end - start < kind.size_const() {
+            return Err(MemoryAccessError::TypeMismatch(
+                format!("Write partially overwrites {kind:?} at offset {start}").into(),
+            ));
         }
-        LayoutRef::Array(am) => {
-            if am.element_layout.is_or_contains_refs() {
-                let elem_size = am.element_layout.size();
-                if elem_size.as_usize() == 0 {
-                    return Ok(());
-                }
-
-                let rel_start = range_start.saturating_sub(base_offset);
-                let rel_end = range_end.saturating_sub(base_offset);
-
-                let start_idx = rel_start / elem_size.as_usize();
-                let end_idx = rel_end.div_ceil(elem_size.as_usize());
-                let end_idx = end_idx.min(am.length);
-
-                for i in start_idx..end_idx {
-                    validate_ref_integrity(
-                        am.element_layout.as_ref().into(),
-                        base_offset + (elem_size * i).as_usize(),
-                        range_start,
-                        range_end,
-                        src_layout,
-                    )?;
-                }
-            }
+        if !LayoutRef::from(src).has_reference_at(start - offset, kind) {
+            return Err(MemoryAccessError::TypeMismatch(
+                format!("Cannot overwrite {kind:?} with incompatible data at offset {start}")
+                    .into(),
+            ));
         }
+        check_alignment(start, kind)
+    })
+}
+
+fn check_alignment(offset: usize, kind: &Scalar) -> Result<(), MemoryAccessError> {
+    if offset.is_multiple_of(kind.alignment()) {
+        Ok(())
+    } else {
+        Err(MemoryAccessError::UnalignedAccess(offset))
     }
-    Ok(())
 }
 
 pub(crate) fn extract_int(val: StackValue) -> Result<i32, MemoryAccessError> {
@@ -225,5 +103,50 @@ pub(crate) fn extract_float(val: StackValue) -> Result<f64, MemoryAccessError> {
         _ => Err(MemoryAccessError::TypeMismatch(
             format!("Expected NativeFloat, got {:?}", val).into(),
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dotnet_value::{ManagedPtr, ObjectRef, layout::ArrayLayoutManager};
+
+    fn array(kind: Scalar, length: usize) -> LayoutManager {
+        ArrayLayoutManager {
+            element_layout: LayoutManager::Scalar(kind).into(),
+            length,
+        }
+        .into()
+    }
+
+    #[test]
+    fn equal_byte_counts_do_not_make_reference_kinds_interchangeable() {
+        let byref = LayoutManager::Scalar(Scalar::ManagedPtr);
+        let objects = array(Scalar::ObjectRef, ManagedPtr::SIZE / ObjectRef::SIZE);
+        for (src, dst) in [(&byref, &objects), (&objects, &byref)] {
+            assert_eq!(src.size(), dst.size());
+            assert!(check_read_safety(dst, Some(src.into()), 0).is_err());
+            assert!(validate_ref_integrity(dst.into(), 0, src).is_err());
+            assert_eq!(check_read_safety(src, Some(src.into()), 0), Ok(()));
+            assert_eq!(validate_ref_integrity(src.into(), 0, src), Ok(()));
+        }
+    }
+
+    #[test]
+    fn every_byte_of_a_repeated_managed_pointer_is_protected() {
+        let slots = array(Scalar::ManagedPtr, 2);
+        let byte = LayoutManager::Scalar(Scalar::UInt8);
+        for offset in 0..slots.size().as_usize() {
+            assert!(
+                validate_ref_integrity((&slots).into(), offset, &byte).is_err(),
+                "byte {offset}"
+            );
+        }
+        let byref = LayoutManager::Scalar(Scalar::ManagedPtr);
+        assert_eq!(
+            validate_ref_integrity((&slots).into(), ManagedPtr::SIZE, &byref),
+            Ok(())
+        );
+        assert!(validate_ref_integrity((&slots).into(), ObjectRef::SIZE, &byref).is_err());
     }
 }
