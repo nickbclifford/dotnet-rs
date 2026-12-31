@@ -45,44 +45,17 @@ The contract distinguishes storage access from two intentional exceptions. The t
 
 ## Instruction Table Generation
 
-### Source: `#[dotnet_instruction(Opcode)]` attribute
+The build script scans `src/instructions/` for `#[dotnet_instruction(...)]` on functions
+and inside handler macros. For a function, `ParsedInstruction::parse` checks the operand
+names against its signature and records which parameters take references. For a macro
+invocation, the scanner reads the bindings from the mapping in order and passes the
+operands by value. The attribute macro checks the expanded function's signature.
 
-Instruction handlers are annotated in `src/instructions/**/*.rs`:
-
-```rust
-#[dotnet_instruction(Add)]
-pub fn add<'gc, T: VesOps<'gc>>(ctx: &mut T) -> StepResult { ... }
-```
-
-(Handlers take `ctx` and any operands bound by the `#[dotnet_instruction(...)]` mapping; most take only `ctx`.)
-
-### Build Process
-
-1. `process_instruction_file` walks the `src/instructions/` source tree.
-2. Parses each file with `syn` looking for functions with `#[dotnet_instruction(...)]`
-3. Extracts the opcode variant name and the module path of the handler function
-4. `generate_instruction_table` creates `instruction_dispatch.rs` containing the `dispatch_monomorphic` function.
-
-### Runtime Usage
-
-`dispatch/registry.rs` is just the include site for the generated file:
-
-```rust
-include!(concat!(env!("OUT_DIR"), "/instruction_dispatch.rs"));
-```
-
-`InstructionRegistry::dispatch` in `dispatch/mod.rs` is the actual entry point:
-
-```rust
-impl InstructionRegistry {
-    #[inline(always)]
-    pub fn dispatch<'gc, T: VesOps<'gc>>(ctx: &mut T, instr: &Instruction) -> StepResult {
-        registry::dispatch_monomorphic(ctx, instr)
-    }
-}
-```
-
-The generated dispatcher uses a `match` on the `Instruction` enum, allowing the Rust compiler to inline and optimize instruction handlers effectively.
+`generate_instruction_table` writes the resulting match arms to
+`$OUT_DIR/instruction_dispatch.rs`. [The registry](../crates/dotnet-vm/src/dispatch/registry.rs)
+includes that file. `InstructionRegistry::dispatch` passes the current `VesContext` and
+instruction to `dispatch_monomorphic`. Individual handlers can still use narrow bounds
+such as `EvalStackOps` when they only need the evaluation stack.
 
 ## Intrinsic PHF Table Generation
 

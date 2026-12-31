@@ -399,28 +399,13 @@ pub struct ParsedInstruction {
 
 impl ParsedInstruction {
     pub fn parse(attr_mapping: InstructionMapping, func: &syn::ItemFn) -> Result<Self> {
-        let handler_name = func.sig.ident.clone();
-        let variant_ident = attr_mapping.variant_ident();
-        let variant_name = variant_ident.to_string();
-
-        let args = &func.sig.inputs;
-        let extra_args = args.iter().skip(1);
         let mut extra_arg_info = Vec::new();
-        let mut extra_arg_names = Vec::new();
-
-        for arg in extra_args {
-            if let syn::FnArg::Typed(pat_type) = arg {
-                if let syn::Pat::Ident(pat_ident) = &*pat_type.pat {
-                    let name = &pat_ident.ident;
-                    extra_arg_names.push(name.clone());
-                    let is_ref = matches!(&*pat_type.ty, syn::Type::Reference(_));
-                    extra_arg_info.push((name.clone(), is_ref));
-                } else {
-                    return Err(syn::Error::new_spanned(
-                        arg,
-                        "Instruction handler must have named parameters",
-                    ));
-                }
+        for arg in func.sig.inputs.iter().skip(1) {
+            if let syn::FnArg::Typed(pat_type) = arg
+                && let syn::Pat::Ident(pat_ident) = &*pat_type.pat
+            {
+                let is_ref = matches!(&*pat_type.ty, syn::Type::Reference(_));
+                extra_arg_info.push((pat_ident.ident.clone(), is_ref));
             } else {
                 return Err(syn::Error::new_spanned(
                     arg,
@@ -428,8 +413,38 @@ impl ParsedInstruction {
                 ));
             }
         }
+        Self::with_arguments(attr_mapping, &func.sig.ident, extra_arg_info)
+    }
 
-        let extra_args_count = extra_arg_names.len();
+    /// Registers a macro invocation whose operands are passed by value in mapping order.
+    /// The attribute macro validates the function after expansion.
+    pub fn from_macro_invocation(
+        mapping: InstructionMapping,
+        handler_name: &Ident,
+    ) -> Result<Self> {
+        let extra_arg_info = match &mapping {
+            InstructionMapping::Unit(_) => Vec::new(),
+            InstructionMapping::Tuple(_, bindings) => bindings
+                .iter()
+                .map(|binding| (binding.clone(), false))
+                .collect(),
+            InstructionMapping::Struct(_, fields) => fields
+                .iter()
+                .map(|field| (field.binding_name.clone(), false))
+                .collect(),
+        };
+        Self::with_arguments(mapping, handler_name, extra_arg_info)
+    }
+
+    fn with_arguments(
+        attr_mapping: InstructionMapping,
+        handler_name: &Ident,
+        extra_arg_info: Vec<(Ident, bool)>,
+    ) -> Result<Self> {
+        let variant_ident = attr_mapping.variant_ident();
+        let variant_name = variant_ident.to_string();
+
+        let extra_args_count = extra_arg_info.len();
         match &attr_mapping {
             InstructionMapping::Unit(_) => {
                 if extra_args_count != 0 {
@@ -455,7 +470,9 @@ impl ParsedInstruction {
                     ));
                 }
                 let mut seen_bindings = HashSet::new();
-                for (i, binding) in bindings.iter().enumerate() {
+                for (i, (binding, (param_name, _))) in
+                    bindings.iter().zip(&extra_arg_info).enumerate()
+                {
                     if !seen_bindings.insert(binding.to_string()) {
                         return Err(syn::Error::new(
                             binding.span(),
@@ -465,12 +482,12 @@ impl ParsedInstruction {
                             ),
                         ));
                     }
-                    if binding != &extra_arg_names[i] {
+                    if binding != param_name {
                         return Err(syn::Error::new(
                             binding.span(),
                             format!(
                                 "Binding name '{}' at position {} does not match function parameter '{}'",
-                                binding, i, extra_arg_names[i]
+                                binding, i, param_name
                             ),
                         ));
                     }
@@ -509,7 +526,10 @@ impl ParsedInstruction {
                             ),
                         ));
                     }
-                    if !extra_arg_names.contains(&field.binding_name) {
+                    if !extra_arg_info
+                        .iter()
+                        .any(|(name, _)| name == &field.binding_name)
+                    {
                         return Err(syn::Error::new(
                             field.binding_name.span(),
                             format!(
@@ -524,7 +544,7 @@ impl ParsedInstruction {
 
         Ok(ParsedInstruction {
             variant_name,
-            handler_name,
+            handler_name: handler_name.clone(),
             handler_path: None,
             mapping: attr_mapping,
             extra_arg_info,

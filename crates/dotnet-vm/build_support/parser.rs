@@ -57,49 +57,22 @@ pub fn process_instruction_file(
 
     for item in file.items {
         match item {
-            Item::Fn(item_fn) => process_fn(&item_fn, &mod_path, path, entries),
+            Item::Fn(item_fn) => process_instruction_attributes(
+                &item_fn.attrs,
+                |mapping| ParsedInstruction::parse(mapping, &item_fn),
+                &mod_path,
+                path,
+                entries,
+            ),
             Item::Macro(item_macro) => {
-                let tokens_clone = item_macro.mac.tokens.clone();
-                if let Ok(macro_instr) = syn::parse2::<MacroInstruction>(tokens_clone)
-                    && macro_instr
-                        .attrs
-                        .iter()
-                        .any(|attribute| attribute.path().is_ident("dotnet_instruction"))
-                {
-                    // Manufacture a dummy function that ParsedInstruction::parse can use.
-                    // We need to include parameters from the attribute if any.
-                    let mut params = quote::quote! {};
-                    for attribute in &macro_instr.attrs {
-                        #[allow(clippy::collapsible_if)]
-                        if attribute.path().is_ident("dotnet_instruction") {
-                            if let Ok(mapping) = attribute.parse_args::<InstructionMapping>() {
-                                match mapping {
-                                    InstructionMapping::Tuple(_, fields) => {
-                                        for field in fields {
-                                            params.extend(quote::quote! { #field: u16, });
-                                        }
-                                    }
-                                    InstructionMapping::Struct(_, fields) => {
-                                        for field in fields {
-                                            let binding = &field.binding_name;
-                                            params.extend(quote::quote! { #binding: u16, });
-                                        }
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        }
-                    }
-
-                    let name = &macro_instr.name;
-                    let attrs = &macro_instr.attrs;
-                    let dummy_fn: ItemFn = syn::parse_quote! {
-                        #(#attrs)*
-                        pub fn #name<'gc, T: crate::stack::ops::VesOps<'gc> + ?Sized>(ctx: &mut T, #params) -> crate::StepResult {
-                            unreachable!("build_support parser: dummy handler body is never executed")
-                        }
-                    };
-                    process_fn(&dummy_fn, &mod_path, path, entries);
+                if let Ok(MacroInstruction { attrs, name }) = syn::parse2(item_macro.mac.tokens) {
+                    process_instruction_attributes(
+                        &attrs,
+                        |mapping| ParsedInstruction::from_macro_invocation(mapping, &name),
+                        &mod_path,
+                        path,
+                        entries,
+                    );
                 }
             }
             _ => {}
@@ -318,19 +291,19 @@ pub fn assert_unique_instruction_variants(entries: &[InstructionEntry]) {
     }
 }
 
-fn process_fn(
-    item_fn: &ItemFn,
+fn process_instruction_attributes(
+    attrs: &[Attribute],
+    parse: impl Fn(InstructionMapping) -> syn::Result<ParsedInstruction>,
     mod_path: &str,
     source_path: &Path,
     entries: &mut Vec<InstructionEntry>,
 ) {
-    for attr in &item_fn.attrs {
+    for attr in attrs {
         if attr.path().is_ident("dotnet_instruction") {
             let mapping: InstructionMapping = attr
                 .parse_args()
                 .expect("Failed to parse dotnet_instruction mapping");
-            let parsed = ParsedInstruction::parse(mapping, item_fn)
-                .expect("Failed to extract instruction info");
+            let parsed = parse(mapping).expect("Failed to extract instruction info");
 
             let variant_name = parsed.variant_name.clone();
             entries.push(InstructionEntry {
