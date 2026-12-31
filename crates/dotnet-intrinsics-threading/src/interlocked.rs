@@ -461,7 +461,7 @@ pub fn intrinsic_interlocked_exchange_add<'gc, T: ThreadingIntrinsicHost<'gc>>(
 
             if method.method().name.contains("Add") && !method.method().name.contains("ExchangeAdd")
             {
-                ctx.push_i32(prev + value);
+                ctx.push_i32(prev.wrapping_add(value));
             } else {
                 ctx.push_i32(prev);
             }
@@ -488,7 +488,7 @@ pub fn intrinsic_interlocked_exchange_add<'gc, T: ThreadingIntrinsicHost<'gc>>(
 
             if method.method().name.contains("Add") && !method.method().name.contains("ExchangeAdd")
             {
-                ctx.push_i64(prev + value);
+                ctx.push_i64(prev.wrapping_add(value));
             } else {
                 ctx.push_i64(prev);
             }
