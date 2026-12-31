@@ -66,10 +66,8 @@ impl<'gc> RetainedPtr<'gc> {
     ) -> Result<*mut u8, dotnet_types::error::MemoryAccessError> {
         use dotnet_types::error::MemoryAccessError;
 
-        let pointer = match &self._owner {
-            StackValue::ManagedPtr(pointer) => pointer.deref(),
-            StackValue::TypedRef(slot) => slot.value().deref(),
-            _ => return Ok(self.ptr),
+        let Some(pointer) = self.managed_pointer() else {
+            return Ok(self.ptr);
         };
         if pointer.is_null() {
             return if size == 0 {
@@ -81,57 +79,38 @@ impl<'gc> RetainedPtr<'gc> {
             };
         }
         let offset = pointer.byte_offset()?.as_usize();
-        let out_of_bounds = |len: usize| MemoryAccessError::BoundsCheck { offset, size, len };
-        match pointer.origin() {
+        let (address, len) = match pointer.origin() {
             super::PointerOrigin::FrameHome(serial) => {
-                super::frame_home_window(resolver, *serial, offset, size)
-                    .map(std::ptr::NonNull::as_ptr)
+                return super::frame_home_window(resolver, *serial, offset, size)
+                    .map(std::ptr::NonNull::as_ptr);
             }
             super::PointerOrigin::Static(metadata) => {
                 let (base, len) = resolver
                     .static_storage_block(metadata)
                     .ok_or(MemoryAccessError::InvalidOrigin)?;
-                if offset.checked_add(size).is_none_or(|end| end > len) {
-                    return Err(out_of_bounds(len));
-                }
-                // INVARIANT: F10.RawMemoryAccessValid — `offset + size <= len`, so the address stays
-                // inside the static block (one past its end only when `size` is zero).
-                Ok(base.as_ptr().wrapping_add(offset))
+                (base.as_ptr().wrapping_add(offset), len)
             }
-            super::PointerOrigin::Heap(_) => self.checked_heap_range(pointer, offset, size),
-            #[cfg(feature = "multithreading")]
-            super::PointerOrigin::CrossArenaObjectRef(_) => {
-                self.checked_heap_range(pointer, offset, size)
-            }
-            super::PointerOrigin::Transient(owner) => {
-                let len = owner.with_data(<[u8]>::len);
-                if offset.checked_add(size).is_none_or(|end| end > len) {
-                    return Err(out_of_bounds(len));
-                }
-                Ok(self.ptr)
-            }
-            super::PointerOrigin::Unmanaged => Ok(self.ptr),
+            super::PointerOrigin::Transient(owner) => (self.ptr, owner.instance_storage.data_len()),
+            super::PointerOrigin::Unmanaged => return Ok(self.ptr),
+            _ => (
+                self.ptr,
+                pointer
+                    .heap_payload_len()?
+                    .ok_or(MemoryAccessError::InvalidOrigin)?,
+            ),
+        };
+        if offset.checked_add(size).is_none_or(|end| end > len) {
+            return Err(MemoryAccessError::BoundsCheck { offset, size, len });
         }
+        Ok(address)
     }
 
-    /// Checks `size` bytes at `offset` against a heap owner's actual payload length. Access then
-    /// goes through the retained allocation-base address, not the checking slice.
-    fn checked_heap_range(
-        &self,
-        pointer: &super::ManagedPtr<'gc>,
-        offset: usize,
-        size: usize,
-    ) -> Result<*mut u8, dotnet_types::error::MemoryAccessError> {
-        // `allow_short` reports how many bytes remain after `offset`, so a short range can name
-        // the payload length; `None` means the offset itself lies outside the payload.
-        let available = pointer.try_with_heap_data(size, true, <[u8]>::len);
-        match available {
-            Some(available) if available == size => Ok(self.ptr),
-            available => Err(dotnet_types::error::MemoryAccessError::BoundsCheck {
-                offset,
-                size,
-                len: offset + available.unwrap_or(0),
-            }),
+    /// Returns the managed pointer descriptor, including the byref stored in a typed reference.
+    pub fn managed_pointer(&self) -> Option<&super::ManagedPtr<'gc>> {
+        match &self._owner {
+            StackValue::ManagedPtr(pointer) => Some(pointer.deref()),
+            StackValue::TypedRef(slot) => Some(slot.value().deref()),
+            _ => None,
         }
     }
 

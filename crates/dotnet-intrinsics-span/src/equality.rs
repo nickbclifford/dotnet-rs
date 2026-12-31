@@ -38,7 +38,7 @@ where
 }
 
 fn heap_read_error(pointer: &ManagedPtr<'_>, size: usize) -> StepResult {
-    let len = match heap_payload_len(pointer) {
+    let len = match pointer.heap_payload_len() {
         Ok(Some(len)) => len,
         Err(error) => return StepResult::Error(error.into()),
         Ok(None) => {
@@ -499,7 +499,7 @@ mod tests {
         }
 
         assert!(matches!(
-            heap_payload_len(&ptr),
+            ptr.heap_payload_len(),
             Err(MemoryAccessError::CrossArenaViolation)
         ));
         assert_eq!(

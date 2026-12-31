@@ -167,23 +167,6 @@ pub fn write_span_fields<'gc, T: RawMemoryOps<'gc>>(
     Ok(())
 }
 
-pub(crate) fn heap_payload_len(
-    pointer: &ManagedPtr<'_>,
-) -> Result<Option<usize>, MemoryAccessError> {
-    Ok(match pointer.origin() {
-        PointerOrigin::Heap(owner) => owner.0.map(|handle| handle.borrow().storage.payload_len()),
-        #[cfg(feature = "multithreading")]
-        PointerOrigin::CrossArenaObjectRef(origin) => {
-            let _lease = dotnet_utils::gc::try_acquire_lease_for_identity(origin.identity())
-                .ok_or(MemoryAccessError::CrossArenaViolation)?;
-            // SAFETY: F1.ArenaGenerationMatch; F1.GcHandleRooted — the exact owner lease is held and the origin's root contract applies to this access.
-            let ptr = unsafe { origin.object_ptr() };
-            Some(ptr.as_heap_storage(|storage| storage.payload_len()))
-        }
-        _ => None,
-    })
-}
-
 fn memory_bounds_error(offset: usize, size: usize, len: usize) -> IntrinsicError {
     IntrinsicError::Memory(MemoryAccessError::BoundsCheck { offset, size, len })
 }
@@ -234,42 +217,31 @@ pub fn with_span_data<
         .byte_offset()
         .map_err(IntrinsicError::Memory)?
         .as_usize();
-    let payload_len = heap_payload_len(&m_ptr).map_err(IntrinsicError::Memory)?;
-    let total_size = if let Some(payload_len) = payload_len {
+    let payload_len = m_ptr.heap_payload_len().map_err(IntrinsicError::Memory)?;
+    let checked_len = payload_len.or_else(|| match m_ptr.origin() {
+        PointerOrigin::Transient(obj) => Some(obj.instance_storage.data_len()),
+        _ => None,
+    });
+    let total_size = if let Some(checked_len) = checked_len {
         len.checked_mul(element_size)
-            .ok_or_else(|| memory_bounds_error(offset, usize::MAX, payload_len))?
+            .ok_or_else(|| memory_bounds_error(offset, usize::MAX, checked_len))?
     } else {
-        // Preserve the pre-existing non-heap size arithmetic; this repair covers heap origins.
         len * element_size
     };
 
-    // Heap and cross-arena ranges use actual initialized payload extent, not
-    // `size_bytes()` (which includes allocation-accounting overhead). The
-    // subsequent exact read revalidates the range while holding its own guard.
-    if let Some(payload_len) = payload_len {
-        if offset
+    if let Some(checked_len) = checked_len
+        && offset
             .checked_add(total_size)
-            .is_none_or(|end| end > payload_len)
-        {
-            return Err(memory_bounds_error(offset, total_size, payload_len));
-        }
-    } else if let PointerOrigin::Transient(obj) = m_ptr.origin() {
-        let mut bounds_error = None;
-        obj.with_data(|data| {
-            if offset + total_size > data.len() {
-                bounds_error = Some(memory_bounds_error(offset, total_size, data.len()));
-            }
-        });
-        if let Some(error) = bounds_error {
-            return Err(error);
-        }
+            .is_none_or(|end| end > checked_len)
+    {
+        return Err(memory_bounds_error(offset, total_size, checked_len));
     }
 
     if let Some(payload_len) = payload_len {
         // SAFETY: F10.RawMemoryAccessValid — the exact read validates the heap
         // range again under the storage guard before exposing the requested bytes.
         unsafe { m_ptr.try_with_data(total_size, f) }.ok_or_else(|| {
-            match heap_payload_len(&m_ptr) {
+            match m_ptr.heap_payload_len() {
                 Err(error) => IntrinsicError::Memory(error),
                 _ => memory_bounds_error(offset, total_size, payload_len),
             }

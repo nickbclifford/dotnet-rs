@@ -393,18 +393,10 @@ impl<'a, 'gc> dotnet_vm_ops::ops::TypeLayoutOps for VesContext<'a, 'gc> {
 
 impl<'a, 'gc, 'resolver> ManagedPtrResolver<'resolver> for VesContext<'a, 'gc> {
     #[inline]
-    fn static_storage_base(&self, metadata: &StaticMetadata) -> Option<NonNull<u8>> {
-        let storage = self.static_storage_for_metadata(metadata).ok()?;
-        storage
-            .storage
-            .with_data(|data| NonNull::new(data.as_ptr().cast_mut()))
-    }
-
-    #[inline]
     fn static_storage_block(&self, metadata: &StaticMetadata) -> Option<(NonNull<u8>, usize)> {
         let storage = self.static_storage_for_metadata(metadata).ok()?;
-        let (base, len) = storage.storage.observe_data_block();
-        NonNull::new(base.cast_mut()).map(|base| (base, len))
+        let (base, len) = storage.storage.observe_data_block_for_pointer();
+        NonNull::new(base).map(|base| (base, len))
     }
 
     #[inline]

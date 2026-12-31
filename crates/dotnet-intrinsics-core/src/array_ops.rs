@@ -697,7 +697,10 @@ fn buffer_byte_length<'gc, T: ExceptionOps<'gc> + LoaderOps>(
     array: ObjectRef<'gc>,
     param_name: &str,
 ) -> Result<usize, StepResult> {
-    let (element, length) = with_vector(array, |v| (v.element.clone(), v.get().len()));
+    let (element, length) = array.as_heap_storage(|storage| match storage {
+        HeapStorage::Vec(vector) => (vector.element.clone(), storage.payload_len()),
+        _ => unreachable!("Buffer requires an array"),
+    });
     match PrimitiveKind::of_element(ctx, &element) {
         Ok(Some(_)) => Ok(length),
         Ok(None) => Err(ctx.throw_argument_exception(

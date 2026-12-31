@@ -131,7 +131,9 @@ pub(crate) static NEXT_STATIC_ID: AtomicU32 = AtomicU32::new(1);
 /// pointer from that provenance-carrying base and the encoded offset.
 pub trait ManagedPtrResolver<'gc> {
     /// Returns the live start address of static storage for `metadata`.
-    fn static_storage_base(&self, metadata: &StaticMetadata) -> Option<NonNull<u8>>;
+    fn static_storage_base(&self, metadata: &StaticMetadata) -> Option<NonNull<u8>> {
+        self.static_storage_block(metadata).map(|(base, _)| base)
+    }
 
     /// Returns the live start address and byte length of static storage for `metadata`, for
     /// range-checked access. The address must carry provenance for writes to the whole block.
@@ -701,6 +703,25 @@ impl<'gc> ManagedPtr<'gc> {
         let available = source_len.saturating_sub(offset);
         let to_access = std::cmp::min(requested_size, available);
         (offset, to_access)
+    }
+
+    /// Returns the initialized heap payload length without borrowing the payload.
+    /// A foreign owner must still be registered. Non-heap and null origins return `None`.
+    pub fn heap_payload_len(&self) -> Result<Option<usize>, MemoryAccessError> {
+        Ok(match self.origin() {
+            PointerOrigin::Heap(owner) => {
+                owner.0.map(|handle| handle.borrow().storage.payload_len())
+            }
+            #[cfg(feature = "multithreading")]
+            PointerOrigin::CrossArenaObjectRef(origin) => {
+                let _lease = dotnet_utils::gc::try_acquire_lease_for_identity(origin.identity())
+                    .ok_or(MemoryAccessError::CrossArenaViolation)?;
+                // SAFETY: F1.ArenaGenerationMatch; F1.GcHandleRooted — the exact owner lease is held and the origin's root contract applies to this access.
+                let ptr = unsafe { origin.object_ptr() };
+                Some(ptr.as_heap_storage(|storage| storage.payload_len()))
+            }
+            _ => None,
+        })
     }
 
     fn try_with_heap_data<T>(

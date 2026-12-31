@@ -622,20 +622,12 @@ struct VesManagedPtrResolver<'a, 'gc> {
 }
 
 impl<'a, 'gc, 'resolver> ManagedPtrResolver<'resolver> for VesManagedPtrResolver<'a, 'gc> {
-    fn static_storage_base(&self, metadata: &StaticMetadata) -> Option<NonNull<u8>> {
-        let storage = self.statics.get_for_metadata(metadata, self.actor).ok()?;
-        self.borrows.borrow_mut().push(storage.clone());
-        storage
-            .storage
-            .with_data(|data| NonNull::new(data.as_ptr().cast_mut()))
-    }
-
     #[inline]
     fn static_storage_block(&self, metadata: &StaticMetadata) -> Option<(NonNull<u8>, usize)> {
         let storage = self.statics.get_for_metadata(metadata, self.actor).ok()?;
         self.borrows.borrow_mut().push(storage.clone());
-        let (base, len) = storage.storage.observe_data_block();
-        NonNull::new(base.cast_mut()).map(|base| (base, len))
+        let (base, len) = storage.storage.observe_data_block_for_pointer();
+        NonNull::new(base).map(|base| (base, len))
     }
 
     fn frame_home_block(

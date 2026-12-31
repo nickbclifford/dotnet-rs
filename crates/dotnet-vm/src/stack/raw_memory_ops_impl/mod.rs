@@ -974,19 +974,15 @@ impl<'a, 'gc> VmRawMemoryOps<'gc> for VesContext<'a, 'gc> {
         offset: ByteOffset,
     ) -> Result<NonNull<u8>, MemoryAccessError> {
         Ok(match origin {
-
             PointerOrigin::Static(metadata) => {
                 let storage = self.static_storage_for_metadata(metadata)?;
-                storage.storage.with_data(|data| {
-                    #[expect(clippy::multiple_unsafe_ops_per_block, reason = "forming the static offset address and wrapping its proven non-null result share one storage proof")]
-                    // SAFETY: F10.RawMemoryAccessValid — Static origins use the unchecked
-                    // path: the caller supplies an in-bounds offset into the static storage,
-                    // so `.add` stays in the allocation and the result is non-null. Forming
-                    // the address grants no later access right.
-                    unsafe { NonNull::new_unchecked(data.as_ptr().add(offset.as_usize()).cast_mut()) }
-                })
+                let base = storage.storage.observe_data_base_for_pointer();
+                NonNull::new(base.wrapping_add(offset.as_usize()))
+                    .expect("resolve_address: static address is null or wrapped to zero")
             }
-            PointerOrigin::FrameHome(serial) => frame_home_window(self, *serial, offset.as_usize(), 0)?,
+            PointerOrigin::FrameHome(serial) => {
+                frame_home_window(self, *serial, offset.as_usize(), 0)?
+            }
             PointerOrigin::Heap(owner) => {
                 let handle = owner.0.expect("resolve_address: null owner handle");
                 let inner = handle.borrow();
@@ -1015,13 +1011,11 @@ impl<'a, 'gc> VmRawMemoryOps<'gc> for VesContext<'a, 'gc> {
             }
             // The borrowed Transient origin retains its shared owner during resolution;
             // the returned address alone retains no owner or access guard.
-            PointerOrigin::Transient(obj) => obj.instance_storage.with_data(|data| {
-                #[expect(clippy::multiple_unsafe_ops_per_block, reason = "forming the transient offset address and wrapping its proven non-null result share one storage proof")]
-                // SAFETY: F10.RawMemoryAccessValid — the caller supplies an in-bounds offset
-                // into the Transient owner's storage, so `.add` stays in the allocation and
-                // the result is non-null. Forming the address grants no later access right.
-                unsafe { NonNull::new_unchecked(data.as_ptr().add(offset.as_usize()).cast_mut()) }
-            }),
+            PointerOrigin::Transient(obj) => {
+                let base = obj.instance_storage.observe_data_base_for_pointer();
+                NonNull::new(base.wrapping_add(offset.as_usize()))
+                    .expect("resolve_address: transient address is null or wrapped to zero")
+            }
         })
     }
 }

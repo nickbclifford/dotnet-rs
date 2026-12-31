@@ -386,10 +386,16 @@ impl FieldStorage {
     /// be exposed as an unmanaged pointer. The snapshot retains neither the
     /// storage owner nor the lock; it does not authorize any payload access.
     pub fn observe_data_base_for_pointer(&self) -> *mut u8 {
+        self.observe_data_block_for_pointer().0
+    }
+
+    /// Like [`Self::observe_data_base_for_pointer`], with the initialized length
+    /// observed under the same guard for range checks.
+    pub fn observe_data_block_for_pointer(&self) -> (*mut u8, usize) {
         self.validate_magic();
         let mut guard = self.data.write();
         let (data, offset) = guard.parts_mut();
-        data.as_mut_ptr().wrapping_add(offset)
+        (data.as_mut_ptr().wrapping_add(offset), data.len() - offset)
     }
 
     /// Invokes `f` with exactly the requested in-bounds byte range, without
@@ -722,7 +728,8 @@ mod alignment_tests {
         let cloned = storage.clone();
         assert_eq!(cloned.observe_data_block().0.addr() % 8, 0);
         assert_eq!(cloned.with_data(|data| data.to_vec()), bytes);
-        let writable = cloned.observe_data_base_for_pointer();
+        let (writable, len) = cloned.observe_data_block_for_pointer();
+        assert_eq!(len, bytes.len());
         // SAFETY: F10.RawMemoryAccessValid — the clone is local to this test and
         // has at least one initialized byte. No access or borrow overlaps this write.
         unsafe { writable.write(42) };
