@@ -76,7 +76,7 @@ Each name is an exact `pointer_provenance_tests::<name>` filter in the owning so
 | [`p44_native_substring_gc_resume`](../../crates/dotnet-vm/src/pointer_provenance_tests.rs) | new | R02 | C; native Substring progress and source rooting across collection and resumption; both configurations exercise the async copy. |
 | [`p_wide_store_into_int_local`](../../crates/dotnet-vm/src/pointer_provenance_tests.rs) | pass-2:179 | R11 | X; VM-M current outcome unknown. Natively, with frame homes the 8-byte `stind.i8` into the 4-byte homed local fails the frame-home bounds check and raises `System.AccessViolationException`, which the mock corlib cannot resolve; the source assertion (`0x55`) is not reached |
 
-For an individual diagnostic-only probe, use e.g. `bash scripts/pointer_provenance.sh diagnostic --configuration no-features --probe p01_ldloca_convu_stind_i4`; this is an opt-in diagnostic, not a CI gate. Do not run known-UB diagnostics natively. `bash scripts/pointer_provenance.sh list` lists the exact catalog; see the script for options.
+For an individual diagnostic-only probe, use e.g. `bash scripts/pointer_provenance.sh diagnostic --configuration no-features --probe p_wide_store_into_int_local`; this is an opt-in diagnostic, not a CI gate. Do not run known-UB diagnostics natively. `bash scripts/pointer_provenance.sh list` lists the exact catalog; see the script for options.
 
 ## Native effects and cross-arena pointer inventory
 

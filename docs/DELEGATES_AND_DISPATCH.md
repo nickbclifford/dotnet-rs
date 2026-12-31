@@ -20,9 +20,12 @@ Method dispatch in `dotnet-rs` has several interleaved paths that interact in no
 instruction boundary. Before each transition the driver checks abort and the GC safe point, then
 `DriverAction::select` chooses the work:
 
-1. A pending synchronous or queued invocation, then a pending return.
-2. The innermost native activation if it is runnable (`native_runnable` → `execute_native_action` → `advance_native_effect_transition`; see [Native effects](ARCHITECTURE.md#native-effects)).
-3. Otherwise the exception state decides. `None`, `ExecutingHandler` and `Filtering` run `step_normal`; `Throwing`, `Searching` and `Unwinding` route to `handle_exception()`.
+1. A synchronized method's pending monitor entry.
+2. A pending synchronous or queued invocation.
+3. A [native call](THREADING_AND_SYNCHRONIZATION.md#native-calls) that is prepared (the segment ends so that the executor can make it) or has returned.
+4. A pending return.
+5. The innermost native activation if it is runnable (`native_runnable` → `execute_native_action` → `advance_native_effect_transition`; see [Native effects](ARCHITECTURE.md#native-effects)).
+6. Otherwise the exception state decides. `None`, `ExecutingHandler` and `Filtering` run `step_normal`; `Throwing`, `Searching` and `Unwinding` route to `handle_exception()`.
 
 `step_normal` (kept `#[inline(never)]`: inlining it into the run loop caused store-forwarding stalls) then:
 
@@ -127,6 +130,7 @@ argument shapes.
 | `delegate_get_target`     | Returns the target object                 |
 | `delegate_get_method`     | Returns the method info                   |
 | `delegate_get_hash_code`  | Hash for delegate identity                |
+| `multicast_delegate_try_get_at` | Entry of the invocation list at an index, or null; `Delegate.EnumerateInvocationList` walks a list with it |
 
 `Delegate.Equals` and `GetHashCode` are registered for both `System.Delegate` and
 `System.MulticastDelegate` (`crates/dotnet-intrinsics-delegates/src/operations.rs`).
@@ -143,9 +147,9 @@ throw `NotSupportedException`.
 2. **Peek receiver**: it reads `this` with `peek_stack_at(num_args - 1)`; arguments stay on the stack.
 3. **Null Check**: If `this` is a null `ObjectRef`, it drops the arguments and throws `System.NullReferenceException` (a non-reference receiver is a type error).
 4. **Type Extraction**: The runtime type of `this` is taken from its heap descriptor, or from the managed pointer's `inner_type` for value types.
-5. **Unified Dispatch**: it calls `ctx.unified_dispatch(UnifiedDispatchTarget::Resolved(base_method, lookup), Some(this_type), None)` (or `unified_dispatch_tail` under `tail.`).
+5. **Unified Dispatch**: it calls `ctx.unified_dispatch(UnifiedDispatchTarget::Resolved(base_method, lookup), Some(this_type))` (or `unified_dispatch_tail` under `tail.`).
 6. **Resolution**: `unified_dispatch_common` calls `resolve_virtual_method`, which walks the inheritance chain and interface implementation tables for the most-derived implementation; the result is cached in the VMT cache (the key includes the generic lookup).
-7. **Execution**: the resolved method goes to `dispatch_method` (or `dispatch_method_tail`) and on to `dispatch_resolved_method`.
+7. **Execution**: the resolved method goes to `dispatch_method_with_arguments` (or `dispatch_method_tail`) and on to `dispatch_resolved_method`.
 
 *Note on Constrained Calls*: `callvirt` prefixed with `constrained.` uses `callvirt_constrained` to avoid boxing value types if they directly implement the method. It checks for a direct override before falling back to boxing and virtual dispatch.
 
@@ -184,7 +188,7 @@ A throwing multicast target stops the list. Exception search crosses the native 
 Virtual dispatch on generic types requires resolving the method with the correct generic instantiation. The virtual dispatch cache key includes the concrete type to handle this.
 
 ### Intrinsic Dispatch ↔ Build System
-The intrinsic PHF table (generated at build time) and the runtime `IntrinsicRegistry` must agree on key format. Both use `dotnet-macros-core::ParsedSignature` for consistency (see [Build-Time Code Generation](BUILD_TIME_CODE_GENERATION.md)).
+The intrinsic PHF table (generated at build time) and the runtime `IntrinsicRegistry` must agree on key format. The build script and `#[dotnet_intrinsic]` parse signatures with `dotnet-macros-core::ParsedSignature`; the runtime builds the matching key from method metadata (`build_method_key` in `intrinsics/mod.rs`) (see [Build-Time Code Generation](BUILD_TIME_CODE_GENERATION.md)).
 
 ### Method Call ↔ Static Initialization
 Any method call may trigger static field initialization (`.cctor`) for the declaring type. This is checked during method resolution and can cause recursive initialization or cross-thread waiting (see [Type Resolution and Caching](TYPE_RESOLUTION_AND_CACHING.md)).
@@ -211,7 +215,7 @@ conversion.
 
 The `MethodSource` enum (from the `dotnetdll` crate) represents an unresolved method reference, distinguishing between raw user definitions (`UserMethod`) and generic instantiations.
 
-`VesContext::unified_dispatch(target: UnifiedDispatchTarget, this_type: Option<TypeDescription>, ctx: Option<&ResolutionContext>)`
+`VesContext::unified_dispatch(target: UnifiedDispatchTarget, this_type: Option<TypeDescription>)`
 (declared in `stack/ops.rs`, implemented in `stack/call_ops_impl.rs`) resolves ordinary method
 calls. `UnifiedDispatchTarget` is `Source(&MethodSource)` or `Resolved(MethodDescription, GenericLookup)`;
 `call` passes `Source`, while `callvirt` and `calli` pass `Resolved`. The shared
@@ -221,7 +225,7 @@ calls. `UnifiedDispatchTarget` is `Source(&MethodSource)` or `Resolved(MethodDes
 3. If `this_type` is provided, merges the receiver's generic arguments into the lookup, performs
    virtual dispatch via `resolve_virtual_method` (an interface method the receiver does not
    implement throws `InvalidCastException`), and rebinds the lookup to the resolved method.
-4. Forwards to `dispatch_method` (or `dispatch_method_tail` for `unified_dispatch_tail`),
+4. Forwards to `dispatch_method_with_arguments` (or `dispatch_method_tail` for `unified_dispatch_tail`),
    which reach `dispatch_resolved_method`.
 
 ### Array Accessors
@@ -237,14 +241,14 @@ returns `MethodTokenTarget::ArrayAccessor` for a reference to one, and
 
 When `newobj` is called on a delegate type (in `instructions/objects/mod.rs`), the runtime applies a special transformation:
 - It detects that the requested type inherits from `System.Delegate` or `System.MulticastDelegate`.
-- Instead of executing the empty method body of the CIL delegate constructor, it seamlessly swaps the constructor target to the `.ctor` defined on the `System.Delegate` base class.
+- Instead of executing the empty method body of the CIL delegate constructor, it swaps the constructor target to the `.ctor` of the declared base class, `System.MulticastDelegate` for C# delegate types (or `System.Delegate`). The `MulticastDelegate` constructor also sets `targets` to a list holding the delegate itself.
 - The actual initialization logic resides in a C# support library stub bundled with the VM.
 
 ### Method Pointers (`ldftn` / `ldvirtftn`)
 
 Delegates require method pointers. These are generated by CIL instructions (in `instructions/reflection.rs`):
-- **`ldftn`**: Finds the exact concrete method via `find_generic_method` and looks up its global runtime index. It pushes this index onto the stack as a native integer (`isize`), which will become the `_method` field of a delegate.
-- **`ldvirtftn`**: Pops the target `this` object from the stack (null throws `NullReferenceException` unless the `no.` prefix set `skip_null_check`), extracts its runtime type, and performs virtual dispatch. `rebind_lookup_for_ldftn` adds the receiver's type generics and rebinds to the resolved declaring type. It pushes the runtime index of the *resolved most-derived method* onto the stack.
+- **`ldftn`**: Finds the exact concrete method via `find_generic_method` and looks up its global runtime index. It pushes the index plus one as a native integer (zero is reserved for a null pointer); the delegate constructor stores the index in `_method`.
+- **`ldvirtftn`**: Pops the target `this` object from the stack (null throws `NullReferenceException` unless the `no.` prefix set `skip_null_check`), extracts its runtime type, and performs virtual dispatch. `rebind_lookup_for_ldftn` adds the receiver's type generics and rebinds to the resolved declaring type. It pushes the pointer value for the *resolved most-derived method* in the same form.
 
 ### Tail Calls (`tail.`)
 

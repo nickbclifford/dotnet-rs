@@ -142,13 +142,14 @@ the variable is reassigned.
   aligned to the larger of 16 and its largest home alignment (`FrameHomeLayout` in
   `crates/dotnet-vm-data/src/frame_homes.rs`).
 - **Lifetime.** The frame owns a zeroed `RawBlock` (`FrameHomes`), allocated before the frame is
-  pushed and released when the frame is reset for a new call, prepared for the pool, or dropped,
-  like its `localloc` blocks. Zero bytes are the default value of every local; each homed
+  pushed and released when the frame is dropped, like its `localloc` blocks. Zero bytes are the default value of every local; each homed
   argument is copied from its evaluation-stack slot when the frame is entered. `jmp` forwards
   the current home value before releasing the source frame.
 - **Constructor receivers.** Ordinary, intrinsic and reflection value-type construction
-  allocates a layout-described temporary home in the caller. Each block gets its own serial,
-  shares the caller's localloc allocation limits, and remains live until the caller exits.
+  allocates a layout-described temporary home in the caller. Each block gets its own serial
+  and shares the caller's localloc allocation limits. It stays live until construction completes;
+  its serial then stops resolving and the block is no longer traced. The caller frees it at its
+  next value-type construction, or when its frame is dropped.
   Constructor completion copies its current contents into the reserved result slot before
   reflection return processing. `jmp` transfers completion to its target; exceptional completion
   discards the pending result. Temporary blocks are traced alongside variable homes.
@@ -319,7 +320,7 @@ Two implementations are selected via the `multithreading` feature flag:
 
 **Multi-threaded (`cfg(feature = "multithreading")`)**:
 - Tracks all arena handles via `register_arena`/`unregister_arena`.
-- Monitors allocation pressure via `ArenaHandleInner::record_allocation`. If `allocation_counter + size > ALLOCATION_THRESHOLD`, sets a `needs_collection` flag. The coordinator checks this flag in `should_collect`.
+- Monitors allocation pressure via `ArenaHandleInner::record_allocation`. If `allocation_counter + size > ALLOCATION_THRESHOLD`, sets a `needs_collection` flag. Each executor checks its own arena's flag, and `HeapManager::needs_full_collect` (set by `GC.Collect`), in `Executor::collection_check`, and calls `perform_full_gc` when either is set.
 - `VesContext::account_value_type_write` charges each value-type stack-slot write once, including
   its `ValueTypeWrite` instrumentation when enabled. Frame-home writes use the existing block and
   do not incur this stack-slot charge.
@@ -340,7 +341,7 @@ Two implementations are selected via the `multithreading` feature flag:
   5. **Sweep:** Reclaim unmarked objects in every arena.
 
 **Single-threaded (`cfg(not(feature = "multithreading"))`)**:
-- Stub implementation — `should_collect` always returns false. The executor collects locally through `GCArena::collect_single_threaded`: allocation debt incrementally, and a full cycle when `GC.Collect` requests one.
+- Stub implementation — an empty `GCCoordinator` with no collection state. The executor collects locally through `GCArena::collect_single_threaded`: allocation debt incrementally, and a full cycle when `GC.Collect` requests one.
 - Every cycle stops when fully marked so `finalize_check` runs before sweeping, following the same weak-clearing, promotion and sweep order (one arena, so the weak-handle clearing inside `finalize_check` already precedes resurrection). The finalization queue holds finalizable objects weakly, so a cycle that swept first would free objects the queue still points to. gc-arena's `collect_debt` passes through the fully marked phase without stopping, so the executor never calls it.
 - No cross-arena tracking needed.
 
@@ -377,7 +378,7 @@ sequenceDiagram
     participant C as GCCoordinator
     participant W as Worker Thread Arena
 
-    T->>C: trigger GC (should_collect == true)
+    T->>C: trigger GC (needs_collection or needs_full_collect)
     C->>C: Lock collection_lock
     C->>W: Send GCCommand::Mark(MarkPhaseCommand::All)
     W-->>C: Finished MarkAll
@@ -590,7 +591,7 @@ A critical abstraction providing memory safety over unsafe heap storage. The cor
 Provides atomic-capable raw byte storage for object fields:
 - Backed by `dotnet_utils::sync::RwLock<FieldBytes>` in every build configuration. `FieldBytes` is `Ordinary` (a plain `Vec<u8>`, built by `FieldStorage::new`) or `Aligned` (an over-allocated buffer with an offset that places the payload at the layout's alignment, built by `FieldStorage::new_aligned`). Static storage uses the aligned form; instance storage uses the ordinary one. The synchronization boundary selects `parking_lot::RwLock` with `multithreading` and the `RefCell`-based compatibility lock otherwise.
 - Supports synchronised/atomic field access (`get_field_atomic`, `set_field_atomic`) under various memory ordering models.
-- Provides `raw_data_ptr()` returning `*mut u8` for low-level or STW-GC tracing access.
+- Provides `raw_data_ptr()` returning `*mut u8` for low-level access. `trace` and `resurrect` read the bytes as a shared slice without taking the lock (`raw_data_unsynchronized`), relying on stop-the-world.
 - Atomic field access does not define ordering against overlapping non-atomic, different-width
   or raw-alias accesses to the same bytes; there is no common shared-memory access protocol
   ([not yet planned](plans/README.md#not-yet-planned)).
@@ -645,7 +646,7 @@ are accepted operational risks rather than type-level guarantees.
 
 **Source:** `HeapManager::trace` in `crates/dotnet-runtime-memory/src/heap.rs`.
 
-- **Mechanism:** `MarkObjects` verifies the executing owner identity and a matching live lease, then inserts the retained pointer into that owner's `cross_arena_roots` under `mutate_root`. The root barrier makes publication visible to incremental marking; `MarkAll` clears the set through the same barrier. `HeapManager::trace` temporarily converts each pointer with `Gc::from_ptr` to trace it; it does not let that handle escape.
+- **Mechanism:** The `MarkPhaseCommand::Objects` handler (`execute_gc_command`) verifies the executing owner identity and a matching live lease, then inserts the retained pointer into that owner's `cross_arena_roots` under `mutate_root`. The root barrier makes publication visible to incremental marking; `MarkAll` clears the set through the same barrier. `HeapManager::trace` temporarily converts each pointer with `Gc::from_ptr` to trace it; it does not let that handle escape.
 - **Invariant relied upon:** The producer must supply a live original object; STW prevents sweep during the fixed-point handoff, and the published root supplies reachability thereafter. The owner arena performs the installation and tracing, and a temporary conversion is an unsafe boundary, not a general foreign-brand API.
 - **Limitations:** This contract relies on the coordinated protocol and caller lifetime obligations, not type-level detection. The real-VM cross-arena collection tests obtain foreign references through production field-storage encoding and decoding, covering survival, a sweep control, fixed-point payload access and bounded reclamation. This does not establish all concurrent schedules or remove the codec’s live-original-allocation contract ([evidence](pointer-provenance/INVENTORY.md#finding-to-work-map)).
 - **Scope:** Multithreading only; the single-threaded configuration has no `cross_arena_roots`.

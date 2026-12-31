@@ -112,14 +112,17 @@ pub fn intrinsic_math_abs_int<'gc, T: TypedStackOps<'gc>>(
 }
 ```
 
-An async-intrinsic crate must list direct dependencies on `dotnet-vm-ops`, `dotnet-vm-data`
-and `dotnet-types`: the generated entry refers to the effects API, its return type and the
-method/generic metadata by those crate paths. Extracted intrinsic crates conventionally keep
+An async-intrinsic crate must list direct dependencies on `dotnet-macros`, `dotnet-vm-ops`,
+`dotnet-vm-data`, `dotnet-types` and `dotnetdll`: the generated code refers to the effects API, its
+return type, the method/generic metadata and, in signature filters for primitive parameters,
+`dotnetdll`'s signature types by those crate paths. Extracted intrinsic crates conventionally keep
 the feature-bearing VM dependencies' defaults disabled so the VM selects the configuration:
 
 ```toml
 [dependencies]
+dotnet-macros = { workspace = true }
 dotnet-types = { workspace = true }
+dotnetdll = { workspace = true }
 dotnet-vm-data = { workspace = true, default-features = false }
 dotnet-vm-ops = { workspace = true, default-features = false }
 ```
@@ -198,7 +201,7 @@ When searching, `IntrinsicRegistry` formats the appropriate key string into a st
 ## Proc Macro Crates
 
 ### `dotnet-macros` (`crates/dotnet-macros/src/lib.rs`)
-- Defines the proc-macro attributes: `#[dotnet_instruction]`, `#[dotnet_intrinsic]`, `#[dotnet_intrinsic_field]`
+- Defines the proc-macro attributes `#[dotnet_instruction]`, `#[dotnet_intrinsic]` and `#[dotnet_intrinsic_field]`, and the `trait_alias!` macro used for composite host traits
 - Uses `dotnet-macros-core` for signature parsing, and also generates code: the per-registration filter function (`<handler>_filter_<hash>`) and, for async intrinsics, the `*_native_entry` wrapper and selector/fallback aliases
 
 ### `dotnet-macros-core` (`crates/dotnet-macros-core/src/lib.rs`)
@@ -313,8 +316,9 @@ pub static INTRINSIC_ENTRIES: &[StaticIntrinsicEntry] = &[
         member_name: "Abs", 
         arity: 1, 
         is_static: true, 
+        uses_native_entry: false,
         handler: StaticIntrinsicHandler::Method(MethodIntrinsicId::System_Math_Abs_1a2b3c4d), 
-        filter: Some(crate::intrinsics::math::math_abs_i32_filter_1a2b3c4d) 
+        filter: Some(dotnet_intrinsics_core::math::intrinsic_math_abs_int_filter_1a2b3c4d)
     },
     // ...
 ];
@@ -328,7 +332,7 @@ pub static INTRINSIC_LOOKUP: phf::Map<&'static str, Range> = ...;
 
 Generated forms:
 
-- `fixture_test!(name, dll_path, expected_exit_code, source_path)` for regular fixture runs.
+- `fixture_test!(name, dll_path, expected_exit_code, Some(source_path))` for regular fixture runs.
 - `multi_arena_test!(name, dll_path, thread_count, expected_exit_code, source_path)` for inherently concurrent fixtures that require multiple executor arenas.
 - `net11_diff_test!` for the `fixtures_net11/` programs, which are compared with `dotnet` 11. Without a .NET 11 SDK these tests are ignored, unless `DOTNET_REQUIRE_NET11_FIXTURES=1` makes missing assemblies a build error.
 

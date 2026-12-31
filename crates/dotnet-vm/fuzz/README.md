@@ -1,8 +1,8 @@
 # Fuzzing dotnet-vm
 
 This directory holds the `fuzz_executor` cargo-fuzz target, its committed corpus
-(`corpus/fuzz_executor/`), the CIL dictionary (`cil.dict`), libFuzzer defaults
-(`fuzz_executor.options`) and the corpus generators (`tools/`).
+(`corpus/fuzz_executor/`), the CIL dictionary (`cil.dict`), suggested libFuzzer settings
+(`fuzz_executor.options`, which `cargo fuzz run` does not read) and the corpus generators (`tools/`).
 
 The `seed_program_*` inputs use the `DVMSEED1` format and decode through the same
 `FuzzProgram::arbitrary` implementation as fuzzed inputs. Their named arithmetic,

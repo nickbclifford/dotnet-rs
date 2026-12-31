@@ -121,8 +121,11 @@ cargo bench --profile bench-fat -p dotnet-benchmarks --features bench-instrument
 cargo bench --profile bench-fat -p dotnet-benchmarks --features bench-instrumentation --bench end_to_end -- gc_pause_p99/gc --exact
 ```
 
-To regression-check the real instrumented executable, use the Cargo-JSON executable selection
-below and run `python3 scripts/check_benchmark_measurement_ids.py "$EXE"`. The guard executes
+To regression-check the real instrumented executable, build it with
+`cargo bench --profile bench-fat -p dotnet-benchmarks --features bench-instrumentation --bench end_to_end --no-run --message-format=json`,
+take the `end_to_end` executable path from that output (as in the
+[samply section](#alternative-samply-native-firefox-profiler-backend)), and run
+`python3 scripts/check_benchmark_measurement_ids.py "$EXE"`. The guard executes
 both exact IDs for both fixtures and checks uniqueness, units and independent histories with a
 simulated legacy artifact. It also checks the unavailable cross-arena reporter, preserved history,
 snapshot count and the positive-pause bound; it never treats absence as a zero estimate.
@@ -167,7 +170,7 @@ rayon pool at `min(available_parallelism, 4)` by default — measured optimum on
 All-cores default is ~12% slower than 4–8; single-thread is ~20% slower (corlib is large enough to
 benefit from a few threads).
 
-### Validate the thread-cap default (regression guard)
+### Compare thread counts in cold start
 
 `cold_start/load_dominated` exercises a framework working set. At the historical capture commit its
 repeated Criterion warm-up stalled under memory reclaim, so no valid profile or Criterion CI was
@@ -190,13 +193,14 @@ and [fresh-loader evidence](plans/evidence/28b-remediation.md#fresh-loader-lifet
 for measured scopes and limits.
 
 ```bash
-# Baseline: default cap (min(parallelism, 4))
+# `cold_start` does not run the CLI's pool setup, so set the thread count explicitly.
+# The CLI's cap on a host with 4 or more cores
+RAYON_NUM_THREADS=4 cargo bench -p dotnet-benchmarks --bench cold_start -- 'load_dominated/lazy'
+
+# All cores (rayon's default when the variable is unset)
 cargo bench -p dotnet-benchmarks --bench cold_start -- 'load_dominated/lazy'
 
-# Compare against all-cores (should be ~12% slower on many-core hosts)
-RAYON_NUM_THREADS=24 cargo bench -p dotnet-benchmarks --bench cold_start -- 'load_dominated/lazy'
-
-# Confirm single-thread penalty (should be ~20–30% slower)
+# Single thread
 RAYON_NUM_THREADS=1 cargo bench -p dotnet-benchmarks --bench cold_start -- 'load_dominated/lazy'
 ```
 
@@ -205,7 +209,7 @@ RAYON_NUM_THREADS=1 cargo bench -p dotnet-benchmarks --bench cold_start -- 'load
 Isolates the dotnetdll decode pipeline (no I/O, no execution):
 
 ```bash
-# Unset = production default (capped at 4 by dotnet-cli init)
+# Unset = rayon's default (all cores), not the CLI's cap of 4
 cargo bench -p dotnet-benchmarks --bench metadata_load -- --warm-up-time 2 --measurement-time 4
 
 # Sweep a specific thread count and filter to the load-sensitive case

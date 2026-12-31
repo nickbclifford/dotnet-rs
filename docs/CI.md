@@ -73,8 +73,8 @@ files and fails on drift.
 
 ## Budgets
 
-`timeout-minutes` values are caps sized from hosted samples, not expected runtimes. Jobs that use
-`scripts/ci_diagnostics.py` set `CI_DIAG_DEADLINE` to the job timeout minus three minutes so
+`timeout-minutes` values are caps sized from hosted samples, not expected runtimes. The Miri and
+fuzz-replay jobs set `CI_DIAG_DEADLINE` to the job timeout minus three minutes so
 diagnostics can still upload. Historical measurements are in git (see
 [Where things are decided](../CONTRIBUTING.md#where-things-are-decided)); they are dated
 observations, not runtime guarantees.
@@ -93,6 +93,8 @@ observations, not runtime guarantees.
 | `miri-pointer-batches` | 60 min | One support-library parse plus one batch of controls in sequence |
 | `miri.yml` `miri` | 30 min | The `dotnet-utils` suite |
 | `miri.yml` advisory shards | 70 min | Cold-cache assembly and VM singletons |
+| `miri.yml` `advisory-discovery`, `advisory-matrix` | 30 min, 5 min | Selection guard per configuration; matrix from the manifest |
+| `valgrind.yml`, `self-hosted-probe.yml` | 30 min, 60 min | Curated Valgrind runs; one pointer batch plus compile |
 
 ## Blocking `miri-pointer-controls` lane
 
@@ -147,8 +149,7 @@ directories. CLI subprocess tests use Cargo's executable path; different feature
 that directory can replace the executable while another configuration is testing it.
 In the fuzzing configuration, fixture cases that require native interop, including the
 console-writing multicast, nested-filter, substring and weak-reference cases, are ignored because the fuzzing
-sandbox denies P/Invoke. The multicast path-selection test is disabled in that configuration
-because it runs those same fixtures.
+sandbox denies P/Invoke.
 
 ### .NET boundary metadata
 
@@ -185,9 +186,10 @@ cargo +"$NIGHTLY" miri test -p dotnet-value -- --test-threads=1
 cargo +"$NIGHTLY" miri test -p dotnet-vm-data --lib --no-default-features frame_alloc:: -- --test-threads=1
 ```
 
-The `miri-cross-arena` matrix runs exact singletons from its `include` list in `ci.yml`, in both
-configurations unless a row says otherwise. Bridge rows use `dotnet-vm-ops`; activation rows use
-`dotnet-vm`.
+The `miri-cross-arena` matrix runs exact singletons, one configuration per `include` row in `ci.yml`.
+Rows of the `native-bridge` (`dotnet-vm-ops`), `vm-native` and `vm-teardown` (`dotnet-vm`) groups carry
+their selector; the `library`, `vm-collection` and `vm-stress` selectors are listed in the job's
+"Execute guarded singletons" step.
 
 Reproduce one cross-arena row with its selector from the `miri-cross-arena` `include` list:
 
@@ -228,8 +230,9 @@ DOTNET_SKIP_BUILD=1 RUSTFLAGS="--cfg loom" \
   cargo nextest run -p dotnet-vm --test loom_stw --no-default-features
 ```
 
-Loom is a rustc `cfg`, not a Cargo feature. The model is exhaustive at three threads (the
-collector and two mutators).
+Loom is a rustc `cfg`, not a Cargo feature. The stop-the-world handoff scenarios are exhaustive at three
+threads (the collector and two mutators); the other scenarios in `loom_stw` set their own thread and
+preemption bounds.
 
 The production worker registry is compiled verbatim into its own suite, using Loom threads,
 completion mutex/condition variable and scheduler yields in place of OS operations. Its models

@@ -13,7 +13,7 @@ plan 45 has not started and every other plan in the table is complete. Further o
 | ID | Plan | Note |
 |---|---|---|
 | 45 | [Trace storage through its reference slots only](45-collector-raw-tracing.md) | Not started; the collector stops forming references to bytes that native code may be writing, in objects, arrays, statics and frame homes |
-| 44 | [Native calls that do not return](44-native-call-threads.md) | Complete; native calls run outside the arena mutation and without object locks, a collection uses the arena of a thread that is in one, exit abandons such a thread, the main thread included, and string literals and reflection objects come from a thread that never makes one. A finalizer in a P/Invoke still stops exit, as on `dotnet`. The cheapest call takes 1,632 instructions (24%) more, and `EfInMemory` 3% to 5% more time ([measurements](evidence/44-native-call-threads.md#slice-6)) |
+| 44 | [Native calls that do not return](44-native-call-threads.md) | Complete; native calls run outside the arena mutation and without object locks, a collection uses the arena of a thread that is in one, exit abandons such a thread, the main thread included, and string literals and reflection objects come from a thread that never makes one. A finalizer in a P/Invoke still stops exit, as `Environment.Exit` does on `dotnet`; after an unhandled exception `dotnet` aborts instead. The cheapest call takes 1,632 instructions (24%) more, and `EfInMemory` 3% to 5% more time ([measurements](evidence/44-native-call-threads.md#slice-6)) |
 | 43 | [Deferred activation of runtime-async methods](43-deferred-activation.md) | Complete; a call that needs a task runs the body in a frame of its own and creates an activation only if it suspends. A synchronous call costs 45% to 61% fewer instructions and takes 42% to 55% less time, and programs over text, files, XML and archives take 3% to 13% less ([measurements](evidence/43-deferred-activation.md#slice-3)) |
 | 42 | [Direct async-to-async calls](42-direct-async-calls.md) | Complete; `ValueTask<T>` results without a task; support frames hidden from stack traces; a callee that is awaited at once, with or without `ConfigureAwait`, runs as an ordinary callee, and suspends and resumes together with its callers ([measurements](evidence/42-direct-async-calls.md)). Deferred activation is [plan 43](43-deferred-activation.md) |
 | 41 | [Arrays with rank and lower bounds](41-array-shapes.md) | Complete; array objects record a vector or general shape, casts and store checks respect rank, the VES-supplied `Get`, `Set`, `Address` and constructors run, the `System.Array` and `Buffer` members work for any rank, `Array.CreateInstance` creates every shape, and reflection reports and invokes the array-type members |
@@ -192,7 +192,7 @@ Evidence and IDs (p01…, R01…) are defined in the
 
 ### Process, threads and exit
 
-- **Command-line arguments:** for `Main(string[] args)` the VM passes the path of the DLL as `args[0]`; `dotnet` passes
+- **Command-line arguments:** for `Main(string[] args)` the VM passes the CLI's own arguments (the path of the DLL, and `-a <folder>` if given); `dotnet` passes
   an empty array when the program gets no arguments. The CLI accepts no arguments for the program, and
   `Environment.GetCommandLineArgs()` is empty where `dotnet` returns the path of the DLL first
   ([evidence](evidence/44-native-call-threads.md#command-line-arguments)).
@@ -207,7 +207,9 @@ Evidence and IDs (p01…, R01…) are defined in the
   ([evidence](evidence/44-native-call-threads.md#finalizers-at-the-end)).
 - **Exit waits for retired-owner finalizers:** `Executor::run` waits while a retired worker is in
   `Finalizing` (`WorkerRegistry::foreground_quiescent`), so a finalizer that never returns there
-  blocks `run`; the CLR does not wait for finalizers at exit
+  blocks `run`. A finalizer that the finalizer thread is still running when `Main` returns does
+  not: the VM exits, where `dotnet` 10 did not exit within 100 s (a finalizer that loops on
+  `Thread.Sleep`, run 2026-12-31)
   ([plan 11](11-exception-control-flow.md#remaining-limit)).
 - **`ManagedThreadId` of later threads:** four threads that a program starts get 3, 5, 7 and 9, and 4, 5, 6 and 7 on
   `dotnet`. The VM takes an ID for each worker's executor besides the one of its `Thread`
@@ -289,6 +291,7 @@ Evidence and IDs (p01…, R01…) are defined in the
     `NotSupportedException` on the VM.
   - `RuntimeMethodHandle.GetFunctionPointer` of an array member throws `NotSupportedException`. A
     delegate to `Get` or `Set` has a support-library method as its `Method`.
+  - Marshalling a general array through P/Invoke is not supported.
 - **Reflection gaps found by plan 41:** none is specific to arrays.
   - Comparing `RuntimeMethodHandle`s with `==` throws `InvalidCastException` on .NET 10 and
     `AccessViolationException` on .NET 11, and `RuntimeMethodHandle.Value` is 0.
@@ -376,12 +379,13 @@ Evidence and IDs (p01…, R01…) are defined in the
   `SystemNative_LowLevelFutex_*`). That list is from the sweep and was not
   rechecked; `SpanHelpers.Memmove` has had a handler since. CI checks registry keys and non-runnable public intrinsic
   metadata against the .NET 11.0.0 runtime pack in its no-features lane, and its `test-net11` job
-  runs the 41 programs under `crates/dotnet-cli/tests/fixtures_net11/` on .NET 11. The other 527
+  runs the 41 programs under `crates/dotnet-cli/tests/fixtures_net11/` on .NET 11. The other 534
   fixtures run on .NET 10 only, and the sweep has not been repeated since 2026-12-15.
 - **Userland breadth is untracked:** the only real-application rungs are the Newtonsoft
   roundtrip (`crates/dotnet-cli/tests/host_projects/newtonsoft_roundtrip`) and the EF Core
   InMemory smoke test
-  (`crates/dotnet-benchmarks/fixtures/ef_inmemory`). No list of gaps beyond those exists; the
+  (`crates/dotnet-benchmarks/fixtures/ef_inmemory`); the `dependency_injection` host project is a rung for
+  dynamic-code changes only. No list of gaps beyond those exists; the
   former EF gap backlog and userland roadmap were deleted. Pick the next application rung
   (for example EF Core SQLite, which [COMPATIBILITY.md](../COMPATIBILITY.md) lists as
   unvalidated) and record its failures here before planning fixes.
@@ -389,7 +393,8 @@ Evidence and IDs (p01…, R01…) are defined in the
   `ArgumentException: Connection string keyword 'data source' is not supported` on the VM
   (`SqliteConnectionStringBuilder.GetIndex`); `dotnet` accepts it. This is the first wall for an EF Core
   SQLite rung and is not an Emit failure
-  ([evidence](evidence/24-demand-survey.txt), probe 4; unconfirmed since).
+  ([evidence](evidence/24-demand-survey.txt), probe 4; unconfirmed since). The probe of 2026-11-14 predates the string-hashing change
+  in `65139bc1`; rerun it before planning a fix.
 
 ### Performance
 

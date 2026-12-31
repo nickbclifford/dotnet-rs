@@ -116,7 +116,7 @@ handle or executable pointer.
 
 **Location:** `crates/dotnet-value/fuzz/fuzz_targets/fuzz_raw_memory_access.rs`
 
-Fuzzes `StandardAtomicAccess::store_atomic_sized` / `load_atomic_sized` with arbitrary offsets, sizes (1/2/4/8 bytes), values, and memory orderings. Validates that a store followed by a load returns the correctly masked value.
+Fuzzes `StandardAtomicAccess::store_atomic_sized` / `load_atomic_sized` with arbitrary aligned offsets, sizes (1/2/4/8 bytes) and values. A `Relaxed` store followed by a `Relaxed` load must return the masked value. The fuzzed memory ordering applies only to an extra load before the store.
 
 ## Blocking Corpus Regression
 
@@ -148,7 +148,8 @@ Seed inputs for `fuzz_executor` live in `crates/dotnet-vm/fuzz/corpus/fuzz_execu
 targets' corpora are under `crates/dotnet-value/fuzz/corpus/`.
 
 Keep each gated corpus nonempty: the CI replay explicitly
-checks this before invoking libFuzzer. Crash artifacts remain local under `artifacts/`; minimize a
+checks this before invoking libFuzzer. Crash artifacts under `artifacts/` are not committed (`fuzz.yml` uploads the executor's as the
+`fuzz-artifacts` run artifact); minimize a
 relevant one and add the minimized input to its target's corpus before relying on it as a regression.
 
 ### Corpus Generation Tools
@@ -281,8 +282,9 @@ cd crates/dotnet-vm/fuzz
 cargo +"$NIGHTLY" fuzz run fuzz_executor artifacts/fuzz_executor/crash-<hash>
 ```
 
-Crash artifacts and generated inputs are ignored by default; the gated corpus directories are
-explicitly tracked exceptions. The advisory workflow
+Crash artifacts are ignored. New inputs in a gated corpus directory are not: fuzzing writes them there,
+they show up as untracked files, and `scripts/replay_fuzz_corpus.py` rejects a corpus that differs from
+the Git index. Delete the ones you don't intend to commit. The advisory workflow
 also runs `corpus-tools` before its executor campaign; that does not replace the checked-in replay corpus.
 Minimize and deliberately add a relevant input to a tracked gated corpus, or add a harness
 unit test in `crates/dotnet-vm/src/fuzzing.rs` for a persistent regression.
@@ -309,6 +311,6 @@ cargo +"$NIGHTLY" miri test -p dotnet-vm --features fuzzing fuzzing -- --test-th
 ## Adding New Fuzz Targets
 
 1. **New instruction variants**: Add to the `FuzzInstruction` enum in `crates/dotnet-vm/src/fuzzing.rs` and implement the `to_dotnetdll` conversion.
-2. **New value-layer targets**: Create a new file in `crates/dotnet-value/fuzz/fuzz_targets/` and register it as a `[[bin]]` in `crates/dotnet-value/fuzz/Cargo.toml`.
+2. **New value-layer targets**: Create a new file in `crates/dotnet-value/fuzz/fuzz_targets/` and register it as a `[[bin]]` in `crates/dotnet-value/fuzz/Cargo.toml`. To gate it in CI, commit a nonempty corpus (un-ignore its directory in `crates/dotnet-value/fuzz/.gitignore`), add it to `FUZZ_ENTRIES` in `scripts/ci_select.py` and to the fallback `fuzz_matrix` in `ci.yml`, and add a campaign step to `fuzz.yml`.
 3. **New seed inputs**: Either add them manually to the appropriate `corpus/` directory, or extend the corpus generation tools in `crates/dotnet-vm/fuzz/tools/`.
 4. **Arbitrary support for new types**: Derive or implement `Arbitrary` behind `#[cfg(feature = "fuzzing")]` and ensure the feature propagates through `Cargo.toml`.

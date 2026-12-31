@@ -6,7 +6,7 @@ This document describes the type/method/field resolution pipeline, the multi-lev
 
 Resolution converts metadata tokens (from parsed .NET assemblies) into runtime descriptors used by the execution engine. This is a lazy, cached process that spans several modules:
 
-- **`dotnet-runtime-resolver/src/`**: resolver engine implementation with sub-modules for types, methods, layout, and factory
+- **`dotnet-runtime-resolver/src/`**: resolver engine implementation with sub-modules for types, methods, layout, factory, array accessors (`array_accessor.rs`) and value resolution (`resolution.rs`)
 - **`dotnet-vm/src/resolver/mod.rs`**: `VmResolverService` VM-owned adapter wrapper around resolver-owned resolution logic
 - **`dotnet-vm/src/context.rs`**: `ResolutionContext` for scoped resolution with generic parameters
 - **`dotnet-vm/src/resolution.rs`**: Resolution traits and helpers
@@ -21,7 +21,7 @@ Runtime code that refers to a fixed core-library or support-library type uses th
 
 `AssemblyLoader` owns `wkt_table: Vec<OnceLock<TypeDescription>>`, initialized with `WellKnown::COUNT` empty cells. A handle's discriminant indexes its cell. `AssemblyLoader::corlib_wkt()` is the one-time resolution seam: on the first successful access to a variant it runs the normal corlib resolution path and stores the resulting descriptor; later accesses clone the cached descriptor. Resolution errors are deliberately not cached, so a type that is not available yet can be retried. Concurrent first accesses may both perform resolution, but `OnceLock` retains one successful result. `WellKnown::ExceptionDispatchState` has a specialized resolver that tries `System.Exception/DispatchState` before `System.Exception+DispatchState`.
 
-The string API, `corlib_type(&str)`, survives as the dynamic fallback. It uses the separate `dynamic_corlib_cache` and does not route names through the well-known table. Its production callers receive names as runtime data or through APIs that accept arbitrary names: a user string passed to `Type.GetType`, the name parameter accepted by the VM's `throw_by_name` helpers, and metadata names encountered while resolving attribute arguments. Fixed runtime-owned names should use `corlib_wkt()` instead.
+The string API, `corlib_type(&str)`, resolves by name through the separate `dynamic_corlib_cache` and does not route names through the well-known table. It serves names that arrive as runtime data (a user string passed to `Type.GetType`, the name parameter of the VM's `throw_by_name` helpers, metadata names in attribute arguments) and fixed names that have no `WellKnown` variant. Where a variant exists, use `corlib_wkt()`.
 
 Core-library availability changes during a loader's lifetime. During `AssemblyLoader` construction, the embedded support assembly is loaded and its stub mappings are populated, so a BCL name such as `System.Delegate` may already resolve to its `DotnetRs` implementation. By contrast, `mscorlib` and `System.Private.CoreLib` entries are loaded lazily by `get_assembly()` when resolution first needs them. The normal lookup order remains stubs, `mscorlib`, `System.Private.CoreLib`, the support assembly, and a final `mscorlib` lookup fallback. Consequently the well-known table is created empty rather than filled eagerly during construction: forcing every core-library lookup then would defeat lazy loading and could fail in loader configurations where a core library is not yet available. Per-cell lazy initialization also preserves retry behavior when availability changes later.
 
@@ -63,7 +63,7 @@ without adding GC tracing edges.
 
 ### Type Resolution (`dotnet-runtime-resolver/src/types.rs`)
 
-1. Metadata token (`UserType`: `TypeDefOrRef`, `TypeSpec`, `TypeRef`) arrives from a CIL instruction.
+1. A metadata type reference arrives from a CIL instruction: a `UserType` (`Definition` or `Reference`), or a signature type (`MethodType`) for generic instantiations, arrays and pointers.
 2. The `ResolutionContext` encapsulates the current assembly scope (`ResolutionS`) and generic parameters via `GenericLookup`.
 3. The context delegates to `VmResolverService::locate_type()`, which uses the `AssemblyLoader` to resolve the token into a `TypeDescription`.
 4. For generic types or arrays/pointers, `VmResolverService::make_concrete()` substitutes type parameters with concrete arguments using `GenericLookup::make_concrete()`.

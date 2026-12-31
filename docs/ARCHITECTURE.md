@@ -45,7 +45,7 @@ The project is divided into several crates, each with a focused responsibility:
 - **dotnet-value**: Defines the representation of all .NET values at runtime, including stack values, managed/unmanaged pointers, heap objects, and field storage layouts.
 - **dotnet-types**: Implements the .NET type system, including type descriptors, method/field info, generics, and type comparison logic.
 - **dotnet-utils**: Contains shared utilities like synchronization primitives, atomic access, GC-related helper types, and strongly-typed newtypes.
-- **dotnet-build-tools**: Shared helpers used by crate build scripts (`build.rs`) for deterministic input scanning/caching.
+- **dotnet-build-tools**: Shared helpers for crate build scripts (`build.rs`) and `xtask`: deterministic input scanning and fixture hashing, and the parser for `support_slots.def`.
 - **dotnet-benchmarks**: Criterion benchmark harness and fixture pipeline for end-to-end runtime performance measurement.
 - **dotnet-macros** & **dotnet-macros-core**: Procedural macros used to define instructions and intrinsics concisely.
 
@@ -54,7 +54,7 @@ The project is divided into several crates, each with a focused responsibility:
 Direct workspace dependencies of the main crates (`cargo metadata` is authoritative):
 
 ```
-dotnet-cli         → dotnet-vm, dotnet-assemblies, dotnet-types, dotnet-profiler
+dotnet-cli         → dotnet-vm, dotnet-assemblies, dotnet-types, dotnet-profiler (+ dotnet-build-tools at build time)
 dotnet-benchmarks  → dotnet-vm, dotnet-assemblies, dotnet-types, dotnet-profiler (+ dotnet-utils, dotnet-value for benches)
 dotnet-vm          → every crate below except dotnet-profiler-cli, plus dotnet-build-tools and dotnet-macros-core as build dependencies
 dotnet-exceptions  → dotnet-vm-ops, dotnet-vm-data, dotnet-value, dotnet-types, dotnet-profiler, dotnet-utils
@@ -82,16 +82,16 @@ dotnet-profiler-cli → dotnet-profiler
 2. **Assembly Loading**: The `AssemblyLoader` (in `dotnet-assemblies`) parses DLL files into a structured metadata format (using the `dotnetdll` crate).
 3. **Execution Entry**: The `Executor` starts execution at the entry point of the main assembly.
 4. **Execution and scheduling boundary**: `ExecutionEngine` uses one bounded transition driver for
-   `step`, `run`, and the bare `VesOps::run` host. It selects eligible invocation, return, native,
+   `step` and `run`. It selects eligible invocation, return, native,
    exception, or instruction work and consumes internal `StepResult` transitions until a bounded
    instruction or scheduling boundary. It polls abort and GC stop before each non-instruction action
    and every burst of at most 8 ordinary instructions, debiting each from a 32-transition quantum.
    The public driver outcomes distinguish runnable work, a requested safepoint, an identity-checked
-   park ticket, segment completion, an unhandled managed exception, and a host failure.
+   park ticket, a pending native call, segment completion, an unhandled managed exception, and a host failure.
 5. **Instruction Set and Dispatch**: CIL instructions are categorized (arithmetic, flow, objects, etc.) and handled in `crates/dotnet-vm/src/instructions/`. `dispatch/registry.rs` only `include!`s the dispatch table that `build_support/codegen.rs::generate_instruction_table` writes to `$OUT_DIR` (see [Build-Time Code Generation](BUILD_TIME_CODE_GENERATION.md)); `dispatch/ring_buffer.rs` holds the instruction trace buffer.
 6. **Method Calls and Intrinsics**:
     - Static calls resolve the target method and push a new `StackFrame`.
-    - Virtual calls use the object's vtable (computed via the layout system) to find the correct method implementation.
+    - Virtual calls resolve the target with `resolve_virtual_method`, which searches the receiver's type and its ancestors and caches the result in the virtual dispatch cache (see [Type Resolution and Caching](TYPE_RESOLUTION_AND_CACHING.md)).
     - Tail calls (`tail.`) are supported in a guarded manner: when the prefix is present and the call is in a valid tail position (immediately followed by `ret`, eval stack otherwise empty, not inside an exception region, etc.), the VM replaces the current frame before dispatching the callee; otherwise it falls back to a normal call.
     - Intrinsic calls are intercepted and handled by native Rust code split across `dotnet-intrinsics-*` crates and VM-local handler modules, with registry/metadata code in `crates/dotnet-vm/src/intrinsics/`. Similar to instructions, intrinsics use a monomorphic ID-based dispatch system.
     
@@ -336,7 +336,7 @@ pub fn handle_instruction<'gc, T: VesOps<'gc>>(
 `dotnet-rs` uses a single global **Assembly Load Context** (represented by the `AssemblyLoader` in `SharedGlobalState`).
 
 - **Single Namespace**: All assemblies are loaded into a single global namespace. Loading multiple versions of the same assembly name is not supported and will result in a version mismatch error (if strict versioning is enabled) or a warning.
-- **Global Statics**: Static fields are managed by a single `StaticStorageManager` in `SharedGlobalState`, meaning they are shared across all threads and assemblies.
+- **Global Statics**: A single `StaticStorageManager` in `SharedGlobalState` holds static fields, so they are shared across all threads and assemblies; `[ThreadStatic]` fields get separate storage per thread.
 - **Application Domain**: The current architecture effectively implements a single, process-wide Application Domain (the "Default Domain").
 
 ### Future Considerations

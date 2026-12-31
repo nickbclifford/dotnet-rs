@@ -119,7 +119,7 @@ the arena-registry stopped-world flag is published only after the registered mut
 and is cleared before they resume. This distinction permits cross-arena mutator access during
 stop-request propagation while still validating accesses during collection.
 
-1. **Initiation**: The acquiring thread calls `request_stop_the_world`, which acquires the main thread lock and sets `gc_stop_requested = true`. It records a `start_time` (`Instant::now()`).
+1. **Initiation**: The acquiring thread calls `request_stop_the_world`, which sets `gc_stop_requested = true`, acquires `gc_coordination` and sets the request again. It records a `start_time` (`Instant::now()`).
 2. **Synchronization**: It loops over all registered threads, waiting on a condition variable until every other thread is `AtSafePoint`, has unregistered or is held. On each pass it moves the threads in `Native` to `NativeHeld`, and those in `NativeAbandoned` to `AbandonedHeld`, and takes their arenas.
 3. **Execution**: Returns a `StopTheWorldGuard`. The coordinator now has exclusive access to the heap and issues commands. Parked threads execute them on their own arenas. The coordinator executes them on its own arena and, one after the other, on the held ones (`execute_gc_command`).
 4. **Resumption**: When the `StopTheWorldGuard` is dropped, `gc_stop_requested` is cleared, and `resume_threads()` is called, which broadcasts a condition variable to wake all threads stuck in `safe_point`. The guard then puts the held arenas back, moves their threads to `Native` or `NativeAbandoned` and unparks them, before it releases `gc_coordination` to the next collector. The guard's `elapsed_micros()` provides the total pause timing.
@@ -143,8 +143,10 @@ completion and identity metadata for access from other arenas, retaining metadat
 teardown. These handlers bypass CoreLib's QCall initialization. `Thread.Name` remains available
 through its managed field; the runtime omits the optional native OS thread-name notification.
 
-`IsBackground` can be read or changed before or after `Start`. Priority, culture, other
-constructors and thread configuration APIs remain unsupported. Without `multithreading`,
+`IsBackground` can be read or changed before or after `Start`. `Priority` is stored and
+read back but not passed to the OS, and every constructor is accepted, with the maximum stack size
+ignored because a guest frame takes no native stack. `ThreadState` and
+[`Interrupt`](#threadinterrupt) are supported. Without `multithreading`,
 construction and starting of managed workers report unsupported; entry-thread identity remains
 available.
 
@@ -219,6 +221,10 @@ executor safepoint; `Join` cannot catch the exception. The entry executor return
 exception to the CLI, which reports it as an unhandled exception. A worker in a native call cannot
 observe the abort. It is abandoned, see [Native calls](#native-calls).
 
+**`Environment.Exit`.** A call on any thread raises `AppDomain.ProcessExit`, then
+`SharedGlobalState::end_process` records the outcome and requests the abort. Every executor stops at
+its next abort check without running further `finally` blocks, and `run` returns the exit code.
+
 **Process exit.** After Main returns, `Executor::run` keeps the entry arena registered and services
 GC stops while foreground workers finish (`wait_for_foreground_workers`). The finalizer thread and the
 canonical service thread do not delay the exit decision (`WorkerRole::is_service`), but a retired owner
@@ -284,7 +290,7 @@ records that root managed `Thread` objects, delegates and start arguments).
 ## Safe Points
 
 A thread stops for a collection only between the `mutate_root` calls made by the executor loop
-(`Executor::run`), which checks `is_gc_stop_requested` and calls `ThreadManagerOps::safe_point`.
+(`Executor::run_inner`), which checks `is_gc_stop_requested` and calls `ThreadManagerOps::safe_point`.
 The interpreter returns to that loop, usually with `StepResult::Yield`, when a poll observes a
 pending request:
 
@@ -298,9 +304,12 @@ pending request:
   serves `ExecutionEngine::run`, `ExecutionEngine::step`, and `VesOps::run`. It yields at exhaustion
   or earlier for an explicit yield or observed stop. The burst bound is fixed; no environment
   variable configures it.
-- **Long-running operations.** Chunked intrinsics and handlers (string, span, `Unsafe`/`Buffer`
-  block operations, `cpblk`/`initblk`, array operations, some reflection) call the scope-aware
-  `RawMemoryOps::check_gc_safe_point` on `VesContext` between chunks and yield.
+- **Long-running operations.** Chunked native-effect intrinsics (string construction, search and
+  other string operations, `Unsafe`/`Buffer` block operations) yield with `VmEffects::yield_now`
+  between chunks. `newarr` of more than 1024 elements and some reflection handlers call the
+  scope-aware `RawMemoryOps::check_gc_safe_point` on `VesContext` before they allocate, and yield.
+  `cpblk`, `initblk` and span comparisons run to completion, so a long block delays a
+  stop-the-world request.
 - **Waits.** Admitted native-effect calls use driver-owned condition waits: `monitor_enter` for
   supported `Monitor` calls, `monitor_wait` for `Monitor.Wait`, `sleep_until` for `Thread.Sleep`,
   `wait_finalizers` for `GC.WaitForPendingFinalizers`, and the initializer registration created by
@@ -590,8 +599,8 @@ until a monitor release or another scheduler notification (see [Safe Points](#sa
 
 - **`SyncBlockManager` Data Structure**: Uses an ordered mutex `blocks` over `HashMap<NonZeroUsize, Arc<SyncBlock>>` mapping a unique index to a sync block, and an ordered mutex `next_index` (starting at 1) for index generation.
 - **`SyncBlock` Data Structure**: Contains a `Mutex<SyncBlockState>` and a `Condvar`.
-- **`SyncBlockState`**: Tracks the `owner_thread_id` (`ArenaId`), `recursion_count`, release
-  epoch and condition waiters. A wait atomically queues its waiter and releases all recursion;
+- **`SyncBlockState`**: Tracks the `owner_thread_id` (`ArenaId`), `recursion_count` and the
+  queue of condition waiters. A wait atomically queues its waiter and releases all recursion;
   pulse selection and timeout removal are serialized under the state lock. A selected or timed-out
   waiter reacquires the monitor and restores its recursion before returning. Cancellation removes
   the queue entry. In ST a timed wait returns false, while an infinite wait reports a deadlock.
@@ -767,7 +776,7 @@ Following the direction of modern .NET (.NET 5+ and .NET Core), `dotnet-rs` **do
 - **Shard reference lifetimes**: `Ref<'_, K, V>` and `RefMut<'_, K, V>` guards returned by `get()`/`get_mut()` hold a shard read/write lock. Always drop these guards before calling any full-map-locking method on the same `DashMap`.
 
 #### Usage rules in this codebase
-- All `DashMap` accesses in the VM (reflection caches, static storage, arena registry) use `get` / `insert` / `entry` and release the guard before any subsequent operation on the same map.
+- `DashMap` backs the reflection tables, the global caches, the assembly loader's caches and the static pointer registry. Accesses use `get` / `insert` / `entry` and release the guard before any subsequent operation on the same map.
 - **Never call `len()` while holding a `Ref` or `RefMut` from the same map.** If a count is needed for metrics or logging inside a code path that already holds a shard guard, capture the count before entering the guarded scope or use a separate `AtomicUsize` counter.
 - When iterating with `iter()` or `iter_mut()`, complete the iteration and drop the iterator before calling `insert`, `remove`, `get`, or `len` on the same map.
 

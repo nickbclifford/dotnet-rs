@@ -19,7 +19,7 @@ width a type parameter), A04 (an ECMA-335 correspondence table) and A06 (a table
   `git show b5a5f65d:docs/proof-dsl-feasibility/main.pdf > /tmp/study.pdf`.
 - **Prototype crates** were archived outside this repository; none of their code is here.
 
-What remains useful is the families table (still the structure of the invariant registry) and the
+What remains useful is the families table (the invariant registry still uses these family numbers and has since added F10–F12) and the
 process lessons.
 
 ## The invariant families

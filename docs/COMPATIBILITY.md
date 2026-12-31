@@ -6,7 +6,7 @@ remains available for direct assembly-root selection.
 
 The host path has been validated at three levels:
 
-- the repository's managed fixture suite: 527 C# programs under
+- the repository's managed fixture suite: 534 C# programs under
   `crates/dotnet-cli/tests/fixtures/` on .NET 10, and 41 under
   `crates/dotnet-cli/tests/fixtures_net11/` on .NET 11 (see [.NET versions](#net-versions));
 - a Newtonsoft.Json application that serializes and deserializes an object,
@@ -175,7 +175,7 @@ See [Wait handles](THREADING_AND_SYNCHRONIZATION.md#wait-handles) for the mechan
 ## Process behavior
 
 - **Program arguments.** The CLI accepts none for the program. `Main(string[] args)` receives
-  the path of the DLL as `args[0]`, where `dotnet` passes an empty array, and
+  the CLI's own arguments (the path of the DLL, and `-a <folder>` if given), where `dotnet` passes an empty array, and
   `Environment.GetCommandLineArgs()` is empty.
 - **Unhandled exceptions.** The VM raises `AppDomain.UnhandledException` on the throwing thread,
   runs that thread's `finally` blocks, reports the exception and exits with status 1. The CLR
