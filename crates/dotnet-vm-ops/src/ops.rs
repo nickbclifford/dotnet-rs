@@ -588,13 +588,10 @@ pub trait ExceptionContext<'gc>:
 }
 
 pub trait PInvokeContext<'gc>:
-    TypedStackOps<'gc>
-    + LocalOps<'gc>
-    + ArgumentOps<'gc>
+    EvalStackOps<'gc>
     + RawMemoryOps<'gc>
     + ExceptionOps<'gc>
     + ResolutionOps<'gc>
-    + VesInternals<'gc>
     + LoaderOps
     + MemoryOps<'gc>
     + VesBaseOps
@@ -756,14 +753,12 @@ crate::trait_alias! {
     /// - reusable delegate call-argument storage
     /// - exception throws for unsupported paths
     /// - runtime method lookup/dispatch (`dispatch_method`, `lookup_method_by_index`)
-    /// - runtime state access for multicast frames (`frame_stack_mut`)
     pub trait DelegateIntrinsicHost<'gc> =
         EvalStackOps<'gc>
         + CallArgumentBufferOps<'gc>
         + ExceptionOps<'gc>
         + LoaderOps
         + MemoryOps<'gc>
-        + VesInternals<'gc>
         + ResolutionOps<'gc>;
     /// Host contract for span intrinsic handlers.
     ///
@@ -812,7 +807,6 @@ crate::trait_alias! {
     /// Required capabilities used by current handlers:
     /// - runtime type/member stack plumbing (`push_obj`, `pop_obj`)
     /// - reflection lookup and resolution (`get_heap_description`, `make_concrete`, `is_a`)
-    /// - method construction/invocation (`return_frame`, frame state via `VesInternals`)
     /// - static storage initialization for constructed generic types
     pub trait ReflectionBaseOps<'gc> =
         TypedStackOps<'gc>
@@ -820,8 +814,7 @@ crate::trait_alias! {
         + LoaderOps
         + RawMemoryOps<'gc>
         + ReflectionOps<'gc>
-        + ResolutionOps<'gc>
-        + VesInternals<'gc>;
+        + ResolutionOps<'gc>;
 }
 
 #[cfg(test)]

@@ -539,6 +539,7 @@ pub trait RuntimeAsyncOps<'gc> {
 pub trait VesOps<'gc>:
     dotnet_vm_ops::effects::NativeIntrinsicHost<'gc>
     + PInvokeContext<'gc>
+    + VesInternals<'gc>
     + VmStackOps<'gc>
     + VmRawMemoryOps<'gc>
     + VmManagedPtrDecodeCacheOps<'gc>

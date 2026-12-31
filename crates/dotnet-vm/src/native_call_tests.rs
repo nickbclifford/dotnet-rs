@@ -18,10 +18,11 @@ impl Executor {
     }
 }
 
-/// The two ways IL calls native code.
+/// Native call sites used by the tests.
 #[derive(Clone, Copy, Debug)]
 enum Site {
     PInvoke,
+    MissingImport,
     Calli,
 }
 
@@ -65,13 +66,17 @@ fn load(site: Site) -> Executor {
     let (mut resolution, _, target) =
         make_test_assembly!("NativeCalls.dll", "NativeCalls", "Target");
     let libc = resolution.push_module_reference(ExternalModuleReference::new("libc.so.6"));
+    let import = match site {
+        Site::MissingImport => "dotnet_rs_test_missing_import",
+        _ => "free",
+    };
     let mut free = Method::new(
         Accessibility::Public,
         msig! { static void (byte[]) },
-        "free",
+        import,
         None,
     );
-    free.pinvoke = Some(PInvoke::new(libc, "free"));
+    free.pinvoke = Some(PInvoke::new(libc, import));
     let free = resolution.push_method(target, free);
 
     let byte: MethodType = ctype! { byte };
@@ -84,7 +89,7 @@ fn load(site: Site) -> Executor {
     for _ in 0..2 {
         instructions.push(Instruction::load_local(0u16));
         match site {
-            Site::PInvoke => instructions.push(Instruction::call(free)),
+            Site::PInvoke | Site::MissingImport => instructions.push(Instruction::call(free)),
             Site::Calli => {
                 let method: ManagedMethod<MethodType> = msig! { static void (byte[]) };
                 instructions.extend([
@@ -168,6 +173,31 @@ fn argument_address(executor: &mut Executor) -> usize {
         // SAFETY: F10.RawMemoryAccessValid — the address is compared, not accessed.
         unsafe { array.borrow().storage.raw_data_ptr() }.addr()
     })
+}
+
+#[test]
+fn missing_import_throws_without_queuing_a_native_call() {
+    let mut executor = load(Site::MissingImport);
+    let result = executor.run_entrypoint();
+    let idle = executor
+        .with_arena(|arena| {
+            arena.mutate(|_, engine| {
+                let execution = &engine.stack.execution;
+                matches!(execution.call_state.native_call, NativeCallState::Idle)
+                    && execution.current_intrinsic.is_none()
+            })
+        })
+        .unwrap();
+    executor.wait_for_foreground_workers();
+    executor.shared.shutdown_workers();
+
+    let ExecutorResult::Threw(exception) = result else {
+        panic!("expected an exception for a missing import, got {result:?}");
+    };
+    assert_eq!(exception.type_name, "System.EntryPointNotFoundException");
+    let trace = exception.stack_trace.expect("missing import stack trace");
+    assert!(trace.contains("Target.Main"), "{trace}");
+    assert!(idle, "failed preparation left native call or trace state");
 }
 
 #[test]

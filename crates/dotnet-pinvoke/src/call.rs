@@ -24,18 +24,6 @@ use std::{
     sync::Arc,
 };
 
-/// Marshals the arguments of a P/Invoke method, which stay on the evaluation stack.
-pub fn prepare_call<'gc>(
-    ctx: &mut dyn PInvokeContext<'gc>,
-    method: &MethodDescription,
-    libraries: &NativeLibraries,
-) -> Result<PreparedCall<'gc>, StepResult> {
-    ctx.set_current_intrinsic(Some(method.clone()));
-    let prepared = prepare_method_call(ctx, method, libraries);
-    ctx.set_current_intrinsic(None);
-    prepared
-}
-
 /// Marshals the arguments of a call through an unmanaged function pointer, using its standalone
 /// call-site signature. The arguments stay on the evaluation stack.
 ///
@@ -560,7 +548,8 @@ fn rejects_cross_arena_native_escape(value: &StackValue<'_>, is_ref: bool) -> bo
     }
 }
 
-fn prepare_method_call<'gc>(
+/// Marshals the arguments of a P/Invoke method, which stay on the evaluation stack.
+pub fn prepare_call<'gc>(
     ctx: &mut dyn PInvokeContext<'gc>,
     method: &MethodDescription,
     libraries: &NativeLibraries,
