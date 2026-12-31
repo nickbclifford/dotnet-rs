@@ -82,6 +82,32 @@ pub fn delegate_get_target<'gc, T: DelegateEqualsHost<'gc>>(
     StepResult::Continue
 }
 
+/// The entry at an index of the invocation list, or null past the last. CoreLib walks a list
+/// with it, for `Delegate.EnumerateInvocationList`. Its own body reads fields that the VM's
+/// delegates do not have.
+#[dotnet_intrinsic("System.Delegate System.MulticastDelegate::TryGetAt(int)")]
+pub fn multicast_delegate_try_get_at<'gc, T: DelegateEqualsHost<'gc>>(
+    ctx: &mut T,
+    _method: MethodDescription,
+    _generics: &GenericLookup,
+) -> StepResult {
+    let index = ctx.pop_i32();
+    let this = match pop_object_ref(ctx, ArgPolicy::ManagedNullNre) {
+        Ok(this) => this,
+        Err(step) => return step,
+    };
+
+    let entry = match (usize::try_from(index), get_multicast_targets_ref(ctx, this)) {
+        (Ok(index), Some(list)) if index < list.as_vector(|v| v.layout.length) => {
+            read_invocation_list_delegate(ctx, list, index)
+        }
+        (Ok(0), None) => this,
+        _ => ObjectRef(None),
+    };
+    ctx.push_obj(entry);
+    StepResult::Continue
+}
+
 #[dotnet_intrinsic("System.Reflection.MethodInfo System.Delegate::get_Method()")]
 pub fn delegate_get_method<'gc, T: DelegateEqualsHost<'gc> + DelegateInvokeHost<'gc>>(
     ctx: &mut T,

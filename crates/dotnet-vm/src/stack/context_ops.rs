@@ -1275,6 +1275,13 @@ impl<'a, 'gc> VesInternals<'gc> for VesContext<'a, 'gc> {
         self.restore_contexts_for_unwind(contexts)
     }
 
+    fn notify_unhandled(
+        &mut self,
+        exception: ObjectRef<'gc>,
+    ) -> Result<bool, dotnet_types::error::VmError> {
+        self.notify_unhandled(exception)
+    }
+
     #[inline]
     fn evaluation_stack_mut(&mut self) -> &mut dotnet_vm_data::EvaluationStack<'gc> {
         self.evaluation_stack

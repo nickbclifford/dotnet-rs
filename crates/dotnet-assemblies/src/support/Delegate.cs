@@ -44,6 +44,38 @@ public abstract class Delegate : ICloneable, ISerializable
 
     public virtual Delegate[] GetInvocationList() => new Delegate[] { this };
 
+    public static InvocationListEnumerator<TDelegate> EnumerateInvocationList<TDelegate>(
+        TDelegate? d) where TDelegate : Delegate =>
+        new InvocationListEnumerator<TDelegate>(Unsafe.As<MulticastDelegate>(d));
+
+    public struct InvocationListEnumerator<TDelegate> where TDelegate : Delegate
+    {
+        private readonly MulticastDelegate? _delegate;
+        private int _index;
+        private TDelegate? _current;
+
+        internal InvocationListEnumerator(MulticastDelegate? d)
+        {
+            _delegate = d;
+            _index = -1;
+        }
+
+        public TDelegate Current => _current!;
+
+        public bool MoveNext()
+        {
+            int index = _index + 1;
+            if ((_current = Unsafe.As<TDelegate>(_delegate?.TryGetAt(index))) == null)
+            {
+                return false;
+            }
+            _index = index;
+            return true;
+        }
+
+        public InvocationListEnumerator<TDelegate> GetEnumerator() => this;
+    }
+
     private object? DynamicInvokeSingle(object?[]? args)
     {
         System.Reflection.MethodInfo method = Method;

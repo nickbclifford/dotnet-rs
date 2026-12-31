@@ -519,26 +519,28 @@ impl ExceptionHandlingSystem {
             return self.handle_exception(ctx, gc);
         }
 
-        if !ctx.native_boundaries().is_empty() {
-            *ctx.exception_mode_mut() = ExceptionState::Unwinding(UnwindState {
-                exception: Some(exception),
-                target: UnwindTarget::Unhandled,
-                cursor: HandlerAddress {
-                    frame_index: ctx.frame_stack().len() - 1,
-                    section_index: 0,
-                    handler_index: 0,
-                },
-            });
-            return self.handle_exception(ctx, gc);
+        // No handler takes the exception. `AppDomain.UnhandledException` is raised on top of
+        // the frames that threw, and then they unwind, which runs their `finally` blocks.
+        let unwind = UnwindState {
+            exception: Some(exception),
+            target: UnwindTarget::Unhandled,
+            cursor: HandlerAddress {
+                frame_index: ctx.frame_stack().len() - 1,
+                section_index: 0,
+                handler_index: 0,
+            },
+        };
+        match ctx.notify_unhandled(exception) {
+            Ok(true) => {
+                *ctx.exception_mode_mut() = ExceptionState::ExecutingHandler(unwind);
+                StepResult::Exception
+            }
+            Ok(false) => {
+                *ctx.exception_mode_mut() = ExceptionState::Unwinding(unwind);
+                self.handle_exception(ctx, gc)
+            }
+            Err(error) => StepResult::Error(error),
         }
-
-        let managed_exc = extract_managed_exception(&gc, exception, ctx);
-
-        ctx.resume_handler_unwind(None);
-        *ctx.exception_mode_mut() = ExceptionState::None;
-        ctx.frame_stack_mut().clear();
-        ctx.evaluation_stack_mut().clear();
-        StepResult::MethodThrew(managed_exc)
     }
 
     /// Whether an exception that the frame's own handlers let through ends there: the caller of a

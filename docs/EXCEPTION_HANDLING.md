@@ -52,9 +52,9 @@ flowchart LR
     H -->|endfinally/leave/ret may continue unwind\nStepResult::Exception| U
     U -->|handler reached or leave target reached\nstate updated, resume dispatch| N
 
-    S -->|no handler and native boundary present| U
-    S -->|no handler and no native boundary| M[StepResult::MethodThrew]
-    U -->|unhandled unwind complete| M
+    S -->|no handler: call the unhandled-exception notifier| H
+    S -->|no handler and no System.AppContext| U
+    U -->|unhandled unwind complete| M[StepResult::MethodThrew]
 ```
 
 ### `ExceptionState` and `StepResult` Relationship
@@ -64,7 +64,7 @@ flowchart LR
 ### Key Types
 
 - **`HandlerAddress`**: Cursor into the handler search space — tracks `frame_index`, `section_index` (index into the frame's `exceptions`/`ProtectedSection` list), and `handler_index`.
-- **`UnwindTarget`**: Where unwinding should stop — a `Handler(HandlerAddress)`, an `Instruction(usize)` (for `leave` targets), `Native { depth, destination: NativeReturnDestination }` for an exception captured by a native caller, `Task(FrameAddress)` for an exception that ends in the task of a runtime-async method, `FrameExit` for a `ret` from inside protected regions, `Filter` for an exception that left the active filter, or `Unhandled` for an exception escaping a transparent native boundary.
+- **`UnwindTarget`**: Where unwinding should stop — a `Handler(HandlerAddress)`, an `Instruction(usize)` (for `leave` targets), `Native { depth, destination: NativeReturnDestination }` for an exception captured by a native caller, `Task(FrameAddress)` for an exception that ends in the task of a runtime-async method, `FrameExit` for a `ret` from inside protected regions, `Filter` for an exception that left the active filter, or `Unhandled` for an exception that no handler takes: the frames of the thread unwind, and it ends.
 - **`SavedHandlerUnwind`**: An unwind suspended while its `finally`/`fault` handler, or the call that gives back the contexts of a directly called runtime-async method, runs nested control flow. `UnwindStep` says which. The saved states form the `ThreadContext::handler_unwinds` stack. While a filter runs, the stack has only the unwinds that the filter started.
 - **`ProtectedSection`**: A try region with its associated handlers, parsed from metadata.
 - **`Handler`**: A single handler block with offset, length, and `HandlerKind`.
@@ -75,7 +75,7 @@ flowchart LR
 
 - **`handle_exception`** (`crates/dotnet-exceptions/src/lib.rs`): State dispatcher for `ExceptionState`. Called from `VesContext::handle_exception` in `crates/dotnet-vm/src/stack/context.rs`, which is invoked by `ExecutionEngine::step`/`run` in `crates/dotnet-vm/src/dispatch/mod.rs`.
 - **`begin_throwing`** (`crates/dotnet-exceptions/src/lib.rs`): Captures stack trace text (including intrinsic context), preserves existing traces for `rethrow`, resets suspended state when appropriate, and seeds `Searching(SearchState)` with a `HandlerAddress` cursor.
-- **`search_for_handler`** (`crates/dotnet-exceptions/src/lib.rs`): Scans `frame.state.info_handle.exceptions` across frames, transitions to `Unwinding` for matching catches, transitions to `Filtering` for filter clauses (suspending stacks), stops at a runtime-async body whose caller needs a task as at a `catch (Exception)` around the call, and begins an unhandled unwind when a native boundary is present; otherwise it returns `StepResult::MethodThrew` when no handler is found.
+- **`search_for_handler`** (`crates/dotnet-exceptions/src/lib.rs`): Scans `frame.state.info_handle.exceptions` across frames, transitions to `Unwinding` for matching catches, transitions to `Filtering` for filter clauses (suspending stacks), stops at a runtime-async body whose caller needs a task as at a `catch (Exception)` around the call, and when no handler is found calls `ctx.notify_unhandled()`, which installs a call of `DotnetRs.Process.NotifyUnhandledException` to raise `AppDomain.UnhandledException`. The unwind to `UnwindTarget::Unhandled` starts when that call returns, or at once if the core library has no `System.AppContext`. A thrown object that does not derive from `Exception` never reaches the search: `ExceptionOps::throw` wraps it in a `RuntimeWrappedException` first.
 - **`unwind`** (`crates/dotnet-exceptions/src/lib.rs`): Executes `finally`/`fault` handlers while exiting protected sections, pops frames via `ctx.unwind_frame()`, calls `RuntimeAsync.LeaveVoid` after popping a directly called runtime-async method that changed the thread's contexts, and finally jumps to the handler start (`UnwindTarget::Handler`), a `leave` target (`UnwindTarget::Instruction`), gives the caller a faulted task (`UnwindTarget::Task`, through `ctx.fault_task()`), ends the filter that an exception left (`UnwindTarget::Filter`), or reports an unhandled exception (`UnwindTarget::Unhandled`).
 
 ## Non-Obvious Connections

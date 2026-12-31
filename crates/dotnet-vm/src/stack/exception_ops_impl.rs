@@ -1,18 +1,82 @@
+use super::call_ops_impl::FrameEntry;
 use crate::{
     StepResult,
     error::{ExecutionError, VmError},
     stack::{
         context::VesContext,
-        ops::{ExceptionOps, VmStackOps},
+        ops::{EvalStackOps, ExceptionOps, VmStackOps},
     },
 };
-use dotnet_types::{TypeDescription, WellKnown};
-use dotnet_value::{StackValue, object::ObjectRef, string::CLRString};
+use dotnet_types::{
+    TypeDescription, WellKnown, generics::GenericLookup, members::MethodDescription,
+};
+use dotnet_value::{
+    StackValue,
+    object::{HeapStorage, ObjectRef},
+    string::CLRString,
+};
 use dotnet_vm_data::{
-    ExceptionState, HandlerAddress, SearchState, UnwindState, UnwindTarget, exceptions::HandlerKind,
+    ExceptionState, FrameAddress, FrameReturnDestination, HandlerAddress, SearchState, UnwindState,
+    UnwindTarget, exceptions::HandlerKind,
 };
 use dotnet_vm_ops::MemoryOps;
 use dotnet_vm_ops::VesInternals;
+use dotnetdll::prelude::MethodMemberIndex;
+
+/// `HResult` that every constructor of the CoreLib exception type `name` stores, read from
+/// `new T().HResult` on .NET 10.0. A type that is not listed gets the value of
+/// `System.Exception`.
+fn constructor_hresult(name: &str) -> i32 {
+    let value: u32 = match name {
+        "System.SystemException" => 0x8013_1501,
+        "System.AccessViolationException"
+        | "System.ArgumentNullException"
+        | "System.NullReferenceException" => 0x8000_4003,
+        "System.ApplicationException" => 0x8013_1600,
+        "System.ArgumentException" => 0x8007_0057,
+        "System.ArgumentOutOfRangeException" => 0x8013_1502,
+        "System.ArithmeticException" => 0x8007_0216,
+        "System.ArrayTypeMismatchException" => 0x8013_1503,
+        "System.BadImageFormatException" => 0x8007_000B,
+        "System.DataMisalignedException" => 0x8013_1541,
+        "System.DivideByZeroException" => 0x8002_0012,
+        "System.DllNotFoundException" => 0x8013_1524,
+        "System.DuplicateWaitObjectException" => 0x8013_1529,
+        "System.EntryPointNotFoundException" => 0x8013_1523,
+        "System.FieldAccessException" => 0x8013_1507,
+        "System.FormatException" => 0x8013_1537,
+        "System.IndexOutOfRangeException" => 0x8013_1508,
+        "System.InvalidCastException" => 0x8000_4002,
+        "System.InvalidOperationException" => 0x8013_1509,
+        "System.InvalidProgramException" => 0x8013_153A,
+        "System.IO.FileLoadException" => 0x8013_1621,
+        "System.MemberAccessException" => 0x8013_151A,
+        "System.MethodAccessException" => 0x8013_1510,
+        "System.MissingFieldException" => 0x8013_1511,
+        "System.MissingMemberException" => 0x8013_1512,
+        "System.MissingMethodException" => 0x8013_1513,
+        "System.NotImplementedException" => 0x8000_4001,
+        "System.NotSupportedException" => 0x8013_1515,
+        "System.ObjectDisposedException" => 0x8013_1622,
+        "System.OutOfMemoryException" => 0x8007_000E,
+        "System.OverflowException" => 0x8013_1516,
+        "System.PlatformNotSupportedException" => 0x8013_1539,
+        "System.RankException" => 0x8013_1517,
+        "System.Runtime.CompilerServices.RuntimeWrappedException" => 0x8013_153E,
+        "System.Reflection.AmbiguousMatchException" => 0x8000_211D,
+        "System.Reflection.TargetException" => 0x8013_1603,
+        "System.Reflection.TargetInvocationException" => 0x8013_1604,
+        "System.Reflection.TargetParameterCountException" => 0x8002_000E,
+        "System.Runtime.Serialization.SerializationException" => 0x8013_150C,
+        "System.Threading.SynchronizationLockException" => 0x8013_1518,
+        "System.Threading.ThreadInterruptedException" => 0x8013_1519,
+        "System.Threading.ThreadStateException" => 0x8013_1520,
+        "System.TypeInitializationException" => 0x8013_1534,
+        "System.TypeLoadException" => 0x8013_1522,
+        _ => 0x8013_1500,
+    };
+    value.cast_signed()
+}
 
 // Private BCL fields may be absent; parameter names, when present, must be reference slots.
 pub(crate) enum ExceptionStringField {
@@ -50,6 +114,112 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
                 }
             }
         });
+    }
+
+    /// Calls `DotnetRs.Process.NotifyUnhandledException(exception)` on top of the current frame,
+    /// on behalf of the unwind that ends the thread. The unwind goes on in the current frame when
+    /// the call returns. False, with no call made, if the core library has no
+    /// `System.AppContext`, which holds the event: unit tests build such libraries.
+    pub(super) fn notify_unhandled(&mut self, exception: ObjectRef<'gc>) -> Result<bool, VmError> {
+        let loader = &self.shared.loader;
+        let (Ok(process), Ok(_)) = (
+            loader.corlib_type("DotnetRs.Process"),
+            loader.corlib_type("System.AppContext"),
+        ) else {
+            return Ok(false);
+        };
+        let Some(index) = process
+            .definition()
+            .methods
+            .iter()
+            .position(|method| method.name == "NotifyUnhandledException")
+        else {
+            return Err(ExecutionError::InternalError(
+                "support method DotnetRs.Process.NotifyUnhandledException not found".into(),
+            )
+            .into());
+        };
+        let generics = GenericLookup::default();
+        let notify = self.method_info_for_dispatch(
+            MethodDescription::new(process, generics.clone(), MethodMemberIndex::Method(index)),
+            &generics,
+        )?;
+        let frame = self.frame_stack.current_frame();
+        let caller = FrameAddress {
+            segment: frame.segment,
+            frame: frame.identity,
+        };
+        let argument_base = self.evaluation_stack.top_of_stack();
+        self.push(StackValue::ObjectRef(exception));
+        self.install_invocation_frame(
+            notify,
+            generics,
+            argument_base,
+            FrameReturnDestination::Unwind { caller },
+            FrameEntry::Call,
+        )?;
+        Ok(true)
+    }
+
+    /// What `throw` raises for `thrown`: the object itself if it derives from
+    /// `System.Exception`, and otherwise a new `RuntimeWrappedException` that holds it, which
+    /// is what the CLR does for an assembly that has `WrapNonExceptionThrows` set, as every
+    /// C# assembly has.
+    fn wrap_unless_exception(&mut self, thrown: ObjectRef<'gc>) -> Result<ObjectRef<'gc>, VmError> {
+        const WRAPPER: &str = "System.Runtime.CompilerServices.RuntimeWrappedException";
+        let exception_type = self.shared.loader.corlib_wkt(WellKnown::Exception)?;
+        let is_object = thrown.as_heap_storage(|storage| matches!(storage, HeapStorage::Obj(_)));
+        if is_object {
+            let thrown_type = dotnet_vm_ops::ReflectionOps::get_heap_description(self, thrown)?;
+            if dotnet_vm_ops::ResolutionOps::is_a(self, thrown_type.into(), exception_type.into())?
+            {
+                return Ok(thrown);
+            }
+        }
+        let wrapper = self.allocate_exception(
+            WRAPPER,
+            "An object that does not derive from System.Exception has been wrapped in a \
+             RuntimeWrappedException.",
+        )?;
+        let wrapper_type = self.shared.loader.corlib_type(WRAPPER)?;
+        let gc = self.gc;
+        wrapper.as_object_mut(gc, |obj| {
+            obj.instance_storage
+                .field::<ObjectRef>(wrapper_type, "_wrappedException")
+                .expect("RuntimeWrappedException._wrappedException must be a reference field")
+                .write(thrown);
+        });
+        Ok(wrapper)
+    }
+
+    /// Allocates the CoreLib exception `name` without running a constructor, and stores what
+    /// its constructors would have stored: the message and the `HResult`.
+    pub(crate) fn allocate_exception(
+        &mut self,
+        name: &str,
+        message: &str,
+    ) -> Result<ObjectRef<'gc>, VmError> {
+        let gc = self.gc;
+        let exception_type = self.shared.loader.corlib_type(name)?;
+        let instance = self.new_object(exception_type)?;
+        let exception = self.alloc_obj_ref(gc, instance);
+        let base_exception_type = self.shared.loader.corlib_wkt(WellKnown::Exception)?;
+        self.initialize_exception_string(
+            exception,
+            base_exception_type,
+            ExceptionStringField::Message,
+            message,
+        );
+        let hresult = constructor_hresult(name);
+        exception.as_object_mut(gc, |obj| {
+            if let Some(slot) = obj
+                .instance_storage
+                .field::<i32>(base_exception_type, "_HResult")
+            {
+                slot.write(hresult);
+            }
+        });
+        Ok(exception)
     }
 
     /// Throws the `System.TypeInitializationException` that reports a failed `.cctor` of
@@ -152,19 +322,7 @@ impl<'a, 'gc> ExceptionOps<'gc> for VesContext<'a, 'gc> {
 
     #[inline]
     fn throw_by_name_with_message(&mut self, name: &str, message: &str) -> StepResult {
-        let gc = self.gc;
-        let exception_type = dotnet_vm_ops::vm_try!(self.shared.loader.corlib_type(name));
-        let instance = dotnet_vm_ops::vm_try!(self.new_object(exception_type));
-        let obj_ref = self.alloc_obj_ref(gc, instance);
-
-        let base_exception_type =
-            dotnet_vm_ops::vm_try!(self.shared.loader.corlib_wkt(WellKnown::Exception));
-        self.initialize_exception_string(
-            obj_ref,
-            base_exception_type,
-            ExceptionStringField::Message,
-            message,
-        );
+        let obj_ref = dotnet_vm_ops::vm_try!(self.allocate_exception(name, message));
 
         if let ExceptionState::ExecutingHandler(state) = *self.exception_mode {
             self.push_handler_unwind(state);
@@ -181,18 +339,9 @@ impl<'a, 'gc> ExceptionOps<'gc> for VesContext<'a, 'gc> {
         inner: ObjectRef<'gc>,
     ) -> StepResult {
         let gc = self.gc;
-        let exception_type = dotnet_vm_ops::vm_try!(self.shared.loader.corlib_type(name));
-        let instance = dotnet_vm_ops::vm_try!(self.new_object(exception_type));
-        let obj_ref = self.alloc_obj_ref(gc, instance);
-
+        let obj_ref = dotnet_vm_ops::vm_try!(self.allocate_exception(name, message));
         let base_exception_type =
             dotnet_vm_ops::vm_try!(self.shared.loader.corlib_wkt(WellKnown::Exception));
-        self.initialize_exception_string(
-            obj_ref,
-            base_exception_type,
-            ExceptionStringField::Message,
-            message,
-        );
 
         obj_ref.as_object_mut(gc, |obj| {
             if let Some(field) = obj
@@ -212,6 +361,7 @@ impl<'a, 'gc> ExceptionOps<'gc> for VesContext<'a, 'gc> {
 
     #[inline]
     fn throw(&mut self, exception: ObjectRef<'gc>) -> StepResult {
+        let exception = dotnet_vm_ops::vm_try!(self.wrap_unless_exception(exception));
         if let ExceptionState::ExecutingHandler(state) = *self.exception_mode {
             self.push_handler_unwind(state);
         }

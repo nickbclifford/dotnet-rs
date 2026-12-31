@@ -226,6 +226,8 @@ fn main() {
                 || matches!(
                     test_name.as_str(),
                     "arithmetic_math_extern_42"
+                        | "exceptions_vm_exception_hresult_42"
+                        | "exceptions_runtime_wrapped_exception_42"
                         | "arrays_jagged_interface_cast_42"
                         | "arrays_set_value_boxed_42"
                         | "arrays_copy_conversions_42"
@@ -419,7 +421,9 @@ fn main() {
             // Plan 16 slice 6: a second thread forces collections during bulk operations.
             || file_name == "memmove_overlap_gc_42"
             || file_name == "bulk_fill_gc_42"
-            || file_name == "equality_gc_42")
+            || file_name == "equality_gc_42"
+            // The exception goes unhandled on a second thread.
+            || file_name == "unhandled_exception_event_thread_42")
             && (!is_multithreading_enabled || (is_fuzzing_enabled && matches!(file_name, "string_interning_mt_42" | "canonical_strings_mt_42" | "canonical_assembly_mt_42" | "canonical_token_mt_42" | "canonical_field_access_mt_42" | "foreground_worker_42" | "thread_sleep_gc_42" | "thread_background_42" | "monitor_wait_threads_42" | "thread_identity_start_42" | "thread_cross_start_42" | "thread_retired_creator_42" | "retired_arena_cycles_42")))
             // generic_constraints_fail_0 deliberately tests constraint-violation rejection;
             // that logic only exists under the generic-constraint-validation feature.

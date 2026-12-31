@@ -160,6 +160,16 @@ pub fn process_raise_process_exit<'gc, T: VmCallOps<'gc> + VmLoaderOps>(
     redirect_to(ctx, "System.AppContext", "OnProcessExit", 0)
 }
 
+#[dotnet_intrinsic("static void DotnetRs.Process::RaiseUnhandledException(object)")]
+pub fn process_raise_unhandled_exception<'gc, T: VmCallOps<'gc> + VmLoaderOps>(
+    ctx: &mut T,
+    _method: MethodDescription,
+    _generics: &GenericLookup,
+) -> StepResult {
+    // .NET 11 also has an unmanaged-callable overload with two parameters.
+    redirect_to(ctx, "System.AppContext", "OnUnhandledException", 1)
+}
+
 #[dotnet_intrinsic("static void DotnetRs.Process::CompleteExit()")]
 pub fn process_complete_exit<T: VmLoaderOps>(
     ctx: &mut T,

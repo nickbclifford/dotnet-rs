@@ -663,6 +663,11 @@ pub trait VesInternals<'gc> {
         &mut self,
         contexts: dotnet_vm_data::ThreadContexts<'gc>,
     ) -> Result<(), VmError>;
+    /// Install a frame that raises `AppDomain.UnhandledException` for `exception`, on top of the
+    /// frames it was thrown in. Its return continues the unwind saved in the
+    /// [`dotnet_vm_data::ExceptionState::ExecutingHandler`] state the caller has set. False, with
+    /// no frame installed, if the core library has no `System.AppContext` to raise it.
+    fn notify_unhandled(&mut self, exception: ObjectRef<'gc>) -> Result<bool, VmError>;
     /// Detach the frames, operands and native calls above the frame that owns `filter`, and all
     /// saved handler unwinds, so its filter block runs as the top of the stack.
     fn suspend_for_filter(&mut self, filter: dotnet_vm_data::FilterState<'gc>);

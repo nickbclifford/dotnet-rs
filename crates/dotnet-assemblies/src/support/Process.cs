@@ -37,6 +37,19 @@ internal static class Process
         }
     }
 
+    // An exception that no handler takes. The VM calls this on the thread that threw, before
+    // the thread ends. An exception that leaves the handlers is dropped, as on the CLR.
+    internal static void NotifyUnhandledException(object exception)
+    {
+        try
+        {
+            RaiseUnhandledException(exception);
+        }
+        catch
+        {
+        }
+    }
+
     // Environment.GetEnvironmentVariables.
     internal static IDictionary EnvironmentVariables()
     {
@@ -61,6 +74,10 @@ internal static class Process
     // AppContext.OnProcessExit(), which raises AppDomain.ProcessExit.
     [MethodImpl(MethodImplOptions.InternalCall)]
     private static extern void RaiseProcessExit();
+
+    // AppContext.OnUnhandledException(object), which raises AppDomain.UnhandledException.
+    [MethodImpl(MethodImplOptions.InternalCall)]
+    private static extern void RaiseUnhandledException(object exception);
 
     // End the process with Environment.ExitCode as it is now.
     [MethodImpl(MethodImplOptions.InternalCall)]

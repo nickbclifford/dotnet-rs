@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using JetBrains.Annotations;
 
 namespace DotnetRs;
@@ -16,6 +17,11 @@ public abstract class MulticastDelegate : Delegate
     public override bool HasSingleTarget => targets.Length == 1;
 
     public override Delegate[] GetInvocationList() => (Delegate[])targets.Clone();
+
+    // The entry at `index` of the invocation list, or null past the last. CoreLib calls its own
+    // System.MulticastDelegate.TryGetAt for this, which the VM answers the same way.
+    [MethodImpl(MethodImplOptions.InternalCall)]
+    internal extern Delegate? TryGetAt(int index);
 
     protected override Delegate CombineImpl(Delegate? d)
     {

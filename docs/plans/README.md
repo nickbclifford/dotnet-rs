@@ -165,20 +165,14 @@ Evidence and IDs (p01…, R01…) are defined in the
 
 ### Exceptions and stack traces
 
-- **Thrown objects that are not exceptions:** CoreCLR wraps an object that does not derive from `Exception` in a
-  `RuntimeWrappedException`, which `catch (Exception)` catches and which faults the task of a runtime-async method. The
-  VM throws the object itself, so only `catch (object)` or a bare `catch` sees it, and it passes a runtime-async method
-  into the caller. If the object is a `string`, the VM panics in `ObjectRef::as_object` ("called ObjectRef::as_object
-  on non-object heap reference: variant=Str"). C# can throw such an object with `throw Unsafe.As<Exception>(o)`
-  ([evidence](evidence/43-deferred-activation.md#defects-reproduced)).
-- **`HResult` of exceptions the VM creates:** it is 0 for an exception that the VM raises by name: `1 / zero`, a null
-  dereference, an index out of range, a failed cast, an overflow in `checked`, `new int[-1]`, and the
-  `InvalidProgramException` and `TypeLoadException` of a rejected runtime-async body. `dotnet` gives each a nonzero
-  value, such as `0x80020012` for the division. An exception that a program creates with `new` has the right value
-  ([evidence](evidence/43-deferred-activation.md#defects-reproduced)).
-- **`AppDomain.UnhandledException` is not raised:** the VM reports an unhandled exception and ends the process with
-  status 1 without calling the handlers. The CLR calls them first and then aborts (status 134)
-  ([evidence](evidence/43-deferred-activation.md#defects-reproduced)).
+- **`WrapNonExceptionThrows = false`:** the VM wraps every thrown object that does not derive from `Exception` in a
+  `RuntimeWrappedException`, as the CLR does for an assembly that sets
+  `RuntimeCompatibility(WrapNonExceptionThrows = true)`, which every C# assembly does. An assembly without the
+  attribute, or with `false`, gets the object itself in a bare `catch` on the CLR; the VM does not read the attribute.
+- **An unhandled exception ends the process with status 1, and its message comes late:** the CLR aborts with status
+  134 and prints "Unhandled exception." after the `AppDomain.UnhandledException` handlers and before the `finally`
+  blocks of the thread. The VM runs the handlers, then the `finally` blocks, and prints the message last. The
+  `sender` of the event is null on both.
 - **`ExceptionDispatchInfo.Throw` loses the captured stack trace string:** the rethrown
   exception's `StackTrace` property starts at the rethrow site. `new StackTrace(exception)` has
   the captured frames; the property reads a string the VM formats separately, with instruction

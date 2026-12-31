@@ -105,7 +105,7 @@ pub enum UnwindTarget {
     /// ([`crate::AsyncReceiver::Task`]). The body's frame goes too, and the exception faults the
     /// task.
     Task(crate::FrameAddress),
-    /// An unhandled exception must unwind through live native boundaries.
+    /// No handler takes the exception. The frames of the thread unwind, and it ends.
     Unhandled,
 }
 

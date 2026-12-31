@@ -776,10 +776,10 @@ fn a_directly_awaited_jumping_method_throws_at_the_await() {
     }
 }
 
-/// Only an `Exception` ends in a faulted task. CoreCLR wraps any other object in one, a
-/// `RuntimeWrappedException`; the VM does not, so the object goes on into the caller.
+/// A thrown object that is no `Exception` is wrapped in a `RuntimeWrappedException`, so it
+/// ends in a faulted task like any exception, and the caller's handler does not run.
 #[test]
-fn an_object_that_is_no_exception_passes_a_body_that_owes_a_task() {
+fn an_object_that_is_no_exception_faults_the_task_of_a_body_that_owes_one() {
     let calls = calls(|p| {
         make_test_method!(
             max_stack: 1,
@@ -789,9 +789,9 @@ fn an_object_that_is_no_exception_passes_a_body_that_owes_a_task() {
                 Instruction::Leave(5),
                 Instruction::Pop,
                 Instruction::Leave(7),
-                Instruction::LoadConstantInt32(0),
-                Instruction::Return,
                 Instruction::LoadConstantInt32(42),
+                Instruction::Return,
+                Instruction::LoadConstantInt32(0),
                 Instruction::Return,
             ],
             data_sections: vec![body::DataSection::ExceptionHandlers(vec![body::Exception {

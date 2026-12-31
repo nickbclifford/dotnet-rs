@@ -177,8 +177,13 @@ See [Wait handles](THREADING_AND_SYNCHRONIZATION.md#wait-handles) for the mechan
 - **Program arguments.** The CLI accepts none for the program. `Main(string[] args)` receives
   the path of the DLL as `args[0]`, where `dotnet` passes an empty array, and
   `Environment.GetCommandLineArgs()` is empty.
-- **Unhandled exceptions.** The VM reports the exception and exits with status 1 without raising
-  `AppDomain.UnhandledException`. The CLR raises the event and aborts with status 134.
+- **Unhandled exceptions.** The VM raises `AppDomain.UnhandledException` on the throwing thread,
+  runs that thread's `finally` blocks, reports the exception and exits with status 1. The CLR
+  reports the exception before the `finally` blocks and aborts with status 134. A handler or a
+  `finally` block that calls `Environment.Exit` sets the status on both.
+- **Thrown objects that are not exceptions** are wrapped in a `RuntimeWrappedException`, as the
+  CLR does for C# assemblies. The VM does not read `RuntimeCompatibility`, so an assembly that
+  sets `WrapNonExceptionThrows = false` gets the wrapper too.
 - **`AppDomain.ProcessExit`** is raised by `Environment.Exit` only, not when `Main` returns.
 - **`Environment.FailFast`** returns to its caller.
 - **Culture.** Globalization is invariant: `CultureInfo.CurrentCulture` is the invariant culture

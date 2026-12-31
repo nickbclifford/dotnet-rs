@@ -13,8 +13,10 @@ use crate::threading::ThreadManagerOps;
 use crate::{StepResult, dispatch::DriverTransition};
 use dotnet_intrinsics_threading::MonitorHost;
 use dotnet_runtime_resolver::resolution::{TypeResolutionExt, ValueResolution};
+#[cfg(feature = "multithreading")]
+use dotnet_types::WellKnown;
 use dotnet_types::{
-    TypeDescription, WellKnown, error::VmError, generics::GenericLookup, members::MethodDescription,
+    TypeDescription, error::VmError, generics::GenericLookup, members::MethodDescription,
 };
 use dotnet_value::{
     CLRString, StackValue,
@@ -1575,21 +1577,7 @@ impl<'gc> NativeBackend<'gc> for Adapter<'_, '_, 'gc> {
         message: &str,
         parameter: Option<&str>,
     ) -> Result<ObjectRef<'gc>, VmError> {
-        let gc = self.context.gc;
-        let exception_type = self.context.shared.loader.corlib_type(name)?;
-        let instance = self.context.new_object(exception_type)?;
-        let object = self.context.alloc_obj_ref(gc, instance);
-        let base = self
-            .context
-            .shared
-            .loader
-            .corlib_wkt(WellKnown::Exception)?;
-        self.context.initialize_exception_string(
-            object,
-            base,
-            ExceptionStringField::Message,
-            message,
-        );
+        let object = self.context.allocate_exception(name, message)?;
         if let Some(parameter) = parameter {
             let argument_type = self
                 .context
