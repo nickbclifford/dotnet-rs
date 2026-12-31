@@ -1060,18 +1060,6 @@ unsafe impl<'gc> Collect<'gc> for ManagedPtr<'gc> {
     }
 }
 
-impl<'gc> ManagedPtr<'gc> {
-    pub fn resurrect(
-        &self,
-        fc: &'gc gc_arena::Finalization<'gc>,
-        visited: &mut std::collections::HashSet<usize>,
-        depth: usize,
-    ) {
-        self.validate_magic();
-        self.origin.resurrect(fc, visited, depth);
-    }
-}
-
 // Wrapping address formation is observation only, not a bounds check or access right.
 fn observed_address(base: *const u8, offset: isize) -> Option<NonNull<u8>> {
     if base.is_null() {

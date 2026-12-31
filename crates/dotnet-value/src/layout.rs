@@ -5,7 +5,6 @@ use gc_arena::{Collect, collect::Trace};
 use hashbrown::{Equivalent, HashMap};
 use smallvec::SmallVec;
 use std::{
-    collections::HashSet,
     hash::{Hash, Hasher},
     ops::Range,
     sync::LazyLock,
@@ -196,49 +195,6 @@ impl LayoutManager {
                 for i in 0..a.length {
                     a.element_layout
                         .trace(&storage[elem_size.as_usize() * i..], cc);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    pub(crate) fn resurrect<'gc>(
-        &self,
-        storage: &[u8],
-        fc: &'gc gc_arena::Finalization<'gc>,
-        visited: &mut HashSet<usize>,
-        depth: usize,
-    ) {
-        match self {
-            LayoutManager::Scalar(Scalar::ObjectRef) => {
-                // SAFETY: F2.DescriptorMatchesEcmaLayout — The layout selected this field and storage contains its valid serialized representation.
-                unsafe { ObjectRef::read_branded(storage, fc) }.resurrect(fc, visited, depth);
-            }
-            LayoutManager::Scalar(Scalar::ManagedPtr) => {
-                // SAFETY: F2.DescriptorMatchesEcmaLayout — The layout selected this field and storage contains its valid serialized representation.
-                let info = unsafe { ManagedPtr::read_metadata_branded(storage, fc) }
-                    .expect("LayoutManager::resurrect: failed to read ManagedPtr");
-                info.origin.resurrect(fc, visited, depth);
-            }
-            LayoutManager::Field(f) => {
-                for field in f.fields.values() {
-                    field.layout.resurrect(
-                        &storage[field.position.as_usize()..],
-                        fc,
-                        visited,
-                        depth,
-                    );
-                }
-            }
-            LayoutManager::Array(a) => {
-                let elem_size = a.element_layout.size();
-                for i in 0..a.length {
-                    a.element_layout.resurrect(
-                        &storage[elem_size.as_usize() * i..],
-                        fc,
-                        visited,
-                        depth,
-                    );
                 }
             }
             _ => {}
@@ -473,20 +429,6 @@ impl FieldLayoutManager {
         }
     }
 
-    pub(crate) fn resurrect<'gc>(
-        &self,
-        storage: &[u8],
-        fc: &'gc gc_arena::Finalization<'gc>,
-        visited: &mut HashSet<usize>,
-        depth: usize,
-    ) {
-        for field in self.fields.values() {
-            field
-                .layout
-                .resurrect(&storage[field.position.as_usize()..], fc, visited, depth);
-        }
-    }
-
     pub fn has_ref_fields(&self) -> bool {
         self.has_ref_fields
     }
@@ -518,26 +460,6 @@ pub struct ArrayLayoutManager {
 impl HasLayout for ArrayLayoutManager {
     fn size(&self) -> crate::ByteOffset {
         self.element_layout.size() * self.length
-    }
-}
-
-impl ArrayLayoutManager {
-    pub(crate) fn resurrect<'gc>(
-        &self,
-        storage: &[u8],
-        fc: &'gc gc_arena::Finalization<'gc>,
-        visited: &mut HashSet<usize>,
-        depth: usize,
-    ) {
-        let elem_size = self.element_layout.size();
-        for i in 0..self.length {
-            self.element_layout.resurrect(
-                &storage[(elem_size * i).as_usize()..],
-                fc,
-                visited,
-                depth,
-            );
-        }
     }
 }
 

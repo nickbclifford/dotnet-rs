@@ -28,7 +28,7 @@ use crate::{
     string::CLRString,
 };
 use gc_arena::{Collect, collect::Trace};
-use std::{any::Any, collections::HashSet, fmt, ptr::NonNull, sync::Arc};
+use std::{any::Any, fmt, ptr::NonNull, sync::Arc};
 
 /// State the VM keeps on the heap so that it is collected with the objects that refer to it.
 /// Managed code can hold a reference to the owning object and cannot look inside: the object
@@ -242,39 +242,13 @@ impl<'gc> HeapStorage<'gc> {
         }
     }
 
-    pub fn validate_resurrection_invariants(&self) {
-        match self {
-            HeapStorage::Vec(v) => v.validate_resurrection_invariants(),
-            HeapStorage::Obj(o) => o.validate_resurrection_invariants(),
-            HeapStorage::Str(_) | HeapStorage::Opaque(_) => {}
-            HeapStorage::Boxed(o) => o.validate_resurrection_invariants(),
-        }
-    }
-
-    pub fn resurrect(
-        &self,
-        fc: &'gc gc_arena::Finalization<'gc>,
-        visited: &mut HashSet<usize>,
-        depth: usize,
-    ) {
-        match self {
-            HeapStorage::Vec(v) => v.resurrect(fc, visited, depth),
-            HeapStorage::Obj(o) => o.resurrect(fc, visited, depth),
-            HeapStorage::Boxed(o) => o.resurrect(fc, visited, depth),
-            HeapStorage::Opaque(state) => {
-                for value in state.iter().flat_map(|state| &state.values) {
-                    value.resurrect(fc, visited, depth);
-                }
-            }
-            HeapStorage::Str(_) => {}
-        }
-    }
     pub fn as_obj(&self) -> Option<&Object<'gc>> {
         match self {
             HeapStorage::Obj(o) => Some(o),
             _ => None,
         }
     }
+
     pub fn as_obj_mut(&mut self) -> Option<&mut Object<'gc>> {
         match self {
             HeapStorage::Obj(o) => Some(o),

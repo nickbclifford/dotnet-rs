@@ -200,29 +200,6 @@ unsafe impl<'gc> Collect<'gc> for StackValue<'gc> {
     }
 }
 
-impl<'gc> StackValue<'gc> {
-    /// Resurrects every object this value refers to, as tracing would visit them.
-    pub fn resurrect(
-        &self,
-        fc: &'gc gc_arena::Finalization<'gc>,
-        visited: &mut std::collections::HashSet<usize>,
-        depth: usize,
-    ) {
-        match self {
-            Self::ObjectRef(o) => o.resurrect(fc, visited, depth),
-            Self::ManagedPtr(m) => m.0.resurrect(fc, visited, depth),
-            Self::TypedRef(slot) => slot.value.0.resurrect(fc, visited, depth),
-            Self::ValueType(v) => v.resurrect(fc, visited, depth),
-            Self::Int32(_)
-            | Self::Int64(_)
-            | Self::NativeInt(_)
-            | Self::NativeFloat(_)
-            | Self::UnmanagedPtr(_)
-            | Self::UninitializedTypedRef => {}
-        }
-    }
-}
-
 #[inline]
 pub fn stack_value_kind(v: &StackValue<'_>) -> &'static str {
     match v {

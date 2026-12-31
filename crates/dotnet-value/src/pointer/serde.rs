@@ -151,8 +151,7 @@ impl<'gc> ManagedPtr<'gc> {
 
     /// Read only the serialized origin and offset metadata.
     ///
-    /// This is the deserialization entry point for tracing and resurrection:
-    /// those operations need the origin but must not manufacture executable
+    /// Tracing needs the origin and must avoid manufacturing executable
     /// FrameHome or Static addresses. Use [`ManagedPtr::read_resolved_unchecked`]
     /// for an execution path and supply a live-base resolver there.
     ///

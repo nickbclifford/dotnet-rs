@@ -1,6 +1,6 @@
 # Trace storage through its reference slots only
 
-**Status:** Not started
+**Status:** In progress. Slice 1 removed the unused resurrection traversal and added trace benchmarks.
 **Outcome:** A collection reads the reference slots of objects, arrays, statics and frame homes, and forms no Rust
 reference to any other byte of them. The Miri tests in [slice 2](#slices), in which another thread writes to a field beside a
 reference during a trace, report a data race before the change and pass after it.
@@ -34,7 +34,11 @@ its object can belong to another thread.
 thread of its own after the call has returned. The VM does not know that thread, so no stop covers it. This also applies without
 `multithreading`, where the collector runs between turns of the executor. It follows from the code; no program was tried.
 
-**No failure was observed.** The Miri test of plan 44,
+**Reproduced under Miri.** With and without `multithreading`, a test placed an object reference at offset zero and
+an `int` at offset eight. One thread wrote a byte of the integer while the other called `FieldStorage::trace`.
+Miri reported a data race at offset eight between the trace's retag read and the non-atomic write.
+
+The Miri test of plan 44,
 `a_lent_arena_is_swept_while_native_code_writes_to_its_buffer` (`crates/dotnet-vm/src/lent_arena_tests.rs`), misses the race because its buffer
 is a `byte[]`. `Vector::trace` returns at `is_or_contains_refs` for that element type and never touches the storage. An object
 with one `int` field would have been enough, since `FieldStorage::trace` forms the slice before it looks at the layout.
@@ -250,7 +254,5 @@ Each slice runs clippy with `-D warnings` and nextest in both configurations, `s
 
 ## Not determined
 
-- Nothing was compiled or run for this plan. That Miri reports the race is inferred from how it treats a new shared reference, as a read of the
-  bytes it covers. Slice 2 starts by checking it.
 - Whether the compiler makes any use of the promise today, so whether the race can have an effect.
 - Whether a library in use writes to a pinned buffer from its own thread while the VM collects.

@@ -15,7 +15,6 @@ use dotnet_types::{
 use dotnet_utils::DebugStr;
 use gc_arena::{Collect, Mutation, collect::Trace};
 use std::{
-    collections::HashSet,
     fmt::{self, Debug, Formatter},
     iter,
     marker::PhantomData,
@@ -74,27 +73,6 @@ impl<'gc> ValueType<'gc> {
             ValueType::Float64(_) => 8,
             ValueType::Pointer(_) => 16,
             ValueType::Struct(o) => o.size_bytes(),
-        }
-    }
-
-    pub fn validate_resurrection_invariants(&self) {
-        match self {
-            ValueType::Pointer(p) => p.validate_magic(),
-            ValueType::Struct(o) => o.validate_resurrection_invariants(),
-            _ => {}
-        }
-    }
-
-    pub fn resurrect(
-        &self,
-        fc: &'gc gc_arena::Finalization<'gc>,
-        visited: &mut HashSet<usize>,
-        depth: usize,
-    ) {
-        match self {
-            ValueType::Pointer(p) => p.resurrect(fc, visited, depth),
-            ValueType::Struct(o) => o.resurrect(fc, visited, depth),
-            _ => {}
         }
     }
 }
@@ -453,28 +431,6 @@ impl<'gc> Vector<'gc> {
         size_of::<Vector>() + self.storage.len() + self.shape.heap_bytes()
     }
 
-    pub fn validate_resurrection_invariants(&self) {
-        self.validate_magic();
-        let actual_size = self.storage.len();
-        let expected_size = self.layout.size();
-        if actual_size != expected_size.as_usize() {
-            panic!(
-                "Vector storage size mismatch during resurrection: actual {}, expected {}",
-                actual_size, expected_size
-            );
-        }
-    }
-
-    pub fn resurrect(
-        &self,
-        fc: &'gc gc_arena::Finalization<'gc>,
-        visited: &mut HashSet<usize>,
-        depth: usize,
-    ) {
-        self.validate_magic();
-        self.layout.resurrect(&self.storage, fc, visited, depth);
-    }
-
     pub fn get(&self) -> &[u8] {
         self.validate_magic();
         &self.storage
@@ -669,27 +625,6 @@ impl<'gc> Object<'gc> {
     /// Safely accesses the object's data as a byte slice.
     pub fn with_data<T>(&self, f: impl FnOnce(&[u8]) -> T) -> T {
         self.instance_storage.with_data(f)
-    }
-
-    pub fn validate_resurrection_invariants(&self) {
-        // SAFETY: F10.BorrowedStorageStable — The object layout selected valid serialized storage for this value and preserves its lifetime.
-        let actual_size = unsafe { self.instance_storage.raw_data_unsynchronized().len() };
-        let expected_size = self.instance_storage.layout().total_size;
-        if actual_size != expected_size {
-            panic!(
-                "Object storage size mismatch during resurrection: actual {}, expected {}",
-                actual_size, expected_size
-            );
-        }
-    }
-
-    pub fn resurrect(
-        &self,
-        fc: &'gc gc_arena::Finalization<'gc>,
-        visited: &mut HashSet<usize>,
-        depth: usize,
-    ) {
-        self.instance_storage.resurrect(fc, visited, depth);
     }
 
     pub fn new(

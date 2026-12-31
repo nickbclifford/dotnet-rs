@@ -10,7 +10,6 @@ use dotnet_utils::{
 use gc_arena::{Collect, Gc, Mutation, collect::Trace};
 use std::{
     cmp::Ordering,
-    collections::HashSet,
     fmt::{self, Debug, Formatter},
     hash::{Hash, Hasher},
     mem::size_of,
@@ -170,11 +169,6 @@ impl<'gc> ObjectInner<'gc> {
     pub fn validate_magic(&self) {
         #[cfg(any(feature = "memory-validation", debug_assertions))]
         self.magic.validate(OBJECT_MAGIC, "ObjectInner");
-    }
-
-    pub fn validate_resurrection_invariants(&self) {
-        self.validate_magic();
-        self.storage.validate_resurrection_invariants();
     }
 
     #[cfg(all(test, any(feature = "memory-validation", debug_assertions)))]
@@ -450,30 +444,6 @@ impl<'gc> ObjectRef<'gc> {
             let tid = ptr.owner_id();
             (ptr, tid)
         })
-    }
-
-    pub fn resurrect(
-        &self,
-        fc: &'gc gc_arena::Finalization<'gc>,
-        visited: &mut HashSet<usize>,
-        depth: usize,
-    ) {
-        if depth > 1000 {
-            panic!(
-                "Resurrection depth exceeded (possible infinite recursion in custom finalizers or corrupt graph)"
-            );
-        }
-        if let Some(handle) = self.0 {
-            let ptr = Gc::as_ptr(handle).addr();
-            if visited.insert(ptr) {
-                let inner = handle.borrow();
-                inner.validate_resurrection_invariants();
-                drop(inner);
-
-                Gc::resurrect(fc, handle);
-                handle.borrow().storage.resurrect(fc, visited, depth + 1);
-            }
-        }
     }
 
     pub fn new(gc: GCHandle<'gc>, value: HeapStorage<'gc>) -> Self {

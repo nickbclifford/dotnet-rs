@@ -5,7 +5,6 @@ use crate::{
 use dotnet_types::{TypeDescription, generics::GenericLookup};
 use dotnet_utils::sync::Arc;
 use gc_arena::{Collect, collect::Trace};
-use std::collections::HashSet;
 
 #[cfg(feature = "multithreading")]
 use crate::object::ObjectPtr;
@@ -149,7 +148,7 @@ impl<'a, 'gc> Arbitrary<'a> for PointerOrigin<'gc> {
 }
 
 // SAFETY: F1.GcHandleRooted — PointerOrigin contains several variants that hold GC-managed references.
-// We manually implement trace and resurrect to ensure all such references (ObjectRef, Object)
+// We manually implement trace to ensure all such references (ObjectRef, Object)
 // are correctly visited by the GC. Cross-arena references are recorded for coordinated GC.
 unsafe impl<'gc> Collect<'gc> for PointerOrigin<'gc> {
     fn trace<Tr: Trace<'gc>>(&self, cc: &mut Tr) {
@@ -224,23 +223,6 @@ impl<'gc> PointerOrigin<'gc> {
             Some(*r)
         } else {
             None
-        }
-    }
-
-    pub fn resurrect(
-        &self,
-        fc: &'gc gc_arena::Finalization<'gc>,
-        visited: &mut HashSet<usize>,
-        depth: usize,
-    ) {
-        match self {
-            PointerOrigin::Heap(r) => r.resurrect(fc, visited, depth),
-            #[cfg(feature = "multithreading")]
-            PointerOrigin::CrossArenaObjectRef(origin) => {
-                dotnet_utils::gc::record_cross_arena_ref(origin.cross_arena_ref());
-            }
-            PointerOrigin::Transient(obj) => obj.as_ref().resurrect(fc, visited, depth),
-            _ => {}
         }
     }
 }
