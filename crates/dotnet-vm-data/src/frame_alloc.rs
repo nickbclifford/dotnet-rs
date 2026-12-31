@@ -419,6 +419,16 @@ mod tests {
                 })
                 .collect()
         };
+        // One unwind has reached the filter's frame, the other the frame that the filter detaches.
+        let unwind = |frame_index| crate::SavedHandlerUnwind {
+            state: crate::UnwindState {
+                exception: None,
+                target: crate::UnwindTarget::FrameExit,
+                cursor: filter.handler,
+            },
+            step: crate::UnwindStep::Call { frame_index },
+        };
+        let mut unwinds = vec![unwind(0), unwind(1)];
         for value in [10, 20, 30] {
             operands.push(dotnet_value::StackValue::Int32(value));
         }
@@ -457,7 +467,7 @@ mod tests {
         // SAFETY: F10.RawMemoryAccessValid — the frame owns this live one-byte block.
         unsafe { pointer.as_ptr().write(0x5a) };
 
-        frames.suspend_for_filter(filter, &mut operands);
+        frames.suspend_for_filter(filter, &mut operands, &mut unwinds);
         assert_eq!(frames.frames.len(), 1);
         assert_eq!(frames.suspended_frames().count(), 1);
         assert_eq!(
@@ -469,6 +479,8 @@ mod tests {
         );
         assert_eq!(ints(&operands), [10]);
         assert_eq!(frames.active_filter(), Some(filter));
+        assert_eq!(unwinds, []);
+        unwinds.push(unwind(5));
         operands.push(dotnet_value::StackValue::Int32(40));
         assert_eq!(live_blocks(), baseline + 3);
         assert_eq!(frames.home_block(serial), Some(home));
@@ -483,21 +495,30 @@ mod tests {
         let inner_pointer = frames.frames[1].state.allocations.allocate(1).unwrap();
         // SAFETY: F10.RawMemoryAccessValid — this active frame owns the live byte.
         unsafe { inner_pointer.as_ptr().write(0x7b) };
-        frames.suspend_for_filter(filter, &mut operands);
+        frames.suspend_for_filter(filter, &mut operands, &mut unwinds);
         assert_eq!(frames.suspended_frames().count(), 2);
+        assert_eq!(unwinds, []);
         operands.push(dotnet_value::StackValue::Int32(50));
         assert_eq!(frames.suspended_filters().len(), 2);
         assert_eq!(frames.home_block(serial), Some(home));
-        assert_eq!(frames.resume_from_filter(&mut operands), filter);
+        assert_eq!(
+            frames.resume_from_filter(&mut operands, &mut unwinds),
+            filter
+        );
         // SAFETY: F10.RawMemoryAccessValid — the restored inner frame owns the byte.
         assert_eq!(unsafe { inner_pointer.as_ptr().read() }, 0x7b);
+        assert_eq!(unwinds, [unwind(5)]);
         assert_eq!(ints(&operands), [10, 40]);
         frames.pop();
         assert_eq!(frames.suspended_filters().len(), 1);
         assert_eq!(frames.home_block(serial), Some(home));
-        assert_eq!(frames.resume_from_filter(&mut operands), filter);
+        assert_eq!(
+            frames.resume_from_filter(&mut operands, &mut unwinds),
+            filter
+        );
         assert_eq!(frames.suspended_frames().count(), 0);
         assert_eq!(frames.active_filter(), None);
+        assert_eq!(unwinds, [unwind(0), unwind(1)]);
         assert_eq!(ints(&operands), [10, 20, 30]);
         assert_eq!(frames.frames.len(), 2);
         assert_eq!(frames.frames[1].state.allocations.len(), 1);
@@ -507,7 +528,7 @@ mod tests {
         assert_eq!(live_blocks(), baseline + 4);
         assert_eq!(frames.home_block(serial), Some(home));
         assert_eq!(frames.home_block(temporary_serial), Some((temporary, 16)));
-        frames.suspend_for_filter(filter, &mut operands);
+        frames.suspend_for_filter(filter, &mut operands, &mut unwinds);
         frames.push_frame(
             BasePointer::default(),
             method,
@@ -515,7 +536,7 @@ mod tests {
             Default::default(),
         );
         frames.frames[1].state.allocations.allocate(8).unwrap();
-        frames.suspend_for_filter(filter, &mut operands);
+        frames.suspend_for_filter(filter, &mut operands, &mut unwinds);
         assert_eq!(frames.suspended_filters().len(), 2);
         frames.clear_suspended();
         assert_eq!(frames.suspended_filters().len(), 0);

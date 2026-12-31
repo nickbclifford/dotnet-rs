@@ -1232,11 +1232,13 @@ impl<'a, 'gc> VesInternals<'gc> for VesContext<'a, 'gc> {
         let segment = self.call_state.native.split_off(first);
         self.call_state.suspended_native.push(segment);
         self.frame_stack
-            .suspend_for_filter(filter, self.evaluation_stack);
+            .suspend_for_filter(filter, self.evaluation_stack, self.handler_unwinds);
     }
 
     fn resume_from_filter(&mut self) -> dotnet_vm_data::FilterState<'gc> {
-        let filter = self.frame_stack.resume_from_filter(self.evaluation_stack);
+        let filter = self
+            .frame_stack
+            .resume_from_filter(self.evaluation_stack, self.handler_unwinds);
         let base = filter.handler.frame_index + 1;
         let segment = self
             .call_state

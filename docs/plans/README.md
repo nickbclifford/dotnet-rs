@@ -222,15 +222,6 @@ Evidence and IDs (p01…, R01…) are defined in the
   `InvalidProgramException` and `TypeLoadException` of a rejected runtime-async body. `dotnet` gives each a nonzero
   value, such as `0x80020012` for the division. An exception that a program creates with `new` has the right value
   ([evidence](evidence/43-deferred-activation.md#defects-reproduced)).
-- **A filter that runs while a `finally` is running, and leaves a protected block itself:** in `try { … } finally { try {
-  Boom(1); } catch (Exception) when (F()) { } }`, where `F` contains `try { return true; } finally { }` or a `catch`
-  that handles something, the VM stops with "EndFilter called but not in Filtering mode", status 1. `dotnet` runs it. The
-  same happens when the filter is in a method that the `finally` calls, and when `Boom` is called by a `finally` below the
-  filter's method; there some programs panic with "executing handler must contain its frame instruction pointer".
-  `resume_handler_unwind` (`crates/dotnet-vm/src/stack/context_ops.rs`), which ends the `leave` or `catch` inside `F`,
-  resumes the suspended unwind of the outer `finally`, although the filter between them is still running. In an
-  experiment, not resuming an unwind of the filter's frame or one below it while the filter is active made 28 small
-  programs match `dotnet`. The unwinds of frames that the filter suspended were not examined.
 - **Cost of a faulted task:** `Task.FromException` of a new exception takes 1.4 million instructions more than the
   exception alone, on .NET 10 and 11, and reading `Task.Exception` another 0.8 million. It is what a runtime-async
   method that throws, or `catch` with `Task.FromException`, mostly costs. The throw is not: throwing one frame up and

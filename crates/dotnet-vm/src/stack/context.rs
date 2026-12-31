@@ -1238,7 +1238,8 @@ pub struct ThreadContext<'gc> {
     pub frame_stack: FrameStack<'gc>,
     pub exception_mode: ExceptionState<'gc>,
     pub current_intrinsic: Option<crate::CollectableMethodDescription>,
-    /// Handler unwinds suspended by control flow inside a handler, innermost last.
+    /// Handler unwinds suspended by control flow inside a handler, innermost last. While a filter
+    /// runs these are the ones it started; the others are in its `SuspendedFilter`.
     pub handler_unwinds: Vec<dotnet_vm_data::SavedHandlerUnwind<'gc>>,
     pub call_state: CallState<'gc>,
 }

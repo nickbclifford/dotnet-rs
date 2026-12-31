@@ -663,8 +663,8 @@ pub trait VesInternals<'gc> {
         &mut self,
         contexts: dotnet_vm_data::ThreadContexts<'gc>,
     ) -> Result<(), VmError>;
-    /// Detach the frames, operands and native calls above the frame that owns `filter`, so its
-    /// filter block runs as the top of the stack.
+    /// Detach the frames, operands and native calls above the frame that owns `filter`, and all
+    /// saved handler unwinds, so its filter block runs as the top of the stack.
     fn suspend_for_filter(&mut self, filter: dotnet_vm_data::FilterState<'gc>);
     /// Reattach what the innermost running filter detached and return that filter.
     fn resume_from_filter(&mut self) -> dotnet_vm_data::FilterState<'gc>;

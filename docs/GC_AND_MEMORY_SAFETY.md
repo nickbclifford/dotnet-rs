@@ -514,6 +514,7 @@ The aligned static-reference atomic path has a known provenance limitation under
 `handler_unwinds: Vec<SavedHandlerUnwind<'gc>>` is the `Collect`-traced interpreter state that
 survives safe points: the saved unwind states for nested `leave`/`finally` transitions, including
 those inside the context restore of a directly called runtime-async method, innermost last. It is empty during normal execution.
+While a filter runs, the unwinds that it interrupted are held, and traced, in its `SuspendedFilter`.
 
 ### `VesContext` continuation API
 

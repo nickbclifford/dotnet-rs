@@ -439,14 +439,18 @@ impl<'gc> EvaluationStack<'gc> {
     }
 }
 
-/// Execution detached while an exception filter runs: the filter, and the frames and operands
-/// that were above the frame owning it. They stay live, and return when the filter ends.
+/// Execution detached while an exception filter runs: the filter, the frames and operands that
+/// were above the frame owning it, and every handler unwind that was in progress. They stay
+/// live, and return when the filter ends.
 #[derive(Collect)]
 #[collect(no_drop)]
 pub struct SuspendedFilter<'gc> {
     pub filter: crate::FilterState<'gc>,
     frames: Vec<StackFrame<'gc>>,
     operands: Vec<StackValue<'gc>>,
+    /// Also those of the filter's frame and the frames below it. They stay on the frame stack,
+    /// but control only returns to their handlers after the filter has ended.
+    handler_unwinds: Vec<crate::SavedHandlerUnwind<'gc>>,
 }
 
 impl<'gc> SuspendedFilter<'gc> {
@@ -875,10 +879,13 @@ impl<'gc> FrameStack<'gc> {
 
     /// Detach the frames above the one that owns `filter`, with the operands at and above that
     /// frame's stack base, so the filter block runs on an empty operand stack as the top frame.
+    /// All `handler_unwinds` go too: what the filter leaves or catches is never inside their
+    /// handlers, and the frames that the filter calls get the indices of the detached ones.
     pub fn suspend_for_filter(
         &mut self,
         filter: crate::FilterState<'gc>,
         operands: &mut EvaluationStack<'gc>,
+        handler_unwinds: &mut Vec<crate::SavedHandlerUnwind<'gc>>,
     ) {
         let index = filter.handler.frame_index;
         let base = self.frames[index].base.stack.as_usize();
@@ -886,14 +893,16 @@ impl<'gc> FrameStack<'gc> {
             filter,
             frames: self.frames.drain(index + 1..).collect(),
             operands: operands.stack.drain(base..).collect(),
+            handler_unwinds: std::mem::take(handler_unwinds),
         });
     }
 
-    /// Reattach what the innermost filter detached, discarding the operands the filter block
-    /// left behind. The filter's own frames must already be gone.
+    /// Reattach what the innermost filter detached, discarding the operands and handler unwinds
+    /// the filter left behind. The filter's own frames must already be gone.
     pub fn resume_from_filter(
         &mut self,
         operands: &mut EvaluationStack<'gc>,
+        handler_unwinds: &mut Vec<crate::SavedHandlerUnwind<'gc>>,
     ) -> crate::FilterState<'gc> {
         let suspended = self.suspended.pop().expect("no filter is running");
         let index = suspended.filter.handler.frame_index;
@@ -907,6 +916,7 @@ impl<'gc> FrameStack<'gc> {
         operands.stack.truncate(base);
         operands.stack.extend(suspended.operands);
         self.frames.extend(suspended.frames);
+        *handler_unwinds = suspended.handler_unwinds;
         suspended.filter
     }
 

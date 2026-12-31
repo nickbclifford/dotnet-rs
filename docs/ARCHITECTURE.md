@@ -166,7 +166,8 @@ Each thread's `EvaluationStack` (`crates/dotnet-vm-data/src/stack.rs`) keeps one
 `Vec<StackValue>` in its `stack` field. A frame's arguments, locals and evaluation-stack
 temporaries are consecutive slots in that `Vec`; the frame's `BasePointer` records the absolute
 slot index where each region starts. While an exception filter runs, the frames above the
-filter's frame and their slots are held in one `SuspendedFilter` record on the `FrameStack`:
+filter's frame, their slots and all saved handler unwinds are held in one `SuspendedFilter`
+record on the `FrameStack`:
 `FrameStack::suspend_for_filter` moves them out and `resume_from_filter` puts them back.
 
 A managed pointer is a `ManagedPtr` (`crates/dotnet-value/src/pointer/mod.rs`) with these fields:
