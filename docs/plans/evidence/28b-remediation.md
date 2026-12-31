@@ -3,7 +3,9 @@
 This is the compact evidence index for 28b. The [governing plan](../28b-trace-remediation.md)
 owns scope and outcomes; Protocol M (plan 28a working review `REVIEW.md`, never merged to main)
 owns capture commands and acceptance. Raw traces, full logs, Cargo JSON, exact lists, estimates,
-samples and binaries remain under ignored `target/perf-traces/28b/`; no raw artifacts are committed.
+samples and binaries were written under the ignored directory `target/perf-traces/28b/`.
+These local paths describe the capture host. A checkout contains the results below.
+For the final archive locations, see the [closure artifact index](#closure-artifact-index).
 The preflight smoke below is **not a row baseline** and supports no speedup claim.
 
 ## Capture-readiness preflight
@@ -13,7 +15,7 @@ The preflight smoke below is **not a row baseline** and supports no speedup clai
 - **Fixtures:** `cargo run -p xtask -- fixtures build` succeeded, 0 errors, 244 .NET warnings; 8,955 files under `target/debug/dotnet-fixtures`. `output-dir --profile debug` returned `target/debug/dotnet-fixtures`; cache key was `b55f1da4798bc211`. The benchmark's actual arithmetic fixture was also built and its exact one-body execution succeeded. The SDK build warnings are not Protocol M trace or Criterion warnings.
 - **Disk and idle host:** capture and `TMPDIR` are on `/home` (ext4), not `/tmp` tmpfs. At the smoke, `/home` had about 106 GiB free; `/tmp` had 3.7 GiB free (77% used); `TMPDIR` was `target/perf-traces/28b/preflight/tmp`. The 24-CPU host load was 1.69/2.29/2.82 before tracing and 2.33/2.21/2.64 before unprofiled timing. No Cargo/rustc/build/runner process was active before profile, time or stat. Persistent MSBuild/VBCSCompiler servers were sleeping in `futex_do_wait`; the VBCSCompiler CPU time stayed at 2 seconds across the idle confirmation. Snapshots are retained with the smoke.
 - **Perf access:** `perf_event_paranoid=2`, `perf_event_mlock_kb=516`, `perf_event_max_sample_rate=50000`. `perf stat` and `perf record` both succeeded without changing permissions. The profile used user callchains and passed quality checks.
-- **Fixture/matrix probes:** `cargo run -q -p xtask -- matrix test-features --format lines` passed all ten matrix legs (including the empty feature leg); `cargo run -q -p xtask -- verify-slots` verified 21 support-slot accessors. Commands and outputs are indexed under [preflight logs](../../../target/perf-traces/28b/preflight/logs/).
+- **Fixture/matrix probes:** `cargo run -q -p xtask -- matrix test-features --format lines` passed all ten matrix legs (including the empty feature leg); `cargo run -q -p xtask -- verify-slots` verified 21 support-slot accessors. Commands and outputs are indexed under `target/perf-traces/28b/preflight/logs/`.
 - **GNU time:** `/usr/bin/time` and `/bin/time` are not installed. For the smoke-only fixed-work peak-RSS observation, Linux `wait4(2)` reported the measured process's `ru_maxrss`; the exact helper, command and output are retained. This is a peak for one fixed-work process, not evidence about repeated cold-load growth. Do not treat a smoke RSS observation as a substitute for the per-PID `/proc` and cgroup monitoring required on repeated cold loops.
 
 ## Enabled profiling-binary inventory
@@ -26,7 +28,7 @@ Every listed ID below was selected from the exact package/target Cargo JSON exec
 | ST (`--no-default-features`) | `end_to_end` 25; `cold_start` 6; `metadata_load` 4; `runtime_primitives` 2; `substring` 2; `static_fields` 1; `runtime_type` 1 | 41 | All 7 full lists and 41 exact selectors passed; `end_to_end` has the same 25 unique ordinary IDs. `managed_ptr_serde` is excluded by its declared `multithreading` requirement. |
 | Counters (`--features bench-instrumentation`) | `end_to_end` 27 registrations / 25 unique IDs | 25 | Full and exact lists passed. Exact `gc` and `gc_cross_arena` each select two registrations, confirming the existing duplicate-ID issue; counts are not separated by assumption. |
 
-The default/ST/counters Cargo JSON and build diagnostics, executable hashes, full lists, and per-ID exact-list outputs are in [inventory artifacts](../../../target/perf-traces/28b/preflight/inventory/). Profile builds used `CARGO_BUILD_JOBS=2`, disk-backed `TMPDIR`, `RAYON_NUM_THREADS=4`, `RUSTFLAGS=-Cforce-frame-pointers=yes`, and unset `CARGO_ENCODED_RUSTFLAGS`; all completed without Rust build warnings. The profile wrapper's extra duplicated frame-pointer flag is separately represented in the smoke executable identity.
+The default/ST/counters Cargo JSON and build diagnostics, executable hashes, full lists, and per-ID exact-list outputs are in `target/perf-traces/28b/preflight/inventory/`. Profile builds used `CARGO_BUILD_JOBS=2`, disk-backed `TMPDIR`, `RAYON_NUM_THREADS=4`, `RUSTFLAGS=-Cforce-frame-pointers=yes`, and unset `CARGO_ENCODED_RUSTFLAGS`; all completed without Rust build warnings. The profile wrapper's extra duplicated frame-pointer flag is separately represented in the smoke executable identity.
 
 ## Protocol M smoke: default `end_to_end/arithmetic` (not a row baseline)
 
@@ -39,11 +41,11 @@ The trace and separate unprofiled Criterion time run used the same host, default
 
 The trace itself includes a profiled Criterion summary/change line as part of its sampled run. It is not the unprofiled result above; neither it nor the time run's change output is a matched Protocol M baseline or speedup. There is no 28b row baseline or optimization disposition in this preflight.
 
-Raw profile, inline streams, record and quality logs, both Criterion output sets, Cargo JSON, executable identities, exact commands, idle snapshots, instruction output, RSS observation and the full profile executable/list evidence are retained in [the ignored smoke directory](../../../target/perf-traces/28b/preflight/smoke/arithmetic/20261119T190258Z/). The directory is about 587 MiB; all raw artifacts remain ignored.
+Raw profile, inline streams, record and quality logs, both Criterion output sets, Cargo JSON, executable identities, exact commands, idle snapshots, instruction output, RSS observation and the full profile executable/list evidence are retained in `target/perf-traces/28b/preflight/smoke/arithmetic/20261119T190258Z/`. The directory is about 587 MiB; all raw artifacts remain ignored.
 
 ## Documentation and reference verification
 
-Preflight restores current finding links to actual headings (`1-descriptor-and-ownership-lifecycle`, `2-evaluation-stack-and-context-floor`, rows 3–8 to their current headings/explicit IDs) while preserving the descriptor/stack legacy aliases. `REVIEW.md#protocol-m-used-verbatim-by-all-capture-steps` remains the shared protocol anchor. The plan Status and queue note are **In progress**. `bash scripts/check_doc_drift.sh` passed 59 checks/0 failures, including its negative regression. `DOTNET_SKIP_BUILD=1 RUSTDOCFLAGS='-D rustdoc::broken_intra_doc_links' cargo doc --no-deps --no-default-features` passed the broken-link deny check; rustdoc still prints the pre-existing private-intra-doc-link warning at `crates/dotnet-vm/src/stack/managed_ptr_decode_cache.rs:71`. The explicit Markdown anchor check passed all eight current finding anchors, both retained legacy aliases, Protocol M, and the ledger references. Raw check logs are indexed under [preflight logs](../../../target/perf-traces/28b/preflight/logs/markdown-anchors.txt).
+Preflight restores current finding links to actual headings (`1-descriptor-and-ownership-lifecycle`, `2-evaluation-stack-and-context-floor`, rows 3–8 to their current headings/explicit IDs) while preserving the descriptor/stack legacy aliases. `REVIEW.md#protocol-m-used-verbatim-by-all-capture-steps` remains the shared protocol anchor. The plan Status and queue note are **In progress**. `bash scripts/check_doc_drift.sh` passed 59 checks/0 failures, including its negative regression. `DOTNET_SKIP_BUILD=1 RUSTDOCFLAGS='-D rustdoc::broken_intra_doc_links' cargo doc --no-deps --no-default-features` passed the broken-link deny check; rustdoc still prints the pre-existing private-intra-doc-link warning at `crates/dotnet-vm/src/stack/managed_ptr_decode_cache.rs:71`. The explicit Markdown anchor check passed all eight current finding anchors, both retained legacy aliases, Protocol M, and the ledger references. Raw check logs are indexed under `target/perf-traces/28b/preflight/logs/markdown-anchors.txt`.
 
 ## Instrumented wall and pause identities
 
@@ -70,8 +72,8 @@ frame-pointer flag. The plain before executable SHA-256 was
 `c56b5a1d1d6f679c6a8535f00e4703ffb60dba380a427d0514fa2177d31e9106` (build ID
 `49e448e6a38778a2f68fa75493bf51fe923aba7e`). Binaries, Cargo JSON, full/exact lists,
 idle records, commands, quality, raw/inline traces, snapshots, estimates and logs are under
-[before](../../../target/perf-traces/28b/identity/before/) and
-[after](../../../target/perf-traces/28b/identity/after/). The first profile build was intentionally
+`target/perf-traces/28b/identity/before/` and
+`target/perf-traces/28b/identity/after/`. The first profile build was intentionally
 stopped before recording to select a fresh Criterion home; the retained retry is the capture.
 
 Both sides used the exact Protocol M `profile_perf.sh bench --bench-target end_to_end --name ID
@@ -203,7 +205,7 @@ unit-separated histories, stale-history archival and snapshot isolation passed. 
 27 unique registrations. The current profiling executable's unfiltered `--bench --test` run completed
 26 bodies and reported one explicit unavailable cross-arena estimate, with no Criterion zero-time
 diagnostic. Logs, Cargo JSON and selected executable identity are indexed under
-[the current verification artifacts](../../../target/perf-traces/28b/absence/current/). Focused
+`target/perf-traces/28b/absence/current/`. Focused
 checks passed: metrics instrumentation tests 13/13, pause reporter tests 3/3, benchmark-package
 nextest 4/4 (none skipped), instrumented benchmark clippy with `-D warnings`, and rustfmt. A first
 unfiltered debug-profile attempt stopped at fixture setup because the benchmark project saw duplicate
@@ -217,7 +219,7 @@ completeness, repeated-cold memory growth, or a performance win.
 
 The fresh baseline is clean source `f26dd8078a4c116bd3b80cae7e9eb379b900afbe`, default MT,
 `profiling`, frame pointers, `RAYON_NUM_THREADS=4`. Raw commands, binaries, outputs and process/cgroup
-observations are under [cold-lifetime](../../../target/perf-traces/28b/cold-lifetime/). This is a
+observations are under `target/perf-traces/28b/cold-lifetime/`. This is a
 new row baseline, not the older 28a capture. Full and exact lists selected the six intended IDs.
 
 The unprofiled exact N=10 and N=20 attempts for both load-dominated modes were deliberately stopped
@@ -400,7 +402,7 @@ under `instrumented-timed-current-retry` and `instrumented-timed-exact-*`.
 
 ## Cold read options before loader initialization
 
-The before executable was built from the clean row-7 source at `026262812dad24b0636d3e64f603ed0c954c52f3`; the after executable contains the loader/runner changes in this worktree. Both used the default-MT `profiling` profile, frame pointers, `RAYON_NUM_THREADS=4`, and an unset `CARGO_ENCODED_RUSTFLAGS`. Exact plain-binary SHA-256 values are `5077cd6e95866d51264ba0309ea1a258a3c2767cc56ec9178875e8225b2852b2` before and `6d4a69c84d149807fe8b80e3f235691e8cf918522d46170f107f22725a64d568` after. Cargo JSON, build IDs, retained executables, full lists and six exact-list selections are in the [before captures](../../../target/perf-traces/28b/cold-options/before/) and [after captures](../../../target/perf-traces/28b/cold-options/after/).
+The before executable was built from the clean row-7 source at `026262812dad24b0636d3e64f603ed0c954c52f3`; the after executable contains the loader/runner changes in this worktree. Both used the default-MT `profiling` profile, frame pointers, `RAYON_NUM_THREADS=4`, and an unset `CARGO_ENCODED_RUSTFLAGS`. Exact plain-binary SHA-256 values are `5077cd6e95866d51264ba0309ea1a258a3c2767cc56ec9178875e8225b2852b2` before and `6d4a69c84d149807fe8b80e3f235691e8cf918522d46170f107f22725a64d568` after. Cargo JSON, build IDs, retained executables, full lists and six exact-list selections are in the `target/perf-traces/28b/cold-options/before/` and `target/perf-traces/28b/cold-options/after/`.
 
 Before, `cold_run` called `AssemblyLoader::new`, whose constructor parsed the embedded support library with production defaults and validated support before the caller applied its requested options. That validation resolved and cached CoreLib using those defaults as well. The later override therefore made the requested eager mode apply to the fixture and later dependencies, but left support and CoreLib lazy. After, `cold_run` calls `new_with_read_options`; the constructor stores options before `add_support_library`, support parsing inherits them except that support method signatures are forced eager, validation remains enabled, and CoreLib/subsequent dependency loads keep the selected options.
 
@@ -419,11 +421,11 @@ The paired unprofiled Criterion results are mean and 95% CI; the group ran 20 ef
 | load_dominated/lazy | 47.745 ms (47.574–47.912) | 48.805 ms (48.296–49.321) | 1,660,366,028 → 1,660,097,872 | 161,408 → 158,732 |
 | load_dominated/eager | 50.405 ms (50.185–50.630) | 65.288 ms (65.002–65.561) | 1,711,621,715 → 2,062,598,262 | 167,740 → 211,800 |
 
-The corrected eager path's longer times, extra instructions and approximately 42–43 MiB higher fixed-work peak RSS reflect eager support/CoreLib decoding that the old eager label did not perform. These are configuration-correction results, not speedups or equivalent-workload regressions. Lazy one-body instruction counts and RSS remain effectively level. Because the first lazy timing pair showed small non-overlapping arithmetic/load intervals, two additional arithmetic pairs (including reversed order) plus another JSON and load pair were captured under `lazy-rechecks/`. The arithmetic direction reversed in the last pair; JSON/load directions also differed between repeats. These small timing shifts have no matching instruction-work movement and are not a stable attributable cost; no speedup is claimed. Recheck means/CIs are retained in the [lazy rechecks](../../../target/perf-traces/28b/cold-options/lazy-rechecks/) directory.
+The corrected eager path's longer times, extra instructions and approximately 42–43 MiB higher fixed-work peak RSS reflect eager support/CoreLib decoding that the old eager label did not perform. These are configuration-correction results, not speedups or equivalent-workload regressions. Lazy one-body instruction counts and RSS remain effectively level. Because the first lazy timing pair showed small non-overlapping arithmetic/load intervals, two additional arithmetic pairs (including reversed order) plus another JSON and load pair were captured under `lazy-rechecks/`. The arithmetic direction reversed in the last pair; JSON/load directions also differed between repeats. These small timing shifts have no matching instruction-work movement and are not a stable attributable cost; no speedup is claimed. Recheck means/CIs are retained in the `target/perf-traces/28b/cold-options/lazy-rechecks/` directory.
 
 For the repeated timed loops, the sampled maximum single benchmark-process RSS (before → after, KiB) was arithmetic lazy 137,428 → 136,212, arithmetic eager 137,096 → 193,260, JSON lazy 158,324 → 162,052, JSON eager 148,716 → 193,764, load lazy 163,468 → 151,824, and load eager 163,672 → 212,856. Sampled parent-plus-child peak RSS sums (KiB) were respectively 272,768 → 271,172; 273,112 → 328,240; 287,040 → 289,856; 290,552 → 348,356; 312,640 → 300,664; and 311,820 → 364,236. Each iteration launches a fresh child and includes cold first method use; these measurements do not pool warm steady-state work.
 
-This host has no `/usr/bin/time` executable. The first fixed-work `/usr/bin/time -v` attempt failed and is preserved at `before/attempts/arithmetic-lazy-time-command-unavailable/`; accepted runs use the same exact fixed-work selector under the tree monitor, which records `/proc` RSS, cgroup peaks, and `RUSAGE_CHILDREN`, in addition to the repeated-loop process-tree samples above. The monitor exited 0 for all 12 accepted fixed-work/timed selections. The [capture summary](../../../target/perf-traces/28b/cold-options/capture-summary.txt) is the compact 12-selection check; the separate capture verifier found 0 issues (exact/full IDs, successful `--test`, nonempty quality-OK traces, Criterion intervals, five instruction repetitions and monitor exits).
+This host has no `/usr/bin/time` executable. The first fixed-work `/usr/bin/time -v` attempt failed and is preserved at `before/attempts/arithmetic-lazy-time-command-unavailable/`; accepted runs use the same exact fixed-work selector under the tree monitor, which records `/proc` RSS, cgroup peaks, and `RUSAGE_CHILDREN`, in addition to the repeated-loop process-tree samples above. The monitor exited 0 for all 12 accepted fixed-work/timed selections. The `target/perf-traces/28b/cold-options/capture-summary.txt` is the compact 12-selection check; the separate capture verifier found 0 issues (exact/full IDs, successful `--test`, nonempty quality-OK traces, Criterion intervals, five instruction repetitions and monitor exits).
 
 ## Descriptor ownership investigation (in progress)
 
@@ -497,7 +499,7 @@ non-target measurement windows; those affected cases need clean recapture before
 
 The profile smoke passed (`[quality] OK`, 75,960 samples), and default/ST, counter and
 cold-start executable lists and Cargo JSON identities are retained with the pending capture at
-[descriptor investigation](../../../target/perf-traces/28b/descriptor/). A first smoke build
+`target/perf-traces/28b/descriptor/`. A first smoke build
 failed because the shared target retained a build script compiled against a removed old checkout;
 the retry used `target/28b-shutdown` with the correct current manifest path and passed. The
 separate counters lane lacks warm-resource snapshots by design. Complete the remaining fresh
@@ -1258,7 +1260,7 @@ The borrowed-key candidate is refuted and reverted: matched dispatch and generic
 ## Evaluation-stack baseline investigation
 
 Fresh, not-yet-paired captures are retained under
-[`target/perf-traces/28b/row2-before/`](../../../target/perf-traces/28b/row2-before/).
+`target/perf-traces/28b/row2-before/`.
 They are not a disposition or evidence of improvement. The Cargo JSON-selected default and ST
 binaries, hashes, full/exact lists, fixture identities, trace/quality logs, unprofiled Criterion
 estimates, instructions and fixed-work RSS are retained there. Runs used four Rayon workers,
