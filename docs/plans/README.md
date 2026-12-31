@@ -231,11 +231,6 @@ Evidence and IDs (p01…, R01…) are defined in the
   resumes the suspended unwind of the outer `finally`, although the filter between them is still running. In an
   experiment, not resuming an unwind of the filter's frame or one below it while the filter is active made 28 small
   programs match `dotnet`. The unwinds of frames that the filter suspended were not examined.
-- **A failed type initializer under `MethodInfo.Invoke` with `DoNotWrapExceptions`:** when the call is inside
-  `try { … } finally { … }` of the calling method, the VM stops with "native caller changed", status 1, and the `finally`
-  does not run. `dotnet` runs it, and the caller catches the `TypeInitializationException`. Without the flag both agree. The
-  `Invoke` activation is probably still on its frame when the handler starts: `unwind` retires a frame's activations
-  only on reaching the target or removing a frame.
 - **Cost of a faulted task:** `Task.FromException` of a new exception takes 1.4 million instructions more than the
   exception alone, on .NET 10 and 11, and reading `Task.Exception` another 0.8 million. It is what a runtime-async
   method that throws, or `catch` with `Task.FromException`, mostly costs. The throw is not: throwing one frame up and

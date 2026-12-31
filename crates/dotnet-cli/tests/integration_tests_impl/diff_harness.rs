@@ -1322,6 +1322,10 @@ diff_test!(
     "tests/fixtures/exceptions/filter_throws_inside_finally_42.cs"
 );
 diff_test!(
+    exceptions_invoke_initializer_failure_matches_dotnet,
+    "tests/fixtures/exceptions/invoke_initializer_failure_42.cs"
+);
+diff_test!(
     exceptions_nested_finally_replacement_matches_dotnet,
     "tests/fixtures/exceptions/nested_finally_42.cs"
 );

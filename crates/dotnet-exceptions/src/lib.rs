@@ -579,6 +579,18 @@ impl ExceptionHandlingSystem {
         ctx.evaluation_stack_mut().truncate(operand_base);
     }
 
+    /// Ends the native calls that the frame made and the exception has left. The frame's handlers
+    /// can only start after that: a handler moves the instruction pointer and calls other
+    /// methods, and a native call that is still active expects its call site to be current.
+    fn retire_native_calls<'gc>(ctx: &mut dyn ExceptionContext<'gc>, frame_index: usize) {
+        let frame = &ctx.frame_stack().frames[frame_index];
+        let caller = FrameAddress {
+            segment: frame.segment,
+            frame: frame.identity,
+        };
+        ctx.unwind_native_at(caller);
+    }
+
     fn is_exiting_section(section: &ProtectedSection, ip: usize, target: UnwindTarget) -> bool {
         let in_try = section.instructions.contains(&ip);
 
@@ -671,6 +683,9 @@ impl ExceptionHandlingSystem {
 
         // Unwind from the cursor's frame down to the last frame
         for frame_index in (last_frame..=cursor.frame_index).rev() {
+            if exception.is_some() {
+                Self::retire_native_calls(ctx, frame_index);
+            }
             let (entry_failed, ip, exceptions) = {
                 let frame = &ctx.frame_stack().frames[frame_index];
                 (
@@ -820,15 +835,6 @@ impl ExceptionHandlingSystem {
             };
         }
 
-        if exception.is_some()
-            && let Some(frame) = ctx.frame_stack().frames.get(target_frame)
-        {
-            ctx.unwind_native_at(dotnet_vm_data::FrameAddress {
-                segment: frame.segment,
-                frame: frame.identity,
-            });
-        }
-
         // An unwind that was running code of a frame below goes on when the task is delivered.
         if matches!(target, UnwindTarget::Task(_)) {
             ctx.discard_handler_unwinds_from(target_frame);
@@ -844,6 +850,7 @@ impl ExceptionHandlingSystem {
 
         // We have successfully unwound to the target!
         if target == UnwindTarget::Filter {
+            Self::retire_native_calls(ctx, target_frame);
             return self.complete_nested_filter_unwind(ctx, gc);
         }
 
