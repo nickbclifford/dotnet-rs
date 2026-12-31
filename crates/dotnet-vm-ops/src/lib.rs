@@ -22,8 +22,8 @@ pub use ops::{
     ArgumentOps, CallArgumentBufferOps, DelegateIntrinsicHost, EvalStackOps, ExceptionContext,
     ExceptionOps, LoaderOps, LocalOps, MemoryOps, PInvokeContext, RawMemoryOps, ReflectionBaseOps,
     ReflectionOps, ResolutionOps, SimdCapabilityOps, SimdIntrinsicHost, SpanBaseOps, StackOps,
-    StringIntrinsicHost, StringStackOps, SupportSlotOps, ThreadOps, ThreadingBaseOps,
-    TypeLayoutOps, TypedStackOps, UnsafeBaseOps, VariableOps, VesBaseOps, VesInternals,
+    StringStackOps, SupportSlotOps, ThreadOps, ThreadingBaseOps, TypeLayoutOps, TypedStackOps,
+    UnsafeBaseOps, VariableOps, VesBaseOps, VesInternals,
 };
 
 pub mod primitive_widening;

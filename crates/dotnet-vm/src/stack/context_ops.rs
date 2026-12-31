@@ -360,14 +360,18 @@ impl<'a, 'gc> dotnet_intrinsics_delegates::DelegateInvokeHost<'gc> for VesContex
 
 impl<'a, 'gc> dotnet_intrinsics_string::IntrinsicStringHost<'gc> for VesContext<'a, 'gc> {
     #[inline]
-    fn string_with_span_data<R, F: FnOnce(&[u8]) -> R>(
+    fn with_char_span_bytes<R>(
         &self,
-        span: Object<'_>,
-        element_type: TypeDescription,
-        element_size: usize,
-        f: F,
+        span: Object<'gc>,
+        f: impl FnOnce(&[u8]) -> R,
     ) -> Result<R, IntrinsicError> {
-        dotnet_intrinsics_span::helpers::with_span_data(self, span, element_type, element_size, f)
+        dotnet_intrinsics_span::helpers::with_span_data(
+            self,
+            span,
+            TypeDescription::NULL,
+            size_of::<u16>(),
+            f,
+        )
     }
 }
 

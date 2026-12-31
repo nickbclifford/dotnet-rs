@@ -8,9 +8,7 @@ use dotnet_types::{
 use dotnet_utils::ByteOffset;
 use dotnet_value::{object::HeapStorage, with_string};
 use dotnet_vm_data::StepResult;
-use dotnet_vm_ops::ops::{
-    ExceptionOps, LoaderOps, RawMemoryOps, StringIntrinsicHost, TypedStackOps,
-};
+use dotnet_vm_ops::ops::{ExceptionOps, LoaderOps, RawMemoryOps, StringStackOps, TypedStackOps};
 
 /// System.String::get_Chars(int)
 #[dotnet_intrinsic("char System.String::get_Chars(int)")]
@@ -100,7 +98,7 @@ pub fn intrinsic_string_get_raw_data<'gc, T: TypedStackOps<'gc> + ExceptionOps<'
 }
 
 #[dotnet_intrinsic_field("static string System.String::Empty")]
-pub fn intrinsic_field_string_empty<'gc, T: StringIntrinsicHost<'gc>>(
+pub fn intrinsic_field_string_empty<'gc, T: StringStackOps<'gc>>(
     ctx: &mut T,
     _field: FieldDescription,
     _type_generics: dotnet_types::generics::GenericArgs,
@@ -111,7 +109,10 @@ pub fn intrinsic_field_string_empty<'gc, T: StringIntrinsicHost<'gc>>(
 }
 
 #[dotnet_intrinsic_field("int System.String::_stringLength")]
-pub fn intrinsic_field_string_length<'gc, T: StringIntrinsicHost<'gc>>(
+pub fn intrinsic_field_string_length<
+    'gc,
+    T: TypedStackOps<'gc> + ExceptionOps<'gc> + RawMemoryOps<'gc>,
+>(
     ctx: &mut T,
     _field: FieldDescription,
     _type_generics: dotnet_types::generics::GenericArgs,

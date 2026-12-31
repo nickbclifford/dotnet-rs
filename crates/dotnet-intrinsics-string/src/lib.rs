@@ -5,17 +5,15 @@
 //! indexing and length accessors, equality and hashing, and slicing and search.
 //! The span crate registers the implicit conversion from string to `ReadOnlySpan<char>`.
 //!
-//! ## Host Trait
-//!
-//! VM contexts integrating these handlers implement [`IntrinsicStringHost<'gc>`].
-//! It adds scoped access to span backing bytes for string constructors and concatenation.
+//! Constructors and concatenation that accept `ReadOnlySpan<char>` use
+//! [`IntrinsicStringHost`] to access the span's backing bytes.
 //!
 //! See `docs/BUILD_TIME_CODE_GENERATION.md` for how `#[dotnet_intrinsic]`
 //! handlers are discovered and wired into generated intrinsic dispatch tables.
 
-use dotnet_types::{TypeDescription, error::IntrinsicError};
+use dotnet_types::error::IntrinsicError;
 use dotnet_value::object::Object;
-use dotnet_vm_ops::{NULL_REF_MSG, ops::StringIntrinsicHost as VmStringIntrinsicHost};
+use dotnet_vm_ops::NULL_REF_MSG;
 
 pub mod accessors;
 pub mod constructors;
@@ -24,13 +22,12 @@ pub mod operations;
 pub mod search;
 pub(crate) mod simd;
 
-pub trait IntrinsicStringHost<'gc>: VmStringIntrinsicHost<'gc> {
-    fn string_with_span_data<R, F: FnOnce(&[u8]) -> R>(
+/// Scoped access to the native-endian UTF-16 bytes of a `ReadOnlySpan<char>`.
+pub trait IntrinsicStringHost<'gc> {
+    fn with_char_span_bytes<R>(
         &self,
-        span: Object<'_>,
-        element_type: TypeDescription,
-        element_size: usize,
-        f: F,
+        span: Object<'gc>,
+        f: impl FnOnce(&[u8]) -> R,
     ) -> Result<R, IntrinsicError>;
 }
 

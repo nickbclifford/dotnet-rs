@@ -1,10 +1,10 @@
 use crate::{
-    IntrinsicStringHost, NULL_REF_MSG,
+    NULL_REF_MSG,
     simd::{probe_all_ascii_whitespace, probe_index_of_char},
 };
 use dotnet_macros::dotnet_intrinsic;
 use dotnet_types::{generics::GenericLookup, members::MethodDescription};
-use dotnet_utils::GcScopeGuard;
+use dotnet_utils::{BorrowScopeOps, GcScopeGuard};
 use dotnet_value::{
     StackValue,
     object::{HeapStorage, ObjectRef},
@@ -13,7 +13,7 @@ use dotnet_value::{
 use dotnet_vm_data::StepResult;
 use dotnet_vm_ops::{
     effects::{NativeInvocation, NativeOperandView, NativeResult, NativeSelection, VmEffects},
-    ops::{ExceptionOps, RawMemoryOps, TypedStackOps},
+    ops::{ExceptionOps, RawMemoryOps, StringStackOps, TypedStackOps},
 };
 
 /// System.String::IndexOf(char)
@@ -146,7 +146,7 @@ fn substring_range(
 }
 
 /// Keep valid small copies synchronous; invalid operands are validated by the body.
-pub fn substring_select<'gc, T: IntrinsicStringHost<'gc>>(
+pub fn substring_select<'gc, T>(
     _ctx: &T,
     operands: NativeOperandView<'_, 'gc>,
     method: &MethodDescription,
@@ -593,7 +593,10 @@ mod substring_chunk_tests {
 
 /// System.String::Substring(int)
 /// System.String::Substring(int, int)
-pub fn intrinsic_string_substring<'gc, T: IntrinsicStringHost<'gc>>(
+pub fn intrinsic_string_substring<
+    'gc,
+    T: StringStackOps<'gc> + ExceptionOps<'gc> + BorrowScopeOps,
+>(
     ctx: &mut T,
     method: MethodDescription,
     _generics: &GenericLookup,
@@ -633,10 +636,7 @@ pub fn intrinsic_string_substring<'gc, T: IntrinsicStringHost<'gc>>(
             let mut offset = 0;
             while offset < l {
                 let current_chunk = {
-                    let _gc_scope = GcScopeGuard::enter(
-                        ctx.as_borrow_scope(),
-                        ctx.as_borrow_scope().gc_ready_token(),
-                    );
+                    let _gc_scope = GcScopeGuard::enter(ctx, ctx.gc_ready_token());
                     let inner = handle.borrow();
                     match &inner.storage {
                         HeapStorage::Str(s) => {
@@ -698,7 +698,7 @@ pub fn intrinsic_string_is_null_or_empty<'gc, T: TypedStackOps<'gc>>(
 
 const WHITESPACE_CHUNK_SIZE: usize = dotnet_vm_ops::effects::BULK_CHUNK_SIZE / 2;
 
-pub fn whitespace_select<'gc, T: TypedStackOps<'gc> + RawMemoryOps<'gc>>(
+pub fn whitespace_select<'gc, T>(
     _ctx: &T,
     operands: NativeOperandView<'_, 'gc>,
     _method: &MethodDescription,
@@ -769,7 +769,7 @@ pub async fn whitespace_async(mut fx: VmEffects) -> NativeResult {
     fx.vm().await?.push_bool(true)
 }
 
-pub fn intrinsic_string_is_null_or_white_space<'gc, T: TypedStackOps<'gc> + RawMemoryOps<'gc>>(
+pub fn intrinsic_string_is_null_or_white_space<'gc, T: TypedStackOps<'gc> + BorrowScopeOps>(
     ctx: &mut T,
     _method: MethodDescription,
     _generics: &GenericLookup,
@@ -804,10 +804,7 @@ pub fn intrinsic_string_is_null_or_white_space<'gc, T: TypedStackOps<'gc> + RawM
             while offset < len {
                 let current_chunk_size = std::cmp::min(len - offset, CHUNK_SIZE);
                 {
-                    let _gc_scope = GcScopeGuard::enter(
-                        ctx.as_borrow_scope(),
-                        ctx.as_borrow_scope().gc_ready_token(),
-                    );
+                    let _gc_scope = GcScopeGuard::enter(ctx, ctx.gc_ready_token());
                     let inner = handle.borrow();
                     match &inner.storage {
                         HeapStorage::Str(s) => {

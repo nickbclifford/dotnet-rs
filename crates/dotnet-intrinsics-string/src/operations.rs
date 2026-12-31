@@ -3,10 +3,8 @@ use crate::{
     simd::probe_sequence_equal_u16,
 };
 use dotnet_macros::dotnet_intrinsic;
-use dotnet_types::{
-    TypeDescription, error::IntrinsicError, generics::GenericLookup, members::MethodDescription,
-};
-use dotnet_utils::GcScopeGuard;
+use dotnet_types::{error::IntrinsicError, generics::GenericLookup, members::MethodDescription};
+use dotnet_utils::{BorrowScopeOps, GcScopeGuard};
 use dotnet_value::{
     StackValue,
     object::{HeapStorage, Object, ObjectHandle, ObjectRef},
@@ -15,7 +13,7 @@ use dotnet_vm_data::StepResult;
 use dotnet_vm_ops::effects::{
     NativeInvocation, NativeOperandView, NativeResult, NativeSelection, VmEffects,
 };
-use dotnet_vm_ops::ops::{ExceptionOps, MemoryOps, RawMemoryOps, TypedStackOps};
+use dotnet_vm_ops::ops::{ExceptionOps, MemoryOps, StringStackOps, TypedStackOps};
 
 const SPAN_COPY_CHUNK_SIZE: usize = 1024;
 
@@ -36,17 +34,14 @@ where
     Ok(())
 }
 
-fn extend_from_string_chunk<'gc, T: RawMemoryOps<'gc>>(
+fn extend_from_string_chunk<'gc, T: BorrowScopeOps>(
     ctx: &T,
     handle: ObjectHandle<'gc>,
     offset: usize,
     chunk_len: usize,
     dest: &mut Vec<u16>,
 ) -> bool {
-    let _gc_scope = GcScopeGuard::enter(
-        ctx.as_borrow_scope(),
-        ctx.as_borrow_scope().gc_ready_token(),
-    );
+    let _gc_scope = GcScopeGuard::enter(ctx, ctx.gc_ready_token());
     let inner = handle.borrow();
     match &inner.storage {
         HeapStorage::Str(s) => {
@@ -91,7 +86,7 @@ fn string_slices_equal_with_comparison(a: &[u16], b: &[u16], ignore_case: bool) 
 const EQUALITY_CHUNK_SIZE: usize = dotnet_vm_ops::effects::BULK_CHUNK_SIZE / 2;
 
 /// Only equal-length, distinct large strings need a resumable comparison.
-pub fn string_equals_select<'gc, T: TypedStackOps<'gc> + RawMemoryOps<'gc>>(
+pub fn string_equals_select<'gc, T>(
     _ctx: &T,
     operands: NativeOperandView<'_, 'gc>,
     _method: &MethodDescription,
@@ -172,7 +167,7 @@ pub async fn string_equals_async(mut fx: VmEffects) -> NativeResult {
     fx.vm().await?.push_bool(true)
 }
 
-pub fn intrinsic_string_equals<'gc, T: TypedStackOps<'gc> + RawMemoryOps<'gc>>(
+pub fn intrinsic_string_equals<'gc, T: TypedStackOps<'gc>>(
     ctx: &mut T,
     _method: MethodDescription,
     _generics: &GenericLookup,
@@ -249,7 +244,7 @@ pub fn intrinsic_string_equals<'gc, T: TypedStackOps<'gc> + RawMemoryOps<'gc>>(
     "static bool System.String::Equals(string, string, valuetype System.StringComparison)"
 )]
 #[dotnet_intrinsic("bool System.String::Equals(string, valuetype System.StringComparison)")]
-pub fn intrinsic_string_equals_comparison<'gc, T: TypedStackOps<'gc> + RawMemoryOps<'gc>>(
+pub fn intrinsic_string_equals_comparison<'gc, T: TypedStackOps<'gc>>(
     ctx: &mut T,
     _method: MethodDescription,
     _generics: &GenericLookup,
@@ -292,10 +287,7 @@ pub fn intrinsic_string_equals_comparison<'gc, T: TypedStackOps<'gc> + RawMemory
 /// with `value` using the provided comparison mode. dotnet-rs currently maps all comparison
 /// modes to ordinal behavior with optional ASCII case-folding for `*IgnoreCase` variants.
 #[dotnet_intrinsic("bool System.String::StartsWith(string, valuetype System.StringComparison)")]
-pub fn intrinsic_string_starts_with_comparison<
-    'gc,
-    T: TypedStackOps<'gc> + ExceptionOps<'gc> + RawMemoryOps<'gc>,
->(
+pub fn intrinsic_string_starts_with_comparison<'gc, T: TypedStackOps<'gc> + ExceptionOps<'gc>>(
     ctx: &mut T,
     _method: MethodDescription,
     _generics: &GenericLookup,
@@ -364,10 +356,7 @@ pub fn intrinsic_string_starts_with_comparison<
 /// with `value` using the provided comparison mode. dotnet-rs currently maps all comparison
 /// modes to ordinal behavior with optional ASCII case-folding for `*IgnoreCase` variants.
 #[dotnet_intrinsic("bool System.String::EndsWith(string, valuetype System.StringComparison)")]
-pub fn intrinsic_string_ends_with_comparison<
-    'gc,
-    T: TypedStackOps<'gc> + ExceptionOps<'gc> + RawMemoryOps<'gc>,
->(
+pub fn intrinsic_string_ends_with_comparison<'gc, T: TypedStackOps<'gc> + ExceptionOps<'gc>>(
     ctx: &mut T,
     _method: MethodDescription,
     _generics: &GenericLookup,
@@ -434,7 +423,10 @@ pub fn intrinsic_string_ends_with_comparison<
 #[dotnet_intrinsic(
     "static string System.String::Concat(System.ReadOnlySpan<char>, System.ReadOnlySpan<char>, System.ReadOnlySpan<char>)"
 )]
-pub fn intrinsic_string_concat_three_spans<'gc, T: IntrinsicStringHost<'gc>>(
+pub fn intrinsic_string_concat_three_spans<
+    'gc,
+    T: IntrinsicStringHost<'gc> + StringStackOps<'gc>,
+>(
     ctx: &mut T,
     _method: MethodDescription,
     _generics: &GenericLookup,
@@ -444,15 +436,13 @@ pub fn intrinsic_string_concat_three_spans<'gc, T: IntrinsicStringHost<'gc>>(
     let arg0 = ctx.peek_stack_at(2);
 
     let copy_span_chunked =
-        |ctx: &mut T, span: Object, dest: &mut Vec<u16>| -> Result<(), StepResult> {
+        |ctx: &T, span: Object<'gc>, dest: &mut Vec<u16>| -> Result<(), StepResult> {
             let len = ctx
-                .string_with_span_data(span.clone(), TypeDescription::NULL, 2, |slice| {
-                    slice.len() / 2
-                })
+                .with_char_span_bytes(span.clone(), |slice| slice.len() / 2)
                 .map_err(|e| StepResult::Error(e.into()))?;
 
             run_chunked_copy(len, |offset, chunk_len| {
-                ctx.string_with_span_data(span.clone(), TypeDescription::NULL, 2, |slice| {
+                ctx.with_char_span_bytes(span.clone(), |slice| {
                     let start = offset * 2;
                     let end = start + (chunk_len * 2);
                     if let Some(chunk_bytes) = slice.get(start..end) {
@@ -464,7 +454,7 @@ pub fn intrinsic_string_concat_three_spans<'gc, T: IntrinsicStringHost<'gc>>(
             Ok(())
         };
 
-    let extract_chars = |ctx: &mut T, arg: StackValue<'gc>| -> Result<Vec<u16>, StepResult> {
+    let extract_chars = |ctx: &T, arg: StackValue<'gc>| -> Result<Vec<u16>, StepResult> {
         match arg {
             StackValue::ValueType(span) => {
                 let mut chars = Vec::new();
@@ -517,7 +507,7 @@ pub fn intrinsic_string_concat_three_spans<'gc, T: IntrinsicStringHost<'gc>>(
 #[dotnet_intrinsic("static void System.String::CopyStringContent(string, int, string)")]
 pub fn intrinsic_string_copy_string_content<
     'gc,
-    T: TypedStackOps<'gc> + ExceptionOps<'gc> + MemoryOps<'gc> + RawMemoryOps<'gc>,
+    T: TypedStackOps<'gc> + ExceptionOps<'gc> + MemoryOps<'gc> + BorrowScopeOps,
 >(
     ctx: &mut T,
     _method: MethodDescription,
@@ -560,10 +550,7 @@ pub fn intrinsic_string_copy_string_content<
         let mut err = false;
         {
             let gc = ctx.gc_with_token(&ctx.no_active_borrows_token());
-            let _gc_scope = GcScopeGuard::enter(
-                ctx.as_borrow_scope(),
-                ctx.as_borrow_scope().gc_ready_token(),
-            );
+            let _gc_scope = GcScopeGuard::enter(ctx, ctx.gc_ready_token());
             let mut dest_heap =
                 dotnet_utils::gc::ThreadSafeLock::borrow_mut(dest_handle, gc.mutation());
             match &mut dest_heap.storage {

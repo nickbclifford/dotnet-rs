@@ -1,6 +1,6 @@
 use crate::{IntrinsicStringHost, extend_from_utf16_ne_bytes, push_string_or_empty};
 use dotnet_macros::dotnet_intrinsic;
-use dotnet_types::{TypeDescription, generics::GenericLookup, members::MethodDescription};
+use dotnet_types::{generics::GenericLookup, members::MethodDescription};
 use dotnet_value::{
     StackValue,
     object::{HeapStorage, Object, ObjectRef},
@@ -14,7 +14,7 @@ use dotnet_vm_ops::{
     ops::{ExceptionOps, RawMemoryOps, StringStackOps, TypedStackOps},
 };
 
-fn parse_string_length<'gc, T: TypedStackOps<'gc> + ExceptionOps<'gc> + RawMemoryOps<'gc>>(
+fn parse_string_length<'gc, T: TypedStackOps<'gc> + ExceptionOps<'gc>>(
     ctx: &mut T,
     method: &MethodDescription,
 ) -> Result<usize, StepResult> {
@@ -56,13 +56,11 @@ fn parse_string_length<'gc, T: TypedStackOps<'gc> + ExceptionOps<'gc> + RawMemor
 }
 
 fn readonly_span_to_vec<'gc, T: IntrinsicStringHost<'gc>>(
-    ctx: &mut T,
+    ctx: &T,
     span: Object<'gc>,
 ) -> Result<Vec<u16>, StepResult> {
     let len = ctx
-        .string_with_span_data(span.clone(), TypeDescription::NULL, 2, |slice| {
-            slice.len() / 2
-        })
+        .with_char_span_bytes(span.clone(), |slice| slice.len() / 2)
         .map_err(|e| StepResult::Error(e.into()))?;
 
     let mut result = Vec::with_capacity(len);
@@ -71,7 +69,7 @@ fn readonly_span_to_vec<'gc, T: IntrinsicStringHost<'gc>>(
 
     while offset < len {
         let chunk_len = std::cmp::min(CHUNK_SIZE, len - offset);
-        ctx.string_with_span_data(span.clone(), TypeDescription::NULL, 2, |slice| {
+        ctx.with_char_span_bytes(span.clone(), |slice| {
             let start = offset * 2;
             let end = start + (chunk_len * 2);
             if let Some(chunk_bytes) = slice.get(start..end) {
@@ -90,10 +88,7 @@ fn readonly_span_to_vec<'gc, T: IntrinsicStringHost<'gc>>(
 
 /// System.String::FastAllocateString(int)
 #[dotnet_intrinsic("static string System.String::FastAllocateString(IntPtr)")]
-pub fn intrinsic_string_fast_allocate_string<
-    'gc,
-    T: StringStackOps<'gc> + ExceptionOps<'gc> + RawMemoryOps<'gc>,
->(
+pub fn intrinsic_string_fast_allocate_string<'gc, T: StringStackOps<'gc> + ExceptionOps<'gc>>(
     ctx: &mut T,
     method: MethodDescription,
     _generics: &GenericLookup,
@@ -110,7 +105,7 @@ pub fn intrinsic_string_fast_allocate_string<
 }
 
 /// Select large arrays; spans and invalid inputs retain the existing validation path.
-pub fn string_array_select<'gc, T: IntrinsicStringHost<'gc>>(
+pub fn string_array_select<'gc, T>(
     _ctx: &T,
     operands: NativeOperandView<'_, 'gc>,
     _method: &MethodDescription,
@@ -173,7 +168,10 @@ pub async fn string_array_async(mut fx: VmEffects) -> NativeResult {
     fx.vm().await?.push_new_string(chars)
 }
 
-pub fn intrinsic_string_ctor_char_array<'gc, T: IntrinsicStringHost<'gc>>(
+pub fn intrinsic_string_ctor_char_array<
+    'gc,
+    T: IntrinsicStringHost<'gc> + StringStackOps<'gc> + ExceptionOps<'gc> + RawMemoryOps<'gc>,
+>(
     ctx: &mut T,
     _method: MethodDescription,
     _generics: &GenericLookup,
@@ -227,7 +225,10 @@ pub fn intrinsic_string_ctor_char_array<'gc, T: IntrinsicStringHost<'gc>>(
 /// length, or a range past the end, throws `ArgumentOutOfRangeException`. One linear copy runs
 /// to completion without polling, as for `cpblk` (plan 16).
 #[dotnet_intrinsic("void System.String::.ctor(char[], int, int)")]
-pub fn intrinsic_string_ctor_char_array_range<'gc, T: IntrinsicStringHost<'gc>>(
+pub fn intrinsic_string_ctor_char_array_range<
+    'gc,
+    T: StringStackOps<'gc> + ExceptionOps<'gc> + RawMemoryOps<'gc>,
+>(
     ctx: &mut T,
     _method: MethodDescription,
     _generics: &GenericLookup,
@@ -287,7 +288,7 @@ pub fn intrinsic_string_ctor_char_array_range<'gc, T: IntrinsicStringHost<'gc>>(
 /// `ArgumentOutOfRangeException` for a negative count.
 const REPEAT_CHUNK_SIZE: usize = dotnet_vm_ops::effects::BULK_CHUNK_SIZE / 2;
 
-pub fn string_repeat_select<'gc, T: TypedStackOps<'gc> + ExceptionOps<'gc> + RawMemoryOps<'gc>>(
+pub fn string_repeat_select<'gc, T>(
     _ctx: &T,
     operands: NativeOperandView<'_, 'gc>,
     _method: &MethodDescription,
@@ -323,10 +324,7 @@ pub async fn string_repeat_async(mut fx: VmEffects) -> NativeResult {
     fx.vm().await?.push_new_string(chars)
 }
 
-pub fn intrinsic_string_ctor_char_count<
-    'gc,
-    T: StringStackOps<'gc> + ExceptionOps<'gc> + RawMemoryOps<'gc>,
->(
+pub fn intrinsic_string_ctor_char_count<'gc, T: StringStackOps<'gc> + ExceptionOps<'gc>>(
     ctx: &mut T,
     _method: MethodDescription,
     _generics: &GenericLookup,
@@ -360,7 +358,10 @@ pub fn intrinsic_string_ctor_char_count<
 
 /// `System.String::.ctor(System.ReadOnlySpan<char>)`
 #[dotnet_intrinsic("void System.String::.ctor(System.ReadOnlySpan<char>)")]
-pub fn intrinsic_string_ctor_readonly_span_char<'gc, T: IntrinsicStringHost<'gc>>(
+pub fn intrinsic_string_ctor_readonly_span_char<
+    'gc,
+    T: IntrinsicStringHost<'gc> + StringStackOps<'gc>,
+>(
     ctx: &mut T,
     _method: MethodDescription,
     _generics: &GenericLookup,
@@ -383,7 +384,7 @@ pub fn intrinsic_string_ctor_readonly_span_char<'gc, T: IntrinsicStringHost<'gc>
 
 /// System.String::.ctor(char*)
 #[dotnet_intrinsic("void System.String::.ctor(char*)")]
-pub fn intrinsic_string_ctor_char_ptr<'gc, T: StringStackOps<'gc> + RawMemoryOps<'gc>>(
+pub fn intrinsic_string_ctor_char_ptr<'gc, T: StringStackOps<'gc>>(
     ctx: &mut T,
     _method: MethodDescription,
     _generics: &GenericLookup,

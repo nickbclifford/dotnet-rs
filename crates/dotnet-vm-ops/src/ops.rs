@@ -725,34 +725,11 @@ pub trait VesInternals<'gc> {
 crate::trait_alias! {
     #[no_blanket_impl]
     pub trait StackOps<'gc> = TypedStackOps<'gc> + LocalOps<'gc> + ArgumentOps<'gc>;
-    /// Host contract for string intrinsic handlers.
-    ///
-    /// Required capabilities used by current handlers:
-    /// - stack reads/writes (`push`, `pop`, `drop_top`, `peek_stack_at`)
-    /// - exception throws (`throw_by_name_with_message`)
-    /// - raw/string memory access (`read_unaligned`, `write_unaligned`, `check_gc_safe_point`)
-    /// - allocation/boxing helpers (`new_object`, `new_vector`, `box_value`)
-    /// - method dispatch and type resolution (`return_frame`, `make_concrete`, `get_heap_description`)
-    pub trait StringIntrinsicHost<'gc> =
-        StringStackOps<'gc>
-        + ExceptionOps<'gc>
-        + RawMemoryOps<'gc>
-        + LoaderOps
-        + MemoryOps<'gc>;
     /// Host contract for `System.Runtime.Intrinsics` capability probe handlers.
-    ///
-    /// Required capabilities used by current handlers:
-    /// - typed stack result writes (`push_i32`)
-    /// - runtime SIMD capability probes (`Vector128`/`Vector256`)
     pub trait SimdIntrinsicHost<'gc> =
         TypedStackOps<'gc>
         + SimdCapabilityOps;
     /// Host contract for delegate intrinsic handlers.
-    ///
-    /// Required capabilities used by current handlers:
-    /// - reusable delegate call-argument storage
-    /// - exception throws for unsupported paths
-    /// - runtime method lookup/dispatch (`dispatch_method`, `lookup_method_by_index`)
     pub trait DelegateIntrinsicHost<'gc> =
         EvalStackOps<'gc>
         + CallArgumentBufferOps<'gc>
@@ -761,12 +738,6 @@ crate::trait_alias! {
         + MemoryOps<'gc>
         + ResolutionOps<'gc>;
     /// Host contract for span intrinsic handlers.
-    ///
-    /// Required capabilities used by current handlers:
-    /// - stack and local access (`peek_stack`, `drop_top`, `get_local`, `set_local`)
-    /// - pointer/data reads and writes (`read_unaligned`, `write_unaligned`)
-    /// - allocation and reflection helpers (`new_object`, `get_heap_description`)
-    /// - element type/layout resolution (`make_concrete`, `instance_field_layout`)
     pub trait SpanBaseOps<'gc> =
         TypedStackOps<'gc>
         + ExceptionOps<'gc>
@@ -775,12 +746,6 @@ crate::trait_alias! {
         + RawMemoryOps<'gc>
         + ResolutionOps<'gc>;
     /// Host contract for unsafe intrinsic handlers.
-    ///
-    /// Required capabilities used by current handlers:
-    /// - raw pointer stack conversions (`pop`, `push_ptr`, `push_managed_ptr`)
-    /// - memory safety checks and raw reads/writes (`read_bytes`, `write_bytes`)
-    /// - runtime type sizing/layout (`make_concrete`, `instance_field_layout`)
-    /// - object/reference helpers (`new_object`, `get_heap_description`)
     pub trait UnsafeBaseOps<'gc> =
         TypedStackOps<'gc>
         + ExceptionOps<'gc>
@@ -789,12 +754,6 @@ crate::trait_alias! {
         + ResolutionOps<'gc>;
 
     /// Host contract for threading intrinsic handlers.
-    ///
-    /// Required capabilities used by current handlers:
-    /// - monitor/interlocked stack operations (`pop`, `push`, `peek`)
-    /// - exception throws for invalid synchronization inputs
-    /// - atomic/raw memory operations (`compare_exchange_atomic`, `load_atomic`, `store_atomic`)
-    /// - thread identity queries (`thread_id`)
     pub trait ThreadingBaseOps<'gc> =
         TypedStackOps<'gc>
         + ExceptionOps<'gc>
@@ -803,11 +762,6 @@ crate::trait_alias! {
         + RawMemoryOps<'gc>
         + ThreadOps;
     /// Host contract for reflection intrinsic handlers.
-    ///
-    /// Required capabilities used by current handlers:
-    /// - runtime type/member stack plumbing (`push_obj`, `pop_obj`)
-    /// - reflection lookup and resolution (`get_heap_description`, `make_concrete`, `is_a`)
-    /// - static storage initialization for constructed generic types
     pub trait ReflectionBaseOps<'gc> =
         TypedStackOps<'gc>
         + ExceptionOps<'gc>
