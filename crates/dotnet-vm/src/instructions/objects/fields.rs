@@ -227,7 +227,7 @@ pub fn ldfld(ctx: &mut VesContext<'_, '_>, param0: &FieldSource, volatile: bool)
         ctx.read_unaligned(
             origin.clone(),
             offset,
-            &field_layout.layout,
+            field_layout.declared_layout(),
             Some(target_type),
         )
     } {
@@ -294,7 +294,14 @@ pub fn stfld(ctx: &mut VesContext<'_, '_>, param0: &FieldSource, volatile: bool)
 
     // SAFETY: F1.GcHandleRooted; F10.RawMemoryAccessValid — `get_ptr_info` identifies the live parent storage, and the resolved field layout
     // supplies an in-bounds field offset; `write_unaligned` also applies the required write barrier.
-    match unsafe { ctx.write_unaligned(origin.clone(), offset, value, &field_layout.layout) } {
+    match unsafe {
+        ctx.write_unaligned(
+            origin.clone(),
+            offset,
+            value,
+            field_layout.declared_layout(),
+        )
+    } {
         Ok(_) => {}
         Err(error) => {
             if let Some(step) = crate::instructions::stale_frame_home(&origin, &error) {
@@ -774,7 +781,7 @@ pub fn ldflda(ctx: &mut VesContext<'_, '_>, param0: &FieldSource) -> StepResult 
 
     // Check if this is a ref field (ManagedPtr layout)
     if matches!(
-        &*field_layout.layout,
+        field_layout.declared_layout(),
         LayoutManager::Scalar(Scalar::ManagedPtr)
     ) {
         // This is a ref field - we need to deserialize the ManagedPtr from the field bytes

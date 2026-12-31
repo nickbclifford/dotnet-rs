@@ -223,19 +223,20 @@ impl FieldStorage {
         self.magic.validate(FIELD_STORAGE_MAGIC, "FieldStorage");
     }
 
-    /// Get a typed field reference — validates layout at construction time
+    /// Gets a typed field reference after checking the declared field width.
     pub fn field<T: FieldType>(
         &self,
         owner: TypeDescription,
         name: &str,
     ) -> Option<FieldRef<'_, T>> {
         let field = self.layout.get_field(owner, name)?;
+        let width = field.declared_layout().size().as_usize();
         if matches!(T::SCALAR, Scalar::ObjectRef | Scalar::ManagedPtr)
-            && T::SCALAR.size_const() != field.layout.size().as_usize()
+            && T::SCALAR.size_const() != width
         {
             return None;
         }
-        assert_eq!(T::SCALAR.size_const(), field.layout.size().as_usize());
+        assert_eq!(T::SCALAR.size_const(), width);
         self.field_at_offset(field.position.as_usize())
     }
 
@@ -462,8 +463,8 @@ impl FieldStorage {
     pub fn get_field_atomic(&self, owner: TypeDescription, name: &str, ord: Ordering) -> Vec<u8> {
         // Resolve the layout before taking the data lock to avoid borrow re-entry.
         let field = self.layout.get_field(owner, name).expect("Field not found");
-        let alignment = field.layout.alignment();
-        let size = field.layout.size();
+        let alignment = field.declared_layout().alignment();
+        let size = field.declared_layout().size();
 
         self.validate_magic();
         let range = field.as_range();

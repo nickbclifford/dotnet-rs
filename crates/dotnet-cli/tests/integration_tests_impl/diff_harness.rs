@@ -458,6 +458,18 @@ diff_test!(
     "tests/fixtures/structs/value_type_equality_42.cs"
 );
 diff_test!(
+    inline_array_heap_field_matches_dotnet,
+    "tests/fixtures/structs/inline_array_heap_field_42.cs"
+);
+diff_test!(
+    inline_array_static_copy_matches_dotnet,
+    "tests/fixtures/structs/inline_array_static_copy_42.cs"
+);
+diff_test!(
+    inline_array_static_fields_match_dotnet,
+    "tests/fixtures/structs/inline_array_static_fields_42.cs"
+);
+diff_test!(
     covariant_store_check_matches_dotnet,
     "tests/fixtures/arrays/covariant_store_check_42.cs"
 );

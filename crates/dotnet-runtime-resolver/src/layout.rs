@@ -19,6 +19,8 @@ use dotnetdll::{binary::signature::attribute::IntegralParam, prelude::*};
 use std::sync::Arc;
 use tracing::trace;
 
+const MAX_FIELD_BYTES: usize = 0x1000_0000;
+
 pub struct LayoutFactory;
 
 /// Which fields of a type a layout is for.
@@ -288,7 +290,7 @@ impl LayoutFactory {
             }
         };
 
-        if total_size > 0x1000_0000 {
+        if total_size > MAX_FIELD_BYTES {
             return Err(TypeResolutionError::MassiveAllocation(
                 format!("massive field layout detected: {} bytes", total_size).into(),
             ));
@@ -393,6 +395,41 @@ impl LayoutFactory {
             current_type_fields.push((td, f.name.as_ref(), f.offset, layout));
         }
 
+        // An inline array declares only element zero. Repeat its storage before
+        // placing fields so size, GC slots and byref classification all agree.
+        if members == Members::Instance
+            && let Some(length) = Self::inline_array_length(resolver, &td)
+        {
+            let [(_, _, _, element)] = current_type_fields.as_mut_slice() else {
+                return Err(TypeResolutionError::InvalidLayout(
+                    format!(
+                        "inline array '{}' must have one instance field",
+                        td.type_name()
+                    )
+                    .into(),
+                ));
+            };
+            // Reject oversized layouts before populating the GC bitmap.
+            if element
+                .size()
+                .as_usize()
+                .checked_mul(length)
+                .is_none_or(|size| size > MAX_FIELD_BYTES)
+            {
+                return Err(TypeResolutionError::MassiveAllocation(
+                    format!(
+                        "massive inline array layout: {length} elements of {} bytes",
+                        element.size()
+                    )
+                    .into(),
+                ));
+            }
+            *element = Arc::new(LayoutManager::Array(ArrayLayoutManager {
+                element_layout: Arc::clone(element),
+                length,
+            }));
+        }
+
         let mut result = Self::create_field_layout(
             current_type_fields,
             match members {
@@ -411,40 +448,6 @@ impl LayoutFactory {
             }
             result.gc_desc.merge(&base_layout.gc_desc);
             result.has_ref_fields |= base_layout.has_ref_fields;
-        }
-
-        if let Some(inline_len) = Self::inline_array_length(resolver, &td)
-            && inline_len > 1
-        {
-            let mut first_field: Option<&FieldLayout> = None;
-            for (key, field_layout) in &result.fields {
-                if key.owner == td {
-                    let is_earlier = match first_field {
-                        None => true,
-                        Some(current) => field_layout.position < current.position,
-                    };
-                    if is_earlier {
-                        first_field = Some(field_layout);
-                    }
-                }
-            }
-
-            if let Some(field_layout) = first_field {
-                let elem_size = field_layout.layout.size().as_usize();
-                let base_offset = field_layout.position.as_usize();
-                let inline_total = base_offset.saturating_add(elem_size.saturating_mul(inline_len));
-                result.total_size = align_up(inline_total, result.alignment.max(1));
-
-                if field_layout.layout.is_or_contains_refs() {
-                    let mut inline_gc_desc = GcDesc::default();
-                    for i in 0..inline_len {
-                        let offset = base_offset.saturating_add(elem_size.saturating_mul(i));
-                        Self::populate_gc_desc(&field_layout.layout, offset, &mut inline_gc_desc);
-                    }
-                    result.gc_desc = inline_gc_desc;
-                    result.has_ref_fields = true;
-                }
-            }
         }
 
         Ok(result)

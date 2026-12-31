@@ -293,8 +293,18 @@ pub struct FieldLayout {
 }
 
 impl FieldLayout {
+    /// A named access to an inline array's sole field addresses element zero.
+    /// Ordinary CLI array fields store an ObjectRef, never an inline Array.
+    pub fn declared_layout(&self) -> &LayoutManager {
+        match self.layout.as_ref() {
+            LayoutManager::Array(array) => &array.element_layout,
+            layout => layout,
+        }
+    }
+
     pub fn as_range(&self) -> Range<usize> {
-        self.position.as_usize()..self.position.as_usize() + self.layout.size().as_usize()
+        self.position.as_usize()
+            ..self.position.as_usize() + self.declared_layout().size().as_usize()
     }
 }
 

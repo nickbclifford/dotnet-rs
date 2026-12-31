@@ -629,14 +629,20 @@ where
                                 let field_type =
                                     self.get_field_type(resolution, &new_lookup, field_desc)?;
 
-                                let val = self.read_cts_value_with_lookup(
-                                    &field_type,
-                                    field_data,
-                                    gc,
-                                    resolution,
-                                    &new_lookup,
-                                )?;
-                                val.write(&mut storage[pos..pos + size]);
+                                let width = field_layout.declared_layout().size().as_usize();
+                                for (src, dst) in field_data
+                                    .chunks_exact(width)
+                                    .zip(storage[pos..pos + size].chunks_exact_mut(width))
+                                {
+                                    let val = self.read_cts_value_with_lookup(
+                                        &field_type,
+                                        src,
+                                        gc,
+                                        resolution,
+                                        &new_lookup,
+                                    )?;
+                                    val.write(dst);
+                                }
                             } else {
                                 storage[pos..pos + size].copy_from_slice(field_data);
                             }
