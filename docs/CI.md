@@ -183,7 +183,18 @@ Reproduce a library job with its selector from `ci.yml`, for example:
 
 ```bash
 cargo +"$NIGHTLY" miri test -p dotnet-value -- --test-threads=1
+cargo +"$NIGHTLY" miri test -p dotnet-value --lib --no-default-features trace_tests:: -- --test-threads=1
 cargo +"$NIGHTLY" miri test -p dotnet-vm-data --lib --no-default-features frame_alloc:: -- --test-threads=1
+```
+
+The [value tests](../crates/dotnet-value/src/trace_tests.rs) exercise writes beside traced
+slots and managed field accesses, plus reference round trips through atomic storage.
+For the VM paths, run these focused checks locally with the [Miri flags](#toolchains-and-miri-flags)
+above. Repeat with `--no-default-features` after `--lib` to exercise single-threaded storage.
+
+```bash
+cargo +"$NIGHTLY" miri test -p dotnet-vm --lib static_reference_field_round_trip_and_trace -- --test-threads=1
+cargo +"$NIGHTLY" miri test -p dotnet-vm --lib bulk_reference_copy_publishes_to_a_marked_destination -- --test-threads=1
 ```
 
 The `miri-cross-arena` matrix runs exact singletons, one configuration per `include` row in `ci.yml`.

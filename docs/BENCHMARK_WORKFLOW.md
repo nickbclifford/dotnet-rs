@@ -31,6 +31,20 @@ Other bench targets in `crates/dotnet-benchmarks/Cargo.toml` are `cold_start`, `
 `static_fields`, `static_fields_cold`, `substring`, `runtime_type`, `runtime_primitives`,
 `managed_ptr_serde` and `synchronized`.
 
+To isolate the cost of visiting reference slots, filter
+[`runtime_primitives`](../crates/dotnet-benchmarks/benches/runtime_primitives.rs) by `_trace_`.
+The reference cases count targets without running a full collection. The primitive array
+measures the early return when there are no references.
+
+```bash
+cargo bench --profile bench-fat -p dotnet-benchmarks --bench runtime_primitives -- _trace_
+```
+
+Compare a change in these timings with whole-program runs. When a small difference
+persists across runs of the same binaries, check whether it survives a fresh link.
+The [collector comparison](plans/evidence/45-collector-raw-tracing.md#holding-the-executable-fixed)
+shows how to hold code placement fixed when comparing two implementations.
+
 `static_fields` is the repeated load/store/address workload. `static_fields_cold` separates VM setup
 from one first-use load, store or address operation. Each Criterion iteration starts a fresh executor
 (and static-initialization state); `cold_setup_{load,store,address}` measures the matching setup,

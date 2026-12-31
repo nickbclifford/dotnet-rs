@@ -24,6 +24,8 @@ Local runs used nightly-2026-05-27 with Tree Borrows. Run a single test by name 
 see each old failure, since Miri stops at the first race. With the new collector,
 all five value tests and all three frame-home tests passed both with default features
 and with `--no-default-features`. The VM test passed with multithreading.
+These counts describe the collector revision. The [current selector](../../CI.md#miri)
+also exercises field access during native writes and atomic reference round trips.
 
 ```sh
 export MIRIFLAGS="-Zmiri-tree-borrows -Zmiri-disable-isolation -Zmiri-ignore-leaks"
@@ -39,7 +41,7 @@ bytes in the same allocation. The remaining limits on managed and native access 
 ## Trace time
 
 The comparison isolates the collector change between `78ab6ab6` and `38997457`.
-It excludes the later changes to inline arrays, field access and memory validation.
+It excludes the later changes to inline arrays, field access, memory validation and bulk copies.
 The baseline already includes the benchmark code and removal of the unused resurrection walk.
 
 Criterion ran the four `runtime_primitives` trace benchmarks on CPU 6 with the

@@ -10,6 +10,11 @@ entry in the plans README. The current runtime contracts are in
 [GC and Memory Safety](../GC_AND_MEMORY_SAFETY.md) and
 [Architecture](../ARCHITECTURE.md#evaluation-stack-locals-and-managed-pointers).
 
+For concurrent native writes during collection, see the [collector tests](../plans/evidence/45-collector-raw-tracing.md#concurrent-writes).
+The [finding map](INVENTORY.md#finding-to-work-map) separates the field-access and
+block-copy results from open questions about overlapping aliases and foreign destinations.
+[CI](../CI.md#miri) gives commands for the focused VM checks.
+
 **Limits of the evidence.** Pointer-lane Miri results come from a filtered, permissive Tree
 Borrows lane with leaks ignored, on the pinned nightly. They are not strict-provenance evidence,
 a full VM Miri suite, leak checking or a soundness proof. Several original review archives are not
