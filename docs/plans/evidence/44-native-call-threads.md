@@ -257,3 +257,171 @@ main thread in `Thread.Sleep(-1)`. After slice 5 the VM does the same with the m
 | in `usleep`, then prints a line | `Environment.Exit(4)` | the line, then `ProcessExit`, 4 | `ProcessExit`, no line, 4 |
 
 With the finalizer in `pause()`, `Environment.Exit` hangs on both. `dotnet` does not raise `ProcessExit` then. The VM does.
+
+## Slice 6
+
+Collected on 2026-12-30 with release builds of `43947e70` ("Before") and `1d3e3bd4` ("After"). `43947e70` is the parent of the first
+commit of slice 1. The commits between the two are those of plan 44, a stop-the-world fix (`1cce57a3`) and slice 2 of
+[plan 43](43-deferred-activation.md) (`6e3f2972`), which changes only runtime-async methods. No program here has one, because all are built for
+net10.0. `dotnet` is 10.0.16. VM runs were limited by `ulimit -v 4000000` and `timeout`.
+
+### Final instruction counts
+
+`perf stat -e instructions:u`, with the method of slice 1. Each value is one of three runs, and the builds alternate. The `File` program runs
+`File.WriteAllText` and `File.ReadAllText` with nine characters, N = 500. Its count depends on the length of the path (11.6 million
+for `/tmp/f44`, 21.9 million for the 57 characters used here), so it is not comparable with the prototype's row.
+
+| | Before | After | Change |
+|---|---:|---:|---:|
+| `getpid()` with its loop | 12,887, 12,892, 12,895 | 14,538, 14,550, 14,550 | |
+| the loop alone | 5,954, 5,965, 5,968 | 5,975, 5,991, 5,995 | |
+| one `getpid()` call | 6,927 | 8,559 | +1,632 (+23.6%) |
+| one `Console.WriteLine` | 1,390,451, 1,390,453, 1,390,853 | 1,396,476, 1,398,035, 1,398,235 | +0.5% |
+| one `File.WriteAllText` and `File.ReadAllText` | 21,777,168, 21,793,008, 21,797,473 | 21,933,938, 21,934,108, 21,939,311 | +0.6% |
+| `loop` with N = 0, whole process | 432,829,419, 432,930,919, 432,970,038 | 433,191,045, 433,207,788, 433,209,650 | +0.06% |
+
+The call is within the prediction of +1,700. `1d3e3bd4` without `6e3f2972` gives 8,553 for the call, so plan 43 has no part in it.
+
+### Wall time
+
+Whole processes, the two builds alternating and the order within a pair swapped each time, 20 pairs per program. Medians in
+milliseconds. "Pair" is the median and the range of the change within a pair, and "slower" counts the pairs in which the new build took longer.
+The `end_to_end` fixtures run with the CLI. The load average was 2.5 at the start and 3.3 at the end.
+
+| Program | Before | After | Change | Pair | Slower |
+|---|---:|---:|---:|---:|---:|
+| `Main` parses `N=0` and returns | 48.4 | 48.7 | +0.6% | +2.3% (−4.4 to +7.1) | 17 |
+| 200,000 `getpid()` calls | 213.7 | 236.9 | +10.8% | +10.9% (+7.7 to +14.9) | 20 |
+| 1,000 `Console.WriteLine` | 165.1 | 163.3 | −1.1% | −1.1% (−6.0 to +1.5) | 6 |
+| 100 `File` round trips | 216.5 | 219.9 | +1.6% | +1.2% (−1.2 to +4.7) | 16 |
+| `TightLoop` | 180.1 | 180.4 | +0.2% | −0.6% (−9.6 to +3.2) | 9 |
+| `AsyncAwaitBenchmark` | 70.6 | 70.8 | +0.3% | +1.0% (−11.7 to +14.6) | 11 |
+| `VirtualDispatchStress` | 253.8 | 252.7 | −0.4% | −0.5% (−3.0 to +3.9) | 6 |
+| `ExceptionMessages` | 71.1 | 72.2 | +1.5% | +1.0% (−7.6 to +9.3) | 13 |
+| `ResourceColdLoad` | 53.5 | 53.4 | −0.3% | +0.4% (−15.6 to +13.6) | 11 |
+| `ResourceWarmLookup` | 71.1 | 71.7 | +0.8% | +0.7% (−4.7 to +11.6) | 14 |
+| `AllocationPressure` | 178.9 | 182.0 | +1.8% | +1.9% (−3.3 to +4.1) | 16 |
+| `AllocationThroughput` | 211.4 | 219.4 | +3.8% | +3.9% (−2.2 to +9.1) | 18 |
+| `CrossArenaGcPressure` | 104.3 | 103.4 | −0.9% | −0.7% (−5.1 to +3.8) | 6 |
+| `ConditionalWeakTableOps` | 813.6 | 805.6 | −1.0% | −1.0% (−8.1 to +8.2) | 8 |
+| `GcHandleOps` | 253.1 | 255.7 | +1.0% | +1.3% (−2.8 to +4.5) | 15 |
+| `WeakReferenceGet` | 90.8 | 90.3 | −0.5% | −0.1% (−9.5 to +4.6) | 9 |
+| `GenericsStress` | 4,904.7 | 4,877.8 | −0.5% | −0.6% (−2.9 to +3.4) | 7 |
+| `HeapAccessOps` | 299.8 | 297.9 | −0.6% | −1.4% (−3.1 to +1.0) | 6 |
+| `JsonBenchmark` | 107.5 | 106.2 | −1.2% | −1.1% (−4.6 to +1.3) | 3 |
+| `JsonDomBenchmark` | 181.1 | 181.1 | 0.0% | −0.2% (−3.6 to +3.4) | 10 |
+| `LinqPipelineBenchmark` | 262.6 | 263.9 | +0.5% | +0.5% (−1.9 to +7.0) | 14 |
+| `MemoryBulkOps` | 245.2 | 243.5 | −0.7% | −0.2% (−3.1 to +6.4) | 9 |
+| `ReflectionEnumeration` | 247.2 | 247.0 | −0.1% | −0.1% (−4.5 to +3.2) | 8 |
+| `SpanEquality` | 164.3 | 161.9 | −1.5% | −1.4% (−5.3 to +4.5) | 2 |
+| `SpanEqualityFocused` | 181.0 | 179.9 | −0.6% | −0.6% (−2.8 to +1.4) | 7 |
+| `StackOpsStress` | 352.0 | 352.7 | +0.2% | +0.9% (−2.7 to +7.0) | 13 |
+| `StringOpsSimd` | 335.5 | 337.5 | +0.6% | +0.7% (−3.8 to +11.6) | 15 |
+| `CanonicalObjects` | 48.9 | 49.0 | +0.2% | −0.6% (−6.3 to +7.2) | 8 |
+| `EventHandoff` | 53.3 | 53.4 | +0.1% | +0.7% (−7.7 to +6.9) | 13 |
+| `EventReady` | 53.9 | 54.1 | +0.3% | −0.7% (−6.5 to +7.0) | 8 |
+| `WorkerJoin` | 56.9 | 56.7 | −0.3% | +1.4% (−8.1 to +13.5) | 11 |
+| `UnsafeBufferOps` | 208.5 | 207.6 | −0.4% | −0.4% (−4.9 to +3.0) | 8 |
+| `EfInMemory` | 1,302.2 | 1,350.3 | +3.7% | +3.4% (0.0 to +10.0) | 19 |
+
+`getpid()` is the only program that is slower in every pair, by about 115 ns per call. Most of the others change by less than the spread
+within a pair. A difference of 1% to 1.5% cannot be told from noise here: see the control below.
+
+The five other programs that were slower in 16 or more of 20 pairs ran again, for 30 or 40 rounds, together with a second copy of the old build as a
+control. A round started when less than 12% of the machine was busy. Medians in milliseconds, and the change against the first copy of the
+old build within a round:
+
+| Program | Old | Old, copy | New | Control | New against old | Slower |
+|---|---:|---:|---:|---:|---:|---:|
+| `EfInMemory` | 1,377.7 | 1,376.3 | 1,443.4 | +1.1% (−17.2 to +13.1) | +5.3% (−9.7 to +20.0) | 28 of 30 |
+| `AllocationThroughput` | 214.6 | 211.1 | 216.7 | −1.3% (−7.5 to +2.0) | +1.0% (−4.5 to +6.2) | 20 of 30 |
+| `AllocationPressure` | 178.0 | 177.8 | 179.9 | +0.1% (−4.4 to +7.1) | +1.2% (−3.0 to +5.8) | 22 of 30 |
+| 100 `File` round trips | 217.4 | 216.1 | 219.6 | −0.5% (−5.6 to +4.8) | +1.0% (−3.1 to +5.8) | 26 of 40 |
+| `Main` parses `N=0` and returns | 48.4 | 48.2 | 47.9 | −0.1% (−4.6 to +9.7) | 0.0% (−7.7 to +6.9) | 20 of 40 |
+
+A program start does not change. The allocation and `File` programs are about 1% slower, which is no more than the largest difference between
+the two copies of the old build. `EfInMemory` is slower: by 3.4%, 5.3% and 3.5% in three separate runs, and by 2.6% in a fourth of 20 rounds, during
+which CI jobs started on the machine. The third had one build per slice, 30 rounds, with the same condition for a start. The
+instruction counts are medians of three runs each, taken during the fourth:
+
+| Build | Contains | Median, ms | Against the old build | Slower | Instructions, millions |
+|---|---|---:|---:|---:|---:|
+| `43947e70` | before plan 44 | 1,314.8 | | | 13,999.7 |
+| `72cf9f4f` | slice 1 | 1,327.7 | +1.2% (−6.0 to +12.7) | 20 of 30 | 14,099.3 (+0.7%) |
+| `c7254c0a` | slice 2 | 1,345.8 | +2.0% (−6.5 to +11.9) | 23 of 30 | 14,081.6 (+0.6%) |
+| `1cce57a3` | slice 3, plan 43 slice 2, the stop-the-world fix | 1,344.2 | +2.0% (−8.2 to +11.6) | 23 of 30 | 14,079.8 (+0.6%) |
+| `c7717079` | slice 4 | 1,361.7 | +2.5% (−6.6 to +7.5) | 25 of 30 | 14,246.2 (+1.8%) |
+| `1d3e3bd4` | slice 5 | 1,367.1 | +3.5% (−6.7 to +5.9) | 27 of 30 | 14,258.1 (+1.8%) |
+
+The instructions rise in slice 1 and in slice 4. The program makes thousands of canonical requests
+([plan 36](../36-vm-profiler.md#slice-2-results-2026-12-14)), and slice 4 added a thread that each of them wakes. That this is the cause is
+inferred. It was not profiled. Steps of about 1% between neighbouring builds are not resolved by these runs.
+
+### Creating a VM
+
+`static_fields_cold`, release mode, with `--warm-up-time 0.1 --measurement-time 0.15 --sample-size 10`, 20 pairs, alternating.
+Criterion's middle estimate of each run, in µs:
+
+| | Before, median (range) | After, median (range) | Change within a pair | Slower |
+|---|---:|---:|---:|---:|
+| `cold_first_use_load` | 34.2 (32.3 to 39.2) | 37.1 (35.9 to 39.2) | +8.4% (−8.3 to +15.5), +2.9 µs | 19 of 20 |
+| `cold_setup_load` | 64.8 (56.8 to 73.8) | 64.4 (62.7 to 75.2) | +0.1% (−6.1 to +21.0) | 10 of 20 |
+
+`cold_first_use_load` starts the VM's threads, and the increase agrees with the 3.3 µs that slice 4 measured for the second service
+thread. `cold_setup_load` starts none. In a whole process it does not show: `Main` that returns took 48.4 and 48.7 ms.
+
+### Final cases
+
+[`44-native-calls.cs`](44-native-calls.cs), 10 runs on `dotnet` and 100 on the VM, four processes at a time. `socket` is the fixture
+`socket_exit_42.cs`. Each row had one output and one exit code in all runs of a runtime.
+
+| Case | `dotnet` | VM | Match |
+|---|---|---|---|
+| `exit` | `done`, 0 | the same | yes |
+| `collect` | `collected`, `done`, 0 | the same | yes |
+| `foreground-exit` | `exiting`, 3 | the same | yes |
+| `main-in-native` | `exiting`, 4 | the same | yes |
+| `throw-main-in-native` | exception on stderr, 134 | exception on stderr, 1 | except the exit code |
+| `roots` | `4 10 40 kept 3`, `done`, 0 | the same | yes |
+| `array` | `wrote`, `4 10 7`, `done`, 0 | the same | yes |
+| `return-during-gc` | `done`, 0 | the same | yes |
+| `finalizer` | `finalized` twice, `done`, 0 | the same | yes |
+| `exit-race` | `done`, 0 | the same | yes |
+| `finalizer-in-native` | `blocking`, `done`, does not exit | the same | yes |
+| `finalizer-in-native` with `WARM=1` | `done`, `blocking`, `done`, does not exit | the same | yes |
+| `shapes` | `-1 9`, `4 5 6`, `True True`, `done`, 0 | `-1 0`, then the same | except `SetLastError` |
+| `callback` | `1234`, `done`, 0 | no output, 139 | no |
+| `socket` | 42 | 42 | yes |
+
+`finalizer-in-native` was ended by `timeout`, after 2 s on `dotnet` and 1 s on the VM.
+
+Why the three differences are accepted:
+
+- `throw-main-in-native`: the VM exits with 1 after every unhandled exception, with or without a native call. The format of the stack trace
+  also differs.
+- `shapes`: `SetLastError = true` on a hand-written `DllImport` is ignored, which the plan leaves out.
+- `callback`: reverse P/Invoke is out of scope (decision 6).
+
+The second and the third are listed under "Not yet planned" in the [plans README](../README.md#not-yet-planned).
+
+### Command-line arguments
+
+Found in an earlier slice and checked here. A `Main(string[] args)` that prints its arguments, run without any:
+
+| | `dotnet` | VM |
+|---|---|---|
+| `args` | empty | one element, the path of the DLL |
+| `Environment.GetCommandLineArgs()` | one element, the path of the DLL | empty |
+
+`dotnet args.dll one two` gives `one` and `two`. The VM's CLI rejects them with "unexpected argument 'one' found".
+
+### Other gaps checked again
+
+One run each on both runtimes. Four threads started one after the other have the IDs 3, 5, 7 and 9 on the VM and 4, 5, 6 and 7 on `dotnet`. The
+finalizer thread has 2 on both. `MethodInfo.Invoke` of libc `div`, which returns a structure, panics with `prep_cif: Typedef`, and the direct
+call returns `3 2`.
+
+### Not measured
+
+- Pause times with many threads in native code.
+- Wall time without `multithreading`, and on .NET 11.

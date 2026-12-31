@@ -10,7 +10,7 @@ Newest first. Each plan's own `Status:` line is the only record of its status.
 
 | ID | Plan | Note |
 |---|---|---|
-| 44 | [Native calls that do not return](44-native-call-threads.md) | In progress; slices 1 to 5 of 6 done: native calls run outside the arena mutation and without object locks, a collection uses the arena of a thread that is in one, exit abandons such a thread, and string literals and reflection objects come from a thread that never makes one. Together they add about 1,630 instructions (23%) to the cheapest call ([evidence](evidence/44-native-call-threads.md#slice-2)). The CLI also exits while the main thread is in one. A finalizer in a P/Invoke still stops exit, as on `dotnet`. Slice 6, the closing measurements, is open |
+| 44 | [Native calls that do not return](44-native-call-threads.md) | Complete; native calls run outside the arena mutation and without object locks, a collection uses the arena of a thread that is in one, exit abandons such a thread, the main thread included, and string literals and reflection objects come from a thread that never makes one. A finalizer in a P/Invoke still stops exit, as on `dotnet`. The cheapest call takes 1,632 instructions (24%) more, and `EfInMemory` 3% to 5% more time ([measurements](evidence/44-native-call-threads.md#slice-6)) |
 | 43 | [Deferred activation of runtime-async methods](43-deferred-activation.md) | In progress; slices 1 and 2 of 3 done: a call that needs a task runs the body in a frame of its own and creates an activation only if it suspends, which costs 45% to 61% fewer instructions per synchronous call and 2% to 17% fewer in programs over text, files, XML and archives ([evidence](evidence/43-deferred-activation.md#slice-2)). Slice 3, the closing review, is open |
 | 42 | [Direct async-to-async calls](42-direct-async-calls.md) | Complete; `ValueTask<T>` results without a task; support frames hidden from stack traces; a callee that is awaited at once, with or without `ConfigureAwait`, runs as an ordinary callee, and suspends and resumes together with its callers ([measurements](evidence/42-direct-async-calls.md)). Deferred activation is [plan 43](43-deferred-activation.md) |
 | 41 | [Arrays with rank and lower bounds](41-array-shapes.md) | Complete; array objects record a vector or general shape, casts and store checks respect rank, the VES-supplied `Get`, `Set`, `Address` and constructors run, the `System.Array` and `Buffer` members work for any rank, `Array.CreateInstance` creates every shape, and reflection reports and invokes the array-type members |
@@ -287,6 +287,28 @@ Evidence and IDs (p01…, R01…) are defined in the
   of the reference (from the code, not reproduced). A `ref` into an object of another thread's arena
   passes a copy of the object from that address on; native code cannot keep the pointer, and other
   threads see its writes when the call returns.
+- **The collector reads memory that native code may be writing:** while a thread is in a native call, a collection
+  reads the references in its objects and frame homes through a shared reference to the whole block
+  (`FieldStorage::trace`, `crates/dotnet-value/src/storage.rs`). Native code that writes to another field of the block
+  at that moment is a data race in Rust's memory model, although the collector does not use those bytes. The same
+  holds for an object of another thread that native code was given. The fix is to trace through raw pointers in
+  `dotnet-value`, reading only the reference slots. No failure was observed; the Miri test covers a buffer without
+  references, which the collector does not read ([plan 44](44-native-call-threads.md#slices), slice 2).
+- **`SetLastError = true` on a hand-written `DllImport` is ignored:** `Marshal.GetLastPInvokeError()` gives 0
+  after a failed `close(-1)`, where `dotnet` gives 9. `LibraryImport` stubs read errno themselves and work
+  ([evidence](evidence/44-native-call-threads.md#final-cases)).
+- **Reverse P/Invoke:** `&Method` for an `UnmanagedCallersOnly` method is an index and not an address, so native code that
+  calls it crashes the process (139). [Plan 44](44-native-call-threads.md#callbacks) describes how a
+  callback would fit the states of a native call.
+- **`MethodInfo.Invoke` of a P/Invoke that returns a structure** panics in libffi (`prep_cif: Typedef`). A direct call
+  works ([evidence](evidence/44-native-call-threads.md#slice-1)).
+- **Command-line arguments:** for `Main(string[] args)` the VM passes the path of the DLL as `args[0]`; `dotnet` passes
+  an empty array when the program gets no arguments. The CLI accepts no arguments for the program, and
+  `Environment.GetCommandLineArgs()` is empty where `dotnet` returns the path of the DLL first
+  ([evidence](evidence/44-native-call-threads.md#command-line-arguments)).
+- **`ManagedThreadId` of later threads:** four threads that a program starts get 3, 5, 7 and 9, and 4, 5, 6 and 7 on
+  `dotnet`. The VM takes an ID for each worker's executor besides the one of its `Thread`
+  ([evidence](evidence/44-native-call-threads.md#slice-4)).
 - **Shared raw-memory access:** one protocol for competing plain, volatile, atomic, block and
   raw-alias accesses to shared storage (heap, statics) under `multithreading` (R09/R12).
   `FieldStorage`'s aligned byte-to-integer atomic path also discards pointer provenance when
@@ -308,7 +330,7 @@ Evidence and IDs (p01…, R01…) are defined in the
   not alter the ID cap or release arenas that retain live objects. A process that builds VMs in a
   loop reaches the cap after about 21,800 VMs, since each MT VM uses three IDs (entry, finalizer and
   canonical service thread): `static_fields_cold` does with Criterion's default times and in its 10 s
-  profile mode ([plan 36 closeout](evidence/36-closeout-review.md#finalizer-startup-failure-hangs-the-main-thread)).
+  profile mode, and panics with "managed thread ID exhaustion" ([plan 36 closeout](evidence/36-closeout-review.md#finalizer-startup-failure-hangs-the-main-thread)).
 - **String layout and warm instruction measurement:** the historical code-placement claim is
   unresolved at C: one layout and setup-inclusive fixed-work instructions cannot establish it.
   Design multi-layout, frontend and isolated warm-loop instruction measurements before proposing
@@ -324,8 +346,10 @@ Evidence and IDs (p01…, R01…) are defined in the
   `Finalizing` (`WorkerRegistry::foreground_quiescent`), so a finalizer that never returns there
   blocks `run`; the CLR does not wait for finalizers at exit
   ([plan 11](11-exception-control-flow.md#remaining-limit)).
-- **No Loom model for the intern or canonical tables:** the shared-table models avoid strings
-  because the interner is global ([plan 22](22-string-interning.md)).
+- **No Loom model for the intern or canonical tables, or for the queue of canonical requests:** the
+  shared-table models avoid strings because the interner is global ([plan 22](22-string-interning.md)). Nothing
+  models `CanonicalService` (`crates/dotnet-vm/src/threading/canonical.rs`): a request against the service thread
+  that parks, a dropped request, and the end of admission. Unit tests cover these.
 - **No Loom model for the managed threading intrinsics:** the `loom` CI job models the worker
   registry (`crates/dotnet-vm/tests/loom_workers.rs`), stop-the-world (`loom_stw.rs`) and the
   shared runtime tables (`crates/dotnet-runtime-memory/tests/loom_shared_tables.rs`), but nothing
@@ -349,7 +373,10 @@ Evidence and IDs (p01…, R01…) are defined in the
   memory. Measure `StepResult`'s size and which variant makes it wide before changing it.
 - **Canonical-request parks in reflection:** one `ef_inmemory` run parks 8,463 times (about 3 µs
   each) for canonical requests under reflection operations in EF static constructors, each a full
-  scheduler park and wake ([plan 36](36-vm-profiler.md#slice-2-results-2026-12-14)).
+  scheduler park and wake ([plan 36](36-vm-profiler.md#slice-2-results-2026-12-14)). Each request also wakes
+  every other idle executor, the finalizer thread included, because all of them subscribe to the queue
+  (`shared.canonical.subscribe_wake`, `crates/dotnet-vm/src/executor.rs`) and only the service thread serves it. From
+  the code; the cost was not measured.
 - **Boxing value types for null tests:** generic `x == null` compiles to `box` plus a branch,
   which the JIT folds and the interpreter allocates
   ([plan 36's slice 3 results](36-vm-profiler.md#slice-3-results-2026-12-14); the shares measured
@@ -382,6 +409,10 @@ Evidence and IDs (p01…, R01…) are defined in the
   takes a lease on the canonical service's arena; with other MT-only locking it makes MT
   `runtime_type` 5.5 ms (11%) slower than ST. Skipping the lease needs a soundness argument
   ([lead 10](evidence/36-closeout-review.md#10-cross-arena-leases-on-mt)).
+- **`EfInMemory` is slower since plan 44:** it takes 3% to 5% more wall time and 1.8% more instructions than before slice 1. The
+  instructions rise in slice 1 (+0.7%) and in slice 4 (+1.2%), which moved canonical requests to a thread of their own. The cause was
+  not profiled; the wake-ups under "Canonical-request parks in reflection" are a candidate
+  ([evidence](evidence/44-native-call-threads.md#wall-time)).
 - **`event_handoff` regression lead:** MT `event_handoff` is 4.7% slower than at plan 34
   (6.11 against 5.83 ms) while every other row is within ±2.4%. Unbisected; the A/B of b3891846
   against HEAD needs a quiet host ([lead 11](evidence/36-closeout-review.md#11-event_handoff-is-47-slower-than-at-plan-34)).

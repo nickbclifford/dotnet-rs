@@ -359,7 +359,8 @@ restored right before the next one, because the VM's own work in between can cha
 Native code keeps running during the collection. It may write to the buffers that it was given, which
 the collector neither moves nor frees. The collector reads references in objects and frame homes through a
 shared view of the whole block. Native code that writes to other fields of such a block at the same time is a data race in
-Rust's memory model, although the collector does not use those bytes.
+Rust's memory model, although the collector does not use those bytes. This is a known gap
+([plans README](plans/README.md#not-yet-planned)).
 
 **Exit.** The end of the VM does not wait for a worker in step 2. After the abort request,
 `WorkerRegistry::abandon_native_callers` moves its thread to `NativeAbandoned` and its entry to `Leaked`, and drops the

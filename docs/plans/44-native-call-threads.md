@@ -1,6 +1,6 @@
 # Native calls that do not return
 
-**Status:** In progress; slices 1 to 5 are done
+**Status:** Complete
 **Outcome:** A managed thread inside a P/Invoke stops neither a collection nor the end of the process, for every
 native function and without a list of functions. The cases in
 [`44-native-calls.cs`](evidence/44-native-calls.cs) that are in scope print what they print on `dotnet` 10.
@@ -215,7 +215,8 @@ Each slice runs clippy and nextest in both configurations, `scripts/check_doc_dr
 
    Limit: the collector reads the references in an object or a frame home through a shared view of the whole block.
    Native code that writes to another field of it at that moment is a data race in Rust's memory model. The collector does
-   not use those bytes.
+   not use those bytes. This is open. The fix would be to trace through raw pointers in the `dotnet-value` crate
+   ([Not yet planned](README.md#not-yet-planned)).
 
    Fixtures, with `multithreading`: `collect_during_call_42` (`collect`, `roots` and `finalizer`), `allocate_during_call_42`
    for a collection that allocation starts, and `return_during_collection_42`. `native_call_tests` covers the arguments
@@ -290,14 +291,33 @@ Each slice runs clippy and nextest in both configurations, `scripts/check_doc_dr
    `exit_main_in_read_line_42` and `throw_main_in_native_call` run only as processes, against `dotnet`. `native_call_tests` covers `run` without
    a hook, and what a hook gets after `Environment.Exit`, an unhandled exception and an abort by the host. `loom_workers` has two
    models of two stopping workers and an entry thread that enters native code.
-6. **Measure and close.** Repeat the tables below. Update `docs/THREADING_AND_SYNCHRONIZATION.md`,
-   `docs/GC_AND_MEMORY_SAFETY.md`, the registry rows `F1.StwParked` and `F1.ExecutorArenaRetained`, and the README entry.
+6. **Measure and close.** Done. [The final tables](evidence/44-native-call-threads.md#slice-6) compare the end of slice 5 with the
+   commit before slice 1: instructions, wall time, the cost of creating a VM, and every case on `dotnet` and the VM. The subsystem
+   documents and the registry rows were updated by the slices that changed them. `F1.StwParked` now names the limit of slice 2.
 
 2 and 3 need 1. 4 needs none of them. 5 needs 3.
 
+## Deviations from the design
+
+The sections under [Design](#design) are the plan as it was approved. The code differs from them as follows. The slices give the reasons.
+
+| Design | Code | Slice |
+|---|---|---|
+| The outcome of the driver is `DriverOutcome::PInvoke` | `DriverOutcome::NativeCall`, because it covers `calli` too | 1 |
+| Call, then finish in the next mutation | A short mutation right after the call hands the result back. Finishing stays in the next one | 1 |
+| errno is saved per thread | It is saved in `CallState`, so finalizers that run on the interrupted thread do not change its errno | 1 |
+| `enqueue_command_for_arena` executes a held arena's command | `StopTheWorldGuard` keeps the held arenas. They get their commands after the parked threads have received theirs | 2 |
+| A thread that returned during a stop is notified | It is woken with `Thread::unpark` | 2 |
+| If a collector holds the arena at exit, the registry tries again | The thread is abandoned at once (`NativeHeld → AbandonedHeld`), and the collector puts the arena back | 3 |
+| Only the arena of the abandoned thread is leaked | No arena of the VM is freed after a thread was abandoned, because native code can write to objects of other threads | 3 |
+| The registry abandons every worker in native code | The finalizer thread is never abandoned, because `dotnet` waits for it | 3 |
+| Not mentioned: thread IDs of the service threads | The canonical service thread has no managed ID, and the finalizer thread keeps ID 2 | 4 |
+| The thread that ends the VM calls the exit hook | The first worker that stops after the abort request calls it, after it has waited for the other workers | 5 |
+| Not mentioned: entry points at the same time | A VM with a hook runs one entry point at a time | 5 |
+
 ## Bounds
 
-User-space instructions, [measured](evidence/44-native-call-threads.md#cost) with the prototype:
+User-space instructions, [measured](evidence/44-native-call-threads.md#cost) with the prototype before slice 1:
 
 | Program | Now | Prototype | Change |
 |---|---:|---:|---:|
@@ -305,17 +325,34 @@ User-space instructions, [measured](evidence/44-native-call-threads.md#cost) wit
 | one `Console.WriteLine` | 1,389,675 | 1,397,407 | +0.6% |
 | one `File.WriteAllText` and `File.ReadAllText` | 13,484,529 | 13,560,385 | +0.6% |
 
-**Prediction:** the final code stays within +1,700 instructions per call. This is an estimate. The prototype allocates the prepared call in a
+The final code, [measured](evidence/44-native-call-threads.md#final-instruction-counts) in slice 6 against the commit before slice 1:
+
+| Program | Before | After | Change |
+|---|---:|---:|---:|
+| one `getpid()` call, without its loop | 6,927 | 8,559 | +1,632 (+23.6%) |
+| one `Console.WriteLine` | 1,390,453 | 1,398,035 | +0.5% |
+| one `File.WriteAllText` and `File.ReadAllText`, with a longer path | 21,793,008 | 21,934,108 | +0.6% |
+
+Wall time in 20 or more interleaved pairs ([tables](evidence/44-native-call-threads.md#wall-time)): a `getpid()` loop takes 10.9% longer, about
+115 ns per call. `EfInMemory` takes 3% to 5% longer. The other 31 programs stay within about 1.5% in either direction, which these runs cannot tell from noise. A VM
+that starts its threads costs 2.9 µs more, 8.4% of `cold_first_use_load`. The plan set no bound for wall time. The slowdown of
+`EfInMemory` was not predicted, and is listed under [Not yet planned](README.md#not-yet-planned).
+
+**Prediction**, which the final code meets: it stays within +1,700 instructions per call. This is an estimate. The prototype allocates the prepared call in a
 `Box`, which can go. Saving errno and `calli` through the same path add a little.
 
 A collection does the same work for the arena, on another thread. Pause times with many native threads were not measured.
 
 ## Done when
 
+All met:
+
 - The cases of `44-native-calls.cs` match `dotnet` 10, except for `callback`, the `SetLastError` value in `shapes` and the exit
   code of `throw-main-in-native` (1 on the VM, 134 on `dotnet`, for any unhandled exception).
+  [Final table](evidence/44-native-call-threads.md#final-cases).
 - 100 runs of each case give one result.
-- No path from `run_inner` to `ffi_call` holds an arena borrow or an object lock.
+- No path from `run_inner` to `ffi_call` holds an arena borrow or an object lock. `NativeCall::invoke` has the only `ffi_call`, and
+  `the_arena_and_the_arguments_are_free_during_a_native_call` checks both.
 - The loom models, the Miri tests and the in-process teardown tests above run in CI.
 - The cost per call is within the prediction, or the cause is known. No count is a CI gate.
 
@@ -350,7 +387,7 @@ when its call returns. The design and slice 3 above say so.
 
 ## Not determined
 
-- The prototype under Miri, loom, clippy and `--no-default-features`.
 - Whether errno is lost in practice without the save. Inferred from the added lock operations.
-- Wall time of real programs, and pause times with many threads in native code.
+- Pause times with many threads in native code.
+- Why `EfInMemory` takes longer, beyond the slices in which its instruction count rises.
 - Other platforms. Everything was run on x86-64 Linux.
