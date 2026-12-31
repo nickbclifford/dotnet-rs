@@ -92,13 +92,12 @@ Out:
 
 - **[Shared raw-memory access](README.md#memory-safety-and-soundness) (R09/R12).** It is about competing accesses to the same
   bytes. The collector shares no byte with a writer once it reads only slots, so it needs no protocol, no atomics and no lock.
-- **Managed accesses that race with native code.** `FieldStorage::with_data`, `with_data_mut` and `get_field_local` also form a reference to
-  the whole payload, so a managed thread that reads one field races with native code that writes another. The collector is
-  not involved, and the fix belongs with the access protocol above ([decision 2](#decisions-for-the-maintainer)).
+- **Managed accesses that race with native code.** Subsequent work narrowed typed, local and atomic field access.
+  Whole-payload callbacks in the raw-memory paths can still borrow unrelated bytes ([decision 2](#decisions-for-the-maintainer)).
 - **Safe byte writes into reference slots.** `Vector::get_mut` and `with_data_mut` let safe Rust code forge a reference. The trace relies on valid
   slots before and after this plan.
-- **The atomic path that drops provenance.** `set_field_atomic` stores a reference as an integer, and a trace of that slot is undefined
-  behaviour with any reader. `stsfld` of a reference goes through `store_static_object_ref_pointer`, which keeps it.
+- **Atomic field access.** A later change moved pointer atomics into `FieldStorage`, including one-word
+  structures containing a reference. The collector depends on this [preservation of provenance](../GC_AND_MEMORY_SAFETY.md#static-initializer-failures).
 - **Bulk-operation barriers and count width (R10/R11).** They concern which references the collector learns of, and not how it
   reads a slot.
 - **Native code that writes to reference slots**, and conversion of arguments that are not blittable. This is "Native call boundary"

@@ -10,7 +10,7 @@ use dotnet_utils::sync::{
     MappedRwLockReadGuard, MappedRwLockWriteGuard, RwLock, RwLockReadGuard, RwLockWriteGuard,
 };
 use dotnet_utils::{
-    atomic::{Atomic, remove_atomic_locations_in_range},
+    atomic::{Atomic, PointerAtomicOp, remove_atomic_locations_in_range},
     is_ptr_aligned_to_field,
     sync::{Arc, Ordering},
 };
@@ -477,7 +477,6 @@ impl FieldStorage {
         // Resolve the layout before taking the data lock to avoid borrow re-entry.
         let field = self.layout.get_field(owner, name).expect("Field not found");
         let alignment = field.declared_layout().alignment();
-        let size = field.declared_layout().size();
 
         self.validate_magic();
         let range = field.as_range();
@@ -491,10 +490,21 @@ impl FieldStorage {
             field_ptr,
             alignment
         );
-        // SAFETY: F10.RawMemoryAccessValid — The FieldStorage layout and access guard guarantee valid storage for this raw
-        // operation. Atomic::is_atomic_field_access_supported provides defense-in-depth for
-        // misaligned fields by selecting a lock-guarded memcpy fallback.
-        unsafe { Atomic::load_field(field_ptr, size.as_usize(), ord) }
+        // A struct containing just one reference also fits in an integer atomic.
+        // Moving that word through an integer would discard the pointer's provenance.
+        if guard.len() == size_of::<*mut u8>() && field.declared_layout().is_or_contains_refs() {
+            // SAFETY: F10.RawMemoryAccessValid — the layout selects a single pointer word.
+            // The read guard excludes writers even when an unaligned load is needed.
+            let (ptr, _) = unsafe { PointerAtomicOp::Load(ord).execute(field_ptr.cast_mut()) }
+                .expect("pointer loads support unaligned slots");
+            let mut bytes = vec![0u8; guard.len()];
+            // SAFETY: F10.RawMemoryAccessValid — the new buffer has exactly one word.
+            unsafe { bytes.as_mut_ptr().cast::<*mut u8>().write_unaligned(ptr) };
+            return bytes;
+        }
+        // SAFETY: F10.RawMemoryAccessValid — the guard covers this entire field.
+        // Wider aggregates use the lock-protected byte copy.
+        unsafe { Atomic::load_field(field_ptr, guard.len(), ord) }
     }
 
     /// Sets the field's data using atomic operations for supported sizes.
@@ -505,7 +515,12 @@ impl FieldStorage {
     /// # Memory Ordering
     /// For .NET volatile stores, `Ordering::Release` or `Ordering::SeqCst` should be used.
     /// Using `Ordering::Relaxed` will trigger a validation warning.
-    pub fn set_field_atomic(
+    ///
+    /// # Safety
+    /// Any references in `value` must be valid for this field, retain their storage
+    /// provenance and stay live whenever traced. The caller must perform any write
+    /// barrier required by the owner.
+    pub unsafe fn set_field_atomic(
         &self,
         owner: TypeDescription,
         name: &str,
@@ -531,10 +546,19 @@ impl FieldStorage {
             field_ptr,
             alignment
         );
-        // SAFETY: F10.RawMemoryAccessValid — The FieldStorage layout and access guard guarantee valid storage for this raw
-        // operation. Atomic::is_atomic_field_access_supported provides defense-in-depth for
-        // misaligned fields by selecting a lock-guarded memcpy fallback.
-        unsafe { Atomic::store_field(field_ptr, value, ord) }
+        if guard.len() == size_of::<*mut u8>() && field.declared_layout().is_or_contains_refs() {
+            // SAFETY: F10.RawMemoryAccessValid — the width check covers one complete
+            // pointer. The caller supplies its initialized encoding.
+            let ptr = unsafe { value.as_ptr().cast::<*mut u8>().read_unaligned() };
+            // SAFETY: F10.RawMemoryAccessValid — the write guard protects this complete
+            // pointer slot, including the fallback for an unaligned field.
+            unsafe { PointerAtomicOp::Store(ptr, ord).execute(field_ptr) }
+                .expect("pointer stores support unaligned slots");
+        } else {
+            // SAFETY: F10.RawMemoryAccessValid — the write guard covers value.len()
+            // bytes. Wider aggregates use the lock-protected byte copy.
+            unsafe { Atomic::store_field(field_ptr, value, ord) }
+        }
     }
 
     /// Returns the logical payload base without acquiring a field access guard.
@@ -746,6 +770,21 @@ mod alignment_tests {
     }
 
     #[test]
+    #[should_panic(expected = "atomic store must cover one field")]
+    fn atomic_store_checks_width_before_writing() {
+        let storage = misaligned_int32_storage();
+        // SAFETY: F2.DescriptorMatchesEcmaLayout — the field contains no references.
+        unsafe {
+            storage.set_field_atomic(
+                TypeDescription::NULL,
+                FIELD_NAME,
+                &[0; 8],
+                Ordering::Release,
+            )
+        };
+    }
+
+    #[test]
     #[should_panic(expected = "Alignment violation: FieldStorage::get_field_local")]
     fn get_field_local_rejects_misaligned_storage() {
         let storage = misaligned_int32_storage();
@@ -770,12 +809,15 @@ mod alignment_tests {
     #[should_panic(expected = "Alignment violation: FieldStorage::set_field_atomic")]
     fn set_field_atomic_rejects_misaligned_storage() {
         let storage = misaligned_int32_storage();
-        storage.set_field_atomic(
-            TypeDescription::NULL,
-            FIELD_NAME,
-            &[0; size_of::<i32>()],
-            Ordering::Release,
-        );
+        // SAFETY: F2.DescriptorMatchesEcmaLayout — the destination is an i32.
+        unsafe {
+            storage.set_field_atomic(
+                TypeDescription::NULL,
+                FIELD_NAME,
+                &[0; size_of::<i32>()],
+                Ordering::Release,
+            );
+        }
     }
 }
 

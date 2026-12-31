@@ -82,17 +82,13 @@ Evidence and IDs (p01…, R01…) are defined in the
 
 - **Shared raw-memory access:** one protocol for competing plain, volatile, atomic, block and
   raw-alias accesses to shared storage (heap, statics) under `multithreading` (R09/R12).
-  `FieldStorage`'s aligned byte-to-integer atomic path also discards pointer provenance when
-  storing object references; a subsequent static-storage GC trace fails under Miri (found while
-  validating `thread_static_gc_on_worker_exit`, which does not exercise that path). The protocol
-  also has to cover **safe byte writes into reference slots**: `Vector::get_mut`,
+  The protocol also has to cover **safe byte writes into reference slots**: `Vector::get_mut`,
   `FieldStorage::with_data_mut` and `ObjectRef::with_data_mut` (`crates/dotnet-value`) hand out
   `&mut [u8]` over storage the collector traces, so safe code can write forged pointer bytes, and
   `ObjectPtr::with_data_mut` skips the owner barrier (`ThreadSafeLock::borrow_mut_unbarriered`).
   The barrier half overlaps the bulk-operation entry below (R10/R11).
-  Managed field accesses (`with_data`, `with_data_mut`, `get_field_local`) form a reference to the whole payload, so they
-  race in Rust's memory model with native code that writes another field. [Plan 45](45-collector-raw-tracing.md#scope)
-  fixes this for the collector only.
+  Typed, local and atomic field access now borrows only the selected field. Raw-memory operations still
+  use whole-payload callbacks that can race with native writes to a different field.
 - **Bulk-operation barriers and count width (R10/R11):** `Memmove`, `ClearWithoutReferences` and
   byte `Fill` already keep progress across safepoints, and `cpblk`/`initblk` run to completion by
   design ([plan 16](16-retire-legacy-continuations.md#bulk-operations)). Open: GC write barriers

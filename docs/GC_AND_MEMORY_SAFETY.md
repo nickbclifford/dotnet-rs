@@ -483,8 +483,11 @@ The `ensure_initialized` claim publishes to this storage. An abandoned
 claim publishes failure without an exception object. Reads decode retained references only within
 a live arena mutation. Retired worker owners remain available for collection and foreign-reference
 decoding until shutdown, as described in [managed worker lifecycle](THREADING_AND_SYNCHRONIZATION.md#managed-worker-lifecycle-and-process-exit).
-The aligned static-reference atomic path has a known provenance limitation under Miri; see
-[shared raw-memory access](plans/README.md#not-yet-planned).
+Atomic field access uses pointer operations for an object reference and for a
+one-word structure containing a reference. Converting that word to an integer
+would lose the provenance the collector needs. Larger structures use the field
+lock and a byte copy. Raw aliases can still bypass that lock
+([shared raw-memory access](plans/README.md#memory-safety-and-soundness)).
 
 ### Resume families
 

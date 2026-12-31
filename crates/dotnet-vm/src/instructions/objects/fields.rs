@@ -379,80 +379,6 @@ pub(crate) enum StaticFieldLeafResult<'gc> {
     Address(StackValue<'gc>),
 }
 
-fn static_object_ref_offset(
-    storage: &dotnet_value::storage::FieldStorage,
-    owner: dotnet_types::TypeDescription,
-    name: &str,
-) -> Option<usize> {
-    let layout = storage.layout();
-    let field = layout.get_field(owner, name)?;
-    matches!(
-        field.layout.as_ref(),
-        LayoutManager::Scalar(Scalar::ObjectRef)
-    )
-    .then(|| field.position.as_usize())
-}
-
-/// Reads a direct object-reference slot with pointer atomics so the stored provenance is retained.
-fn load_static_object_ref_pointer(
-    storage: &dotnet_value::storage::FieldStorage,
-    owner: dotnet_types::TypeDescription,
-    name: &str,
-    ordering: AtomicOrdering,
-) -> Option<*mut u8> {
-    let offset = static_object_ref_offset(storage, owner, name)?;
-    if Scalar::ObjectRef.size_const() != size_of::<*mut u8>() {
-        return None;
-    }
-    Some(storage.with_data(|data| {
-        let end = offset
-            .checked_add(size_of::<*mut u8>())
-            .expect("static ObjectRef field range overflow");
-        let slot = data
-            .get(offset..end)
-            .expect("static ObjectRef field lies within its storage")
-            .as_ptr()
-            .cast_mut();
-        // SAFETY: F10.RawMemoryAccessValid — the checked slice proves this initialized pointer
-        // slot is in-bounds; the storage read guard excludes writers, and pointer atomics retain
-        // the slot's stored provenance. Static storage remains traced by its manager at STW.
-        unsafe { dotnet_utils::atomic::PointerAtomicOp::Load(ordering).execute(slot) }
-            .expect("pointer loads are supported for initialized ObjectRef slots")
-            .0
-    }))
-}
-
-/// Writes a direct object-reference slot without converting its pointer to integer bytes.
-fn store_static_object_ref_pointer(
-    storage: &dotnet_value::storage::FieldStorage,
-    owner: dotnet_types::TypeDescription,
-    name: &str,
-    value: *mut u8,
-    ordering: AtomicOrdering,
-) -> bool {
-    let Some(offset) = static_object_ref_offset(storage, owner, name) else {
-        return false;
-    };
-    if Scalar::ObjectRef.size_const() != size_of::<*mut u8>() {
-        return false;
-    }
-    storage.with_data_mut(|data| {
-        let end = offset
-            .checked_add(size_of::<*mut u8>())
-            .expect("static ObjectRef field range overflow");
-        let slot = data
-            .get_mut(offset..end)
-            .expect("static ObjectRef field lies within its storage")
-            .as_mut_ptr();
-        // SAFETY: F10.RawMemoryAccessValid — the checked mutable slice proves this initialized
-        // pointer slot is in-bounds; the storage write guard excludes concurrent access. The value
-        // is null or a live ObjectRef storage pointer subsequently traced as a static root.
-        unsafe { dotnet_utils::atomic::PointerAtomicOp::Store(value, ordering).execute(slot) }
-            .expect("pointer stores are supported for initialized ObjectRef slots");
-    });
-    true
-}
-
 macro_rules! static_field_try {
     ($expression:expr) => {
         match $expression {
@@ -487,16 +413,6 @@ pub(crate) fn static_field_leaf<'gc>(
             // Thread-safe path: use GlobalState.
             let (storage, _) = static_field_try!(static_field_storage(ctx, &field, &generics));
             let t = static_field_try!(res_ctx.make_concrete(&field.field().return_type));
-            if let Some(pointer) =
-                load_static_object_ref_pointer(&storage.storage, field.parent, name, ordering)
-            {
-                // SAFETY: F5.TracesEveryGcRef — the manager retains this static storage and
-                // traces this ObjectRef slot at STW, keeping its referent live for this mutation;
-                // the pointer atomic returns the original provenance-bearing storage pointer.
-                let value = unsafe { ObjectRef::from_storage_ptr(pointer) };
-                return Ok(StaticFieldLeafResult::Load(StackValue::ObjectRef(value)));
-            }
-
             let val_bytes = storage
                 .storage
                 .get_field_atomic(field.parent, name, ordering);
@@ -545,7 +461,7 @@ pub(crate) fn static_field_leaf<'gc>(
             let field_layout = layout
                 .get_field(field.parent, name.as_ref())
                 .expect("field was resolved from field.parent by locate_field, so it exists in that type's layout");
-            let mut val_bytes = vec![0u8; field_layout.layout.size().as_usize()];
+            let mut val_bytes = vec![0u8; field_layout.declared_layout().size().as_usize()];
             if !matches!(value, Ok(None)) {
                 let t = static_field_try!(res_ctx.make_concrete(&field.field().return_type));
                 if matches!(t.get(), BaseType::ValuePointer(..)) {
@@ -566,32 +482,18 @@ pub(crate) fn static_field_leaf<'gc>(
                         .map_err(StaticFieldLeafError::Host)?
                         .expect("non-default store");
                     let converted = static_field_try!(ctx.new_cts_value(&t, value));
-                    if let CTSValue::Ref(reference) = &converted
-                        && store_static_object_ref_pointer(
-                            &storage.storage,
-                            field.parent,
-                            name,
-                            reference.to_storage_ptr(),
-                            ordering,
-                        )
-                    {
-                        return Ok(StaticFieldLeafResult::Store);
-                    }
                     converted.write(&mut val_bytes);
                 }
-            } else if store_static_object_ref_pointer(
-                &storage.storage,
-                field.parent,
-                name,
-                ptr::null_mut(),
-                ordering,
-            ) {
-                return Ok(StaticFieldLeafResult::Store);
             }
 
-            storage
-                .storage
-                .set_field_atomic(field.parent, name, &val_bytes, ordering);
+            // SAFETY: F5.TracesEveryGcRef — the CTS codec above encoded a live value of
+            // this field's type, or the buffer contains its zero default. The static
+            // manager traces the slot as a root at every collection.
+            unsafe {
+                storage
+                    .storage
+                    .set_field_atomic(field.parent, name, &val_bytes, ordering);
+            }
             Ok(StaticFieldLeafResult::Store)
         }
         StaticFieldLeafInput::Address { field, generics } => {

@@ -203,7 +203,8 @@ fn field_access_during_native_write() {
             .get_field_mut_local(owner, name)
             .copy_from_slice(&2_i32.to_ne_bytes());
         assert_eq!(&*storage.get_field_local(owner, name), &2_i32.to_ne_bytes());
-        storage.set_field_atomic(owner, name, &3_i32.to_ne_bytes(), Ordering::Release);
+        // SAFETY: F2.DescriptorMatchesEcmaLayout — the destination is an i32.
+        unsafe { storage.set_field_atomic(owner, name, &3_i32.to_ne_bytes(), Ordering::Release) };
         assert_eq!(
             storage.get_field_atomic(owner, name, Ordering::Acquire),
             3_i32.to_ne_bytes()
@@ -213,4 +214,49 @@ fn field_access_during_native_write() {
         storage.field_at_offset::<i32>(4).unwrap().read(),
         NATIVE_VALUE
     );
+}
+
+#[test]
+fn atomic_reference_round_trip_and_trace() {
+    with_target(|target| {
+        let owner = TypeDescription::NULL;
+        let direct = field_layout(Some((0, Scalar::ObjectRef)), ObjectRef::SIZE);
+        // A one-field struct can be exactly the same size as its reference.
+        let mut inner = direct.clone();
+        inner.fields.retain(|key, _| key.name == "first");
+        inner.total_size = ObjectRef::SIZE;
+        inner.alignment = align_of::<*mut u8>();
+        let mut nested = direct.clone();
+        nested
+            .fields
+            .get_mut(&FieldKey {
+                owner,
+                name: "first".into(),
+            })
+            .unwrap()
+            .layout = Arc::new(LayoutManager::Field(inner));
+        for layout in [direct, nested] {
+            let bytes = vec![0; layout.total_size];
+            let storage = FieldStorage::new_aligned(Arc::new(layout), bytes);
+            let mut encoded = [0; ObjectRef::SIZE];
+            target.write(&mut encoded);
+            // SAFETY: F1.GcHandleRooted — this local storage and its target both live
+            // inside this mutation. No heap owner needs a barrier.
+            unsafe { storage.set_field_atomic(owner, "first", &encoded, Ordering::Release) };
+            let mut trace = CountTrace::default();
+            storage.trace(&mut trace);
+            assert_eq!(trace.0, 1);
+            let loaded = storage.get_field_atomic(owner, "first", Ordering::Acquire);
+            // SAFETY: F1.GcHandleRooted — the slot holds the live target of this mutation.
+            let value = unsafe { ObjectRef::read_unchecked(&loaded) };
+            assert_eq!(value, target);
+            // SAFETY: F2.DescriptorMatchesEcmaLayout — a zero word encodes a null reference.
+            unsafe {
+                storage.set_field_atomic(owner, "first", &[0; ObjectRef::SIZE], Ordering::SeqCst)
+            };
+            let mut cleared = CountTrace::default();
+            storage.trace(&mut cleared);
+            assert_eq!(cleared.0, 0);
+        }
+    });
 }
