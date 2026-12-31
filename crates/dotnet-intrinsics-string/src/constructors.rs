@@ -11,7 +11,7 @@ use dotnet_value::{
 use dotnet_vm_data::StepResult;
 use dotnet_vm_ops::{
     effects::{NativeInvocation, NativeOperandView, NativeResult, NativeSelection, VmEffects},
-    ops::{ExceptionOps, RawMemoryOps, TypedStackOps},
+    ops::{ExceptionOps, RawMemoryOps, StringStackOps, TypedStackOps},
 };
 
 fn parse_string_length<'gc, T: TypedStackOps<'gc> + ExceptionOps<'gc> + RawMemoryOps<'gc>>(
@@ -92,7 +92,7 @@ fn readonly_span_to_vec<'gc, T: IntrinsicStringHost<'gc>>(
 #[dotnet_intrinsic("static string System.String::FastAllocateString(IntPtr)")]
 pub fn intrinsic_string_fast_allocate_string<
     'gc,
-    T: TypedStackOps<'gc> + ExceptionOps<'gc> + RawMemoryOps<'gc>,
+    T: StringStackOps<'gc> + ExceptionOps<'gc> + RawMemoryOps<'gc>,
 >(
     ctx: &mut T,
     method: MethodDescription,
@@ -325,7 +325,7 @@ pub async fn string_repeat_async(mut fx: VmEffects) -> NativeResult {
 
 pub fn intrinsic_string_ctor_char_count<
     'gc,
-    T: TypedStackOps<'gc> + ExceptionOps<'gc> + RawMemoryOps<'gc>,
+    T: StringStackOps<'gc> + ExceptionOps<'gc> + RawMemoryOps<'gc>,
 >(
     ctx: &mut T,
     _method: MethodDescription,
@@ -383,7 +383,7 @@ pub fn intrinsic_string_ctor_readonly_span_char<'gc, T: IntrinsicStringHost<'gc>
 
 /// System.String::.ctor(char*)
 #[dotnet_intrinsic("void System.String::.ctor(char*)")]
-pub fn intrinsic_string_ctor_char_ptr<'gc, T: TypedStackOps<'gc> + RawMemoryOps<'gc>>(
+pub fn intrinsic_string_ctor_char_ptr<'gc, T: StringStackOps<'gc> + RawMemoryOps<'gc>>(
     ctx: &mut T,
     _method: MethodDescription,
     _generics: &GenericLookup,

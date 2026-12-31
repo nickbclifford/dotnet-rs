@@ -2,7 +2,7 @@
 use crate::{
     StepResult,
     process::ProcessEnd,
-    stack::ops::{ExceptionOps, TypedStackOps, VmCallOps, VmLoaderOps},
+    stack::ops::{ExceptionOps, StringStackOps, TypedStackOps, VmCallOps, VmLoaderOps},
 };
 use dotnet_macros::dotnet_intrinsic;
 use dotnet_types::{generics::GenericLookup, members::MethodDescription};
@@ -53,7 +53,7 @@ pub(crate) fn redirect_to<'gc, T: VmCallOps<'gc> + VmLoaderOps>(
 #[dotnet_intrinsic(
     "static string System.Environment::GetEnvironmentVariableCore_NoArrayPool(string)"
 )]
-pub fn environment_get_variable<'gc, T: TypedStackOps<'gc> + ExceptionOps<'gc> + VmLoaderOps>(
+pub fn environment_get_variable<'gc, T: StringStackOps<'gc> + ExceptionOps<'gc> + VmLoaderOps>(
     ctx: &mut T,
     _method: MethodDescription,
     _generics: &GenericLookup,
@@ -97,7 +97,7 @@ pub fn environment_get_variables<'gc, T: VmCallOps<'gc> + VmLoaderOps>(
 }
 
 #[dotnet_intrinsic("static string DotnetRs.Process::EnvironmentBlock()")]
-pub fn process_environment_block<'gc, T: TypedStackOps<'gc> + VmLoaderOps>(
+pub fn process_environment_block<'gc, T: StringStackOps<'gc> + VmLoaderOps>(
     ctx: &mut T,
     _method: MethodDescription,
     _generics: &GenericLookup,

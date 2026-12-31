@@ -61,7 +61,7 @@ pub(crate) fn extend_from_utf16_ne_bytes(dest: &mut Vec<u16>, bytes: &[u8]) {
 /// Push a string result whose empty case is specified to return string.Empty. The canonical
 /// empty string is installed before the canonical service accepts requests, so this never
 /// suspends after the caller consumed its operands.
-pub(crate) fn push_string_or_empty<'gc, T: dotnet_vm_ops::ops::TypedStackOps<'gc>>(
+pub(crate) fn push_string_or_empty<'gc, T: dotnet_vm_ops::ops::StringStackOps<'gc>>(
     ctx: &mut T,
     chars: Vec<u16>,
 ) {

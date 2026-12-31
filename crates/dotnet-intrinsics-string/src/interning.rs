@@ -5,12 +5,12 @@ use dotnet_value::{
     object::{HeapStorage, ObjectRef},
 };
 use dotnet_vm_data::StepResult;
-use dotnet_vm_ops::ops::{ExceptionOps, TypedStackOps};
+use dotnet_vm_ops::ops::{ExceptionOps, StringStackOps};
 
 /// Public interning methods replace the CoreCLR-specific QCalls used by CoreLib.
 #[dotnet_intrinsic("static string System.String::Intern(string)")]
 #[dotnet_intrinsic("static string System.String::IsInterned(string)")]
-pub fn intrinsic_string_intern<'gc, T: TypedStackOps<'gc> + ExceptionOps<'gc>>(
+pub fn intrinsic_string_intern<'gc, T: StringStackOps<'gc> + ExceptionOps<'gc>>(
     ctx: &mut T,
     method: MethodDescription,
     _generics: &GenericLookup,

@@ -77,9 +77,9 @@ pub use stack::{
     ExceptionContext, ExceptionOps, ExceptionState, FrameStack, GCArena, GCArenaRoot,
     HeapManagedPtrDecodeCache, HeapManagedPtrDecodeCacheStats, HeapOps, IntrinsicDispatchOps,
     LoaderOps, LocalOps, PInvokeContext, PinnedLocals, RawMemoryOps, ReflectionLookupOps,
-    ReflectionOps, ResolutionOps, StackFrame, StackOps, ThreadContext, ThreadOps, TypedStackOps,
-    VariableOps, VesBaseOps, VesContext, VesInternals, VesOps, VmCallOps, VmLoaderOps,
-    VmRawMemoryOps, VmReflectionOps, VmResolutionOps, VmStackOps, VmStaticsOps, ops,
+    ReflectionOps, ResolutionOps, StackFrame, StackOps, StringStackOps, ThreadContext, ThreadOps,
+    TypedStackOps, VariableOps, VesBaseOps, VesContext, VesInternals, VesOps, VmCallOps,
+    VmLoaderOps, VmRawMemoryOps, VmReflectionOps, VmResolutionOps, VmStackOps, VmStaticsOps, ops,
 };
 pub use state::ReflectionRegistry;
 #[cfg(feature = "multithreading")]

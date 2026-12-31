@@ -48,8 +48,8 @@ pub use dotnet_runtime_memory::ops::HeapOps;
 pub use dotnet_vm_ops::ops::{
     ArgumentOps, CallArgumentBufferOps, EvalStackOps, ExceptionContext, ExceptionOps, LoaderOps,
     LocalOps, PInvokeContext, RawMemoryOps, ReflectionOps, ResolutionOps, SimdCapabilityOps,
-    SimdIntrinsicHost as VmSimdIntrinsicHost, StackOps, ThreadOps, TypedStackOps, VariableOps,
-    VesBaseOps, VesInternals,
+    SimdIntrinsicHost as VmSimdIntrinsicHost, StackOps, StringStackOps, ThreadOps, TypedStackOps,
+    VariableOps, VesBaseOps, VesInternals,
 };
 
 pub trait VmStackOps<'gc>: StackOps<'gc> {

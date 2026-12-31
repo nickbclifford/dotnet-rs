@@ -1253,61 +1253,10 @@ mod byte_operand_tests {
         }
     }
 
-    struct TestStack(dotnet_vm_data::stack::EvaluationStack<'static>);
-
-    impl dotnet_vm_ops::ops::EvalStackOps<'static> for TestStack {
-        fn push(&mut self, value: StackValue<'static>) {
-            self.0.push(value);
-        }
-        fn pop(&mut self) -> StackValue<'static> {
-            self.0.pop()
-        }
-        fn pop_safe(&mut self) -> Result<StackValue<'static>, VmError> {
-            self.0.pop_safe()
-        }
-        fn pop_multiple(&mut self, count: usize) -> Vec<StackValue<'static>> {
-            let mut values: Vec<_> = (0..count).map(|_| self.0.pop()).collect();
-            values.reverse();
-            values
-        }
-        fn peek(&self) -> Option<StackValue<'static>> {
-            (self.0.top_of_stack().as_usize() != 0).then(|| self.0.peek_stack())
-        }
-        fn peek_stack(&self) -> StackValue<'static> {
-            self.0.peek_stack()
-        }
-        fn peek_stack_at(&self, offset: usize) -> StackValue<'static> {
-            self.0.peek_stack_at(offset)
-        }
-        fn top_of_stack(&self) -> dotnet_utils::StackSlotIndex {
-            self.0.top_of_stack()
-        }
-    }
-    impl TypedStackOps<'static> for TestStack {
-        fn push_string(&mut self, _: dotnet_value::CLRString) {
-            unreachable!()
-        }
-        fn push_interned_string(&mut self, _: &[u16]) -> StepResult {
-            unreachable!()
-        }
-        fn push_empty_string(&mut self) {
-            unreachable!()
-        }
-        fn push_interned_string_object(
-            &mut self,
-            _: &[u16],
-            _: dotnet_value::object::ObjectRef<'static>,
-        ) {
-            unreachable!()
-        }
-        fn find_interned_string(&self, _: &[u16]) -> dotnet_value::object::ObjectRef<'static> {
-            unreachable!()
-        }
-    }
-
     #[test]
     fn min_max_decode_each_operand_in_stack_order() {
         use dotnet_types::TypeDescription;
+        use dotnet_vm_data::stack::EvaluationStack;
         use dotnet_vm_ops::ops::EvalStackOps;
         use dotnetdll::prelude::MethodMemberIndex;
         let method = MethodDescription::new(
@@ -1318,13 +1267,17 @@ mod byte_operand_tests {
         let lookup = GenericLookup::default();
         for (op, expected) in [
             (
-                intrinsic_math_min_byte::<TestStack>
-                    as fn(&mut TestStack, MethodDescription, &GenericLookup) -> StepResult,
+                intrinsic_math_min_byte::<EvaluationStack<'static>>
+                    as fn(
+                        &mut EvaluationStack<'static>,
+                        MethodDescription,
+                        &GenericLookup,
+                    ) -> StepResult,
                 1,
             ),
-            (intrinsic_math_max_byte::<TestStack>, 255),
+            (intrinsic_math_max_byte::<EvaluationStack<'static>>, 255),
         ] {
-            let mut stack = TestStack(dotnet_vm_data::stack::EvaluationStack::new());
+            let mut stack = EvaluationStack::new();
             stack.push(StackValue::NativeInt(-1));
             stack.push(StackValue::Int64(257));
             assert!(matches!(

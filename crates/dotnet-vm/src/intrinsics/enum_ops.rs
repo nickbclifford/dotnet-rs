@@ -22,7 +22,7 @@ use dotnet_value::{
     pointer::PointerOrigin,
     string::CLRString,
 };
-use dotnet_vm_ops::SupportSlotOps;
+use dotnet_vm_ops::{StringStackOps, SupportSlotOps};
 use dotnetdll::prelude::{
     BaseType, Constant, MethodReferenceParent, MethodType, TypeSource, UserMethod,
 };
@@ -288,7 +288,7 @@ fn create_values_array<'gc, T: HeapOps<'gc> + RawMemoryOps<'gc>>(
     Ok(array)
 }
 
-fn create_names_array<'gc, T: HeapOps<'gc> + RawMemoryOps<'gc> + TypedStackOps<'gc>>(
+fn create_names_array<'gc, T: HeapOps<'gc> + RawMemoryOps<'gc> + StringStackOps<'gc>>(
     ctx: &mut T,
     enum_type: &TypeDescription,
     names: &[String],
@@ -326,7 +326,7 @@ fn create_enum_info<'gc, T>(
     get_names: bool,
 ) -> Result<EnumInfoCacheEntry<'gc>, StepResult>
 where
-    T: LoaderOps + HeapOps<'gc> + RawMemoryOps<'gc> + TypedStackOps<'gc>,
+    T: LoaderOps + HeapOps<'gc> + RawMemoryOps<'gc> + StringStackOps<'gc>,
 {
     let (scalar, width, signed) = storage_layout;
     let mask = (1u128 << width) - 1;

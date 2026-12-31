@@ -3,7 +3,7 @@
 
 use crate::{
     StepResult,
-    stack::ops::{TypedStackOps, VesOps},
+    stack::ops::{StringStackOps, TypedStackOps, VesOps},
 };
 use dotnet_exceptions::trace::{
     ExceptionTrace, TraceFrame, capture_callers, new_record_object, trace_object,
@@ -168,7 +168,7 @@ pub fn stack_frames_method_token<'gc, T: TypedStackOps<'gc>>(
 }
 
 #[dotnet_intrinsic("static string DotnetRs.StackFrames::AssemblyPath(object, int)")]
-pub fn stack_frames_assembly_path<'gc, T: TypedStackOps<'gc>>(
+pub fn stack_frames_assembly_path<'gc, T: StringStackOps<'gc>>(
     ctx: &mut T,
     _method: MethodDescription,
     _generics: &GenericLookup,

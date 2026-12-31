@@ -2,7 +2,10 @@ use crate::{
     error::MemoryAccessError,
     stack::{
         context::VesContext,
-        ops::{ArgumentOps, EvalStackOps, LocalOps, ResolutionOps, TypedStackOps, VmStackOps},
+        ops::{
+            ArgumentOps, EvalStackOps, LocalOps, ResolutionOps, StringStackOps, TypedStackOps,
+            VmStackOps,
+        },
     },
 };
 use dotnet_runtime_memory::RawMemoryAccess;
@@ -242,7 +245,7 @@ impl<'gc> VesContext<'_, 'gc> {
     }
 }
 
-impl<'a, 'gc> TypedStackOps<'gc> for VesContext<'a, 'gc> {
+impl<'a, 'gc> StringStackOps<'gc> for VesContext<'a, 'gc> {
     #[inline]
     fn push_string(&mut self, value: CLRString) {
         let gc = self.gc;

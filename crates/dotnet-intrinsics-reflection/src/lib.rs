@@ -40,7 +40,7 @@ use dotnet_value::{
 use dotnet_vm_data::MethodInfo;
 use dotnet_vm_ops::{
     NULL_REF_MSG,
-    ops::{ReflectionBaseOps, TypeLayoutOps},
+    ops::{ReflectionBaseOps, StringStackOps, TypeLayoutOps},
 };
 use dotnetdll::prelude::{MethodType, UserType};
 
@@ -274,6 +274,7 @@ pub trait ReflectionStaticFieldHost<'gc> {
 dotnet_vm_ops::trait_alias! {
     pub trait ReflectionIntrinsicHost<'gc> =
         ReflectionBaseOps<'gc>
+        + StringStackOps<'gc>
         + ResolutionContextHost<'gc>
         + ReflectionRegistryHost<'gc>
         + ReflectionStaticFieldHost<'gc>;

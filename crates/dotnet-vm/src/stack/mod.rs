@@ -87,9 +87,9 @@ pub use managed_ptr_decode_cache::{HeapManagedPtrDecodeCache, HeapManagedPtrDeco
 pub use ops::{
     ArgumentOps, CallArgumentBufferOps, EvalStackOps, ExceptionContext, ExceptionOps, HeapOps,
     IntrinsicDispatchOps, LoaderOps, LocalOps, PInvokeContext, RawMemoryOps, ReflectionLookupOps,
-    ReflectionOps, ResolutionOps, StackOps, ThreadOps, TypedStackOps, VariableOps, VesBaseOps,
-    VesInternals, VesOps, VmCallOps, VmLoaderOps, VmRawMemoryOps, VmReflectionOps, VmResolutionOps,
-    VmStackOps, VmStaticsOps,
+    ReflectionOps, ResolutionOps, StackOps, StringStackOps, ThreadOps, TypedStackOps, VariableOps,
+    VesBaseOps, VesInternals, VesOps, VmCallOps, VmLoaderOps, VmRawMemoryOps, VmReflectionOps,
+    VmResolutionOps, VmStackOps, VmStaticsOps,
 };
 
 pub(crate) fn receiver_object_generics(receiver: ObjectRef<'_>) -> GenericLookup {

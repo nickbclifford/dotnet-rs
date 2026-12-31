@@ -1,13 +1,8 @@
 //! Core VES operation traits.
 //!
 //! This module defines the primitive trait hierarchy used by instruction handlers
-//! and intrinsics. These traits depend only on the lower-level crates (`dotnet-value`,
-//! `dotnet-types`, `dotnet-utils`) and not on any `dotnet-vm` internals.
-//!
-//! Higher-level traits (`StackOps`, `ResolutionOps`, `ReflectionOps`, `LoaderOps`,
-//! `VmStaticsOps`, `VmCallOps`, `VesInternals`, `VesOps`) remain in `dotnet-vm` because
-//! they reference internal VM types (`StackFrame`, `ResolutionContext`, `SharedGlobalState`, etc.).
-//!
+//! and intrinsics. They use shared runtime types without depending on the VM implementation.
+
 use dotnet_assemblies::AssemblyLoader;
 use dotnet_tracer::Tracer;
 use dotnet_types::{
@@ -24,7 +19,7 @@ use dotnet_value::{
     object::{CTSValue, HeapStorage, Object, ObjectRef, ValueType, Vector},
     pointer::{ManagedPtr, PointerOrigin, RetainedPtr},
 };
-use dotnet_vm_data::{MethodState, StepResult};
+use dotnet_vm_data::{MethodState, StepResult, stack::EvaluationStack};
 use std::sync::Arc;
 
 pub use dotnet_assemblies::support_contract::SupportSlotOps;
@@ -94,6 +89,46 @@ pub trait EvalStackOps<'gc> {
     fn top_of_stack(&self) -> StackSlotIndex;
 }
 
+// A standalone stack has no frame window or tracer. The live VM supplies its own implementation.
+impl<'gc> EvalStackOps<'gc> for EvaluationStack<'gc> {
+    fn push(&mut self, value: StackValue<'gc>) {
+        EvaluationStack::push(self, value);
+    }
+
+    fn pop(&mut self) -> StackValue<'gc> {
+        EvaluationStack::pop(self)
+    }
+
+    fn pop_safe(&mut self) -> Result<StackValue<'gc>, VmError> {
+        EvaluationStack::pop_safe(self)
+    }
+
+    fn pop_multiple(&mut self, count: usize) -> Vec<StackValue<'gc>> {
+        let mut values = Vec::with_capacity(count);
+        for _ in 0..count {
+            values.push(self.pop());
+        }
+        values.reverse();
+        values
+    }
+
+    fn peek(&self) -> Option<StackValue<'gc>> {
+        self.stack.last().cloned()
+    }
+
+    fn peek_stack(&self) -> StackValue<'gc> {
+        EvaluationStack::peek_stack(self)
+    }
+
+    fn peek_stack_at(&self, offset: usize) -> StackValue<'gc> {
+        EvaluationStack::peek_stack_at(self, offset)
+    }
+
+    fn top_of_stack(&self) -> StackSlotIndex {
+        EvaluationStack::top_of_stack(self)
+    }
+}
+
 /// Access to the reusable, VM-owned argument vector used while preparing calls.
 ///
 /// A call site takes the buffer only while it is moving its arguments back to the evaluation
@@ -137,20 +172,6 @@ pub trait TypedStackOps<'gc>: EvalStackOps<'gc> {
     fn push_managed_ptr(&mut self, value: ManagedPtr<'gc>) {
         self.push(StackValue::ManagedPtr(value.into()));
     }
-    fn push_string(&mut self, value: CLRString);
-    /// Push the canonical literal object for these UTF-16 code units.
-    ///
-    /// A multithreaded miss is homed by the canonical service: the call
-    /// starts a wait and returns a non-`Continue` result with the instruction unchanged and
-    /// nothing pushed, so the caller must return it untouched and the instruction retries.
-    fn push_interned_string(&mut self, chars: &[u16]) -> StepResult;
-    /// Push the canonical empty string. The service installs it before accepting requests,
-    /// so this never suspends and is safe after operands were consumed.
-    fn push_empty_string(&mut self);
-    /// Intern an existing string object and push the canonical object.
-    fn push_interned_string_object(&mut self, chars: &[u16], object: ObjectRef<'gc>);
-    /// Return the canonical object for these code units, or null if none exists.
-    fn find_interned_string(&self, chars: &[u16]) -> ObjectRef<'gc>;
 
     #[must_use]
     fn pop_i32(&mut self) -> i32 {
@@ -220,6 +241,26 @@ pub trait TypedStackOps<'gc>: EvalStackOps<'gc> {
             .into()),
         }
     }
+}
+
+impl<'gc, T: EvalStackOps<'gc> + ?Sized> TypedStackOps<'gc> for T {}
+
+/// Stack operations that allocate strings or use the VM's canonical string table.
+pub trait StringStackOps<'gc>: TypedStackOps<'gc> {
+    fn push_string(&mut self, value: CLRString);
+    /// Push the canonical literal object for these UTF-16 code units.
+    ///
+    /// A multithreaded miss is homed by the canonical service: the call
+    /// starts a wait and returns a non-`Continue` result with the instruction unchanged and
+    /// nothing pushed, so the caller must return it untouched and the instruction retries.
+    fn push_interned_string(&mut self, chars: &[u16]) -> StepResult;
+    /// Push the canonical empty string. The service installs it before accepting requests,
+    /// so this never suspends and is safe after operands were consumed.
+    fn push_empty_string(&mut self);
+    /// Intern an existing string object and push the canonical object.
+    fn push_interned_string_object(&mut self, chars: &[u16], object: ObjectRef<'gc>);
+    /// Return the canonical object for these code units, or null if none exists.
+    fn find_interned_string(&self, chars: &[u16]) -> ObjectRef<'gc>;
 }
 
 pub trait LocalOps<'gc> {
@@ -685,9 +726,6 @@ pub trait VesInternals<'gc> {
 }
 
 crate::trait_alias! {
-    // push_string has no default body on TypedStackOps, so a blanket impl
-    // `impl<T: TypedStackOps + …> StackOps for T` would require T to provide
-    // push_string twice. Blanket impl suppressed intentionally.
     #[no_blanket_impl]
     pub trait StackOps<'gc> = TypedStackOps<'gc> + LocalOps<'gc> + ArgumentOps<'gc>;
     /// Host contract for string intrinsic handlers.
@@ -699,7 +737,7 @@ crate::trait_alias! {
     /// - allocation/boxing helpers (`new_object`, `new_vector`, `box_value`)
     /// - method dispatch and type resolution (`return_frame`, `make_concrete`, `get_heap_description`)
     pub trait StringIntrinsicHost<'gc> =
-        TypedStackOps<'gc>
+        StringStackOps<'gc>
         + ExceptionOps<'gc>
         + RawMemoryOps<'gc>
         + LoaderOps
@@ -823,24 +861,6 @@ mod tests {
         }
         fn top_of_stack(&self) -> StackSlotIndex {
             self.stack.top_of_stack()
-        }
-    }
-
-    impl TypedStackOps<'static> for CountingStack {
-        fn push_string(&mut self, _: CLRString) {
-            unimplemented!()
-        }
-        fn push_interned_string(&mut self, _: &[u16]) -> StepResult {
-            unimplemented!()
-        }
-        fn push_empty_string(&mut self) {
-            unimplemented!()
-        }
-        fn push_interned_string_object(&mut self, _: &[u16], _: ObjectRef<'static>) {
-            unimplemented!()
-        }
-        fn find_interned_string(&self, _: &[u16]) -> ObjectRef<'static> {
-            unimplemented!()
         }
     }
 

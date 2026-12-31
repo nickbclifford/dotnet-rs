@@ -3,7 +3,7 @@ use crate::{
     instructions::NULL_REF_MSG,
     layout::type_layout,
     resolution::ValueResolution,
-    stack::ops::{EvalStackOps, ResolutionOps, TypedStackOps, VesOps, VmResolutionOps},
+    stack::ops::{EvalStackOps, ResolutionOps, StringStackOps, VesOps, VmResolutionOps},
 };
 
 const INVALID_PROGRAM_MSG: &str = "Common Language Runtime detected an invalid program.";
@@ -320,6 +320,6 @@ pub fn sizeof<'gc, T: ResolutionOps<'gc> + VmResolutionOps<'gc> + EvalStackOps<'
 }
 
 #[dotnet_instruction(LoadString(chars))]
-pub fn ldstr<'gc, T: TypedStackOps<'gc>>(ctx: &mut T, chars: &[u16]) -> StepResult {
+pub fn ldstr<'gc, T: StringStackOps<'gc>>(ctx: &mut T, chars: &[u16]) -> StepResult {
     ctx.push_interned_string(chars)
 }
