@@ -6,12 +6,13 @@ audits or documents.
 
 ## Queue
 
-Newest first. Each plan's own `Status:` line is the only record of its status. As of 2026-12-30
-every plan in the table is complete, so open work is the list under
+Newest first. Each plan's own `Status:` line is the only record of its status. As of 2026-12-31
+plan 45 has not started and every other plan in the table is complete. Further open work is the list under
 [Not yet planned](#not-yet-planned).
 
 | ID | Plan | Note |
 |---|---|---|
+| 45 | [Trace storage through its reference slots only](45-collector-raw-tracing.md) | Not started; the collector stops forming references to bytes that native code may be writing, in objects, arrays, statics and frame homes |
 | 44 | [Native calls that do not return](44-native-call-threads.md) | Complete; native calls run outside the arena mutation and without object locks, a collection uses the arena of a thread that is in one, exit abandons such a thread, the main thread included, and string literals and reflection objects come from a thread that never makes one. A finalizer in a P/Invoke still stops exit, as on `dotnet`. The cheapest call takes 1,632 instructions (24%) more, and `EfInMemory` 3% to 5% more time ([measurements](evidence/44-native-call-threads.md#slice-6)) |
 | 43 | [Deferred activation of runtime-async methods](43-deferred-activation.md) | Complete; a call that needs a task runs the body in a frame of its own and creates an activation only if it suspends. A synchronous call costs 45% to 61% fewer instructions and takes 42% to 55% less time, and programs over text, files, XML and archives take 3% to 13% less ([measurements](evidence/43-deferred-activation.md#slice-3)) |
 | 42 | [Direct async-to-async calls](42-direct-async-calls.md) | Complete; `ValueTask<T>` results without a task; support frames hidden from stack traces; a callee that is awaited at once, with or without `ConfigureAwait`, runs as an ordinary callee, and suspends and resumes together with its callers ([measurements](evidence/42-direct-async-calls.md)). Deferred activation is [plan 43](43-deferred-activation.md) |
@@ -79,13 +80,8 @@ Evidence and IDs (p01…, R01…) are defined in the
 
 ### Memory safety and soundness
 
-- **The collector reads memory that native code may be writing:** while a thread is in a native call, a collection
-  reads the references in its objects and frame homes through a shared reference to the whole block
-  (`FieldStorage::trace`, `crates/dotnet-value/src/storage.rs`). Native code that writes to another field of the block
-  at that moment is a data race in Rust's memory model, although the collector does not use those bytes. The same
-  holds for an object of another thread that native code was given. The fix is to trace through raw pointers in
-  `dotnet-value`, reading only the reference slots. No failure was observed; the Miri test covers a buffer without
-  references, which the collector does not read ([plan 44](44-native-call-threads.md#slices), slice 2).
+- **The collector reads memory that native code may be writing:** planned as [plan 45](45-collector-raw-tracing.md). It leaves open
+  what happens when native code writes to a reference slot (see "Native call boundary" below).
 - **Shared raw-memory access:** one protocol for competing plain, volatile, atomic, block and
   raw-alias accesses to shared storage (heap, statics) under `multithreading` (R09/R12).
   `FieldStorage`'s aligned byte-to-integer atomic path also discards pointer provenance when
@@ -96,6 +92,9 @@ Evidence and IDs (p01…, R01…) are defined in the
   `&mut [u8]` over storage the collector traces, so safe code can write forged pointer bytes, and
   `ObjectPtr::with_data_mut` skips the owner barrier (`ThreadSafeLock::borrow_mut_unbarriered`).
   The barrier half overlaps the bulk-operation entry below (R10/R11).
+  Managed field accesses (`with_data`, `with_data_mut`, `get_field_local`) form a reference to the whole payload, so they
+  race in Rust's memory model with native code that writes another field. [Plan 45](45-collector-raw-tracing.md#scope)
+  fixes this for the collector only.
 - **Bulk-operation barriers and count width (R10/R11):** `Memmove`, `ClearWithoutReferences` and
   byte `Fill` already keep progress across safepoints, and `cpblk`/`initblk` run to completion by
   design ([plan 16](16-retire-legacy-continuations.md#bulk-operations)). Open: GC write barriers
@@ -142,7 +141,9 @@ Evidence and IDs (p01…, R01…) are defined in the
   managed-pointer aggregate rejections stay until this is done. A `ref` or `out` argument passes the
   address of the variable. `dotnet` converts some types instead: native code that writes a 4-byte
   `BOOL` to an `out bool` overwrites the three bytes after it here, and `ref string` passes the address
-  of the reference (from the code, not reproduced). A `ref` into an object of another thread's arena
+  of the reference (from the code, not reproduced). An object argument passes the address of its payload even if that contains
+  references, as for a `StringBuilder` or an `object[]`; native code that writes there forges a reference, which the next
+  collection follows (from the code, not reproduced). A `ref` into an object of another thread's arena
   passes a copy of the object from that address on; native code cannot keep the pointer, and other
   threads see its writes when the call returns.
 - **`SetLastError = true` on a hand-written `DllImport` is ignored:** `Marshal.GetLastPInvokeError()` gives 0
