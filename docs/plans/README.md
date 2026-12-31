@@ -11,6 +11,7 @@ listed under [Not yet planned](#not-yet-planned).
 
 | ID | Plan | Note |
 |---|---|---|
+| 46 | [Shared raw-memory access](46-shared-memory-access.md) | In progress; `Interlocked.Add` overflow fixed, the rest of slice 1 (narrowed borrows, range checks, `volatile.` dispatch) is ready. Later slices order byte transfers on published storage through a guard type and wait for a lock-policy measurement against a 20% budget. [Reproductions](evidence/46-shared-memory-access.md) of the two races slice 1 removes |
 | 45 | [Trace storage through its reference slots only](45-collector-raw-tracing.md) | Native writes to adjacent scalars during collection. [Small-object cost](evidence/45-collector-raw-tracing.md#small-objects) and [whole-program results](evidence/45-collector-raw-tracing.md#holding-the-executable-fixed). |
 | 44 | [Native calls that do not return](44-native-call-threads.md) | Complete; native calls run outside the arena mutation and without object locks, a collection uses the arena of a thread that is in one, exit abandons such a thread, the main thread included, and string literals and reflection objects come from a thread that never makes one. A finalizer in a P/Invoke still stops exit, as `Environment.Exit` does on `dotnet`; after an unhandled exception `dotnet` aborts instead. The cheapest call takes 1,632 instructions (24%) more, and `EfInMemory` 3% to 5% more time ([measurements](evidence/44-native-call-threads.md#slice-6)) |
 | 43 | [Deferred activation of runtime-async methods](43-deferred-activation.md) | Complete; a call that needs a task runs the body in a frame of its own and creates an activation only if it suspends. A synchronous call costs 45% to 61% fewer instructions and takes 42% to 55% less time, and programs over text, files, XML and archives take 3% to 13% less ([measurements](evidence/43-deferred-activation.md#slice-3)) |
@@ -79,19 +80,20 @@ Evidence and IDs (p01…, R01…) are defined in the
 
 ### Memory safety and soundness
 
-- **Shared raw-memory access:** one protocol for competing plain, volatile, atomic, block and
-  raw-alias accesses to shared storage (heap, statics) under `multithreading` (R09/R12).
-  The protocol also has to cover **safe byte writes into reference slots**: `Vector::get_mut`,
-  `FieldStorage::with_data_mut` and `ObjectRef::with_data_mut` (`crates/dotnet-value`) hand out
-  `&mut [u8]` over storage the collector traces, so safe code can write forged pointer bytes, and
-  `ObjectPtr::with_data_mut` skips the owner barrier (`ThreadSafeLock::borrow_mut_unbarriered`).
-  The barrier half overlaps the bulk-operation entry below (R10/R11).
-  [Typed, local and atomic field access](../GC_AND_MEMORY_SAFETY.md#field-access) borrows only the selected field. Raw-memory operations still
-  use whole-payload callbacks that can race with native writes to a different field.
-  Start by narrowing the borrows in `RawMemoryAccess` and indirect static access. Then test the
-  same field through a managed byref and a raw address from `conv.u`. A lock keyed only by owner
-  misses the raw address. For volatile publication, have the reader check the payload after
-  observing the flag and before joining the writer, so the join cannot hide a missing ordering.
+- **Shared raw-memory access (R09/R12):** [plan 46](46-shared-memory-access.md) covers competing
+  plain, volatile, atomic, block and raw-alias accesses, the dropped `volatile.` prefix, unchecked
+  atomic ranges and the `Interlocked.Add` overflow panic.
+- **Byte writes into reference slots:** `Vector::get_mut`, `FieldStorage::with_data_mut` and
+  `ObjectRef::with_data_mut` hand out `&mut [u8]` over storage the collector traces, and
+  `ObjectPtr::with_data_mut` also skips the owner barrier. `initblk`, `Unsafe.InitBlock` and
+  `bulk_fill_chunk` check only the range, so a nonzero fill over an `object[]` forges references.
+  The P/Invoke copy-back (`CopiedRef::write_back`) writes runs of changed bytes that can cover
+  part of a slot. Found by reading, with no reproducer. A plan should allow zero over complete
+  slots, reject other writes before mutation, and say what happens when native code changed a
+  traced slot. Plan 46 leaves these.
+- **Sync-block race and `refanytype` lifetime (R12):** named in the inventory from review only,
+  with no reproducer. Neither is a byte transfer, so plan 46 leaves them. Write a failing test
+  before planning either.
 - **Bulk operations (R10/R11):** [managed block copies](../GC_AND_MEMORY_SAFETY.md#how-references-are-recorded)
   validate reference slots and publish heap writes. Check count widths, fills into traced storage
   and copies through raw addresses that have lost their owner. Verify foreign destinations during
