@@ -5,11 +5,10 @@
 //! or on the metadata reader.  A record has nine `|`-separated columns:
 //!
 //! ```text
-//! id | SemanticId | WellKnown | field | instance|static | signature | storage | accessor:type | views
+//! id | SemanticId | WellKnown | field | instance|static | signature | storage | accessor:type | layout
 //! ```
 //!
-//! `views` is `none`, or a comma-separated list of
-//! `alternate:accessor:type` and `layout:accessor`.  Supported signatures are
+//! `layout` is `none` or `layout:accessor`. Supported signatures are
 //! `intptr`, `int32`, `object`, `string`, `class(WellKnown)`,
 //! `szarray(WellKnown)`, and `byref-generic(index)`.  Supported storage shapes are
 //! `handle-object-ref`,
@@ -35,7 +34,7 @@ pub struct SupportSlot {
     pub signature: FieldSignature,
     pub storage: StorageShape,
     pub accessor: SlotAccessor,
-    pub views: Vec<SlotView>,
+    pub layout_accessor: Option<String>,
 }
 
 /// The exact decoded metadata shape expected for a field.
@@ -79,15 +78,6 @@ pub enum AccessorType {
     Usize,
     I32,
     ManagedPtr,
-}
-
-/// An explicit non-primary way to access a support slot.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum SlotView {
-    /// A deliberately bounded alternate typed view of the same storage.
-    Alternate(SlotAccessor),
-    /// An offset-only accessor for layout consumers that do not hold an object.
-    Layout { name: String },
 }
 
 /// An error emitted while parsing or validating a support-slot definition.
@@ -197,8 +187,22 @@ pub fn parse_support_slots(input: &str) -> Result<SupportSlots, SlotParseError> 
         }
 
         validate_primary_accessor(line_number, &signature, storage, &accessor)?;
-        let views = parse_views(columns[8], line_number, &mut all_accessors)?;
-        validate_views(line_number, &signature, storage, &accessor, &views)?;
+        let layout_accessor = match columns[8] {
+            "none" => None,
+            value => {
+                let Some(("layout", name)) = value
+                    .split_once(':')
+                    .map(|(tag, name)| (tag.trim(), name.trim()))
+                else {
+                    return Err(error(line_number, "expected `none` or `layout:name`"));
+                };
+                let name = parse_identifier(name, line_number, "layout accessor")?;
+                if !all_accessors.insert(name.clone()) {
+                    return Err(error(line_number, format!("duplicate accessor `{name}`")));
+                }
+                Some(name)
+            }
+        };
 
         slots.push(SupportSlot {
             id,
@@ -209,7 +213,7 @@ pub fn parse_support_slots(input: &str) -> Result<SupportSlots, SlotParseError> 
             signature,
             storage,
             accessor,
-            views,
+            layout_accessor,
         });
     }
 
@@ -325,49 +329,6 @@ fn parse_accessor_type(value: &str, line: usize) -> Result<AccessorType, SlotPar
     }
 }
 
-fn parse_views(
-    value: &str,
-    line: usize,
-    all_accessors: &mut HashSet<String>,
-) -> Result<Vec<SlotView>, SlotParseError> {
-    if value == "none" {
-        return Ok(Vec::new());
-    }
-
-    let mut views = Vec::new();
-    for view in value.split(',') {
-        let pieces: Vec<_> = view.split(':').map(str::trim).collect();
-        let parsed = match pieces.as_slice() {
-            ["alternate", name, value_type] => {
-                let accessor = SlotAccessor {
-                    name: parse_identifier(name, line, "alternate accessor")?,
-                    value_type: parse_accessor_type(value_type, line)?,
-                };
-                SlotView::Alternate(accessor)
-            }
-            ["layout", name] => SlotView::Layout {
-                name: parse_identifier(name, line, "layout accessor")?,
-            },
-            _ => {
-                return Err(error(
-                    line,
-                    "views must be `none`, `alternate:name:type`, or `layout:name`",
-                ));
-            }
-        };
-
-        let name = match &parsed {
-            SlotView::Alternate(accessor) => &accessor.name,
-            SlotView::Layout { name } => name,
-        };
-        if !all_accessors.insert(name.clone()) {
-            return Err(error(line, format!("duplicate accessor `{name}`")));
-        }
-        views.push(parsed);
-    }
-    Ok(views)
-}
-
 fn validate_primary_accessor(
     line: usize,
     signature: &FieldSignature,
@@ -415,56 +376,6 @@ fn validate_primary_accessor(
                 storage_name(storage)
             ),
         ));
-    }
-    Ok(())
-}
-
-fn validate_views(
-    line: usize,
-    signature: &FieldSignature,
-    storage: StorageShape,
-    primary: &SlotAccessor,
-    views: &[SlotView],
-) -> Result<(), SlotParseError> {
-    let mut has_alternate = false;
-    let mut has_layout = false;
-    for view in views {
-        match view {
-            SlotView::Alternate(alternate) => {
-                if has_alternate {
-                    return Err(error(
-                        line,
-                        "a slot may have at most one alternate accessor",
-                    ));
-                }
-                has_alternate = true;
-                if !matches!(
-                    (signature, storage, alternate.value_type),
-                    (
-                        FieldSignature::IntPtr,
-                        StorageShape::HandleObjectRef,
-                        AccessorType::Usize
-                    )
-                ) {
-                    return Err(error(
-                        line,
-                        "an alternate accessor is only supported as the usize view of an intptr handle-object-ref slot",
-                    ));
-                }
-                if alternate.value_type == primary.value_type {
-                    return Err(error(
-                        line,
-                        "alternate accessor must expose a distinct type",
-                    ));
-                }
-            }
-            SlotView::Layout { .. } => {
-                if has_layout {
-                    return Err(error(line, "a slot may have at most one layout accessor"));
-                }
-                has_layout = true;
-            }
-        }
     }
     Ok(())
 }
@@ -525,7 +436,7 @@ fn signature_name(signature: &FieldSignature) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::{AccessorType, FieldSignature, SlotView, parse_support_slots};
+    use super::{AccessorType, FieldSignature, parse_support_slots};
 
     const SUPPORT_SLOTS: &str = include_str!("../../dotnet-assemblies/support_slots.def");
 
@@ -569,7 +480,7 @@ mod tests {
             "1 | Example | Owner | field | static | class(Type) | object-ref | primary:object-ref | none\n\
              2 | Generic | Owner2 | field | instance | byref-generic(7) | managed-ptr | generic:managed-ptr | layout:generic_layout\n\
              3 | Array | Owner3 | field | instance | szarray(Delegate) | object-ref | array:object-ref | none\n\
-             4 | Handle | Owner4 | field | instance | intptr | handle-object-ref | handle:object-ref | alternate:raw:usize",
+             4 | Handle | Owner4 | field | instance | intptr | handle-object-ref | handle:object-ref | none",
         )
         .expect("valid grammar must parse");
 
@@ -585,10 +496,8 @@ mod tests {
             FieldSignature::ByRefTypeGeneric { index: 7 }
         );
         assert_eq!(
-            contract.slots[1].views,
-            vec![SlotView::Layout {
-                name: "generic_layout".into()
-            }]
+            contract.slots[1].layout_accessor.as_deref(),
+            Some("generic_layout")
         );
         assert_eq!(
             contract.slots[2].signature,
@@ -597,11 +506,8 @@ mod tests {
             }
         );
         assert_eq!(
-            contract.slots[3].views,
-            vec![SlotView::Alternate(super::SlotAccessor {
-                name: "raw".into(),
-                value_type: AccessorType::Usize,
-            })]
+            contract.slots[3].accessor.value_type,
+            AccessorType::ObjectRef
         );
     }
 
@@ -680,12 +586,12 @@ mod tests {
                 "unsupported signature/storage combination",
             ),
             (
-                "1 | Bad | Owner | field | instance | intptr | usize | accessor:usize | alternate:raw:object-ref",
-                "alternate accessor is only supported",
+                "1 | Bad | Owner | field | instance | intptr | handle-object-ref | accessor:object-ref | alternate:raw:usize",
+                "expected `none` or `layout:name`",
             ),
             (
-                "1 | Bad | Owner | field | instance | intptr | handle-object-ref | accessor:object-ref | alternate:raw:usize,layout:first,layout:second",
-                "at most one layout accessor",
+                "1 | Bad | Owner | field | instance | intptr | handle-object-ref | accessor:object-ref | layout:first,layout:second",
+                "must be an ASCII identifier",
             ),
         ] {
             let error = parse_support_slots(input).unwrap_err();

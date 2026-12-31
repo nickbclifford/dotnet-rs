@@ -381,7 +381,7 @@ fn every_generated_id_and_typed_accessor_resolves_its_prescribed_owner() {
 }
 
 #[test]
-fn runtime_type_handle_object_ref_and_usize_views_round_trip() {
+fn runtime_type_handle_traces_and_preserves_its_reference() {
     let loader = bare_loader();
     let id = RuntimeSlotId::RuntimeTypeHandleValue;
     let desc = loader
@@ -390,7 +390,7 @@ fn runtime_type_handle_object_ref_and_usize_views_round_trip() {
     let storage = storage_for_slot(desc, id);
 
     // This mirrors the actual handle layout: its nint metadata representation is stored as an
-    // ObjectRef and is therefore included in the GC descriptor before the usize view is used.
+    // ObjectRef and is therefore included in the GC descriptor for the lifetime of the handle.
     let mut traced_slots = Vec::new();
     storage
         .layout()
@@ -409,24 +409,11 @@ fn runtime_type_handle_object_ref_and_usize_views_round_trip() {
                 ArenaId::INVALID,
             )),
         )));
-        loader
+        let field = loader
             .rth_value_field(&storage, desc)
-            .expect("ObjectRef handle view")
-            .write(object);
-        assert_ne!(
-            loader
-                .rth_value_usize_field(&storage, desc)
-                .expect("width-checked usize handle view")
-                .read(),
-            0
-        );
-        assert_eq!(
-            loader
-                .rth_value_field(&storage, desc)
-                .expect("ObjectRef handle view")
-                .read(),
-            object
-        );
+            .expect("ObjectRef handle view");
+        field.write(object);
+        assert_eq!(field.read(), object);
     });
 }
 

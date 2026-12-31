@@ -1,7 +1,7 @@
 use dotnet_build_tools::{
     NET11_FIXTURE_LANE, collect_files_with_extension, dotnet_sdk_at_least, find_repo_root,
     fixture_cache_hash, fixture_output_base, hash_value_u64, shared_msbuild_input_candidates,
-    support_slots::{SlotView, SupportSlot, parse_support_slots},
+    support_slots::{SupportSlot, parse_support_slots},
 };
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
@@ -493,12 +493,7 @@ fn verify_slot_consumers(slots: &[SupportSlot], roots: &[PathBuf]) -> Result<(),
     let mut allowed_accessors = slots
         .iter()
         .flat_map(|slot| {
-            std::iter::once(slot.accessor.name.as_str()).chain(slot.views.iter().map(|view| {
-                match view {
-                    SlotView::Alternate(accessor) => accessor.name.as_str(),
-                    SlotView::Layout { name } => name.as_str(),
-                }
-            }))
+            std::iter::once(slot.accessor.name.as_str()).chain(slot.layout_accessor.as_deref())
         })
         .collect::<HashSet<_>>();
     let aliases = slot_consumer_aliases();

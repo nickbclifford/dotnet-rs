@@ -16,7 +16,7 @@
   "A15": "support_contract_tests::generated_slot_descriptors_preserve_stable_ids_and_exact_shapes",
   "A16": "support_contract_tests::handle_override_is_limited_to_the_support_descriptor",
   "A17": "support_contract_tests::loaded_support_metadata_matches_the_registered_slot_ids",
-  "A18": "support_contract_tests::runtime_type_handle_object_ref_and_usize_views_round_trip",
+  "A18": "support_contract_tests::runtime_type_handle_traces_and_preserves_its_reference",
   "A19": "support_contract_tests::separate_span_layout_accessors_preserve_their_offsets",
   "A20": "support_contract_tests::registered_slots_preserve_existing_ids_and_accept_appended_ids",
   "A21": "support_contract_validation_tests::duplicate_annotations_report_the_id_and_both_locations",

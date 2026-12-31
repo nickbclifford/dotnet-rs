@@ -4,7 +4,7 @@ use crate::AssemblyLoader;
 use dotnet_types::{TypeDescription, WellKnown};
 
 use dotnet_value::{
-    layout::{FieldLayout, FieldLayoutManager, FieldType, HasLayout, LayoutManager},
+    layout::{FieldLayout, FieldLayoutManager, FieldType, LayoutManager},
     object::ObjectRef,
     pointer::ManagedPtr,
     storage::{FieldRef, FieldStorage},
@@ -77,26 +77,6 @@ impl SupportSlotRegistry {
             field.layout.as_ref(),
             LayoutManager::Scalar(scalar) if *scalar == T::SCALAR
         ) {
-            return None;
-        }
-        storage.field_at_offset(field.position.as_usize())
-    }
-
-    /// Resolves the one intentional same-width reinterpretation in the contract.
-    fn reinterpreted_field<'storage, T: FieldType>(
-        &self,
-        storage: &'storage FieldStorage,
-        desc: TypeDescription,
-        id: RuntimeSlotId,
-    ) -> Option<FieldRef<'storage, T>> {
-        let slot = self.slot(id)?;
-        if !Self::accessor_accepts_descriptor(slot, &desc) {
-            return None;
-        }
-        let field = storage
-            .layout()
-            .get_field(desc, id.descriptor().field_name)?;
-        if field.layout.size().as_usize() != T::SCALAR.size_const() {
             return None;
         }
         storage.field_at_offset(field.position.as_usize())

@@ -1,15 +1,15 @@
 # Runtime storage ABI for the embedded support assembly.
 #
 # Each record has nine `|`-separated columns:
-# id | SemanticId | WellKnown | field | instance|static | signature | storage | accessor:type | views
+# id | SemanticId | WellKnown | field | instance|static | signature | storage | accessor:type | layout
 #
 # Signatures: intptr, int32, object, string, class(WellKnown),
 #             szarray(WellKnown), byref-generic(index)
 # Storage:    handle-object-ref, object-ref, usize, i32, managed-ptr
-# Views:      none, alternate:accessor:type, layout:accessor
+# Layout:     none, layout:accessor
 #
 # IDs are stable semantic ABI values. Never renumber an existing ID.
-1 | RuntimeTypeHandleValue | RuntimeTypeHandle | _value | instance | intptr | handle-object-ref | rth_value_field:object-ref | alternate:rth_value_usize_field:usize
+1 | RuntimeTypeHandleValue | RuntimeTypeHandle | _value | instance | intptr | handle-object-ref | rth_value_field:object-ref | none
 2 | RuntimeFieldHandleValue | RuntimeFieldHandle | _value | instance | intptr | handle-object-ref | rfh_value_field:object-ref | none
 3 | RuntimeMethodHandleValue | RuntimeMethodHandle | _value | instance | intptr | handle-object-ref | rmh_value_field:object-ref | none
 4 | RuntimeTypeIndex | RuntimeType | index | instance | intptr | usize | runtime_type_index_field:usize | none

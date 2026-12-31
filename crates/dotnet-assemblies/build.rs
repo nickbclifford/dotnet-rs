@@ -1,6 +1,6 @@
 use dotnet_build_tools::{
     find_repo_root, shared_msbuild_input_candidates, should_skip_dotnet_build,
-    support_slots::{AccessorType, FieldSignature, SlotView, StorageShape, SupportSlots},
+    support_slots::{AccessorType, FieldSignature, StorageShape, SupportSlots},
 };
 use std::{fmt::Write as _, path::Path, process::Command};
 
@@ -63,21 +63,15 @@ fn generate_support_slot_ops(slots: &SupportSlots) -> String {
     );
     for slot in &slots.slots {
         writeln!(output, "    fn {name}<{lifetimes}>(&self, storage: &'storage FieldStorage, desc: TypeDescription) -> Option<FieldRef<'storage, {value_type}>>;", name = slot.accessor.name, lifetimes = rust_accessor_lifetimes(slot.accessor.value_type), value_type = rust_accessor_value_type(slot.accessor.value_type)).unwrap();
-        for view in &slot.views {
-            match view {
-                SlotView::Alternate(accessor) => writeln!(output, "    fn {name}<{lifetimes}>(&self, storage: &'storage FieldStorage, desc: TypeDescription) -> Option<FieldRef<'storage, {value_type}>>;", name = accessor.name, lifetimes = rust_accessor_lifetimes(accessor.value_type), value_type = rust_accessor_value_type(accessor.value_type)).unwrap(),
-                SlotView::Layout { name } => writeln!(output, "    fn {name}<'layout>(&self, layout: &'layout FieldLayoutManager) -> Option<&'layout FieldLayout>;").unwrap(),
-            }
+        if let Some(name) = &slot.layout_accessor {
+            writeln!(output, "    fn {name}<'layout>(&self, layout: &'layout FieldLayoutManager) -> Option<&'layout FieldLayout>;").unwrap();
         }
     }
     output.push_str("\n    /// Explicitly bounded convenience for code that accepts either span representation.\n    fn span_or_readonly_span_reference_field<'storage, 'gc>(&self, storage: &'storage FieldStorage, desc: TypeDescription) -> Option<FieldRef<'storage, ManagedPtr<'gc>>> {\n        self.span_reference_field(storage, desc).or_else(|| self.readonly_span_reference_field(storage, desc))\n    }\n\n    /// Explicitly bounded convenience for code that accepts either span representation.\n    fn span_or_readonly_span_length_field<'storage>(&self, storage: &'storage FieldStorage, desc: TypeDescription) -> Option<FieldRef<'storage, i32>> {\n        self.span_length_field(storage, desc).or_else(|| self.readonly_span_length_field(storage, desc))\n    }\n\n    /// Explicitly bounded convenience for layout-only code that accepts either span representation.\n    fn span_or_readonly_span_reference_layout<'layout>(&self, layout: &'layout FieldLayoutManager) -> Option<&'layout FieldLayout> {\n        self.span_reference_layout(layout).or_else(|| self.readonly_span_reference_layout(layout))\n    }\n\n    /// Explicitly bounded convenience for layout-only code that accepts either span representation.\n    fn span_or_readonly_span_length_layout<'layout>(&self, layout: &'layout FieldLayoutManager) -> Option<&'layout FieldLayout> {\n        self.span_length_layout(layout).or_else(|| self.readonly_span_length_layout(layout))\n    }\n}\n\nimpl SupportSlotOps for AssemblyLoader {\n");
     for slot in &slots.slots {
         writeln!(output, "    fn {name}<{lifetimes}>(&self, storage: &'storage FieldStorage, desc: TypeDescription) -> Option<FieldRef<'storage, {value_type}>> {{ self.support_slot_registry.field(storage, desc, RuntimeSlotId::{id}) }}", name = slot.accessor.name, lifetimes = rust_accessor_lifetimes(slot.accessor.value_type), value_type = rust_accessor_value_type(slot.accessor.value_type), id = slot.semantic_name).unwrap();
-        for view in &slot.views {
-            match view {
-                SlotView::Alternate(accessor) => writeln!(output, "    fn {name}<{lifetimes}>(&self, storage: &'storage FieldStorage, desc: TypeDescription) -> Option<FieldRef<'storage, {value_type}>> {{ self.support_slot_registry.reinterpreted_field(storage, desc, RuntimeSlotId::{id}) }}", name = accessor.name, lifetimes = rust_accessor_lifetimes(accessor.value_type), value_type = rust_accessor_value_type(accessor.value_type), id = slot.semantic_name).unwrap(),
-                SlotView::Layout { name } => writeln!(output, "    fn {name}<'layout>(&self, layout: &'layout FieldLayoutManager) -> Option<&'layout FieldLayout> {{ self.support_slot_registry.layout_field(layout, RuntimeSlotId::{id}) }}", id = slot.semantic_name).unwrap(),
-            }
+        if let Some(name) = &slot.layout_accessor {
+            writeln!(output, "    fn {name}<'layout>(&self, layout: &'layout FieldLayoutManager) -> Option<&'layout FieldLayout> {{ self.support_slot_registry.layout_field(layout, RuntimeSlotId::{id}) }}", id = slot.semantic_name).unwrap();
         }
     }
     output.push_str("}\n");
@@ -128,11 +122,6 @@ fn generate_rust_slots(slots: &SupportSlots) -> String {
              pub value_type: RuntimeSlotAccessorType,\n\
          }\n\n\
          #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
-         pub enum RuntimeSlotView {\n\
-             Alternate(RuntimeSlotAccessor),\n\
-             Layout { name: &'static str },\n\
-         }\n\n\
-         #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
          pub struct RuntimeSlotDescriptor {\n\
              pub id: RuntimeSlotId,\n\
              pub semantic_name: &'static str,\n\
@@ -142,14 +131,13 @@ fn generate_rust_slots(slots: &SupportSlots) -> String {
              pub signature: RuntimeSlotSignature,\n\
              pub storage: RuntimeSlotStorage,\n\
              pub primary_accessor: RuntimeSlotAccessor,\n\
-             pub views: &'static [RuntimeSlotView],\n\
          }\n\n\
          pub static RUNTIME_SLOT_DESCRIPTORS: &[RuntimeSlotDescriptor] = &[\n",
     );
     for slot in &slots.slots {
         writeln!(
             output,
-            "    RuntimeSlotDescriptor {{ id: RuntimeSlotId::{semantic}, semantic_name: {semantic:?}, declaring_well_known: WellKnown::{owner}, field_name: {field:?}, is_static: {is_static}, signature: {signature}, storage: {storage}, primary_accessor: RuntimeSlotAccessor {{ name: {accessor:?}, value_type: {accessor_type} }}, views: {views} }},",
+            "    RuntimeSlotDescriptor {{ id: RuntimeSlotId::{semantic}, semantic_name: {semantic:?}, declaring_well_known: WellKnown::{owner}, field_name: {field:?}, is_static: {is_static}, signature: {signature}, storage: {storage}, primary_accessor: RuntimeSlotAccessor {{ name: {accessor:?}, value_type: {accessor_type} }} }},",
             semantic = slot.semantic_name,
             owner = slot.declaring_well_known,
             field = slot.field_name,
@@ -158,25 +146,6 @@ fn generate_rust_slots(slots: &SupportSlots) -> String {
             storage = rust_storage(slot.storage),
             accessor = slot.accessor.name,
             accessor_type = rust_accessor_type(slot.accessor.value_type),
-            views = {
-                let mut views = String::from("&[");
-                for view in &slot.views {
-                    match view {
-                        SlotView::Alternate(accessor) => write!(
-                            views,
-                            "RuntimeSlotView::Alternate(RuntimeSlotAccessor {{ name: {:?}, value_type: {} }}),",
-                            accessor.name,
-                            rust_accessor_type(accessor.value_type),
-                        )
-                        .unwrap(),
-                        SlotView::Layout { name } => {
-                            write!(views, "RuntimeSlotView::Layout {{ name: {name:?} }},").unwrap()
-                        }
-                    }
-                }
-                views.push(']');
-                views
-            },
         )
         .unwrap();
     }

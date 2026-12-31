@@ -25,7 +25,7 @@ These are emitted as three generated files (`instruction_dispatch.rs`, `intrinsi
 
 ### Source: `support_slots.def`
 
-`crates/dotnet-assemblies/support_slots.def` is the authoritative declarative contract for the support fields whose storage Rust accesses. Each row supplies a stable numeric semantic ID, a `WellKnown` declaring owner, field name and staticness, the exact ECMA-335 signature, its Rust storage representation, one required typed primary accessor, and any explicitly allowed alternate or layout-only view. The parser in `dotnet-build-tools::support_slots` rejects malformed records and contract inconsistencies.
+`crates/dotnet-assemblies/support_slots.def` is the authoritative declarative contract for the support fields whose storage Rust accesses. Each row supplies a stable numeric semantic ID, a `WellKnown` declaring owner, field name and staticness, the exact ECMA-335 signature, its Rust storage representation, one typed accessor, and an optional accessor for the field layout. The parser in `dotnet-build-tools::support_slots` rejects malformed records and contract inconsistencies.
 
 Numeric IDs are ABI values: new slots must receive a new ID and existing IDs must not be renumbered. The current schema requires a dense `1..N` sequence, so supporting a retired/reserved ID requires an explicit schema and generated-lookup migration before removing its row. The semantic name, rather than a string field-kind table or a type/field pair, is the identity carried by the generated `RuntimeSlotId` enum.
 
