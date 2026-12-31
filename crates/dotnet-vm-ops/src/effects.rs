@@ -259,20 +259,21 @@ pub trait NativeInitClaim {
 }
 
 /// An owned host registration retained for as long as its native wait is pending.
-pub trait NativeInitRegistration {}
+pub trait NativeWaitRegistration {}
 
-impl<T: 'static> NativeInitRegistration for T {}
+impl<T: 'static> NativeWaitRegistration for T {}
 
-/// A wait registration. Initializer registrations own their wait-graph edge until dropped;
-/// thread joins reuse this stop-aware protocol and recheck completion after every wake.
-pub trait NativeInitWait {
+/// A condition that the VM rechecks after a wake or collection. Type initializers
+/// own a wait-graph edge until dropped. Thread joins and canonical object requests
+/// use the same protocol to wait for completion.
+pub trait NativeCondition {
     fn ready(&self) -> bool;
     /// Subscribe a host-only notifier before rechecking `ready`. The returned registration is
     /// retained by the VM while parked; it contains no guest or arena-branded references.
     fn subscribe(
         &self,
         notify: dotnet_utils::sync::Arc<dyn Fn() + Send + Sync>,
-    ) -> Box<dyn NativeInitRegistration>;
+    ) -> Box<dyn NativeWaitRegistration>;
     fn deadline(&self) -> Option<std::time::Instant> {
         None
     }
@@ -294,7 +295,7 @@ pub trait NativeThreadCompletion {
     fn subscribe(
         &self,
         notify: dotnet_utils::sync::Arc<dyn Fn() + Send + Sync>,
-    ) -> Box<dyn NativeInitRegistration>;
+    ) -> Box<dyn NativeWaitRegistration>;
 }
 
 pub enum NativeThreadJoin {
@@ -306,7 +307,7 @@ struct ThreadJoinWait {
     completion: Rc<dyn NativeThreadCompletion>,
     deadline: Option<std::time::Instant>,
 }
-impl NativeInitWait for ThreadJoinWait {
+impl NativeCondition for ThreadJoinWait {
     fn kind(&self) -> &'static str {
         "thread join"
     }
@@ -322,7 +323,7 @@ impl NativeInitWait for ThreadJoinWait {
     fn subscribe(
         &self,
         notify: dotnet_utils::sync::Arc<dyn Fn() + Send + Sync>,
-    ) -> Box<dyn NativeInitRegistration> {
+    ) -> Box<dyn NativeWaitRegistration> {
         self.completion.subscribe(notify)
     }
 
@@ -367,7 +368,7 @@ pub enum NativeCanonicalProbe<'gc> {
     /// The authoritative object, published or materialized locally.
     Ready(ObjectRef<'gc>),
     /// The canonical service owns materialization; park until completion, then probe again.
-    Waiting(Box<dyn NativeInitWait>),
+    Waiting(Box<dyn NativeCondition>),
 }
 
 /// Result of probing the shared initializer state during a branded access.
@@ -375,14 +376,14 @@ pub enum NativeInitProbe<'gc> {
     Complete,
     Failed(Option<ObjectRef<'gc>>),
     Execute(NativeCall, Box<dyn NativeInitClaim>),
-    Waiting(Box<dyn NativeInitWait>),
+    Waiting(Box<dyn NativeCondition>),
 }
 
 enum RootedInitProbe {
     Complete,
     Failed(Option<RootedValue>),
     Execute(NativeCall, Box<dyn NativeInitClaim>),
-    Waiting(Box<dyn NativeInitWait>),
+    Waiting(Box<dyn NativeCondition>),
 }
 
 /// CoreLib methods used for VM-owned event handles.
@@ -1199,7 +1200,7 @@ impl<'gc, 'a> NativeRegion<'gc, 'a> {
     fn canonical_probe(
         &mut self,
         key: &CanonicalKey,
-    ) -> Result<Result<RootedValue, Box<dyn NativeInitWait>>, VmError> {
+    ) -> Result<Result<RootedValue, Box<dyn NativeCondition>>, VmError> {
         match self.backend.canonical_probe(key)? {
             NativeCanonicalProbe::Ready(object) => {
                 Ok(Ok(self.root(StackValue::ObjectRef(object))?))
@@ -1519,16 +1520,17 @@ pub enum MonitorOperation {
     Wait,
 }
 
-enum Request {
+/// The payload of an effect requested by the native body.
+pub enum NativeRequest {
     Yield,
     Call(NativeCall, bool),
     Monitor(RootedValue, Option<std::time::Instant>, MonitorOperation),
     Event(NativeWaitTarget, Option<std::time::Instant>),
     Finalizers,
     Sleep(Option<std::time::Instant>),
-    Initializer(Box<dyn NativeInitWait>),
+    Condition(Box<dyn NativeCondition>),
 }
-impl Request {
+impl NativeRequest {
     fn effect(&self, generation: u64) -> NativeEffect {
         match self {
             Self::Yield => NativeEffect::Yield,
@@ -1537,7 +1539,7 @@ impl Request {
             Self::Event(..) => NativeEffect::Event(generation),
             Self::Finalizers => NativeEffect::Finalizers(generation),
             Self::Sleep(..) => NativeEffect::Sleep(generation),
-            Self::Initializer(..) => NativeEffect::Initializer(generation),
+            Self::Condition(..) => NativeEffect::Condition(generation),
         }
     }
 }
@@ -1547,7 +1549,7 @@ enum Reply {
     Event(Option<usize>),
     Finalizers,
     Sleep,
-    Initializer,
+    Condition,
     /// `Thread.Interrupt` ended the wait for this effect.
     Interrupted(NativeEffect),
 }
@@ -1560,22 +1562,28 @@ impl Reply {
             Self::Event(..) => NativeEffect::Event(generation),
             Self::Finalizers => NativeEffect::Finalizers(generation),
             Self::Sleep => NativeEffect::Sleep(generation),
-            Self::Initializer => NativeEffect::Initializer(generation),
+            Self::Condition => NativeEffect::Condition(generation),
         }
     }
 }
 enum ControlState {
     Unissued,
     Idle(u64),
-    Registered { generation: u64, request: Request },
+    Registered {
+        generation: u64,
+        request: NativeRequest,
+    },
     Awaiting(NativeEffect),
-    ReplyReady { generation: u64, reply: Reply },
+    ReplyReady {
+        generation: u64,
+        reply: Reply,
+    },
     Disabled,
 }
 enum ControlEvent {
     Issue,
     Access,
-    Register(Request),
+    Register(NativeRequest),
     Reply(u64, Reply),
     Interrupt(u64),
     Consume(NativeEffect),
@@ -1585,8 +1593,8 @@ enum ControlEvent {
 }
 enum Transition {
     Unit,
-    Generation(u64),
-    Request(u64, Request),
+    Registered(NativeEffect),
+    Request(u64, NativeRequest),
     Reply(Reply),
 }
 
@@ -1599,43 +1607,14 @@ enum NativeEffect {
     Event(u64),
     Finalizers(u64),
     Sleep(u64),
-    Initializer(u64),
+    Condition(u64),
 }
-/// A request transferred from a validated native poll to the VM driver.
-pub enum NativeRequest {
-    Yield,
-    Call(u64, NativeCall, bool),
-    Monitor(
-        u64,
-        RootedValue,
-        Option<std::time::Instant>,
-        MonitorOperation,
-    ),
-    Event(u64, NativeWaitTarget, Option<std::time::Instant>),
-    Finalizers(u64),
-    Sleep(u64, Option<std::time::Instant>),
-    Initializer(u64, Box<dyn NativeInitWait>),
-}
-
-impl NativeRequest {
-    fn from_request(generation: u64, request: Request) -> Self {
-        match request {
-            Request::Yield => Self::Yield,
-            Request::Call(call, capture) => Self::Call(generation, call, capture),
-            Request::Monitor(object, deadline, operation) => {
-                Self::Monitor(generation, object, deadline, operation)
-            }
-            Request::Event(target, deadline) => Self::Event(generation, target, deadline),
-            Request::Finalizers => Self::Finalizers(generation),
-            Request::Sleep(deadline) => Self::Sleep(generation, deadline),
-            Request::Initializer(wait) => Self::Initializer(generation, wait),
-        }
-    }
-}
-
 /// Result of a validated native poll, with the request owned by the driver.
 pub enum NativePoll {
-    Pending(NativeRequest),
+    Pending {
+        generation: u64,
+        request: NativeRequest,
+    },
     Ready(NativeResult),
 }
 
@@ -1676,12 +1655,13 @@ impl NativeControl {
             (s @ S::ReplyReady { .. }, E::BeforePoll) => (s, Transition::Unit),
             (S::Idle(generation), E::Register(request)) if generation != u64::MAX => {
                 let generation = generation + 1;
+                let effect = request.effect(generation);
                 (
                     S::Registered {
                         generation,
                         request,
                     },
-                    Transition::Generation(generation),
+                    Transition::Registered(effect),
                 )
             }
             (
@@ -1708,7 +1688,7 @@ impl NativeControl {
                 if effect == NativeEffect::Monitor(generation)
                     || effect == NativeEffect::Event(generation)
                     || effect == NativeEffect::Sleep(generation)
-                    || effect == NativeEffect::Initializer(generation) =>
+                    || effect == NativeEffect::Condition(generation) =>
             {
                 let reply = Reply::Interrupted(effect);
                 (S::ReplyReady { generation, reply }, Transition::Unit)
@@ -1759,8 +1739,8 @@ impl NativeControl {
         self.transition(ControlEvent::Reply(generation, Reply::Sleep))?;
         Ok(())
     }
-    pub fn reply_initializer(&self, generation: u64) -> Result<(), VmError> {
-        self.transition(ControlEvent::Reply(generation, Reply::Initializer))?;
+    pub fn reply_condition(&self, generation: u64) -> Result<(), VmError> {
+        self.transition(ControlEvent::Reply(generation, Reply::Condition))?;
         Ok(())
     }
     /// End the awaited wait with a `ThreadInterruptedException` instead of its reply.
@@ -1773,9 +1753,9 @@ impl NativeControl {
         self.transition(ControlEvent::Disable)
             .expect("disable is unconditional");
     }
-    fn register(&self, request: Request) -> Result<u64, VmError> {
+    fn register(&self, request: NativeRequest) -> Result<NativeEffect, VmError> {
         match self.transition(ControlEvent::Register(request))? {
-            Transition::Generation(generation) => Ok(generation),
+            Transition::Registered(effect) => Ok(effect),
             _ => unreachable!(),
         }
     }
@@ -1859,56 +1839,23 @@ impl VmEffects {
         call: NativeCall,
         capture: bool,
     ) -> Result<NativeValue, NativeFailure> {
-        let mut call = Some(call);
-        let mut generation = None;
-        std::future::poll_fn(|_| {
-            if let Some(expected) = generation {
-                let value = match self
-                    .control
-                    .transition(ControlEvent::Consume(NativeEffect::Call(expected)))
-                {
-                    Ok(Transition::Reply(Reply::Call(value))) => value,
-                    Ok(_) => unreachable!(),
-                    Err(error) => return Poll::Ready(Err(error.into())),
-                };
-                let value = match value {
-                    Ok(value) => value,
-                    Err(exception) if capture => {
-                        return Poll::Ready(
-                            match self
-                                .control
-                                .enter(|region| region.fetch(&exception).map(|_| ()))
-                            {
-                                Ok(Ok(())) => Err(NativeFailure::Managed(exception)),
-                                Ok(Err(error)) | Err(error) => Err(error.into()),
-                            },
-                        );
-                    }
-                    Err(_) => {
-                        return Poll::Ready(Err(
-                            internal("unexpected native exception reply").into()
-                        ));
-                    }
-                };
-                if let NativeValue::Value(root) = &value {
-                    match self.control.enter(|region| region.fetch(root).map(|_| ())) {
-                        Ok(Ok(())) => {}
-                        Ok(Err(error)) | Err(error) => return Poll::Ready(Err(error.into())),
-                    }
-                }
-                return Poll::Ready(Ok(value));
+        let Reply::Call(value) = self.request(NativeRequest::Call(call, capture)).await? else {
+            unreachable!();
+        };
+        let value = match value {
+            Ok(value) => value,
+            Err(exception) if capture => {
+                self.control
+                    .enter(|region| region.fetch(&exception).map(|_| ()))??;
+                return Err(NativeFailure::Managed(exception));
             }
-            let next = match self.control.register(Request::Call(
-                call.take().expect("call requested once"),
-                capture,
-            )) {
-                Ok(next) => next,
-                Err(error) => return Poll::Ready(Err(error.into())),
-            };
-            generation = Some(next);
-            Poll::Pending
-        })
-        .await
+            Err(_) => return Err(internal("unexpected native exception reply").into()),
+        };
+        if let NativeValue::Value(root) = &value {
+            self.control
+                .enter(|region| region.fetch(root).map(|_| ()))??;
+        }
+        Ok(value)
     }
     /// Park until the canonical service has published `key`, retrying the probe after every
     /// wake so a GC stop or released wait never loses the request.
@@ -1923,7 +1870,7 @@ impl VmEffects {
             };
             match probe {
                 Ok(value) => return Ok(value),
-                Err(wait) => self.wait_initializer(wait).await?,
+                Err(wait) => self.wait_for_condition(wait).await?,
             }
         }
     }
@@ -1973,42 +1920,32 @@ impl VmEffects {
                         }
                     };
                 }
-                RootedInitProbe::Waiting(wait) => self.wait_initializer(wait).await?,
+                RootedInitProbe::Waiting(wait) => self.wait_for_condition(wait).await?,
             }
         }
     }
 
-    async fn request(&mut self, request: Request) -> Result<Reply, NativeFailure> {
-        let mut request = Some(request);
-        let mut effect = None;
-        let reply = std::future::poll_fn(|_| {
-            if let Some(effect) = effect {
-                return Poll::Ready(
-                    match self.control.transition(ControlEvent::Consume(effect)) {
-                        Ok(Transition::Reply(reply)) => Ok(reply),
-                        Ok(_) => unreachable!(),
-                        Err(error) => Err(error.into()),
-                    },
-                );
-            }
-            let request = request.take().expect("effect requested once");
-            let kind = request.effect(0);
-            match self.control.register(request) {
-                Ok(generation) => {
-                    effect = Some(match kind {
-                        NativeEffect::Monitor(_) => NativeEffect::Monitor(generation),
-                        NativeEffect::Event(_) => NativeEffect::Event(generation),
-                        NativeEffect::Finalizers(_) => NativeEffect::Finalizers(generation),
-                        NativeEffect::Sleep(_) => NativeEffect::Sleep(generation),
-                        NativeEffect::Initializer(_) => NativeEffect::Initializer(generation),
-                        _ => unreachable!(),
-                    });
-                    Poll::Pending
-                }
-                Err(error) => Poll::Ready(Err(NativeFailure::from(error))),
+    /// The VM driver takes the request on Pending and polls us again when it can resume.
+    async fn suspend(&mut self, request: NativeRequest) -> Result<NativeEffect, VmError> {
+        let effect = self.control.register(request)?;
+        let mut first_poll = true;
+        std::future::poll_fn(|_| {
+            if first_poll {
+                first_poll = false;
+                Poll::Pending
+            } else {
+                Poll::Ready(Ok(effect))
             }
         })
-        .await?;
+        .await
+    }
+
+    async fn request(&mut self, request: NativeRequest) -> Result<Reply, NativeFailure> {
+        let effect = self.suspend(request).await?;
+        let Transition::Reply(reply) = self.control.transition(ControlEvent::Consume(effect))?
+        else {
+            unreachable!();
+        };
         if let Reply::Interrupted(_) = reply {
             return Err(self.vm().await?.exception(
                 "System.Threading.ThreadInterruptedException",
@@ -2017,8 +1954,8 @@ impl VmEffects {
         }
         Ok(reply)
     }
-    async fn wait_initializer(&mut self, wait: Box<dyn NativeInitWait>) -> NativeResult {
-        self.request(Request::Initializer(wait)).await?;
+    async fn wait_for_condition(&mut self, wait: Box<dyn NativeCondition>) -> NativeResult {
+        self.request(NativeRequest::Condition(wait)).await?;
         Ok(())
     }
     /// Wait for a managed thread, retaining the same deadline across GC stops.
@@ -2035,7 +1972,7 @@ impl VmEffects {
             if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
                 return Ok(None);
             }
-            self.wait_initializer(Box::new(ThreadJoinWait {
+            self.wait_for_condition(Box::new(ThreadJoinWait {
                 completion: completion.clone(),
                 deadline,
             }))
@@ -2044,12 +1981,12 @@ impl VmEffects {
     }
     /// Wait until no arena, live or retired, has queued or running finalizers.
     pub async fn wait_finalizers(&mut self) -> NativeResult {
-        self.request(Request::Finalizers).await?;
+        self.request(NativeRequest::Finalizers).await?;
         Ok(())
     }
     /// Park until the absolute deadline, or indefinitely when it is absent.
     pub async fn sleep_until(&mut self, deadline: Option<std::time::Instant>) -> NativeResult {
-        self.request(Request::Sleep(deadline)).await?;
+        self.request(NativeRequest::Sleep(deadline)).await?;
         Ok(())
     }
     /// Wait for monitor ownership. A deadline is absolute and remains in force across stops.
@@ -2059,7 +1996,11 @@ impl VmEffects {
         deadline: Option<std::time::Instant>,
     ) -> Result<bool, NativeFailure> {
         match self
-            .request(Request::Monitor(object, deadline, MonitorOperation::Enter))
+            .request(NativeRequest::Monitor(
+                object,
+                deadline,
+                MonitorOperation::Enter,
+            ))
             .await?
         {
             Reply::Monitor(acquired) => Ok(acquired),
@@ -2068,7 +2009,7 @@ impl VmEffects {
     }
     /// Wait for monitor ownership on behalf of `LowLevelLock`.
     pub async fn monitor_enter_uninterruptible(&mut self, object: RootedValue) -> NativeResult {
-        self.request(Request::Monitor(
+        self.request(NativeRequest::Monitor(
             object,
             None,
             MonitorOperation::EnterUninterruptible,
@@ -2083,7 +2024,11 @@ impl VmEffects {
         deadline: Option<std::time::Instant>,
     ) -> Result<bool, NativeFailure> {
         match self
-            .request(Request::Monitor(object, deadline, MonitorOperation::Wait))
+            .request(NativeRequest::Monitor(
+                object,
+                deadline,
+                MonitorOperation::Wait,
+            ))
             .await?
         {
             Reply::Monitor(pulsed) => Ok(pulsed),
@@ -2108,31 +2053,16 @@ impl VmEffects {
         target: NativeWaitTarget,
         deadline: Option<std::time::Instant>,
     ) -> Result<Option<usize>, NativeFailure> {
-        match self.request(Request::Event(target, deadline)).await? {
+        match self.request(NativeRequest::Event(target, deadline)).await? {
             Reply::Event(acquired) => Ok(acquired),
             _ => unreachable!(),
         }
     }
     /// Explicitly return to the executor once.
     pub async fn yield_now(&mut self) -> Result<(), NativeFailure> {
-        let mut first = true;
-        std::future::poll_fn(|_| {
-            if first {
-                first = false;
-                if let Err(error) = self.control.register(Request::Yield) {
-                    return Poll::Ready(Err(error.into()));
-                }
-                Poll::Pending
-            } else {
-                Poll::Ready(
-                    self.control
-                        .transition(ControlEvent::Access)
-                        .map(|_| ())
-                        .map_err(Into::into),
-                )
-            }
-        })
-        .await
+        self.suspend(NativeRequest::Yield).await?;
+        self.control.transition(ControlEvent::Access)?;
+        Ok(())
     }
     /// Grant synchronous access only after honoring stops and the fairness quantum.
     pub async fn vm(&mut self) -> Result<VmAccess<'_>, NativeFailure> {
@@ -2498,9 +2428,10 @@ fn poll_native_impl(
     }
     let transition = control.transition(ControlEvent::AfterPoll(poll.is_pending()));
     match (poll, transition) {
-        (Poll::Pending, Ok(Transition::Request(generation, request))) => Ok(NativePoll::Pending(
-            NativeRequest::from_request(generation, request),
-        )),
+        (Poll::Pending, Ok(Transition::Request(generation, request))) => Ok(NativePoll::Pending {
+            generation,
+            request,
+        }),
         (Poll::Ready(result), Ok(Transition::Unit)) => Ok(NativePoll::Ready(result)),
         _ => {
             control.disable();
@@ -2791,7 +2722,10 @@ mod tests {
                 let mut call = Box::pin(async { fx.call(test_call()).await.map(|_| ()) });
                 assert!(matches!(
                     poll_native(&control, call.as_mut(), &mut region),
-                    Ok(NativePoll::Pending(NativeRequest::Call(1, _, false)))
+                    Ok(NativePoll::Pending {
+                        generation: 1,
+                        request: NativeRequest::Call(_, false)
+                    })
                 ));
                 drop(call);
                 if replied {
@@ -2825,246 +2759,200 @@ mod tests {
     }
 
     #[test]
-    fn control_transition_table() {
+    fn control_transitions_validate_phase_effect_and_generation() {
         struct Wait;
-        impl NativeInitWait for Wait {
+        impl NativeCondition for Wait {
             fn ready(&self) -> bool {
                 false
             }
             fn subscribe(
                 &self,
                 _: dotnet_utils::sync::Arc<dyn Fn() + Send + Sync>,
-            ) -> Box<dyn NativeInitRegistration> {
+            ) -> Box<dyn NativeWaitRegistration> {
                 unreachable!()
             }
         }
-        fn request(kind: usize) -> Request {
-            match kind {
-                0 => Request::Yield,
-                1 => Request::Call(test_call(), true),
-                2 => Request::Monitor(
+        fn request(effect: NativeEffect) -> NativeRequest {
+            match effect {
+                NativeEffect::Yield => NativeRequest::Yield,
+                NativeEffect::Call(_) => NativeRequest::Call(test_call(), true),
+                NativeEffect::Monitor(_) => NativeRequest::Monitor(
                     RootedValue(RootedValueInner::Null),
                     None,
                     MonitorOperation::Wait,
                 ),
-                3 => Request::Event(NativeWaitTarget::Any(vec![42]), None),
-                4 => Request::Finalizers,
-                5 => Request::Sleep(None),
-                6 => Request::Initializer(Box::new(Wait)),
-                _ => unreachable!(),
+                NativeEffect::Event(_) => {
+                    NativeRequest::Event(NativeWaitTarget::Any(vec![42]), None)
+                }
+                NativeEffect::Finalizers(_) => NativeRequest::Finalizers,
+                NativeEffect::Sleep(_) => NativeRequest::Sleep(None),
+                NativeEffect::Condition(_) => NativeRequest::Condition(Box::new(Wait)),
             }
         }
-        fn reply(kind: usize) -> Reply {
-            match kind {
-                1 => Reply::Call(Ok(NativeValue::Void)),
-                2 => Reply::Monitor(true),
-                3 => Reply::Event(Some(0)),
-                4 => Reply::Finalizers,
-                5 => Reply::Sleep,
-                6 => Reply::Initializer,
-                _ => unreachable!(),
+        fn reply(effect: NativeEffect) -> Reply {
+            match effect {
+                NativeEffect::Yield => unreachable!(),
+                NativeEffect::Call(_) => Reply::Call(Ok(NativeValue::Void)),
+                NativeEffect::Monitor(_) => Reply::Monitor(true),
+                NativeEffect::Event(_) => Reply::Event(Some(0)),
+                NativeEffect::Finalizers(_) => Reply::Finalizers,
+                NativeEffect::Sleep(_) => Reply::Sleep,
+                NativeEffect::Condition(_) => Reply::Condition,
             }
         }
-        for kind in 0..=6 {
+        const FIRST: u64 = 1;
+        const SECOND: u64 = 2;
+        type Effect = fn(u64) -> NativeEffect;
+        let cases: [(Effect, bool); 6] = [
+            (NativeEffect::Call, false),
+            (NativeEffect::Monitor, true),
+            (NativeEffect::Event, true),
+            (NativeEffect::Finalizers, false),
+            (NativeEffect::Sleep, true),
+            (NativeEffect::Condition, true),
+        ];
+        for (effect, interruptible) in cases {
+            let first = effect(FIRST);
+            let second = effect(SECOND);
             let control = NativeControl::new();
-            assert!(control.transition(ControlEvent::AfterPoll(true)).is_err());
             control.transition(ControlEvent::Issue).unwrap();
-            assert!(control.transition(ControlEvent::AfterPoll(true)).is_err());
-            assert!(matches!(
-                control.transition(ControlEvent::Register(request(kind))),
-                Ok(Transition::Generation(1))
-            ));
+
+            assert_eq!(control.register(request(first)).unwrap(), first);
+            assert!(control.transition(ControlEvent::BeforePoll).is_err());
             assert!(control.transition(ControlEvent::AfterPoll(false)).is_err());
             assert!(
                 control
-                    .transition(ControlEvent::Reply(1, Reply::Finalizers))
+                    .transition(ControlEvent::Reply(FIRST, reply(first)))
                     .is_err()
             );
-            let Ok(Transition::Request(generation, payload)) =
+            assert!(control.interrupt(FIRST).is_err());
+
+            let Ok(Transition::Request(generation, request_payload)) =
                 control.transition(ControlEvent::AfterPoll(true))
             else {
-                panic!("request not transferred")
+                panic!("missing request for {first:?}");
             };
-            assert_eq!(generation, 1);
-            assert_eq!(payload.effect(generation), request(kind).effect(1));
+            assert_eq!(generation, FIRST);
+            assert_eq!(request_payload.effect(generation), first);
             assert!(control.transition(ControlEvent::AfterPoll(true)).is_err());
-            if kind == 0 {
-                assert!(matches!(*control.state.borrow(), ControlState::Idle(1)));
-                assert!(
-                    control
-                        .transition(ControlEvent::Reply(1, Reply::Finalizers))
-                        .is_err()
-                );
-            } else {
-                assert!(
-                    control
-                        .transition(ControlEvent::Register(request(0)))
-                        .is_err()
-                );
-                for other in 1..=6 {
-                    if other != kind {
-                        assert!(
-                            control
-                                .transition(ControlEvent::Reply(1, reply(other)))
-                                .is_err()
-                        );
-                    }
-                }
-                assert!(
-                    control
-                        .transition(ControlEvent::Reply(0, reply(kind)))
-                        .is_err()
-                );
-                assert!(
-                    matches!(*control.state.borrow(), ControlState::Awaiting(effect) if effect == request(kind).effect(1))
-                );
-                control
-                    .transition(ControlEvent::Reply(1, reply(kind)))
-                    .unwrap();
-                assert!(
-                    control
-                        .transition(ControlEvent::Reply(1, reply(kind)))
-                        .is_err()
-                );
-                assert!(
-                    control
-                        .transition(ControlEvent::Consume(request(kind).effect(0)))
-                        .is_err()
-                );
-                assert!(matches!(
-                    control.transition(ControlEvent::Consume(request(kind).effect(1))),
-                    Ok(Transition::Reply(_))
-                ));
-                assert!(matches!(*control.state.borrow(), ControlState::Idle(1)));
-            }
-            control.disable();
-            assert!(matches!(*control.state.borrow(), ControlState::Disabled));
+            assert!(control.transition(ControlEvent::BeforePoll).is_err());
+            assert!(control.register(NativeRequest::Yield).is_err());
+            assert!(control.transition(ControlEvent::Consume(first)).is_err());
             assert!(
                 control
-                    .transition(ControlEvent::Register(request(kind)))
+                    .transition(ControlEvent::Reply(SECOND, reply(first)))
                     .is_err()
             );
-        }
-        // Check every state against each event, including stale and wrong-kind replies.
-        fn state_key(state: &ControlState) -> (usize, u64) {
-            match state {
-                ControlState::Unissued => (0, 0),
-                ControlState::Idle(g) => (1, *g),
-                ControlState::Registered {
-                    generation,
-                    request,
-                } => (3 + kind_of(request.effect(*generation)), *generation),
-                ControlState::Awaiting(effect) => (9 + kind_of(*effect), generation_of(*effect)),
-                ControlState::ReplyReady { generation, reply } => {
-                    (15 + kind_of(reply.effect(*generation)), *generation)
+            assert!(control.interrupt(SECOND).is_err());
+            for (other, _) in cases {
+                let other = other(FIRST);
+                if other != first {
+                    assert!(
+                        control
+                            .transition(ControlEvent::Reply(FIRST, reply(other)))
+                            .is_err()
+                    );
                 }
-                ControlState::Disabled => (22, 0),
             }
-        }
-        fn kind_of(effect: NativeEffect) -> usize {
-            match effect {
-                NativeEffect::Yield => 0,
-                NativeEffect::Call(_) => 1,
-                NativeEffect::Monitor(_) => 2,
-                NativeEffect::Event(_) => 3,
-                NativeEffect::Finalizers(_) => 4,
-                NativeEffect::Sleep(_) => 5,
-                NativeEffect::Initializer(_) => 6,
+
+            control
+                .transition(ControlEvent::Reply(FIRST, reply(first)))
+                .unwrap();
+            control.transition(ControlEvent::BeforePoll).unwrap();
+            assert!(control.transition(ControlEvent::Access).is_err());
+            assert!(
+                control
+                    .transition(ControlEvent::Reply(FIRST, reply(first)))
+                    .is_err()
+            );
+            assert!(control.interrupt(FIRST).is_err());
+            assert!(control.transition(ControlEvent::Consume(second)).is_err());
+            for (other, _) in cases {
+                let other = other(FIRST);
+                if other != first {
+                    assert!(control.transition(ControlEvent::Consume(other)).is_err());
+                }
             }
-        }
-        fn generation_of(effect: NativeEffect) -> u64 {
-            match effect {
-                NativeEffect::Yield => unreachable!(),
-                NativeEffect::Call(g)
-                | NativeEffect::Monitor(g)
-                | NativeEffect::Event(g)
-                | NativeEffect::Finalizers(g)
-                | NativeEffect::Sleep(g)
-                | NativeEffect::Initializer(g) => g,
-            }
-        }
-        for state in 0..=22 {
-            for event in 0..=37 {
-                let control = NativeControl::new();
-                *control.state.borrow_mut() = match state {
-                    0 => ControlState::Unissued,
-                    1 => ControlState::Idle(7),
-                    2 => ControlState::Idle(u64::MAX),
-                    3..=9 => ControlState::Registered {
-                        generation: 7,
-                        request: request(state - 3),
-                    },
-                    10..=15 => ControlState::Awaiting(request(state - 9).effect(7)),
-                    16..=21 => ControlState::ReplyReady {
-                        generation: 7,
-                        reply: reply(state - 15),
-                    },
-                    _ => ControlState::Disabled,
-                };
-                let input =
-                    match event {
-                        0 => ControlEvent::Issue,
-                        1 => ControlEvent::Access,
-                        2 => ControlEvent::BeforePoll,
-                        3 => ControlEvent::AfterPoll(false),
-                        4 => ControlEvent::AfterPoll(true),
-                        5 => ControlEvent::Disable,
-                        6..=12 => ControlEvent::Register(request(event - 6)),
-                        13..=24 => ControlEvent::Reply(
-                            if event < 19 { 7 } else { 6 },
-                            reply((event - 13) % 6 + 1),
-                        ),
-                        25..=36 => ControlEvent::Consume(
-                            request((event - 25) % 6 + 1).effect(if event < 31 { 7 } else { 6 }),
-                        ),
-                        _ => ControlEvent::Consume(NativeEffect::Yield),
-                    };
-                let expected = match event {
-                    0 => state == 0,
-                    1 | 3 => state == 1 || state == 2,
-                    2 => state == 1 || state == 2 || (16..=21).contains(&state),
-                    4 => (3..=9).contains(&state),
-                    5 => true,
-                    6..=12 => state == 1,
-                    13..=18 => state == event - 3,
-                    25..=30 => state == event - 9,
-                    _ => false,
-                };
-                let before = state_key(&control.state.borrow());
-                assert_eq!(
-                    control.transition(input).is_ok(),
-                    expected,
-                    "state {state}, event {event}"
+            let Ok(Transition::Reply(received)) = control.transition(ControlEvent::Consume(first))
+            else {
+                panic!("missing reply for {first:?}");
+            };
+            assert!(!matches!(received, Reply::Interrupted(_)));
+            assert_eq!(received.effect(FIRST), first);
+
+            assert_eq!(control.register(request(second)).unwrap(), second);
+            control.transition(ControlEvent::AfterPoll(true)).unwrap();
+            assert!(control.interrupt(FIRST).is_err());
+            if interruptible {
+                control.interrupt(SECOND).unwrap();
+                assert!(control.interrupt(SECOND).is_err());
+                assert!(
+                    control
+                        .transition(ControlEvent::Reply(SECOND, reply(second)))
+                        .is_err()
                 );
-                let after = match (expected, event, state) {
-                    (false, _, _) => before,
-                    (_, 0, _) => (1, 0),
-                    (_, 4, 3) => (1, 7),
-                    (_, 4, 4..=9) => (state + 6, 7),
-                    (_, 5, _) => (22, 0),
-                    (_, 6..=12, _) => (event - 3, 8),
-                    (_, 13..=18, _) => (event + 3, 7),
-                    (_, 25..=30, _) => (1, 7),
-                    _ => before,
-                };
-                assert_eq!(
-                    state_key(&control.state.borrow()),
-                    after,
-                    "state {state}, event {event}"
-                );
+                assert!(control.transition(ControlEvent::Consume(first)).is_err());
+                assert!(matches!(
+                    control.transition(ControlEvent::Consume(second)),
+                    Ok(Transition::Reply(Reply::Interrupted(interrupted))) if interrupted == second
+                ));
+            } else {
+                assert!(control.interrupt(SECOND).is_err());
+                control
+                    .transition(ControlEvent::Reply(SECOND, reply(second)))
+                    .unwrap();
+                control.transition(ControlEvent::Consume(second)).unwrap();
             }
+            assert!(matches!(
+                *control.state.borrow(),
+                ControlState::Idle(SECOND)
+            ));
+            assert!(control.interrupt(SECOND).is_err());
+            assert!(control.transition(ControlEvent::Consume(second)).is_err());
         }
+    }
+
+    #[test]
+    fn control_yield_poll_and_terminal_boundaries() {
         let control = NativeControl::new();
-        *control.state.borrow_mut() = ControlState::Idle(u64::MAX);
+        assert!(control.transition(ControlEvent::BeforePoll).is_err());
+        assert!(control.transition(ControlEvent::AfterPoll(true)).is_err());
+        assert!(control.register(NativeRequest::Yield).is_err());
+        control.transition(ControlEvent::Issue).unwrap();
+        assert!(control.transition(ControlEvent::Issue).is_err());
+        control.transition(ControlEvent::BeforePoll).unwrap();
+        control.transition(ControlEvent::Access).unwrap();
+        control.transition(ControlEvent::AfterPoll(false)).unwrap();
+        assert!(control.transition(ControlEvent::AfterPoll(true)).is_err());
+        assert_eq!(
+            control.register(NativeRequest::Yield).unwrap(),
+            NativeEffect::Yield
+        );
+        assert!(matches!(
+            control.transition(ControlEvent::AfterPoll(true)),
+            Ok(Transition::Request(1, NativeRequest::Yield))
+        ));
+        assert!(matches!(*control.state.borrow(), ControlState::Idle(1)));
+        assert!(control.reply_finalizers(1).is_err());
         assert!(
             control
-                .transition(ControlEvent::Register(request(0)))
+                .transition(ControlEvent::Consume(NativeEffect::Yield))
                 .is_err()
         );
+        assert!(control.interrupt(1).is_err());
+
+        *control.state.borrow_mut() = ControlState::Idle(u64::MAX);
+        assert!(control.register(NativeRequest::Yield).is_err());
         assert!(matches!(
             *control.state.borrow(),
             ControlState::Idle(u64::MAX)
         ));
+
+        control.disable();
+        control.disable();
+        assert!(matches!(*control.state.borrow(), ControlState::Disabled));
+        assert!(control.transition(ControlEvent::BeforePoll).is_err());
+        assert!(control.register(NativeRequest::Yield).is_err());
     }
 
     #[test]
@@ -3075,14 +2963,14 @@ mod tests {
                 self.0.set(self.0.get() + 1);
             }
         }
-        impl NativeInitWait for Wait {
+        impl NativeCondition for Wait {
             fn ready(&self) -> bool {
                 false
             }
             fn subscribe(
                 &self,
                 _: dotnet_utils::sync::Arc<dyn Fn() + Send + Sync>,
-            ) -> Box<dyn NativeInitRegistration> {
+            ) -> Box<dyn NativeWaitRegistration> {
                 unreachable!()
             }
         }
@@ -3091,7 +2979,7 @@ mod tests {
             let control = NativeControl::new();
             control.transition(ControlEvent::Issue).unwrap();
             control
-                .register(Request::Initializer(Box::new(Wait(drops.clone()))))
+                .register(NativeRequest::Condition(Box::new(Wait(drops.clone()))))
                 .unwrap();
             let payload = if transferred {
                 let Ok(Transition::Request(_, request)) =
@@ -3105,7 +2993,7 @@ mod tests {
             };
             control.disable();
             assert_eq!(drops.get(), usize::from(!transferred));
-            assert!(control.reply_initializer(1).is_err());
+            assert!(control.reply_condition(1).is_err());
             drop(payload);
             assert_eq!(drops.get(), 1);
         }
@@ -3171,7 +3059,7 @@ mod tests {
     }
 
     #[test]
-    fn condition_replies_require_matching_effect_and_generation() {
+    fn finalizer_replies_require_matching_effect_and_generation() {
         let arena = arena();
         arena.mutate(|mc, roots| {
             let control = NativeControl::new();
@@ -3184,7 +3072,10 @@ mod tests {
             let mut region = NativeRegion::new(mc, *roots, &mut backend);
             assert!(matches!(
                 poll_native(&control, future.as_mut(), &mut region),
-                Ok(NativePoll::Pending(NativeRequest::Finalizers(1)))
+                Ok(NativePoll::Pending {
+                    generation: 1,
+                    request: NativeRequest::Finalizers
+                })
             ));
 
             assert!(control.reply_finalizers(2).is_err());
@@ -3193,7 +3084,10 @@ mod tests {
             assert!(control.reply_finalizers(1).is_err());
             assert!(matches!(
                 poll_native(&control, future.as_mut(), &mut region),
-                Ok(NativePoll::Pending(NativeRequest::Finalizers(2)))
+                Ok(NativePoll::Pending {
+                    generation: 2,
+                    request: NativeRequest::Finalizers
+                })
             ));
 
             assert!(control.reply_finalizers(1).is_err());
@@ -3219,13 +3113,13 @@ mod tests {
             let mut backend = mock();
             let mut region = NativeRegion::new(mc, *roots, &mut backend);
             assert!(matches!(poll_native(&control, future.as_mut(), &mut region),
-                Ok(NativePoll::Pending(NativeRequest::Monitor(1, RootedValue(RootedValueInner::Null), Some(d), MonitorOperation::Enter))) if d == deadline));
+                Ok(NativePoll::Pending { generation: 1, request: NativeRequest::Monitor(RootedValue(RootedValueInner::Null), Some(d), MonitorOperation::Enter) }) if d == deadline));
             assert!(control.reply_event(1, Some(0)).is_err());
             assert!(control.reply_monitor(2, true).is_err());
             control.reply_monitor(1, true).unwrap();
             assert!(control.reply_monitor(1, true).is_err());
             assert!(matches!(poll_native(&control, future.as_mut(), &mut region),
-                Ok(NativePoll::Pending(NativeRequest::Monitor(2, RootedValue(RootedValueInner::Null), Some(d), MonitorOperation::Wait))) if d == deadline));
+                Ok(NativePoll::Pending { generation: 2, request: NativeRequest::Monitor(RootedValue(RootedValueInner::Null), Some(d), MonitorOperation::Wait) }) if d == deadline));
             assert!(control.reply_monitor(1, false).is_err());
             control.reply_monitor(2, false).unwrap();
             assert!(matches!(poll_native(&control, future.as_mut(), &mut region), Ok(NativePoll::Ready(Ok(())))));
@@ -3245,11 +3139,7 @@ mod tests {
             let mut region = NativeRegion::new(mc, *roots, &mut backend);
             assert!(matches!(
                 poll_native(&control, future.as_mut(), &mut region),
-                Ok(NativePoll::Pending(NativeRequest::Event(
-                    1,
-                    NativeWaitTarget::Any(ids),
-                    None
-                ))) if ids == [3]
+                Ok(NativePoll::Pending { generation: 1, request: NativeRequest::Event(NativeWaitTarget::Any(ids), None) }) if ids == [3]
             ));
 
             assert!(control.reply_monitor(1, true).is_err());
@@ -3276,7 +3166,10 @@ mod tests {
             let mut region = NativeRegion::new(mc, *roots, &mut backend);
             assert!(matches!(
                 poll_native(&control, future.as_mut(), &mut region),
-                Ok(NativePoll::Pending(NativeRequest::Sleep(1, None)))
+                Ok(NativePoll::Pending {
+                    generation: 1,
+                    request: NativeRequest::Sleep(None)
+                })
             ));
 
             assert!(control.reply_sleep(2).is_err());
@@ -3285,7 +3178,10 @@ mod tests {
             assert!(control.reply_sleep(1).is_err());
             assert!(matches!(
                 poll_native(&control, future.as_mut(), &mut region),
-                Ok(NativePoll::Pending(NativeRequest::Sleep(2, None)))
+                Ok(NativePoll::Pending {
+                    generation: 2,
+                    request: NativeRequest::Sleep(None)
+                })
             ));
 
             assert!(control.reply_sleep(1).is_err());
@@ -3298,21 +3194,21 @@ mod tests {
     }
 
     #[test]
-    fn initializer_replies_require_matching_effect_and_generation() {
+    fn condition_wait_replies_require_matching_effect_and_generation() {
         struct Wait(Rc<Cell<bool>>);
         impl Drop for Wait {
             fn drop(&mut self) {
                 self.0.set(true);
             }
         }
-        impl NativeInitWait for Wait {
+        impl NativeCondition for Wait {
             fn ready(&self) -> bool {
                 false
             }
             fn subscribe(
                 &self,
                 _: dotnet_utils::sync::Arc<dyn Fn() + Send + Sync>,
-            ) -> Box<dyn NativeInitRegistration> {
+            ) -> Box<dyn NativeWaitRegistration> {
                 Box::new(())
             }
         }
@@ -3323,21 +3219,23 @@ mod tests {
             let dropped = Rc::new(Cell::new(false));
             let witness = dropped.clone();
             let mut future =
-                Box::pin(async move { fx.wait_initializer(Box::new(Wait(witness))).await });
+                Box::pin(async move { fx.wait_for_condition(Box::new(Wait(witness))).await });
             let mut backend = mock();
             let mut region = NativeRegion::new(mc, *roots, &mut backend);
-            let Ok(NativePoll::Pending(NativeRequest::Initializer(1, wait))) =
-                poll_native(&control, future.as_mut(), &mut region)
+            let Ok(NativePoll::Pending {
+                generation: 1,
+                request: NativeRequest::Condition(wait),
+            }) = poll_native(&control, future.as_mut(), &mut region)
             else {
                 panic!("missing initializer request")
             };
             assert!(control.reply_finalizers(1).is_err());
-            assert!(control.reply_initializer(2).is_err());
+            assert!(control.reply_condition(2).is_err());
             assert!(!dropped.get());
             drop(wait);
             assert!(dropped.get());
-            control.reply_initializer(1).unwrap();
-            assert!(control.reply_initializer(1).is_err());
+            control.reply_condition(1).unwrap();
+            assert!(control.reply_condition(1).is_err());
             assert!(matches!(
                 poll_native(&control, future.as_mut(), &mut region),
                 Ok(NativePoll::Ready(Ok(())))
@@ -3414,7 +3312,10 @@ mod tests {
             let mut region = NativeRegion::new(mc, *roots, &mut backend);
             assert!(matches!(
                 poll_native(&control, future.as_mut(), &mut region),
-                Ok(NativePoll::Pending(NativeRequest::Yield))
+                Ok(NativePoll::Pending {
+                    request: NativeRequest::Yield,
+                    ..
+                })
             ));
             assert_eq!(count.get(), 32);
 
@@ -3446,13 +3347,13 @@ mod tests {
             let mut poll = poll_native(&control, future.as_mut(), &mut region);
             for generation in 1..=32 {
                 assert_eq!(count.get(), generation as usize);
-                assert!(matches!(poll, Ok(NativePoll::Pending(NativeRequest::Call(g, _, false))) if g == generation));
+                assert!(matches!(poll, Ok(NativePoll::Pending { generation: g, request: NativeRequest::Call(_, false) }) if g == generation));
                 control.reply_call(generation, NativeValue::Void).unwrap();
                 poll = poll_native_continuation(&control, future.as_mut(), &mut region);
             }
             assert_eq!(count.get(), 32);
-            assert!(matches!(poll, Ok(NativePoll::Pending(NativeRequest::Yield))));
-            assert!(matches!(poll_native(&control, future.as_mut(), &mut region), Ok(NativePoll::Pending(NativeRequest::Call(34, _, false)))));
+            assert!(matches!(poll, Ok(NativePoll::Pending { request: NativeRequest::Yield, .. })));
+            assert!(matches!(poll_native(&control, future.as_mut(), &mut region), Ok(NativePoll::Pending { generation: 34, request: NativeRequest::Call(_, false) })));
             assert_eq!(count.get(), 33);
             control.reply_call(34, NativeValue::Void).unwrap();
             assert!(matches!(poll_native_continuation(&control, future.as_mut(), &mut region), Ok(NativePoll::Ready(Ok(())))));
@@ -3478,14 +3379,20 @@ mod tests {
             let mut region = NativeRegion::new(mc, *roots, &mut backend);
             assert!(matches!(
                 poll_native(&control, future.as_mut(), &mut region),
-                Ok(NativePoll::Pending(NativeRequest::Yield))
+                Ok(NativePoll::Pending {
+                    request: NativeRequest::Yield,
+                    ..
+                })
             ));
 
             assert!(!granted.get());
             // A stop can still be pending when the executor next polls the body.
             assert!(matches!(
                 poll_native(&control, future.as_mut(), &mut region),
-                Ok(NativePoll::Pending(NativeRequest::Yield))
+                Ok(NativePoll::Pending {
+                    request: NativeRequest::Yield,
+                    ..
+                })
             ));
 
             assert!(!granted.get());
@@ -3493,7 +3400,10 @@ mod tests {
             let mut region = NativeRegion::new(mc, *roots, &mut backend);
             assert!(matches!(
                 poll_native(&control, future.as_mut(), &mut region),
-                Ok(NativePoll::Pending(NativeRequest::Yield))
+                Ok(NativePoll::Pending {
+                    request: NativeRequest::Yield,
+                    ..
+                })
             ));
 
             assert!(granted.get());
@@ -3595,7 +3505,10 @@ mod tests {
             let mut region = NativeRegion::new(mc, *roots, &mut backend);
             assert!(matches!(
                 poll_native(&control, future.as_mut(), &mut region),
-                Ok(NativePoll::Pending(NativeRequest::Yield))
+                Ok(NativePoll::Pending {
+                    request: NativeRequest::Yield,
+                    ..
+                })
             ));
             assert!(backend.operands.is_empty());
         });

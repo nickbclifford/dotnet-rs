@@ -673,7 +673,10 @@ mod tests {
                 let mut region = NativeRegion::new(mc, roots.roots, &mut backend);
                 assert!(matches!(
                     poll_native(&control, future.as_mut(), &mut region),
-                    Ok(NativePoll::Pending(NativeRequest::Yield))
+                    Ok(NativePoll::Pending {
+                        request: NativeRequest::Yield,
+                        ..
+                    })
                 ));
                 assert!(backend.operands.is_empty());
             });
@@ -688,7 +691,10 @@ mod tests {
                 let mut region = NativeRegion::new(mc, roots.roots, &mut backend);
                 assert!(matches!(
                     poll_native(&control, future.as_mut(), &mut region),
-                    Ok(NativePoll::Pending(NativeRequest::Yield))
+                    Ok(NativePoll::Pending {
+                        request: NativeRequest::Yield,
+                        ..
+                    })
                 ));
             });
 
@@ -697,7 +703,10 @@ mod tests {
                 let mut region = NativeRegion::new(mc, roots.roots, &mut backend);
                 assert!(matches!(
                     poll_native(&control, future.as_mut(), &mut region),
-                    Ok(NativePoll::Pending(NativeRequest::Yield))
+                    Ok(NativePoll::Pending {
+                        request: NativeRequest::Yield,
+                        ..
+                    })
                 ));
             });
 

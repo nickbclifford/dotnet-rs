@@ -108,6 +108,11 @@ execution segment, runs a requested child as an ordinary frame, and resumes the 
 [Cross-GC-Safe-Point Continuations](GC_AND_MEMORY_SAFETY.md#cross-gc-safe-point-continuations) and
 plans [08](plans/08-async-effects.md) and [13](plans/13-async-intrinsic-api.md).
 
+A pending poll transfers one `NativeRequest` and its generation to the driver. A reply
+must match the outstanding operation and generation. A type initializer, a thread join
+and a canonical object lookup can each supply a `NativeCondition` that the driver checks
+again after a wake or collection.
+
 Plan 31 moved suspending VM workflows onto this protocol, so each owns its progress to exactly-once
 completion: managed `newobj` retains operands and the receiver home until the constructor succeeds
 and publishes one result; canonical lookups return rooted objects to literal, token, reflection and

@@ -280,10 +280,10 @@ pub(crate) enum PendingWait {
     Event(PendingEvent),
     Finalizers(u64, u64, Vec<crate::wake::WakeSubscription>),
     Sleep(u64, Option<std::time::Instant>),
-    Initializer(
+    Condition(
         u64,
-        Box<dyn dotnet_vm_ops::effects::NativeInitWait>,
-        Option<Box<dyn dotnet_vm_ops::effects::NativeInitRegistration>>,
+        Box<dyn dotnet_vm_ops::effects::NativeCondition>,
+        Option<Box<dyn dotnet_vm_ops::effects::NativeWaitRegistration>>,
     ),
 }
 
@@ -296,7 +296,7 @@ impl PendingWait {
             Self::Event(_) => "event",
             Self::Finalizers(..) => "finalizers",
             Self::Sleep(..) => "sleep",
-            Self::Initializer(_, wait, _) => wait.kind(),
+            Self::Condition(_, wait, _) => wait.kind(),
         }
     }
 
@@ -307,7 +307,7 @@ impl PendingWait {
             Self::Monitor(wait) => wait.interruptible,
             Self::MonitorWait(_) | Self::Event(_) | Self::Sleep(..) => true,
             Self::Finalizers(..) => false,
-            Self::Initializer(_, wait, _) => wait.is_guest_wait(),
+            Self::Condition(_, wait, _) => wait.is_guest_wait(),
         }
     }
 
@@ -318,7 +318,7 @@ impl PendingWait {
             Self::Event(wait) => ParkWaitIdentity::Event(wait.generation),
             Self::Finalizers(generation, ..) => ParkWaitIdentity::Finalizers(*generation),
             Self::Sleep(generation, _) => ParkWaitIdentity::Sleep(*generation),
-            Self::Initializer(generation, _, _) => ParkWaitIdentity::Initializer(*generation),
+            Self::Condition(generation, _, _) => ParkWaitIdentity::Condition(*generation),
         }
     }
 
@@ -329,8 +329,8 @@ impl PendingWait {
             Self::Event(wait) => wait.subscriptions.clear(),
             Self::Finalizers(_, _, subscriptions) => subscriptions.clear(),
             Self::Sleep(..) => {}
-            Self::Initializer(..) => {
-                unreachable!("initializer waits must also release the wait graph edge")
+            Self::Condition(..) => {
+                unreachable!("condition waits must release the condition before GC")
             }
         }
     }
@@ -347,7 +347,7 @@ impl PendingWait {
                 (None, true)
             }
             Self::Sleep(_, deadline) => (*deadline, false),
-            Self::Initializer(_, wait, _) => {
+            Self::Condition(_, wait, _) => {
                 if wait.ready() {
                     return None;
                 }
@@ -379,7 +379,7 @@ enum ParkWaitIdentity {
     Event(u64),
     Finalizers(u64),
     Sleep(u64),
-    Initializer(u64),
+    Condition(u64),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -553,7 +553,7 @@ impl dotnet_vm_ops::effects::NativeThreadCompletion for ThreadCompletion {
     fn subscribe(
         &self,
         notify: std::sync::Arc<dyn Fn() + Send + Sync>,
-    ) -> Box<dyn dotnet_vm_ops::effects::NativeInitRegistration> {
+    ) -> Box<dyn dotnet_vm_ops::effects::NativeWaitRegistration> {
         #[cfg(feature = "multithreading")]
         {
             let registration = self.shared.workers.subscribe_wake(notify);
@@ -588,7 +588,7 @@ struct InitializerWait {
 }
 
 #[cfg(feature = "multithreading")]
-impl dotnet_vm_ops::effects::NativeInitWait for InitializerWait {
+impl dotnet_vm_ops::effects::NativeCondition for InitializerWait {
     fn kind(&self) -> &'static str {
         "type initializer"
     }
@@ -600,7 +600,7 @@ impl dotnet_vm_ops::effects::NativeInitWait for InitializerWait {
     fn subscribe(
         &self,
         notify: std::sync::Arc<dyn Fn() + Send + Sync>,
-    ) -> Box<dyn dotnet_vm_ops::effects::NativeInitRegistration> {
+    ) -> Box<dyn dotnet_vm_ops::effects::NativeWaitRegistration> {
         Box::new(self.storage.subscribe_wake(notify))
     }
 }
@@ -3985,12 +3985,12 @@ impl<'gc> VesContext<'_, 'gc> {
         }
     }
 
-    fn advance_initializer(
+    fn advance_condition(
         &mut self,
         mut work: NativeActivation<'gc>,
         generation: u64,
-        wait: Box<dyn dotnet_vm_ops::effects::NativeInitWait>,
-        mut subscription: Option<Box<dyn dotnet_vm_ops::effects::NativeInitRegistration>>,
+        wait: Box<dyn dotnet_vm_ops::effects::NativeCondition>,
+        mut subscription: Option<Box<dyn dotnet_vm_ops::effects::NativeWaitRegistration>>,
     ) -> DriverTransition {
         let stopped = self.native_collection_pressure();
         if !stopped && wait.is_guest_wait() && self.local.managed_threads.control().take_interrupt()
@@ -4010,7 +4010,7 @@ impl<'gc> VesContext<'_, 'gc> {
             #[cfg(test)]
             wait_test_hook(WaitTestPoint::Registered);
             if !wait.ready() {
-                work.wait = Some(PendingWait::Initializer(generation, wait, subscription));
+                work.wait = Some(PendingWait::Condition(generation, wait, subscription));
                 self.call_state.native.push(work);
                 if !self.native_collection_pressure() {
                     return self.native_park();
@@ -4018,10 +4018,10 @@ impl<'gc> VesContext<'_, 'gc> {
                 return DriverTransition::Step(StepResult::Yield);
             }
         }
-        // Removing the edge before resuming forces the next probe to repeat the cycle check.
+        // For type initialization, dropping the edge lets the next probe repeat the cycle check.
         drop(subscription);
         drop(wait);
-        if let Err(error) = work.owner.control.reply_initializer(generation) {
+        if let Err(error) = work.owner.control.reply_condition(generation) {
             return DriverTransition::Step(StepResult::Error(error));
         }
         self.call_state.native.push(work);
@@ -4073,8 +4073,8 @@ impl<'gc> VesContext<'_, 'gc> {
                 PendingWait::Sleep(generation, deadline) => {
                     self.advance_sleep(work, generation, deadline)
                 }
-                PendingWait::Initializer(generation, wait, subscription) => {
-                    self.advance_initializer(work, generation, wait, subscription)
+                PendingWait::Condition(generation, wait, subscription) => {
+                    self.advance_condition(work, generation, wait, subscription)
                 }
             };
             let still_waiting = self
@@ -4121,25 +4121,28 @@ impl<'gc> VesContext<'_, 'gc> {
         };
         work.owner.future = Some(future);
         match poll {
-            Ok(NativePoll::Pending(request)) => match request {
+            Ok(NativePoll::Pending {
+                generation,
+                request,
+            }) => match request {
                 NativeRequest::Yield => {
                     self.call_state.native.push(work);
                     DriverTransition::Step(StepResult::Yield)
                 }
-                NativeRequest::Finalizers(generation) if work.operands.is_empty() => {
+                NativeRequest::Finalizers if work.operands.is_empty() => {
                     #[cfg(feature = "multithreading")]
                     let target = self.shared.finalizers.snapshot();
                     #[cfg(not(feature = "multithreading"))]
                     let target = 0;
                     self.advance_finalizers(work, generation, target, Vec::new())
                 }
-                NativeRequest::Sleep(generation, deadline) if work.operands.is_empty() => {
+                NativeRequest::Sleep(deadline) if work.operands.is_empty() => {
                     self.advance_sleep(work, generation, deadline)
                 }
-                NativeRequest::Initializer(generation, wait) if work.operands.is_empty() => {
-                    self.advance_initializer(work, generation, wait, None)
+                NativeRequest::Condition(wait) if work.operands.is_empty() => {
+                    self.advance_condition(work, generation, wait, None)
                 }
-                NativeRequest::Event(generation, target, deadline) if work.operands.is_empty() => {
+                NativeRequest::Event(target, deadline) if work.operands.is_empty() => {
                     use crate::threading::wait_objects::ObjectWait;
                     use dotnet_vm_ops::effects::NativeWaitTarget;
                     let (ids, all) = match &target {
@@ -4170,9 +4173,7 @@ impl<'gc> VesContext<'_, 'gc> {
                         },
                     )
                 }
-                NativeRequest::Monitor(generation, object, deadline, operation)
-                    if work.operands.is_empty() =>
-                {
+                NativeRequest::Monitor(object, deadline, operation) if work.operands.is_empty() => {
                     let value = {
                         let mut adapter = Adapter {
                             context: self,
@@ -4235,7 +4236,7 @@ impl<'gc> VesContext<'_, 'gc> {
                         },
                     )
                 }
-                NativeRequest::Call(generation, call, capture) if work.operands.is_empty() => {
+                NativeRequest::Call(call, capture) if work.operands.is_empty() => {
                     // A captured exception must resume the interrupted filter or handler.
                     work.ambient_exception = capture.then_some(*self.exception_mode);
                     let destination = dotnet_vm_data::NativeReturnDestination {
@@ -4473,7 +4474,7 @@ impl<'gc> VesContext<'_, 'gc> {
                     self.cleanup_native_activation(work);
                     result
                 }
-                Ok(NativePoll::Pending(_)) => unreachable!(),
+                Ok(NativePoll::Pending { .. }) => unreachable!(),
             })()),
         }
     }

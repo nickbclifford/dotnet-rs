@@ -842,8 +842,8 @@ jobs:
           - { configuration: no-features, group: native-bridge, shard: typed-panic, job_timeout: 45, invocation_timeout: 1800, selector: effects::tests::typed_family_panic_revokes_access }
           - { configuration: no-features, group: native-bridge, shard: nested, job_timeout: 45, invocation_timeout: 1800, selector: effects::tests::nested_entry_rejected }
           - { configuration: no-features, group: native-bridge, shard: panic, job_timeout: 45, invocation_timeout: 1800, selector: effects::tests::panic_resets_entry_and_installation }
-          - { configuration: no-features, group: native-bridge, shard: wait-replies, job_timeout: 45, invocation_timeout: 1800, selector: effects::tests::condition_replies_require_matching_effect_and_generation }
-          - { configuration: no-features, group: native-bridge, shard: initializer-replies, job_timeout: 45, invocation_timeout: 1800, selector: effects::tests::initializer_replies_require_matching_effect_and_generation }
+          - { configuration: no-features, group: native-bridge, shard: finalizer-replies, job_timeout: 45, invocation_timeout: 1800, selector: effects::tests::finalizer_replies_require_matching_effect_and_generation }
+          - { configuration: no-features, group: native-bridge, shard: condition-replies, job_timeout: 45, invocation_timeout: 1800, selector: effects::tests::condition_wait_replies_require_matching_effect_and_generation }
           - { configuration: no-features, group: native-bridge, shard: turn-grants, job_timeout: 45, invocation_timeout: 1800, selector: effects::tests::continuation_polls_share_one_turn_grant_budget }
           - { configuration: no-features, group: vm-native, shard: collection, job_timeout: 45, invocation_timeout: 1800, selector: executor::native_substring_tests::native_activation_real_context_and_collection }
           - { configuration: no-features, group: vm-native, shard: finalizer-home, job_timeout: 45, invocation_timeout: 1800, selector: executor::native_substring_tests::finalizer_segment_resolves_parked_homes_and_preserves_serials }
@@ -900,8 +900,8 @@ jobs:
           - { configuration: multithreading, group: native-bridge, shard: typed-panic, job_timeout: 45, invocation_timeout: 1800, selector: effects::tests::typed_family_panic_revokes_access }
           - { configuration: multithreading, group: native-bridge, shard: nested, job_timeout: 45, invocation_timeout: 1800, selector: effects::tests::nested_entry_rejected }
           - { configuration: multithreading, group: native-bridge, shard: panic, job_timeout: 45, invocation_timeout: 1800, selector: effects::tests::panic_resets_entry_and_installation }
-          - { configuration: multithreading, group: native-bridge, shard: wait-replies, job_timeout: 45, invocation_timeout: 1800, selector: effects::tests::condition_replies_require_matching_effect_and_generation }
-          - { configuration: multithreading, group: native-bridge, shard: initializer-replies, job_timeout: 45, invocation_timeout: 1800, selector: effects::tests::initializer_replies_require_matching_effect_and_generation }
+          - { configuration: multithreading, group: native-bridge, shard: finalizer-replies, job_timeout: 45, invocation_timeout: 1800, selector: effects::tests::finalizer_replies_require_matching_effect_and_generation }
+          - { configuration: multithreading, group: native-bridge, shard: condition-replies, job_timeout: 45, invocation_timeout: 1800, selector: effects::tests::condition_wait_replies_require_matching_effect_and_generation }
           - { configuration: multithreading, group: native-bridge, shard: turn-grants, job_timeout: 45, invocation_timeout: 1800, selector: effects::tests::continuation_polls_share_one_turn_grant_budget }
           - { configuration: multithreading, group: vm-native, shard: collection, job_timeout: 45, invocation_timeout: 1800, selector: executor::native_substring_tests::native_activation_real_context_and_collection }
           - { configuration: multithreading, group: vm-native, shard: finalizer-home, job_timeout: 45, invocation_timeout: 1800, selector: executor::native_substring_tests::finalizer_segment_resolves_parked_homes_and_preserves_serials }

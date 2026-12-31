@@ -60,8 +60,8 @@ LIBRARY_MT = LIBRARY_BOTH | {
 BRIDGE = {'effects::tests::' + name for name in (
     'nested_entry_rejected', 'panic_resets_entry_and_installation',
     'typed_family_requires_exact_registration', 'typed_family_panic_revokes_access',
-    'condition_replies_require_matching_effect_and_generation',
-    'initializer_replies_require_matching_effect_and_generation',
+    'finalizer_replies_require_matching_effect_and_generation',
+    'condition_wait_replies_require_matching_effect_and_generation',
     'continuation_polls_share_one_turn_grant_budget',
     'rooted_frame_home_descriptor_preserves_aliases_and_rejects_retired_home',
     'rooted_heap_pointer_descriptor_keeps_owner_alive',

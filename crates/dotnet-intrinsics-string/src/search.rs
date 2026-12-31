@@ -369,7 +369,10 @@ mod substring_chunk_tests {
                 let mut region = NativeRegion::new(mc, roots.roots, &mut backend);
                 assert!(matches!(
                     poll_native(&control, future.as_mut(), &mut region),
-                    Ok(NativePoll::Pending(NativeRequest::Yield))
+                    Ok(NativePoll::Pending {
+                        request: NativeRequest::Yield,
+                        ..
+                    })
                 ));
             });
 
@@ -380,7 +383,10 @@ mod substring_chunk_tests {
                 let mut region = NativeRegion::new(mc, roots.roots, &mut backend);
                 assert!(matches!(
                     poll_native(&control, future.as_mut(), &mut region),
-                    Ok(NativePoll::Pending(NativeRequest::Yield))
+                    Ok(NativePoll::Pending {
+                        request: NativeRequest::Yield,
+                        ..
+                    })
                 ));
             });
 
@@ -423,7 +429,10 @@ mod substring_chunk_tests {
             let mut region = NativeRegion::new(mc, *roots, &mut backend);
             assert!(matches!(
                 poll_native(&control, future.as_mut(), &mut region),
-                Ok(NativePoll::Pending(NativeRequest::Yield))
+                Ok(NativePoll::Pending {
+                    request: NativeRequest::Yield,
+                    ..
+                })
             ));
             assert!(backend.outputs.is_empty());
         });
@@ -434,7 +443,10 @@ mod substring_chunk_tests {
             let mut region = NativeRegion::new(mc, *roots, &mut backend);
             assert!(matches!(
                 poll_native(&control, future.as_mut(), &mut region),
-                Ok(NativePoll::Pending(NativeRequest::Yield))
+                Ok(NativePoll::Pending {
+                    request: NativeRequest::Yield,
+                    ..
+                })
             ));
             assert!(backend.outputs.is_empty());
         });
@@ -492,7 +504,10 @@ mod substring_chunk_tests {
                 let mut region = NativeRegion::new(mc, roots.roots, &mut backend);
                 assert!(matches!(
                     poll_native(&control, future.as_mut(), &mut region),
-                    Ok(NativePoll::Pending(NativeRequest::Yield))
+                    Ok(NativePoll::Pending {
+                        request: NativeRequest::Yield,
+                        ..
+                    })
                 ));
                 assert!(backend.operands.is_empty());
                 assert!(backend.outputs.is_empty());
@@ -513,7 +528,10 @@ mod substring_chunk_tests {
                 let mut region = NativeRegion::new(mc, roots.roots, &mut backend);
                 assert!(matches!(
                     poll_native(&control, future.as_mut(), &mut region),
-                    Ok(NativePoll::Pending(NativeRequest::Yield))
+                    Ok(NativePoll::Pending {
+                        request: NativeRequest::Yield,
+                        ..
+                    })
                 ));
                 assert!(backend.outputs.is_empty());
             });
@@ -528,7 +546,10 @@ mod substring_chunk_tests {
                 let mut region = NativeRegion::new(mc, roots.roots, &mut backend);
                 assert!(matches!(
                     poll_native(&control, future.as_mut(), &mut region),
-                    Ok(NativePoll::Pending(NativeRequest::Yield))
+                    Ok(NativePoll::Pending {
+                        request: NativeRequest::Yield,
+                        ..
+                    })
                 ));
                 assert!(backend.outputs.is_empty());
             });

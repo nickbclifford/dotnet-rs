@@ -12,7 +12,7 @@ use dotnet_utils::{
     ArenaId,
     sync::{Arc, Mutex},
 };
-use dotnet_vm_ops::effects::{CanonicalKey, NativeInitRegistration, NativeInitWait};
+use dotnet_vm_ops::effects::{CanonicalKey, NativeCondition, NativeWaitRegistration};
 use std::{
     collections::{HashMap, VecDeque},
     sync::atomic::{AtomicUsize, Ordering},
@@ -84,14 +84,14 @@ impl Drop for CanonicalWait {
     }
 }
 
-impl NativeInitWait for CanonicalWait {
+impl NativeCondition for CanonicalWait {
     fn kind(&self) -> &'static str {
         "canonical request"
     }
     fn ready(&self) -> bool {
         self.completion.outcome().is_some()
     }
-    fn subscribe(&self, notify: Arc<dyn Fn() + Send + Sync>) -> Box<dyn NativeInitRegistration> {
+    fn subscribe(&self, notify: Arc<dyn Fn() + Send + Sync>) -> Box<dyn NativeWaitRegistration> {
         Box::new(self.completion.wake_source.subscribe_notify(notify))
     }
 }

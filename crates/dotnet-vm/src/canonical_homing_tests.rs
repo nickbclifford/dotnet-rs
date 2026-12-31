@@ -2,7 +2,7 @@
 
 use super::*;
 use dotnet_assemblies::AssemblyLoader;
-use dotnet_vm_ops::effects::{CanonicalKey, NativeInitWait};
+use dotnet_vm_ops::effects::{CanonicalKey, NativeCondition};
 use std::time::{Duration, Instant};
 
 fn shared() -> Arc<SharedGlobalState> {
@@ -31,7 +31,7 @@ fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 
-fn wait_for_registration(wait: &impl NativeInitWait) {
+fn wait_for_registration(wait: &impl NativeCondition) {
     let endpoint = Arc::new(crate::wake::WakeEndpoint::new());
     let notify_endpoint = endpoint.clone();
     let _registration = wait.subscribe(Arc::new(move || notify_endpoint.notify()));
@@ -156,7 +156,7 @@ fn canonical_owner_keeps_backlog_runnable_across_batches() {
     assert!(state.canonical.has_work());
     assert!(!owner.service_canonical().unwrap());
     assert!(!state.canonical.has_work());
-    assert!(interests.iter().all(NativeInitWait::ready));
+    assert!(interests.iter().all(NativeCondition::ready));
     state.canonical.close();
 }
 

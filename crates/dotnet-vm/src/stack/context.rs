@@ -290,18 +290,18 @@ impl<'gc> CallState<'gc> {
                 .flat_map(|segment| segment.iter_mut()),
         ) {
             use super::native_effects::PendingWait;
-            if matches!(work.wait, Some(PendingWait::Initializer(..))) {
-                let Some(super::native_effects::PendingWait::Initializer(
+            if matches!(work.wait, Some(PendingWait::Condition(..))) {
+                let Some(super::native_effects::PendingWait::Condition(
                     generation,
                     registration,
                     subscription,
                 )) = work.wait.take()
                 else {
-                    unreachable!("initializer wait changed")
+                    unreachable!("condition wait changed")
                 };
                 drop(subscription);
                 drop(registration);
-                work.owner.control.reply_initializer(generation)?;
+                work.owner.control.reply_condition(generation)?;
             } else if let Some(wait) = work.wait.as_mut() {
                 // Keep the guest wait and its roots; a resumed probe subscribes again if needed.
                 wait.detach_wake_subscriptions();
