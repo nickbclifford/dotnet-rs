@@ -365,11 +365,12 @@ restored right before the next one, because the VM's own work in between can cha
 - `OwnThread::leave` is `Native → Running`. If a collector holds the arena, the thread parks until the guard
   has returned it. The code after the call then runs only after the collection.
 
-Native code keeps running during the collection. It may write to the buffers that it was given, which
-the collector neither moves nor frees. The collector reads references in objects and frame homes through a
-shared view of the whole block. Native code that writes to other fields of such a block at the same time is a data race in
-Rust's memory model, although the collector does not use those bytes. This is a known gap
-([plans README](plans/README.md#not-yet-planned)).
+Native code keeps running during the collection. The collector keeps pinned buffers in place
+and reads only the reference slots in objects, arrays, statics and frame homes. A native writer
+can update an adjacent integer while the collector reads a reference. It must leave every word
+of an object reference or managed pointer untouched. The runtime assumes this at the native
+boundary (`F11.NativeWritesNoReferences`). Managed field access still has separate synchronization
+limits described in [the memory safety queue](plans/README.md#memory-safety-and-soundness).
 
 **Exit.** The end of the VM does not wait for a worker in step 2. After the abort request,
 `WorkerRegistry::abandon_native_callers` moves its thread to `NativeAbandoned` and its entry to `Leaked`, and drops the

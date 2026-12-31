@@ -308,14 +308,13 @@ impl FrameHomes {
                 continue;
             }
             let block = &homes.block;
-            // SAFETY: F10.RawMemoryAccessValid — the block is live and `payload_len` bytes long; it
-            // was zero-initialized and is written only with layout encodings of its homes. Tracing
-            // runs outside instruction execution. Only native code that was given the address of a
-            // home can write to it during this shared view, and not to references.
-            let bytes =
-                unsafe { std::slice::from_raw_parts(block.base().as_ptr(), block.payload_len()) };
-            // SAFETY: F10.RawMemoryAccessValid — the live block contains its layout encodings and tracing excludes concurrent instruction writes.
-            unsafe { homes.layout.block.trace(bytes, cc) };
+            // SAFETY: F1.StwParked; F11.NativeWritesNoReferences — this live frame
+            // retains the block. Native writers may change only non-reference bytes.
+            let storage = unsafe {
+                dotnet_value::layout::TracedBlock::new(block.base().as_ptr(), block.payload_len())
+            };
+            // SAFETY: F2.DescriptorMatchesEcmaLayout — the home layout describes the block's live slots.
+            unsafe { homes.layout.block.trace(storage, cc) };
         }
     }
 }
@@ -336,6 +335,55 @@ mod tests {
             Box::new([]),
             Box::new([]),
         ))
+    }
+
+    #[test]
+    fn trace_borrows_only_the_reference_home_during_a_native_write() {
+        use dotnet_utils::{ArenaId, gc::ThreadSafeLock};
+        use dotnet_value::{
+            ObjectRef,
+            object::{HeapStorage, ObjectInner},
+        };
+        use gc_arena::{Arena, Gc, GcWeak, Rootable};
+        use std::sync::atomic::{AtomicPtr, Ordering};
+
+        struct Count(usize);
+        impl<'gc> Trace<'gc> for Count {
+            fn trace_gc(&mut self, _: Gc<'gc, ()>) {
+                self.0 += 1;
+            }
+            fn trace_gc_weak(&mut self, _: GcWeak<'gc, ()>) {}
+        }
+
+        let arena = Arena::<Rootable![()]>::new(|_| ());
+        arena.mutate(|gc, _| {
+            let target = ObjectRef(Some(Gc::new(
+                gc,
+                ThreadSafeLock::new(ObjectInner::new(
+                    HeapStorage::Opaque(None),
+                    ArenaId::INVALID,
+                )),
+            )));
+            let mut block = layout().block.clone();
+            block.gc_desc.set(0);
+            let plan = Arc::new(FrameHomeLayout::new(block, Box::new([]), Box::new([])));
+            let homes = FrameHomes::allocate(plan, FrameHomeSerial::FIRST).unwrap();
+            let (base, len) = homes.block_for(FrameHomeSerial::FIRST).unwrap();
+            assert!(len >= ObjectRef::SIZE + size_of::<i32>());
+            // SAFETY: F10.RawMemoryAccessValid — initialize the live block before either thread uses it.
+            target.write(unsafe { std::slice::from_raw_parts_mut(base.as_ptr(), ObjectRef::SIZE) });
+            let number = AtomicPtr::new(base.as_ptr().wrapping_add(ObjectRef::SIZE).cast::<i32>());
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    // SAFETY: F10.RawMemoryAccessValid — only this thread accesses the integer
+                    // beside the reference, and the frame retains both through the join.
+                    unsafe { number.load(Ordering::Relaxed).write_unaligned(42) };
+                });
+                let mut count = Count(0);
+                homes.trace(&mut count);
+                assert_eq!(count.0, 1);
+            });
+        });
     }
 
     #[test]

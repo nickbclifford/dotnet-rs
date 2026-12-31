@@ -24,6 +24,8 @@ pub mod storage;
 pub mod string;
 #[cfg(test)]
 pub(crate) mod test_helpers;
+#[cfg(test)]
+mod trace_tests;
 pub mod validation;
 #[cfg(test)]
 mod validation_tests;

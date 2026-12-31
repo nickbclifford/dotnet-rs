@@ -343,40 +343,15 @@ unsafe impl<'gc> Collect<'gc> for Vector<'gc> {
     #[inline]
     fn trace<Tr: Trace<'gc>>(&self, cc: &mut Tr) {
         self.validate_magic();
-        let element = &self.layout.element_layout;
-        match element.as_ref() {
-            LayoutManager::Scalar(Scalar::ObjectRef) => {
-                let element_size = element.size();
-                for i in 0..self.layout.length {
-                    // SAFETY: F2.DescriptorMatchesEcmaLayout — The object layout selected valid serialized storage for this value and preserves its lifetime.
-                    unsafe {
-                        super::ObjectRef::read_unchecked(
-                            &self.storage[(element_size * i).as_usize()..],
-                        )
-                    }
-                    .trace(cc);
-                }
-            }
-            _ => {
-                // Direct ObjectRef vectors are handled above. Composite value-type elements can
-                // also contain ordinary ObjectRefs (for example,
-                // SharedArrayPoolThreadLocalArray.Array), not just ManagedPtrs. Trace every
-                // reference-bearing element so serialized references in vector storage keep
-                // their targets alive across collection.
-                if !element.is_or_contains_refs() {
-                    return;
-                }
-
-                let element_size = element.size();
-                for i in 0..self.layout.length {
-                    LayoutManager::trace(
-                        element,
-                        &self.storage[(element_size * i).as_usize()..],
-                        cc,
-                    );
-                }
-            }
+        if !self.layout.element_layout.is_or_contains_refs() {
+            return;
         }
+        // SAFETY: F1.StwParked; F11.NativeWritesNoReferences — the vector
+        // stays allocated during tracing. Native writers leave reference slots alone.
+        let block =
+            unsafe { crate::layout::TracedBlock::new(self.storage.as_ptr(), self.storage.len()) };
+        // SAFETY: F2.DescriptorMatchesEcmaLayout — the vector's layout describes its elements.
+        unsafe { self.layout.trace(block, cc) };
     }
 }
 

@@ -101,12 +101,73 @@ pub(super) fn root(executor: &mut Executor, handle: usize) -> usize {
     })
 }
 
+/// Pin either an object or a one-element array with a reference beside an integer.
+/// The target has only a weak handle outside that storage.
+fn pinned_pair(owner: &mut Executor, array: bool) -> (*mut i32, usize) {
+    use dotnet_types::TypeDescription;
+    use dotnet_value::Object;
+    let (_, witness) = allocate_unrooted(owner);
+    let shared = Arc::clone(&owner.shared);
+    let number = with_target(owner, witness, |gc, target| {
+        let layout = dotnet_runtime_resolver::LayoutFactory::create_field_layout(
+            [
+                (
+                    TypeDescription::NULL,
+                    "target",
+                    None,
+                    Arc::new(Scalar::ObjectRef.into()),
+                ),
+                (
+                    TypeDescription::NULL,
+                    "number",
+                    None,
+                    Arc::new(Scalar::Int32.into()),
+                ),
+            ],
+            dotnetdll::prelude::Layout::Automatic,
+            0,
+            1,
+        )
+        .unwrap();
+        let mut bytes = vec![0; layout.total_size];
+        target.write(&mut bytes);
+        let storage = if array {
+            HeapStorage::Vec(Box::new(Vector::new(
+                ConcreteType::new(
+                    ResolutionS::NULL,
+                    BaseType::valuetype(TypeDescription::NULL.index),
+                ),
+                ArrayLayoutManager {
+                    element_layout: Arc::new(layout.into()),
+                    length: 1,
+                },
+                bytes,
+            )))
+        } else {
+            HeapStorage::Obj(Box::new(Object::new(
+                TypeDescription::NULL,
+                Default::default(),
+                FieldStorage::new(Arc::new(layout), bytes),
+            )))
+        };
+        let object = ObjectRef::new(gc, storage);
+        shared.gc_handles.alloc(object, GCHandleType::Pinned);
+        // SAFETY: F10.RawMemoryAccessValid — the pinned storage has a writable integer
+        // after the reference and stays live throughout the native call.
+        let base = unsafe { object.0.unwrap().borrow().storage.raw_data_ptr() };
+        base.wrapping_add(ObjectRef::SIZE).cast::<i32>()
+    });
+    (number, witness)
+}
+
 #[test]
 fn a_lent_arena_is_swept_while_native_code_writes_to_its_buffer() {
     let mut owner = Executor::new(shared());
     let (_, garbage) = allocate_unrooted(&mut owner);
     let (_, kept) = allocate_unrooted(&mut owner);
     root(&mut owner, kept);
+    let (object_number, object_target) = pinned_pair(&mut owner, false);
+    let (array_number, array_target) = pinned_pair(&mut owner, true);
     let pinned = allocate_array(
         &mut owner,
         BaseType::UInt8,
@@ -136,7 +197,13 @@ fn a_lent_arena_is_swept_while_native_code_writes_to_its_buffer() {
     owner
         .in_native(|_| {
             collector.resources().send(()).unwrap();
-            // The writes have no order with the collection.
+            // The writes have no order with the collection. Perform each at least once,
+            // before observing completion, even if the collector finishes immediately.
+            for number in [object_number, array_number] {
+                // SAFETY: F10.RawMemoryAccessValid — pinned_pair keeps both integers live,
+                // and only this thread accesses them during the call.
+                unsafe { number.write_unaligned(42) };
+            }
             while !collected.load(Ordering::Acquire) {
                 writes = writes.wrapping_add(1);
                 // SAFETY: F10.RawMemoryAccessValid — the pinned array is eight bytes long, and
@@ -148,6 +215,9 @@ fn a_lent_arena_is_swept_while_native_code_writes_to_its_buffer() {
         .unwrap();
     assert_eq!(collector.finish().unwrap(), 1);
 
+    for target in [object_target, array_target] {
+        assert_eq!(probe(&mut owner, target).as_deref(), Some(PAYLOAD));
+    }
     assert_eq!(probe(&mut owner, garbage), None);
     assert_eq!(probe(&mut owner, kept).as_deref(), Some(PAYLOAD));
     with_target(&mut owner, pinned, |_, array| {

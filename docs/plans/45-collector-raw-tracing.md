@@ -1,13 +1,13 @@
 # Trace storage through its reference slots only
 
-**Status:** In progress. Slice 1 removed the unused resurrection traversal and added trace benchmarks.
+**Status:** In progress. Slices 1 and 2 implemented. [Measurements and Miri results](evidence/45-collector-raw-tracing.md).
 **Outcome:** A collection reads the reference slots of objects, arrays, statics and frame homes, and forms no Rust
 reference to any other byte of them. The Miri tests in [slice 2](#slices), in which another thread writes to a field beside a
 reference during a trace, report a data race before the change and pass after it.
 
 **Dependencies:** none. [Plan 44](44-native-call-threads.md) left this open in its slice 2.
 
-## Problem
+## Problem before slice 2
 
 Since plan 44 a thread in native code counts as stopped, and a collector traces its arena while the call runs. Native code
 can write to a block at the same moment as the collector traces it. The collector uses only the reference slots of the block, but it reaches them
@@ -124,7 +124,7 @@ impl<'a> TracedBlock<'a> {
     /// slots of the block's layout during `'a`.
     pub unsafe fn new(base: *const u8, len: usize) -> Self;
     /// The block from `offset` on, for an element or a nested value.
-    fn from_offset(self, offset: usize) -> Option<Self>;
+    fn at_offset(self, offset: usize) -> Self;
     /// # Safety
     /// The block's layout has a reference of `N` bytes at `offset`.
     unsafe fn slot<const N: usize>(self, offset: usize) -> Option<&'a [u8; N]>;
@@ -152,7 +152,7 @@ array paths panic. Both keep doing that.
 The repository cannot use strict provenance; Miri runs Tree Borrows ([R13](../pointer-provenance/INVENTORY.md#finding-to-work-map)).
 The design converts no pointer to an integer:
 
-- The base comes from the `Vec` or `RawBlock` that owns the allocation. `slot` derives its address with `add`. Native code gets an address
+- The base comes from the `Vec` or `RawBlock` that owns the allocation. `slot` derives its address with `wrapping_add` after checking the range. Native code gets an address
   derived from the same base (`raw_data_ptr`, `observe_data_base_for_pointer`, `RawBlock::ptr_at`).
 - `try_read_unchecked` loads the slot as a `*mut u8`, so the stored reference keeps its provenance. `map_addr` removes the owner tag as today.
 - The load is a plain one. No one writes to the slot, and an atomic load would not help against native code that does, because its write is plain.

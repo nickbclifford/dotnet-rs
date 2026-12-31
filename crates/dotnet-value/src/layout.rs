@@ -6,6 +6,7 @@ use hashbrown::{Equivalent, HashMap};
 use smallvec::SmallVec;
 use std::{
     hash::{Hash, Hasher},
+    marker::PhantomData,
     ops::Range,
     sync::LazyLock,
 };
@@ -174,30 +175,104 @@ impl LayoutManager {
         }
     }
 
-    pub(crate) fn trace<'gc, Tr: Trace<'gc>>(&self, storage: &[u8], cc: &mut Tr) {
+    /// # Safety
+    /// The block must contain live reference encodings at this layout's slots.
+    unsafe fn trace<'gc, Tr: Trace<'gc>>(&self, storage: TracedBlock<'_>, cc: &mut Tr) {
         match self {
-            LayoutManager::Scalar(Scalar::ObjectRef) => {
-                // SAFETY: F2.DescriptorMatchesEcmaLayout — The layout selected this field and storage contains its valid serialized representation.
-                unsafe { ObjectRef::read_unchecked(storage) }.trace(cc);
+            Self::Scalar(Scalar::ObjectRef) => {
+                // SAFETY: F2.DescriptorMatchesEcmaLayout — the scalar occupies this entire slot.
+                let bytes =
+                    unsafe { storage.slot::<{ ObjectRef::SIZE }>(0) }.expect("missing ObjectRef");
+                // SAFETY: F1.GcHandleRooted — the caller supplies a live encoded reference.
+                unsafe { ObjectRef::read_unchecked(bytes) }.trace(cc);
             }
-            LayoutManager::Scalar(Scalar::ManagedPtr) => {
-                // SAFETY: F2.DescriptorMatchesEcmaLayout — The layout selected this field and storage contains its valid serialized representation.
-                let info = unsafe { ManagedPtr::read_metadata_unchecked(storage) }
+            Self::Scalar(Scalar::ManagedPtr) => {
+                // SAFETY: F2.DescriptorMatchesEcmaLayout — all words belong to this managed pointer.
+                let bytes =
+                    unsafe { storage.slot::<{ ManagedPtr::SIZE }>(0) }.expect("missing ManagedPtr");
+                // SAFETY: F1.GcHandleRooted — the caller supplies a live encoded origin.
+                let info = unsafe { ManagedPtr::read_metadata_unchecked(bytes) }
                     .expect("LayoutManager::trace: failed to read ManagedPtr");
                 info.origin.trace(cc);
             }
-            LayoutManager::Field(f) => {
-                // SAFETY: F2.DescriptorMatchesEcmaLayout — the enclosing layout selects these valid storage bytes during tracing.
-                unsafe { f.trace(storage, cc) };
-            }
-            LayoutManager::Array(a) => {
-                let elem_size = a.element_layout.size();
-                for i in 0..a.length {
-                    a.element_layout
-                        .trace(&storage[elem_size.as_usize() * i..], cc);
-                }
-            }
+            // SAFETY: F2.DescriptorMatchesEcmaLayout — the caller matched this block to its fields.
+            Self::Field(f) => unsafe { f.trace(storage, cc) },
+            // SAFETY: F2.DescriptorMatchesEcmaLayout — the block contains the repeated element layout.
+            Self::Array(a) if a.element_layout.is_or_contains_refs() => unsafe {
+                a.trace(storage, cc)
+            },
             _ => {}
+        }
+    }
+}
+
+/// Storage the collector may inspect while native code writes to other fields.
+/// Only `slot` borrows payload bytes.
+#[derive(Clone, Copy)]
+pub struct TracedBlock<'a> {
+    base: *const u8,
+    len: usize,
+    _owner: PhantomData<&'a ()>,
+}
+
+impl<'a> TracedBlock<'a> {
+    /// # Safety
+    /// The allocation must remain live and stable for `len` bytes throughout
+    /// `'a`. Its reference slots must be initialized and free of writes for `'a`.
+    pub unsafe fn new(base: *const u8, len: usize) -> Self {
+        Self {
+            base,
+            len,
+            _owner: PhantomData,
+        }
+    }
+
+    fn at_offset(self, offset: usize) -> Self {
+        let len = self
+            .len
+            .checked_sub(offset)
+            .expect("element outside traced storage");
+        Self {
+            base: self.base.wrapping_add(offset),
+            len,
+            _owner: PhantomData,
+        }
+    }
+
+    /// # Safety
+    /// The layout must identify the requested bytes as one reference slot.
+    unsafe fn slot<const N: usize>(self, offset: usize) -> Option<&'a [u8; N]> {
+        if offset > self.len.checked_sub(N)? {
+            return None;
+        }
+        // SAFETY: F10.RawMemoryAccessValid — the range fits and the caller
+        // identified these N stable bytes as a slot. Byte arrays need no alignment.
+        Some(unsafe { &*self.base.wrapping_add(offset).cast::<[u8; N]>() })
+    }
+}
+
+impl ArrayLayoutManager {
+    /// # Safety
+    /// The block must hold valid encodings for the array's live references.
+    pub(crate) unsafe fn trace<'gc, Tr: Trace<'gc>>(&self, storage: TracedBlock<'_>, cc: &mut Tr) {
+        if matches!(
+            self.element_layout.as_ref(),
+            LayoutManager::Scalar(Scalar::ObjectRef)
+        ) {
+            for i in 0..self.length {
+                // SAFETY: F2.DescriptorMatchesEcmaLayout — each element is a single reference slot.
+                let slot = unsafe { storage.slot::<{ ObjectRef::SIZE }>(i * ObjectRef::SIZE) }
+                    .expect("missing array reference");
+                // SAFETY: F1.GcHandleRooted — this element contains a live serialized handle.
+                unsafe { ObjectRef::read_unchecked(slot) }.trace(cc);
+            }
+        } else {
+            let width = self.element_layout.size().as_usize();
+            for i in 0..self.length {
+                let element = storage.at_offset(i * width);
+                // SAFETY: F2.DescriptorMatchesEcmaLayout — the array repeats this layout at each stride.
+                unsafe { self.element_layout.trace(element, cc) };
+            }
         }
     }
 }
@@ -330,48 +405,32 @@ impl GcDesc {
         self.unaligned_offsets.sort_unstable();
     }
 
-    pub(crate) fn trace<'gc, Tr: Trace<'gc>>(&self, storage: &[u8], cc: &mut Tr) {
-        let ptr_size = ObjectRef::SIZE;
-
+    /// # Safety
+    /// Every marked slot must contain a live serialized ObjectRef.
+    unsafe fn trace<'gc, Tr: Trace<'gc>>(&self, storage: TracedBlock<'_>, cc: &mut Tr) {
         self.for_each_word_index(|word_index| {
-            let offset = word_index * ptr_size;
-
-            // Safety: layout creation ensures this offset is valid and contains a pointer
-            if offset + ptr_size <= storage.len() {
-                // Env-gated diagnostic for CI debugging
+            let offset = word_index * ObjectRef::SIZE;
+            // SAFETY: F2.DescriptorMatchesEcmaLayout — the bitmap selects an ObjectRef.
+            if let Some(bytes) = unsafe { storage.slot::<{ ObjectRef::SIZE }>(offset) } {
                 if *TRACE_GC_PTR_READ {
-                    let raw_bytes = &storage[offset..offset + ptr_size.min(storage.len() - offset)];
-                    let raw_value = if raw_bytes.len() >= 8 {
-                        u64::from_ne_bytes(
-                            raw_bytes[..8]
-                                .try_into()
-                                .expect("raw_bytes.len() >= 8 checked above"),
-                        )
-                    } else {
-                        0
-                    };
                     eprintln!(
                         "[GC] trace word_idx={} offset={} raw=0x{:016X} storage_len={}",
                         word_index,
                         offset,
-                        raw_value,
-                        storage.len()
+                        usize::from_ne_bytes(*bytes),
+                        storage.len
                     );
                 }
-
-                // Use read_unchecked to handle potential unaligned access safely
-                // and correctly reconstruct the ObjectRef.
-                // SAFETY: F2.DescriptorMatchesEcmaLayout — The layout selected this field and storage contains its valid serialized representation.
-                let ptr = unsafe { ObjectRef::read_unchecked(&storage[offset..]) };
-                ptr.trace(cc);
+                // SAFETY: F1.GcHandleRooted — this slot contains a live serialized handle.
+                unsafe { ObjectRef::read_unchecked(bytes) }.trace(cc);
             }
         });
 
-        for offset in &self.unaligned_offsets {
-            if *offset + ptr_size <= storage.len() {
-                // SAFETY: F2.DescriptorMatchesEcmaLayout — The layout selected this field and storage contains its valid serialized representation.
-                let ptr = unsafe { ObjectRef::read_unchecked(&storage[*offset..]) };
-                ptr.trace(cc);
+        for &offset in &self.unaligned_offsets {
+            // SAFETY: F2.DescriptorMatchesEcmaLayout — this slot holds an unaligned ObjectRef.
+            if let Some(bytes) = unsafe { storage.slot::<{ ObjectRef::SIZE }>(offset) } {
+                // SAFETY: F1.GcHandleRooted — read_unchecked accepts an unaligned handle.
+                unsafe { ObjectRef::read_unchecked(bytes) }.trace(cc);
             }
         }
     }
@@ -406,22 +465,20 @@ impl FieldLayoutManager {
     }
 
     /// # Safety
-    /// Storage must match this layout, contain valid reference encodings with live
-    /// owners, and remain free of concurrent writes for the complete trace.
-    pub unsafe fn trace<'gc, Tr: Trace<'gc>>(&self, storage: &[u8], cc: &mut Tr) {
-        // Trace regular ObjectRefs via the optimized GcDesc bitmap
-        self.gc_desc.trace(storage, cc);
+    /// The block must match this layout and contain valid encodings of live
+    /// references. Only the reference slots must remain free of concurrent writes.
+    pub unsafe fn trace<'gc, Tr: Trace<'gc>>(&self, storage: TracedBlock<'_>, cc: &mut Tr) {
+        // SAFETY: F2.DescriptorMatchesEcmaLayout — the bitmap describes this block's ObjectRefs.
+        unsafe { self.gc_desc.trace(storage, cc) };
 
-        // Trace ManagedPtrs (byrefs) if present.
-        // We use visit_managed_ptrs to correctly find all ManagedPtrs, even in nested structs,
-        // which avoids the previous bug where only top-level ManagedPtrs were traced.
         if self.has_ref_fields {
             self.visit_managed_ptrs(crate::ByteOffset::new(0), &mut |offset| {
-                let off = offset.as_usize();
-                if off + ManagedPtr::SIZE <= storage.len() {
-                    // SAFETY: F9.MetadataArenaOutlivesDescriptors; F10.RawMemoryAccessValid — layout creation ensures these offsets contain valid ManagedPtrs.
-                    // Metadata decoding is tag-aware and cannot manufacture executable pointers during GC tracing.
-                    let info = unsafe { ManagedPtr::read_metadata_unchecked(&storage[off..]) }
+                // SAFETY: F2.DescriptorMatchesEcmaLayout — the layout visitor selected a byref slot.
+                let slot = unsafe { storage.slot::<{ ManagedPtr::SIZE }>(offset.as_usize()) };
+                if let Some(bytes) = slot {
+                    // SAFETY: F1.GcHandleRooted — the origin is live. Metadata decoding does
+                    // not reconstruct an executable address for a frame home or static.
+                    let info = unsafe { ManagedPtr::read_metadata_unchecked(bytes) }
                         .expect("FieldLayoutManager::trace: failed to read ManagedPtr");
                     info.origin.trace(cc);
                 }

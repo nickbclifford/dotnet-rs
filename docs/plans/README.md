@@ -80,8 +80,6 @@ Evidence and IDs (p01…, R01…) are defined in the
 
 ### Memory safety and soundness
 
-- **The collector reads memory that native code may be writing:** planned as [plan 45](45-collector-raw-tracing.md). It leaves open
-  what happens when native code writes to a reference slot (see "Native call boundary" below).
 - **Shared raw-memory access:** one protocol for competing plain, volatile, atomic, block and
   raw-alias accesses to shared storage (heap, statics) under `multithreading` (R09/R12).
   `FieldStorage`'s aligned byte-to-integer atomic path also discards pointer provenance when

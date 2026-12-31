@@ -516,25 +516,6 @@ impl FieldStorage {
         unsafe { Atomic::store_field(field_ptr, value, ord) }
     }
 
-    #[allow(
-        unused_unsafe,
-        reason = "compat::RwLock::data_ptr is unsafe while parking_lot::RwLock::data_ptr is safe"
-    )]
-    /// Returns the field bytes without taking the field access guard.
-    ///
-    /// # Safety
-    ///
-    /// No thread may write or reallocate this storage's data while the returned slice is
-    /// live, for example because the world is stopped.
-    pub(crate) unsafe fn raw_data_unsynchronized(&self) -> &[u8] {
-        self.validate_magic();
-        // SAFETY: F10.BorrowedStorageStable — this function's `# Safety` contract excludes writers and reallocation while the returned slice is live, which the unguarded `data_ptr` read requires.
-        let data_ptr = unsafe { self.data.data_ptr() };
-        // SAFETY: F10.RawMemoryAccessValid — `data_ptr` points to the backing descriptor protected by `self.data`.
-        let data = unsafe { &*data_ptr };
-        data.payload()
-    }
-
     /// Returns the logical payload base without acquiring a field access guard.
     /// The address retains neither the owner/root nor a borrow/lock and does not
     /// itself authorize payload access.
@@ -558,24 +539,30 @@ impl FieldStorage {
     }
 }
 
-// SAFETY: F5.TracesEveryGcRef — `layout.trace` visits every ObjectRef and ManagedPtr slot described by this storage's
-// immutable layout. Tracing runs during STW, so `raw_data_unsynchronized` observes stable bytes.
+// SAFETY: F5.TracesEveryGcRef — the layout visits every ObjectRef and ManagedPtr slot.
 unsafe impl<'gc> Collect<'gc> for FieldStorage {
     fn trace<Tr: Trace<'gc>>(&self, cc: &mut Tr) {
-        // SAFETY: F1.StwParked — `trace` runs only while no managed code runs, so nothing reallocates these bytes while `data` is live. Only native code can write to them, and not to references.
-        let data = unsafe { self.raw_data_unsynchronized() };
-
+        self.validate_magic();
+        #[allow(
+            unused_unsafe,
+            reason = "compat::RwLock::data_ptr is unsafe while parking_lot::RwLock::data_ptr is safe"
+        )]
+        // SAFETY: F1.StwParked — managed writers cannot change the backing descriptor.
+        let data_ptr = unsafe { self.data.data_ptr() };
+        // SAFETY: F10.BorrowedStorageStable — the descriptor stays live. block() reads only
+        // the allocation pointer, logical offset and length.
+        let (base, len) = unsafe { &*data_ptr }.block();
+        // SAFETY: F1.StwParked; F11.NativeWritesNoReferences — the allocation is stable,
+        // and any concurrent native writes are outside its reference slots.
+        let block = unsafe { crate::layout::TracedBlock::new(base, len) };
         if *TRACE_GC_PTR_READ {
             eprintln!(
                 "[GC] FieldStorage trace: data_len={} gc_desc_bitmap={:?} gc_desc_unaligned={:?}",
-                data.len(),
-                self.layout.gc_desc.bitmap,
-                self.layout.gc_desc.unaligned_offsets
+                len, self.layout.gc_desc.bitmap, self.layout.gc_desc.unaligned_offsets
             );
         }
-
-        // SAFETY: F2.DescriptorMatchesEcmaLayout — this storage owns the layout and its initialized bytes; tracing runs during STW.
-        unsafe { self.layout.trace(data, cc) };
+        // SAFETY: F2.DescriptorMatchesEcmaLayout — this layout describes the stored reference encodings.
+        unsafe { self.layout.trace(block, cc) };
     }
 }
 

@@ -213,10 +213,8 @@ Each slice runs clippy and nextest in both configurations, `scripts/check_doc_dr
    - `SharedGcHandles` and `Finalizers` no longer implement `Collect`, whose `trace` has no room for the owner. They have a
      `trace` with it, which `CallStack` calls with its own ID.
 
-   Limit: the collector reads the references in an object or a frame home through a shared view of the whole block.
-   Native code that writes to another field of it at that moment is a data race in Rust's memory model. The collector does
-   not use those bytes. This is open. The fix would be to trace through raw pointers in the `dotnet-value` crate
-   ([Not yet planned](README.md#not-yet-planned)).
+   [Plan 45](45-collector-raw-tracing.md) addressed the remaining race between the collector and
+   native writes to adjacent fields. Native code must still leave reference slots untouched.
 
    Fixtures, with `multithreading`: `collect_during_call_42` (`collect`, `roots` and `finalizer`), `allocate_during_call_42`
    for a collection that allocation starts, and `return_during_collection_42`. `native_call_tests` covers the arguments
@@ -293,7 +291,7 @@ Each slice runs clippy and nextest in both configurations, `scripts/check_doc_dr
    models of two stopping workers and an entry thread that enters native code.
 6. **Measure and close.** Done. [The final tables](evidence/44-native-call-threads.md#slice-6) compare the end of slice 5 with the
    commit before slice 1: instructions, wall time, the cost of creating a VM, and every case on `dotnet` and the VM. The subsystem
-   documents and the registry rows were updated by the slices that changed them. `F1.StwParked` now names the limit of slice 2.
+   documents and the registry rows were updated by the slices that changed them. Plan 45 records the native writer assumption in `F11.NativeWritesNoReferences`.
 
 2 and 3 need 1. 4 needs none of them. 5 needs 3.
 
