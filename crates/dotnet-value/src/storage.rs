@@ -18,6 +18,7 @@ use gc_arena::{Collect, collect::Trace};
 use std::{
     fmt::{self, Debug, Formatter},
     marker::PhantomData,
+    ops::Range,
     sync::LazyLock,
 };
 
@@ -67,6 +68,27 @@ impl FieldBytes {
     fn payload_mut(&mut self) -> &mut [u8] {
         let (data, offset) = self.parts_mut();
         &mut data[offset..]
+    }
+
+    // Native code can write to adjacent fields without taking our lock. Constructing a
+    // slice of the entire Vec before indexing it would also borrow those fields.
+    fn range(&self, range: Range<usize>) -> Option<&[u8]> {
+        let (base, len) = self.block();
+        if range.start > range.end || range.end > len {
+            return None;
+        }
+        // SAFETY: F10.RawMemoryAccessValid — the checked range lies in the initialized
+        // payload. The read guard keeps it stable for the lifetime of this borrow.
+        Some(unsafe { std::slice::from_raw_parts(base.wrapping_add(range.start), range.len()) })
+    }
+
+    fn range_mut(&mut self, range: Range<usize>) -> &mut [u8] {
+        let (data, offset) = self.parts_mut();
+        assert!(range.start <= range.end && range.end <= data.len() - offset);
+        let start = data.as_mut_ptr().wrapping_add(offset + range.start);
+        // SAFETY: F10.RawMemoryAccessValid — the write guard gives exclusive access
+        // to this checked range. Adjacent bytes are never borrowed.
+        unsafe { std::slice::from_raw_parts_mut(start, range.len()) }
     }
 
     fn block(&self) -> (*const u8, usize) {
@@ -123,18 +145,33 @@ pub struct FieldRef<'a, T: FieldType> {
     _type: PhantomData<T>,
 }
 
-impl<T: PrimitiveFieldType> FieldRef<'_, T> {
-    pub fn read(&self) -> T {
-        self.storage.with_data(|data| {
-            // SAFETY: F2.DescriptorMatchesEcmaLayout — every bit pattern is valid for T and
-            // construction checked the range against the layout.
-            unsafe { T::read_from(&data[self.offset..]) }
+impl<T: FieldType> FieldRef<'_, T> {
+    fn range(&self) -> Range<usize> {
+        self.offset..self.offset + T::SCALAR.size_const()
+    }
+
+    fn read_slot(&self) -> FieldDataReadGuard<'_> {
+        self.storage.validate_magic();
+        RwLockReadGuard::map(self.storage.data.read(), |data| {
+            data.range(self.range()).expect("field outside storage")
         })
     }
 
+    fn write_slot(&self, value: T) {
+        self.storage.validate_magic();
+        value.write_to(self.storage.data.write().range_mut(self.range()));
+    }
+}
+
+impl<T: PrimitiveFieldType> FieldRef<'_, T> {
+    pub fn read(&self) -> T {
+        // SAFETY: F2.DescriptorMatchesEcmaLayout — every bit pattern is valid for T
+        // and the guard covers the complete field.
+        unsafe { T::read_from(&self.read_slot()) }
+    }
+
     pub fn write(&self, value: T) {
-        self.storage
-            .with_data_mut(|data| value.write_to(&mut data[self.offset..]))
+        self.write_slot(value)
     }
 }
 
@@ -146,11 +183,9 @@ impl<T: ReferenceFieldType> FieldRef<'_, T> {
     /// have the brand selected by `T`, and its allocation and any pointer origin
     /// must remain live for the returned value's lifetime.
     pub unsafe fn read_reference(&self) -> T {
-        self.storage.with_data(|data| {
-            // SAFETY: F1.GcHandleRooted — the caller supplies the encoding, brand and liveness
-            // proof; construction checks the slot kind and the storage guard protects the bytes.
-            unsafe { T::read_from(&data[self.offset..]) }
-        })
+        // SAFETY: F1.GcHandleRooted — the caller supplies the encoding, brand and
+        // liveness proof. Construction checks the kind and the guard covers the slot.
+        unsafe { T::read_from(&self.read_slot()) }
     }
 
     /// Writes a reference into this slot.
@@ -161,8 +196,7 @@ impl<T: ReferenceFieldType> FieldRef<'_, T> {
     /// the destination can retain this reference and perform any write-barrier
     /// bookkeeping required by its owner.
     pub unsafe fn write_reference(&self, value: T) {
-        self.storage
-            .with_data_mut(|data| value.write_to(&mut data[self.offset..]))
+        self.write_slot(value)
     }
 }
 
@@ -328,37 +362,14 @@ impl FieldStorage {
     /// Returns the logical payload length while excluding concurrent field writers.
     ///
     /// This reads Vec metadata only; it does not construct a slice over the payload bytes.
-    pub(crate) fn data_len(&self) -> usize {
-        self.validate_magic();
-        let _guard = self.data.read();
-        #[allow(
-            unused_unsafe,
-            reason = "compat::RwLock::data_ptr is unsafe while parking_lot::RwLock::data_ptr is safe"
-        )]
-        // SAFETY: F10.BorrowedStorageStable — The read guard prevents writers from changing Vec
-        // metadata while its length is read.
-        let data_ptr = unsafe { self.data.data_ptr() };
-        // SAFETY: F10.RawMemoryAccessValid — `data_ptr` points to the backing descriptor protected by `_guard`;
-        // the reference is used only to read its length and aligned payload offset.
-        let data = unsafe { &*data_ptr };
-        data.block().1
+    pub fn data_len(&self) -> usize {
+        self.observe_data_block().1
     }
 
     /// Snapshots the logical payload base while excluding concurrent field writers.
     /// The returned pointer retains neither the guard nor permission to access bytes.
     pub(crate) fn observe_data_base(&self) -> *const u8 {
-        self.validate_magic();
-        let _guard = self.data.read();
-        #[allow(
-            unused_unsafe,
-            reason = "compat::RwLock::data_ptr is unsafe while parking_lot::RwLock::data_ptr is safe"
-        )]
-        // SAFETY: F10.BorrowedStorageStable — The read guard excludes changes to the Vec.
-        let data_ptr = unsafe { self.data.data_ptr() };
-        // SAFETY: F10.RawMemoryAccessValid — the guard protects this backing descriptor; reading its
-        // allocation pointer does not access payload bytes.
-        let data = unsafe { &*data_ptr };
-        data.block().0
+        self.observe_data_block().0
     }
 
     /// Snapshots the logical payload base and length together while excluding concurrent field
@@ -367,17 +378,7 @@ impl FieldStorage {
     /// the guard nor permission to access bytes.
     pub fn observe_data_block(&self) -> (*const u8, usize) {
         self.validate_magic();
-        let _guard = self.data.read();
-        #[allow(
-            unused_unsafe,
-            reason = "compat::RwLock::data_ptr is unsafe while parking_lot::RwLock::data_ptr is safe"
-        )]
-        // SAFETY: F10.BorrowedStorageStable — The read guard excludes changes to the Vec.
-        let data_ptr = unsafe { self.data.data_ptr() };
-        // SAFETY: F10.RawMemoryAccessValid — the guard protects this backing descriptor; reading its
-        // allocation pointer and length does not access payload bytes.
-        let data = unsafe { &*data_ptr };
-        data.block()
+        self.data.read().block()
     }
 
     /// Snapshots the logical base with writable allocation provenance, without
@@ -399,7 +400,9 @@ impl FieldStorage {
         size: usize,
         f: impl FnOnce(&[u8]) -> T,
     ) -> Option<T> {
-        self.with_data_window(offset, size, false, f)
+        self.validate_magic();
+        let guard = self.data.read();
+        guard.range(offset..offset.checked_add(size)?).map(f)
     }
 
     /// Invokes `f` with up to `max_size` bytes from `offset`, passing a shorter
@@ -410,47 +413,10 @@ impl FieldStorage {
         max_size: usize,
         f: impl FnOnce(&[u8]) -> T,
     ) -> Option<T> {
-        self.with_data_window(offset, max_size, true, f)
-    }
-
-    fn with_data_window<T>(
-        &self,
-        offset: usize,
-        requested_size: usize,
-        allow_short: bool,
-        f: impl FnOnce(&[u8]) -> T,
-    ) -> Option<T> {
         self.validate_magic();
-        let _guard = self.data.read();
-        #[allow(
-            unused_unsafe,
-            reason = "compat::RwLock::data_ptr is unsafe while parking_lot::RwLock::data_ptr is safe"
-        )]
-        // SAFETY: F10.BorrowedStorageStable — The read guard prevents field writers from changing
-        // the backing Vec or its allocation during range validation and the callback.
-        let data_ptr = unsafe { self.data.data_ptr() };
-        // SAFETY: F10.RawMemoryAccessValid — `data_ptr` addresses the backing descriptor protected by `_guard`;
-        // its metadata and allocation pointer are read without accessing payload bytes.
-        let data = unsafe { &*data_ptr };
-        let (base, len) = data.block();
-        let available = len.checked_sub(offset)?;
-        let size = if allow_short {
-            requested_size.min(available)
-        } else {
-            requested_size
-        };
-        let end = offset.checked_add(size)?;
-        if end > len {
-            return None;
-        }
-
-        // SAFETY: F10.RawMemoryAccessValid — `offset <= len` was proven by `checked_sub` and
-        // `_guard` keeps the Vec allocation stable.
-        let range_ptr = unsafe { base.add(offset) };
-        // SAFETY: F10.RawMemoryAccessValid — `end <= len` was checked while `_guard` keeps the
-        // Vec allocation stable; this constructs only the requested window.
-        let bytes = unsafe { std::slice::from_raw_parts(range_ptr, size) };
-        Some(f(bytes))
+        let guard = self.data.read();
+        let end = offset.saturating_add(max_size).min(guard.block().1);
+        guard.range(offset..end).map(f)
     }
 
     pub fn layout(&self) -> &Arc<FieldLayoutManager> {
@@ -467,7 +433,9 @@ impl FieldStorage {
         let alignment = field.layout.alignment();
         let range = field.as_range();
 
-        let guard = RwLockReadGuard::map(self.data.read(), |v| &v.payload()[range]);
+        let guard = RwLockReadGuard::map(self.data.read(), |v| {
+            v.range(range).expect("field outside storage")
+        });
         debug_assert!(
             is_ptr_aligned_to_field(guard.as_ptr(), alignment),
             "Alignment violation: FieldStorage::get_field_local: ptr {:p} is not aligned to {} bytes",
@@ -487,7 +455,7 @@ impl FieldStorage {
         let alignment = field.layout.alignment();
         let range = field.as_range();
 
-        let guard = RwLockWriteGuard::map(self.data.write(), |v| &mut v.payload_mut()[range]);
+        let guard = RwLockWriteGuard::map(self.data.write(), |v| v.range_mut(range));
         debug_assert!(
             is_ptr_aligned_to_field(guard.as_ptr(), alignment),
             "Alignment violation: FieldStorage::get_field_mut_local: ptr {:p} is not aligned to {} bytes",
@@ -513,7 +481,9 @@ impl FieldStorage {
 
         self.validate_magic();
         let range = field.as_range();
-        let guard = RwLockReadGuard::map(self.data.read(), |v| &v.payload()[range]);
+        let guard = RwLockReadGuard::map(self.data.read(), |v| {
+            v.range(range).expect("field outside storage")
+        });
         let field_ptr = guard.as_ptr();
         debug_assert!(
             is_ptr_aligned_to_field(field_ptr, alignment),
@@ -548,7 +518,12 @@ impl FieldStorage {
 
         self.validate_magic();
         let range = field.as_range();
-        let mut guard = RwLockWriteGuard::map(self.data.write(), |v| &mut v.payload_mut()[range]);
+        assert_eq!(
+            value.len(),
+            range.len(),
+            "atomic store must cover one field"
+        );
+        let mut guard = RwLockWriteGuard::map(self.data.write(), |v| v.range_mut(range));
         let field_ptr = guard.as_mut_ptr();
         debug_assert!(
             is_ptr_aligned_to_field(field_ptr, alignment),
@@ -614,7 +589,7 @@ unsafe impl<'gc> Collect<'gc> for FieldStorage {
 
 impl Debug for FieldStorage {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        let len = self.with_data(|data| data.len());
+        let len = self.data_len();
         write!(f, "FieldStorage({} bytes)", len)
     }
 }

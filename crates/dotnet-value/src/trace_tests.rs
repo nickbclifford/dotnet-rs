@@ -46,7 +46,7 @@ fn field_layout(reference: Option<(usize, Scalar)>, int_offset: usize) -> FieldL
     }
     let has_ref_fields = matches!(reference, Some((_, Scalar::ManagedPtr)));
     let fields = reference
-        .map(|(offset, kind)| ("reference", offset, kind))
+        .map(|(offset, kind)| ("first", offset, kind))
         .into_iter()
         .chain([("number", int_offset, Scalar::Int32)])
         .map(|(name, offset, kind)| {
@@ -175,4 +175,42 @@ fn vector_traces_structure_elements_during_native_write() {
         // SAFETY: F10.RawMemoryAccessValid — the last four bytes belong to the second integer.
         unsafe { trace_during_native_write(&vector, slot, 2) };
     });
+}
+
+#[test]
+fn field_access_during_native_write() {
+    let owner = TypeDescription::NULL;
+    let mut layout = field_layout(Some((0, Scalar::Int32)), 4);
+    layout.alignment = align_of::<i32>();
+    let storage = FieldStorage::new_aligned(Arc::new(layout), vec![0; 8]);
+    let slot = AtomicPtr::new(
+        storage
+            .observe_data_base_for_pointer()
+            .wrapping_add(4)
+            .cast::<i32>(),
+    );
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            // SAFETY: F10.RawMemoryAccessValid — the storage lives through the join. The
+            // managed thread operates on the first integer and this writer owns the second.
+            unsafe { slot.load(Ordering::Relaxed).write_unaligned(NATIVE_VALUE) };
+        });
+        let field = storage.field_at_offset::<i32>(0).unwrap();
+        field.write(1);
+        assert_eq!(field.read(), 1);
+        let name = "first";
+        storage
+            .get_field_mut_local(owner, name)
+            .copy_from_slice(&2_i32.to_ne_bytes());
+        assert_eq!(&*storage.get_field_local(owner, name), &2_i32.to_ne_bytes());
+        storage.set_field_atomic(owner, name, &3_i32.to_ne_bytes(), Ordering::Release);
+        assert_eq!(
+            storage.get_field_atomic(owner, name, Ordering::Acquire),
+            3_i32.to_ne_bytes()
+        );
+    });
+    assert_eq!(
+        storage.field_at_offset::<i32>(4).unwrap().read(),
+        NATIVE_VALUE
+    );
 }

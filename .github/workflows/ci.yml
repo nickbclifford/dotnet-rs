@@ -609,10 +609,10 @@ jobs:
         run: |
           python3 scripts/ci_diagnostics.py run --phase execute --case value-default --features default --timeout 900 -- \
             cargo +nightly-2026-05-27 miri test -p dotnet-value -- --test-threads=1
-      - name: Miri collector reference slots (no features)
+      - name: Miri tracing and field access (no features)
         run: |
           python3 scripts/ci_diagnostics.py run --phase execute --case value-trace-no-features --features no-features --timeout 900 \
-            --require 'test result: ok. 5 passed; 0 failed; 0 ignored;' -- \
+            --require 'test result: ok. 6 passed; 0 failed; 0 ignored;' -- \
             cargo +nightly-2026-05-27 miri test -p dotnet-value --lib --no-default-features trace_tests:: -- --test-threads=1
       - name: Miri heap regressions (no features)
         run: |
