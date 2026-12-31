@@ -6,13 +6,12 @@ audits or documents.
 
 ## Queue
 
-Newest first. Each plan's own `Status:` line is the only record of its status. As of 2026-12-31
-plan 45 is in progress and every other plan in the table is complete. Further open work is the list under
-[Not yet planned](#not-yet-planned).
+Newest first. Check each plan's `Status:` line for its current state. Other open work is
+listed under [Not yet planned](#not-yet-planned).
 
 | ID | Plan | Note |
 |---|---|---|
-| 45 | [Trace storage through its reference slots only](45-collector-raw-tracing.md) | The collector now borrows only reference slots. [Performance review](evidence/45-collector-raw-tracing.md#holding-the-executable-fixed) complete, awaiting CI. |
+| 45 | [Trace storage through its reference slots only](45-collector-raw-tracing.md) | Native writes to adjacent scalars during collection. [Small-object cost](evidence/45-collector-raw-tracing.md#small-objects) and [whole-program results](evidence/45-collector-raw-tracing.md#holding-the-executable-fixed). |
 | 44 | [Native calls that do not return](44-native-call-threads.md) | Complete; native calls run outside the arena mutation and without object locks, a collection uses the arena of a thread that is in one, exit abandons such a thread, the main thread included, and string literals and reflection objects come from a thread that never makes one. A finalizer in a P/Invoke still stops exit, as `Environment.Exit` does on `dotnet`; after an unhandled exception `dotnet` aborts instead. The cheapest call takes 1,632 instructions (24%) more, and `EfInMemory` 3% to 5% more time ([measurements](evidence/44-native-call-threads.md#slice-6)) |
 | 43 | [Deferred activation of runtime-async methods](43-deferred-activation.md) | Complete; a call that needs a task runs the body in a frame of its own and creates an activation only if it suspends. A synchronous call costs 45% to 61% fewer instructions and takes 42% to 55% less time, and programs over text, files, XML and archives take 3% to 13% less ([measurements](evidence/43-deferred-activation.md#slice-3)) |
 | 42 | [Direct async-to-async calls](42-direct-async-calls.md) | Complete; `ValueTask<T>` results without a task; support frames hidden from stack traces; a callee that is awaited at once, with or without `ConfigureAwait`, runs as an ordinary callee, and suspends and resumes together with its callers ([measurements](evidence/42-direct-async-calls.md)). Deferred activation is [plan 43](43-deferred-activation.md) |
@@ -87,14 +86,14 @@ Evidence and IDs (p01…, R01…) are defined in the
   `&mut [u8]` over storage the collector traces, so safe code can write forged pointer bytes, and
   `ObjectPtr::with_data_mut` skips the owner barrier (`ThreadSafeLock::borrow_mut_unbarriered`).
   The barrier half overlaps the bulk-operation entry below (R10/R11).
-  Typed, local and atomic field access now borrows only the selected field. Raw-memory operations still
+  [Typed, local and atomic field access](../GC_AND_MEMORY_SAFETY.md#field-access) borrows only the selected field. Raw-memory operations still
   use whole-payload callbacks that can race with native writes to a different field.
   Start by narrowing the borrows in `RawMemoryAccess` and indirect static access. Then test the
   same field through a managed byref and a raw address from `conv.u`. A lock keyed only by owner
   misses the raw address. For volatile publication, have the reader check the payload after
   observing the flag and before joining the writer, so the join cannot hide a missing ordering.
 - **Bulk operations (R10/R11):** [managed block copies](../GC_AND_MEMORY_SAFETY.md#how-references-are-recorded)
-  now validate reference slots and publish heap writes. Check count widths, fills into traced storage
+  validate reference slots and publish heap writes. Check count widths, fills into traced storage
   and copies through raw addresses that have lost their owner. Verify foreign destinations during
   collection. Reference-containing `Span<T>.CopyTo` still uses typed stores.
 - **Static field addresses (R03, p12):** `ldsflda; conv.u` writes and static payload alignment
@@ -375,9 +374,9 @@ Evidence and IDs (p01…, R01…) are defined in the
   `Delegate_Construct` and the other delegate-binding QCalls, the managed wait subsystem's
   `SystemNative_LowLevelFutex_*`). That list is from the sweep and was not
   rechecked; `SpanHelpers.Memmove` has had a handler since. CI checks registry keys and non-runnable public intrinsic
-  metadata against the .NET 11.0.0 runtime pack in its no-features lane, and its `test-net11` job
-  runs the 41 programs under `crates/dotnet-cli/tests/fixtures_net11/` on .NET 11. The other 534
-  fixtures run on .NET 10 only, and the sweep has not been repeated since 2026-12-15.
+  metadata against the .NET 11.0.0 runtime pack in its no-features lane. The
+  [fixture suites](../COMPATIBILITY.md#net-versions) cover different programs on each runtime.
+  The full sweep has not been repeated since 2026-12-15.
 - **Userland breadth is untracked:** the only real-application rungs are the Newtonsoft
   roundtrip (`crates/dotnet-cli/tests/host_projects/newtonsoft_roundtrip`) and the EF Core
   InMemory smoke test

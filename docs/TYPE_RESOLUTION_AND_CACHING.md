@@ -283,7 +283,16 @@ accesses to the `Failed` type throw it again.
 `dispatch_resolved_method` (`dotnet-vm/src/stack/call_ops_impl.rs`) calls `GlobalCaches::classify_intrinsic` before dispatching a method call. If a method is intrinsic, execution bypasses CIL interpretation entirely. Instead, the `IntrinsicRegistry` uses a Perfect Hash Function (PHF) to map the method signature to a stable `MethodIntrinsicId`. This ID is then passed to a monomorphic dispatcher that calls the native Rust handler. This pipeline ensures that intrinsic lookups are fast and that the final call is a direct, inlinable function call. The classification is cached per method in `GlobalCaches::intrinsic_cache`, so the registry key is formatted once per method and not on every call; the resolver's `is_intrinsic_cached` (`dotnet-runtime-resolver/src/methods.rs`) derives its yes/no answer from the same entry.
 
 ### Resolution ↔ Layout ↔ GC
-Layout computation produces `GcDesc` which the GC uses during tracing to know which bytes in an object are managed references. This connects the type system to the garbage collector.
+The resolver builds the layout that the collector uses to [trace reference slots](GC_AND_MEMORY_SAFETY.md#tracing-reference-slots).
+A field can occupy more space than its declaration suggests. For an `InlineArrayAttribute`
+type, [`LayoutFactory`](../crates/dotnet-runtime-resolver/src/layout.rs) repeats the sole
+instance field's element layout **before** placing the fields. The size, reference offsets
+and managed-pointer classification then cover every element, including references nested in
+structures. The type's own static fields are laid out separately.
+
+Use [`FieldLayout::declared_layout`](../crates/dotnet-value/src/layout.rs) for a named field
+access. The declared field of an inline array addresses element zero. Copying the enclosing
+value uses its full layout. An ordinary array field holds a single `ObjectRef`.
 
 ### Resolution ↔ Reflection
 `ReflectionRegistry<'a, 'gc>` (in `state.rs`) is a view over the arena-local `ReflectionLocalState`, which caches `RuntimeType`/method/field/property/assembly → `ObjectRef` mappings for one arena. Under `multithreading` the authoritative tables are `SharedReflectionRegistry` (`SharedGlobalState::reflection_registry`): one canonical object per key, allocated in the arena of the canonical service thread and rooted until shutdown, so every thread observes the same reflection object identity. See plan [14](plans/14-canonical-reflection-objects.md) and [Shared reflection roots](GC_AND_MEMORY_SAFETY.md#shared-reflection-roots).

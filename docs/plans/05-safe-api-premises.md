@@ -1,29 +1,23 @@
 # Safe APIs whose soundness rests on unchecked caller premises
 
 **Status:** Complete
-**Outcome:** Safe Rust code in the workspace cannot make `FieldStorage`, `Object`, `StackValue` or
-the memory-operation helpers decode a non-reference slot as an `ObjectRef`, read bytes without the
-synchronization their contract needs, or call a raw-pointer copy/fill helper without an `unsafe`
-block.
+**Outcome:** Typed fields check the requested slot. Decoding a reference and performing
+a raw copy or fill require the caller to establish the safety conditions below.
 
 ## Enforced premises
 
-1. **Typed field access checks the slot.** `FieldStorage::field` and `field_at_offset` return
-   `None` for an `ObjectRef` or `ManagedPtr` request unless the layout has a scalar of that kind
-   at the offset. `FieldType` is sealed and its raw-byte `read_from` is unsafe; layout decoders
-   are `pub(crate)` except `FieldLayoutManager::trace`, which frame homes call across crates and
-   is public unsafe with a storage-validity contract.
-2. **No unsynchronized slice outside stop-the-world.** `Object::size_bytes` reads
-   `FieldStorage::data_len`. `raw_data_unsynchronized` (`crates/dotnet-value/src/storage.rs`)
-   is `pub(crate) unsafe` and used only by `FieldStorage::trace`, `resurrect` and the resurrection
-   invariant check.
-3. **Raw chunk helpers are unsafe.** `copy_one_chunk` and `fill_one_chunk`
-   (`crates/dotnet-intrinsics-unsafe/src/mem_helpers.rs`) are `unsafe fn` with a `# Safety`
-   range contract; callers state their validated range.
-4. **`RawMemoryOps` safety per origin.** `Heap`, `Static`, `Transient` and
-   `CrossArenaObjectRef` need no caller premise beyond a matching layout (out of range yields
-   `BoundsCheck`); `Unmanaged` requires a live address; `FrameHome` checks the live frame and full
-   range internally. Inline-storage helpers use `checked_add`.
+1. [Typed field access](../GC_AND_MEMORY_SAFETY.md#field-access) checks reference kind and
+   position, and rejects primitive ranges that overlap a reference. `FieldType` is sealed.
+   Its raw decoder and the `FieldRef` reference methods are unsafe.
+2. `Object::size_bytes` reads `FieldStorage::data_len` from the buffer descriptor.
+   [Tracing](../GC_AND_MEMORY_SAFETY.md#tracing-reference-slots) borrows only individual slots.
+3. [`RawMemoryOps::copy_retained_block`](../../crates/dotnet-vm-ops/src/ops.rs) and
+   [`fill_one_chunk`](../../crates/dotnet-intrinsics-unsafe/src/mem_helpers.rs)
+   require unsafe callers to supply valid ranges. A copy into traced storage also requires
+   valid reference encodings and synchronization through publication.
+4. [Owned range checks](../GC_AND_MEMORY_SAFETY.md#pointer-ownership-and-access) enforce
+   storage bounds. The caller remains responsible for rooting and synchronization.
+   For unmanaged addresses the caller must also establish the extent and lifetime.
 
 ## Refuted (do not re-raise)
 
@@ -40,13 +34,13 @@ block.
 
 Safe byte writes into reference slots (`Vector::get_mut`, `FieldStorage::with_data_mut`,
 `ObjectRef::with_data_mut`, and `ObjectPtr::with_data_mut`, which also skips the owner barrier)
-are tracked as "Safe byte writes into reference slots" in the plans README, "Not yet planned".
+are tracked under [shared raw-memory access](README.md#memory-safety-and-soundness).
 
 ## Checks
 
 - Field-access regressions (wrong kind, interior offset, overflow, nested structs, arrays) and
   owned-origin bounds regressions through a real `VesContext`, in both feature configurations and
   under pinned Miri ([CI](../CI.md#miri)).
-- Compile-fail doctests for the raw decoder and the sealed trait.
-- `grep -rn raw_data_unsynchronized crates` finds only the definition and the uses in item 2.
+- `cargo test -p dotnet-value --doc` checks the sealed trait and the unsafe boundaries
+  for raw decoding and reading object references and managed pointers.
 - `bash scripts/check_doc_drift.sh`.

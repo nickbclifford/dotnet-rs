@@ -30,9 +30,10 @@ Restarting an overlapping copy from zero after a yield was not idempotent. Under
 
 - `Buffer.Memmove`/`SpanHelpers.Memmove`, `SpanHelpers.ClearWithoutReferences` and byte-compatible
   `SpanHelpers.Fill<T>` have async bodies (`memmove_async`, `clear_async`, `fill_async` in
-  `crates/dotnet-intrinsics-unsafe/src/buffer.rs`) that root both operands as descriptors and copy
-  1 MiB chunks, re-resolving and range-checking each time; progress survives every yield.
-  Operations of at most one chunk keep a synchronous fast path.
+  `crates/dotnet-intrinsics-unsafe/src/buffer.rs`). They root operands across yields and
+  recheck the ranges on each poll. Operations of at most one chunk keep a synchronous fast
+  path. [Copies into known reference slots](../GC_AND_MEMORY_SAFETY.md#how-references-are-recorded)
+  complete in one poll even when the selector chooses the async body.
 - Large `String.Equals`, `GetHashCodeOrdinalIgnoreCase`, `IsNullOrWhiteSpace` and the
   repeated-character and char-array constructors keep roots and progress in native bodies.
 - `cpblk`, `initblk`, `Unsafe.CopyBlock*`, `Unsafe.InitBlock*`, non-byte `SpanHelpers.Fill<T>` and

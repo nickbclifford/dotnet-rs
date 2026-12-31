@@ -97,9 +97,10 @@ Out:
 - **Safe byte writes into reference slots.** `Vector::get_mut` and `with_data_mut` let safe Rust code forge a reference. The trace relies on valid
   slots before and after this plan.
 - **Atomic field access.** A later change moved pointer atomics into `FieldStorage`, including one-word
-  structures containing a reference. The collector depends on this [preservation of provenance](../GC_AND_MEMORY_SAFETY.md#static-initializer-failures).
-- **Bulk-operation barriers and count width (R10/R11).** They concern which references the collector learns of, and not how it
-  reads a slot.
+  structures containing a reference. The collector depends on this [preservation of provenance](../GC_AND_MEMORY_SAFETY.md#field-access).
+- **Bulk operations.** [Copy validation and publication](../GC_AND_MEMORY_SAFETY.md#how-references-are-recorded)
+  determine which references reach the collector. The [remaining work](README.md#memory-safety-and-soundness)
+  includes fills, count widths and destinations in foreign arenas.
 - **Native code that writes to reference slots**, and conversion of arguments that are not blittable. This is "Native call boundary"
   in the [README](README.md#native-calls).
 
@@ -201,7 +202,8 @@ Each slice runs clippy with `-D warnings` and nextest in both configurations, `s
      object and in an array element, and checks that both targets survive. It is already the `lent-arena` row of
      `miri-cross-arena`, so the manifest does not change.
 
-   Statics have no test of their own, because they are `FieldStorage`. No fixture is added: what a program sees does not change, so it would pass before the slice.
+   Statics share the `FieldStorage` tracing tests. The separate
+   [static reference round trip](../pointer-provenance/INVENTORY.md) exercises the VM field path.
 
    The same commit updates `docs/INVARIANT_REGISTRY.md`, the paragraph on the gap in `docs/THREADING_AND_SYNCHRONIZATION.md` ("Collections"), and "Access" under
    frame-owned homes in `docs/GC_AND_MEMORY_SAFETY.md`, which mentions the shared view. It adds a pointer to this plan at the limit in plan 44.

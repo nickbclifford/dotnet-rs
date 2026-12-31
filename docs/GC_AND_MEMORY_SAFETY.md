@@ -20,7 +20,8 @@ The `// SAFETY:` predicates this subsystem relies on are stated in the
 `F1.ExecutorArenaRetained`, `F1.RetiredCollectionExclusion`, `F1.FinalizerPublication`,
 `F1.GcHandleRooted`, `F2.HandleValueOverride`, `F5.TracesEveryGcRef`,
 `F6.NoEscapeAcrossArena`, `F6.InitializerFailureRoot`, `F6.ThreadStaticRoot`,
-`F9.MetadataArenaOutlivesDescriptors` and `F10.FrameHomeChecked`.
+`F9.MetadataArenaOutlivesDescriptors`, `F10.FrameHomeChecked`, `F10.RawMemoryAccessValid` and
+`F11.NativeWritesNoReferences`.
 
 ## Managed pointer displacement and access
 
@@ -204,8 +205,10 @@ Limits of this contract:
   (`crates/dotnet-value/src/pointer/retained.rs`) resolves and bounds-checks every owned origin
   before a block operation: heap and cross-arena objects against their payload, static storage
   (`ManagedPtrResolver::static_storage_block`) and frame homes through the resolver, and transient
-  owners against their data. Native integers, unmanaged pointers and the `Unmanaged` origin stay
-  the guest's `F10.RawMemoryAccessValid` obligation.
+  owners against their data. `ManagedPtr::heap_payload_len` supplies the heap extent for both
+  span and retained-pointer checks. These checks read storage metadata without borrowing the
+  payload. Native integers, unmanaged pointers and the `Unmanaged` origin stay the guest's
+  `F10.RawMemoryAccessValid` obligation.
 - **Thread-static descriptors.** A static descriptor records the logical owner, not an allocation
   root. Resolution retains the block through the current mutation, but fails once that owner has
   completed. STW waits for active mutations before tracing. An unmanaged address from `conv.u` is
@@ -500,11 +503,7 @@ The `ensure_initialized` claim publishes to this storage. An abandoned
 claim publishes failure without an exception object. Reads decode retained references only within
 a live arena mutation. Retired worker owners remain available for collection and foreign-reference
 decoding until shutdown, as described in [managed worker lifecycle](THREADING_AND_SYNCHRONIZATION.md#managed-worker-lifecycle-and-process-exit).
-Atomic field access uses pointer operations for an object reference and for a
-one-word structure containing a reference. Converting that word to an integer
-would lose the provenance the collector needs. Larger structures use the field
-lock and a byte copy. Raw aliases can still bypass that lock
-([shared raw-memory access](plans/README.md#memory-safety-and-soundness)).
+See [field access](#field-access) for the storage and decoding rules.
 
 ### Resume families
 
@@ -600,8 +599,10 @@ Callers of unmanaged operations must supply a live, synchronized memory range.
   also check the length of the source value before copying from it.
 - `check_read_safety` checks each reference the result will decode against the source layout
   when one is available. For typed writes, `validate_ref_integrity` requires every affected
-  reference to be replaced in full with the same kind. Both checks and the write barrier
-  for partial byte ranges use `LayoutRef::try_for_each_reference`.
+  reference to be replaced in full with the same kind. These typed checks require aligned
+  slot offsets. [Block copies](#how-references-are-recorded) can move unaligned slots.
+  Validation and the write barrier use `LayoutRef::try_for_each_reference`, which includes
+  a slot that begins before the range and ends inside it.
 - **Interlocked alignment guards**: `compare_exchange_atomic`, `exchange_atomic`, and
   `exchange_add_atomic` check owned and unmanaged addresses before invoking atomic APIs.
   Misaligned Interlocked operations surface to managed code as `DataMisalignedException`.
@@ -611,22 +612,36 @@ Callers of unmanaged operations must supply a live, synchronized memory range.
 
 ## FieldStorage (`dotnet-value/src/storage.rs`)
 
-Provides atomic-capable raw byte storage for object fields:
-- Backed by `dotnet_utils::sync::RwLock<FieldBytes>` in every build configuration. `FieldBytes` is `Ordinary` (a plain `Vec<u8>`, built by `FieldStorage::new`) or `Aligned` (an over-allocated buffer with an offset that places the payload at the layout's alignment, built by `FieldStorage::new_aligned`). Static storage uses the aligned form; instance storage uses the ordinary one. The synchronization boundary selects `parking_lot::RwLock` with `multithreading` and the `RefCell`-based compatibility lock otherwise.
-- Typed, local and atomic field access borrows only the requested bytes. An atomic store
-  must cover exactly one declared field. The caller of `unsafe set_field_atomic` supplies
-  valid reference encodings and any owner barrier. Whole-payload callbacks still require
-  synchronization across the entire buffer.
+A `RwLock<FieldBytes>` protects the buffer descriptor. With `multithreading` this is a
+`parking_lot::RwLock`. Otherwise the compatibility lock uses `RefCell`. Instance storage
+uses an ordinary `Vec<u8>`. Statics use `FieldStorage::new_aligned`, which overallocates
+and chooses an offset that satisfies the layout's alignment.
+
+### Field access
+
+- Typed, local and atomic field access borrows only the requested bytes. Named access uses
+  the [declared field width](TYPE_RESOLUTION_AND_CACHING.md#resolution--layout--gc).
+  `with_data` and `with_data_mut` borrow the whole payload, so callers must synchronize
+  access to every byte. A mutable byte slice also lets its holder overwrite reference
+  encodings without a layout check.
 - `FieldRef::read` and `write` accept primitive values only. Construction rejects a primitive
   range that intersects an object reference or managed pointer. For `read_reference` and
   `write_reference`, the caller must establish the GC lifetime, valid encoding and any
   write barrier required by the owner. A field offset alone cannot establish these.
-- `raw_data_ptr()` exposes the payload address. During a collection, `TracedBlock::slot` borrows
-  only the bytes of the reference being traced. Native writers may update adjacent fields
-  but must leave the reference slots untouched (`F11.NativeWritesNoReferences`).
-- Atomic field access does not define ordering against overlapping non-atomic, different-width
-  or raw-alias accesses to the same bytes; there is no common shared-memory access protocol
-  ([not yet planned](plans/README.md#not-yet-planned)).
+- `get_field_atomic` and `set_field_atomic` use `PointerAtomicOp` for an object reference
+  or a one-word structure containing one. Converting the word to an integer loses the
+  provenance the collector needs. Larger structures use a lock-protected byte copy.
+  `set_field_atomic` rejects a width mismatch before writing. Its unsafe caller must
+  provide valid reference encodings and perform any barrier required by the owner.
+
+Static field instructions and reflection use the same storage path. The VM's
+[`static_field_leaf`](../crates/dotnet-vm/src/instructions/objects/fields.rs) loads field
+bytes into a temporary vector and decodes references with the CTS codec. An unmanaged
+pointer field travels as a native word. The field lock cannot order access through
+[raw aliases](THREADING_AND_SYNCHRONIZATION.md#cross-arena-leases-and-shared-access).
+
+`raw_data_ptr` exposes an address. See [pointer ownership and access](#pointer-ownership-and-access)
+for the caller's obligations.
 
 ## Object Representation (`dotnet-value/src/object/`)
 
@@ -643,6 +658,23 @@ All types stored in the GC heap or referenced by the VES stack must implement `g
 - **`#[derive(Collect)]`**: Used for types where automatic tracing of all fields is sufficient (e.g., `ObjectInner`). The `#[collect(no_drop)]` attribute is often used to ensure safety.
 - **`static_collect!`**: Used for leaf types that contain no further GC references (e.g. primitive wrappers, basic configs).
 - **Manual Implementations**: Complex types with specialized tracing logic (like cross-arena reference tracking in `ObjectRef`) or those requiring custom validation manually implement the `trace<Tr: Trace<'gc>>(&self, cc: &mut Tr)` method. The `Collect` implementations iterate through all child elements, calling `.trace(cc)` recursively to maintain the GC reachability graph.
+
+### Tracing reference slots
+
+`FieldStorage`, `Vector` and `FrameHomes` pass a stable base address and length to
+[`TracedBlock`](../crates/dotnet-value/src/layout.rs). Only `slot` creates a Rust reference
+to payload bytes. Even a temporary shared slice over a whole allocation can race with a
+native write to an unrelated field.
+
+For a field layout, `GcDesc` locates aligned and unaligned object references. The layout
+also visits managed pointers and traces each origin from its metadata without resolving
+the target address. Arrays repeat the element layout at each stride. A vector with no
+references skips the traversal.
+
+The owner must keep the allocation live and stable. Native code may update adjacent
+scalar bytes during collection and must leave every byte of each reference slot intact
+([`F11.NativeWritesNoReferences`](INVARIANT_REGISTRY.md)). See the
+[concurrent write tests](plans/evidence/45-collector-raw-tracing.md#concurrent-writes).
 
 ## Upstream Crate Contributor Notes
 

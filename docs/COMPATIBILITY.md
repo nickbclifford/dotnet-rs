@@ -4,17 +4,13 @@
 `runtimeconfig.json` and `deps.json` files. The explicit `--assemblies` path
 remains available for direct assembly-root selection.
 
-The host path has been validated at three levels:
+In addition to the [managed fixtures](#net-versions), two host applications match
+stock `dotnet` in output and exit status.
 
-- the repository's managed fixture suite: 534 C# programs under
-  `crates/dotnet-cli/tests/fixtures/` on .NET 10, and 41 under
-  `crates/dotnet-cli/tests/fixtures_net11/` on .NET 11 (see [.NET versions](#net-versions));
-- a Newtonsoft.Json application that serializes and deserializes an object,
-  with matching output and exit status under stock `dotnet` and `dotnet-rs`
-  (`crates/dotnet-cli/tests/host_projects/newtonsoft_roundtrip`);
-- an EF Core InMemory smoke application that creates, saves, and queries an
-  entity with matching output and exit status under both runtimes
-  (`crates/dotnet-benchmarks/fixtures/ef_inmemory`).
+- The [Newtonsoft.Json application](../crates/dotnet-cli/tests/host_projects/newtonsoft_roundtrip)
+  serializes and deserializes an object.
+- The [EF Core InMemory application](../crates/dotnet-benchmarks/fixtures/ef_inmemory)
+  creates, saves and queries an entity.
 
 A dependency-injection host project (`crates/dotnet-cli/tests/host_projects/dependency_injection`)
 is also run as a host rung for dynamic-code changes; its matching output does not prove that the
@@ -44,6 +40,10 @@ The enabled CLR differential fixtures also validate these runtime behaviors:
   `System.MathF` definitions. `math_extern_42` checks deterministic rounding and
   special-value behavior; its `Stopwatch` check is a sanity comparison rather than
   an assertion on elapsed time.
+- [Inline arrays](TYPE_RESOLUTION_AND_CACHING.md#resolution--layout--gc) preserve references in
+  nested elements across collection, copy by value from static storage and keep the declaring
+  type's statics independent of the element count. The [runtime-async fixture](../crates/dotnet-cli/tests/fixtures_net11/async/inline_array_resume_42.cs)
+  checks both elements after suspension.
 - Both `Array.Fill<T>` overloads and overlapping `Span<T>.CopyTo` paths are exercised.
   Reference-free span elements use `DotnetRs.Internal.Memmove`; reference-containing
   elements use direction-aware typed stores.
@@ -79,9 +79,9 @@ resolve `Microsoft.NETCore.App` 10.x (`find_dotnet_app_path`,
 `crates/dotnet-assemblies/src/host.rs`). The CLI uses the framework that the application's
 `runtimeconfig.json` names, with the CLR's roll-forward rules.
 
-.NET 11 is covered by a separate lane. The 41 programs under `fixtures_net11/` are built for
-`net11.0` with `runtime-async=on` and compared with `dotnet` 11 in the `test-net11` CI job (see
-[CI](CI.md)). Every other fixture runs on .NET 10 only. What .NET 11 support still lacks is listed
+The [main fixture suite](../crates/dotnet-cli/tests/fixtures/) runs on .NET 10. The
+[`test-net11` CI job](CI.md) builds the [runtime-async fixtures](../crates/dotnet-cli/tests/fixtures_net11/)
+for `net11.0` with `runtime-async=on` and compares them with `dotnet` 11. Open issues are listed
 under ".NET 11 class library" in [Not yet planned](plans/README.md#not-yet-planned).
 
 ## Async methods
@@ -216,8 +216,10 @@ range; out-of-range dereferences are rejected. See
 [`ManagedPtr::checked_offset`](../crates/dotnet-value/src/pointer/mod.rs) and
 [`ManagedPtr::checked_byte_offset`](../crates/dotnet-value/src/pointer/mod.rs).
 
-Reference-containing span copies continue to use typed stores rather than a raw
-bulk copy. Resumable bulk operations and general GC write-barrier coverage for bulk
-memory operations are not established by these fixtures. The Math coverage walk
+For [block copies](GC_AND_MEMORY_SAFETY.md#how-references-are-recorded), the VM can check
+reference slots only where it knows the layout. A raw address obtained with `conv.u` can
+lose that information. Byte fills and `initblk` have separate paths.
+
+The Math coverage walk
 checks handler registration for loaded bodiless methods; the differential fixture
 does not assert arbitrary transcendental last-bit results across platforms.

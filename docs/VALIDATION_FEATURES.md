@@ -45,6 +45,15 @@ operations enforce their unsafe alignment contracts in debug builds, while manag
 paths perform unconditional checks in `RawMemoryAccess`. `FieldStorage` also checks its layout
 invariant in debug builds and retains the atomic layer's lock-guarded fallback as defense in depth.
 
+## Field and block checks
+
+With `memory-validation` disabled, [typed field access](GC_AND_MEMORY_SAFETY.md#field-access)
+still rejects primitive ranges that overlap a reference. Atomic field stores still require
+the declared width. [Block copies](GC_AND_MEMORY_SAFETY.md#how-references-are-recorded)
+check complete destination slots when the layout is known. These checks cannot establish
+that an arbitrary byte sequence encodes a live reference or that callers synchronized
+overlapping accesses.
+
 ## Recommended Local Commands
 
 Depending on what you are debugging, use the following feature flags with `cargo test`.

@@ -14,8 +14,8 @@ The `// SAFETY:` predicates for layout, evaluation-stack, raw-memory and P/Invok
 in the [invariant registry](INVARIANT_REGISTRY.md): `F2.DescriptorMatchesEcmaLayout`,
 `F3.StableFrameHomes`, `F10.RawMemoryAccessValid`,
 `F10.RawAllocationOwnership`, `F10.BorrowedStorageStable`, `F10.ArchIntrinsicPrecondition`,
-`F11.CliLoadKindMatchesStorage`, `F11.PInvokeAbiAgreement`, `F11.NativeCallOperandsRetained` and
-`F11.NativeLibraryLoadTrusted`.
+`F11.CliLoadKindMatchesStorage`, `F11.PInvokeAbiAgreement`, `F11.NativeCallOperandsRetained`,
+`F11.NativeLibraryLoadTrusted` and `F11.NativeWritesNoReferences`.
 
 ## Crate Responsibilities
 
@@ -168,7 +168,10 @@ the substitutions live in `crates/dotnet-vm/src/intrinsics/linq_expressions.rs`,
 
 - **Heap Management**: `HeapManager` handles the allocation of objects. Each executor thread has its own arena. Canonical reflection objects and interned strings are homed in the arena of the canonical service thread through the canonical allocation service (`threading/canonical.rs`, plan [14](plans/14-canonical-reflection-objects.md)); finished worker arenas are retired and reclaimed as described in [Per-Thread Arenas](GC_AND_MEMORY_SAFETY.md#per-thread-arenas).
 - **GC Roots**: The evaluation stack, local variables, and static fields serve as the primary roots for GC.
-- **STW Coordination**: When a GC is triggered, all threads are brought to a safe point (see [Safe Points](THREADING_AND_SYNCHRONIZATION.md#safe-points) for where they are polled). Once all threads are paused, the collector traces all reachable objects across all arenas. The GC is non-moving.
+- **Stop-the-world collection** pauses managed execution at [safe points](THREADING_AND_SYNCHRONIZATION.md#safe-points).
+  With `multithreading`, a thread in a [native call](THREADING_AND_SYNCHRONIZATION.md#native-calls) lends its arena and
+  can keep running. The non-moving collector reads only [reference slots](GC_AND_MEMORY_SAFETY.md#tracing-reference-slots)
+  in managed payloads.
 - **GcScopeGuard**: To prevent deadlocks during STW, `GcScopeGuard` must be used when holding a reference to heap-allocated data. It informs the GC that the thread is currently "busy" and cannot safely pause until the guard is dropped.
 - **Collect Trait**: Every type stored on the heap or containing GC references must implement the `Collect` trait to allow the tracer to find nested references.
 
@@ -265,17 +268,17 @@ The embedded C# support assembly has three intentionally separate field/metadata
 `crates/dotnet-assemblies/support_slots.def` is the single declarative storage-ABI contract. It
 assigns stable, dense semantic `RuntimeSlotId` values (existing IDs must never be renumbered),
 declaring `WellKnown` owners, field names/staticness, exact ECMA-335 signatures, storage shapes,
-and the allowed typed or layout-only views. The loader validates the generated-ID constructor,
+a typed accessor and an optional layout accessor. The loader validates the generated-ID constructor,
 each ID's unique presence, placement, staticness, and exact signature before registering a slot.
 It then binds every ID to its exact resolved `TypeDescription`; downstream access is by ID and
 descriptor identity, not a type/field-name lookup. A same-named user type therefore cannot obtain
 support-assembly behavior.
 
 `SupportSlotOps`, generated from that contract, is the only Rust accessor surface for these
-fields. The three runtime-handle `_value` IDs have their documented `ObjectRef`/`usize` views;
-the Span and ReadOnlySpan fields expose separate generated IDs and layout-only accessors, with
-bounded convenience helpers only where code accepts either span representation. Reflection wrapper
-index reads and writes select the same validated typed slot by canonical wrapper name, without
+fields. The [runtime-handle override](GC_AND_MEMORY_SAFETY.md#runtime-handle-value-layout-override)
+keeps each `_value` traceable. `Span<T>` and `ReadOnlySpan<T>` have separate IDs for their
+reference and length fields. Helpers that accept either type select the corresponding pair.
+Reflection wrapper index reads and writes select the same validated typed slot by canonical wrapper name, without
 caching the storage-bound field reference. This contract does not apply to metadata-driven BCL or user-assembly layout probes. `[UsedImplicitly]` methods
 remain runtime entry points rather than storage slots.
 

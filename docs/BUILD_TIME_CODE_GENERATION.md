@@ -41,7 +41,11 @@ This ordering deliberately also generates the Rust/C# contract artifacts in anal
 
 At loader initialization, the support assembly's annotations are checked against the generated descriptors: the attribute constructor must use generated `RuntimeSlotId`, every ID must occur once at its prescribed owner/field, staticness and the full signature must match, and every ID in the definition must be present. The resulting registry binds an ID to the exact resolved declaring descriptor. Generated accessors consequently cannot select a same-named field from another assembly.
 
-The contract distinguishes storage access from two intentional exceptions. The three runtime-handle `nint` fields have generated `ObjectRef` accessors (and one width-checked `usize` view) so layout can trace their actual runtime references. Span and ReadOnlySpan have separate generated IDs and layout-only accessors because their byref fields are consumed for layout rather than ordinary storage access.
+The [runtime-handle `_value` fields](GC_AND_MEMORY_SAFETY.md#runtime-handle-value-layout-override)
+have a managed `nint` signature and expose only an `ObjectRef` accessor in Rust. The
+[`Span<T>` and `ReadOnlySpan<T>` rows](../crates/dotnet-assemblies/support_slots.def)
+generate both typed field accessors and layout accessors. The latter give callers the
+field offsets without binding a particular instance.
 
 ## Instruction Table Generation
 

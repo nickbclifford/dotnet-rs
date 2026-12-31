@@ -45,7 +45,7 @@ Common interface implemented by both `basic::ThreadManager` and `stub::ThreadMan
 - `is_gc_stop_requested`: Returns `true` if a STW pause is pending. Checked at safe points.
 - `safe_point` / `safe_point_traced`: Transitions the thread to `AtSafePoint`, waits for GC commands from the coordinator, and resumes when the STW pause ends.
 - `execute_gc_command`: Dispatches a specific `GCCommand` (`Mark(MarkPhaseCommand)` or `Sweep(SweepPhaseCommand)`) to the current thread's arena.
-- `request_stop_the_world` / `request_stop_the_world_traced`: Initiates a STW pause, waiting until all threads are suspended. Returns a `Guard` that releases threads upon drop.
+- `request_stop_the_world` / `request_stop_the_world_traced` stop managed execution. Dropping the returned `StopTheWorldGuard` releases parked threads and held arenas.
 
 ### Thread State Machine (`ThreadState` in `threading/mod.rs`)
 
@@ -78,7 +78,9 @@ Each thread has:
 
 ### Stop-The-World Protocol (`basic.rs` → `request_stop_the_world`)
 
-The Stop-The-World (STW) protocol synchronizes all managed threads to a halt so the `GCCoordinator` can safely trace and collect each arena. The GC is non-moving.
+A stop-the-world (STW) request gives the collector access to each arena. Threads running
+managed code park at a safe point, as in the example below. For a thread in a
+[native call](#native-calls), the collector claims the lent arena while native code runs.
 
 ```mermaid
 sequenceDiagram
@@ -97,7 +99,7 @@ sequenceDiagram
     Thread C->>ThreadManager: safe_point()
     ThreadManager->>Thread C: State = AtSafePoint (blocks on condvar)
     
-    ThreadManager-->>Coordinator (Thread A): All threads suspended, returns StopTheWorldGuard
+    ThreadManager-->>Coordinator (Thread A): B and C parked, returns StopTheWorldGuard
     
     Coordinator (Thread A)->>Coordinator (Thread A): Execute GC commands
     
@@ -304,12 +306,12 @@ pending request:
   serves `ExecutionEngine::run`, `ExecutionEngine::step`, and `VesOps::run`. It yields at exhaustion
   or earlier for an explicit yield or observed stop. The burst bound is fixed; no environment
   variable configures it.
-- **Long-running operations.** Chunked native-effect intrinsics (string construction, search and
-  other string operations, `Unsafe`/`Buffer` block operations) yield with `VmEffects::yield_now`
-  between chunks. `newarr` of more than 1024 elements and some reflection handlers call the
-  scope-aware `RawMemoryOps::check_gc_safe_point` on `VesContext` before they allocate, and yield.
-  `cpblk`, `initblk` and span comparisons run to completion, so a long block delays a
-  stop-the-world request.
+- **Long-running operations.** Chunked string operations, byte fills, clears and large
+  `Memmove` calls into reference-free ranges yield with `VmEffects::yield_now` between chunks.
+  A [move into known reference slots](GC_AND_MEMORY_SAFETY.md#how-references-are-recorded)
+  finishes in one poll. Like `cpblk`, `initblk`, `Unsafe.CopyBlock` and span comparisons,
+  it can delay a stop-the-world request. `newarr` of more than 1024 elements and some
+  reflection handlers check for a stop before allocating.
 - **Waits.** Admitted native-effect calls use driver-owned condition waits: `monitor_enter` for
   supported `Monitor` calls, `monitor_wait` for `Monitor.Wait`, `sleep_until` for `Thread.Sleep`,
   `wait_finalizers` for `GC.WaitForPendingFinalizers`, and the initializer registration created by
@@ -551,11 +553,15 @@ The path to thread suspension:
 ### Cross-arena leases and shared access
 
 Under `multithreading`, cross-arena checked operations acquire an `ArenaLease` for each
-synchronous access or closure, and `RetainedPtr` keeps one across a block operation. Leases must
-be dropped before the thread parks at a safepoint. What a lease does and does not guarantee is
-stated once, in [GC and Memory Safety](GC_AND_MEMORY_SAFETY.md#arena-liveness-and-leases).
-There is no common protocol ordering overlapping raw, locked, atomic and static accesses to shared
-storage.
+synchronous access or closure. A resumable copy roots its operands across yields. On each
+poll it resolves both ranges again, keeps the `RetainedPtr` leases through the copy and
+drops them before yielding. See [arena liveness and leases](GC_AND_MEMORY_SAFETY.md#arena-liveness-and-leases).
+
+Direct static loads and stores request acquire and release ordering respectively, or
+sequential consistency with `volatile.`. The [instance field handlers](../crates/dotnet-vm/src/instructions/objects/fields.rs)
+compute an ordering for `volatile.` but do not pass it to the memory operation. A raw
+address from `conv.u` can bypass a field's lock. Overlapping raw, locked and atomic
+accesses still need a [shared protocol](plans/README.md#memory-safety-and-soundness).
 
 ## Monitor Synchronization (`sync/`)
 
@@ -630,7 +636,7 @@ published index always resolves.
 ### Threading ↔ GC Coordinator
 `ThreadManager` holds a `Weak<GCCoordinator>` (set via `set_coordinator`). The coordinator uses the thread manager to:
 - Know which threads exist
-- Wait for all threads to reach safe points
+- Wait for managed threads to park and claim arenas lent by native callers
 - Resume threads after collection
 
 ### Threading ↔ Static Initialization
