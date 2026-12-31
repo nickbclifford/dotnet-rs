@@ -10,7 +10,8 @@ public static class Program {
     static int calls;
 
     public static int Main() {
-        new Thread(() => { while (true) GC.Collect(); }) { IsBackground = true }.Start();
+        // Without the pause, the main thread of `dotnet` can wait seconds to return from one native call.
+        new Thread(() => { while (true) { GC.Collect(); usleep(100); } }) { IsBackground = true }.Start();
         new Thread(() => {
             while (Volatile.Read(ref calls) < 20) Thread.Yield();
             Environment.Exit(42);
