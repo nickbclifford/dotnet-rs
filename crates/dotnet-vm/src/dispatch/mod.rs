@@ -6,7 +6,7 @@
 use crate::{
     StepResult,
     stack::{
-        CallStack,
+        CallStack, VesContext,
         context::{CallState, DriverAction, NativeActivation},
         ops::*,
     },
@@ -36,7 +36,7 @@ pub struct InstructionRegistry;
 
 impl InstructionRegistry {
     #[inline(always)]
-    pub fn dispatch<'gc, T: VesOps<'gc>>(ctx: &mut T, instr: &Instruction) -> StepResult {
+    pub fn dispatch(ctx: &mut VesContext<'_, '_>, instr: &Instruction) -> StepResult {
         registry::dispatch_monomorphic(ctx, instr)
     }
 }

@@ -79,7 +79,7 @@ pub use stack::{
     LoaderOps, LocalOps, PInvokeContext, PinnedLocals, RawMemoryOps, ReflectionLookupOps,
     ReflectionOps, ResolutionOps, StackFrame, StackOps, StringStackOps, ThreadContext, ThreadOps,
     TypedStackOps, VariableOps, VesBaseOps, VesContext, VesInternals, VesOps, VmCallOps,
-    VmLoaderOps, VmRawMemoryOps, VmReflectionOps, VmResolutionOps, VmStackOps, VmStaticsOps, ops,
+    VmLoaderOps, VmRawMemoryOps, VmReflectionOps, VmResolutionOps, VmStackOps, ops,
 };
 pub use state::ReflectionRegistry;
 #[cfg(feature = "multithreading")]

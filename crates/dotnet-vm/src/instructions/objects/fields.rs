@@ -6,7 +6,14 @@ use crate::{
     },
     layout::instance_field_layout_cached,
     resolution::ValueResolution,
-    stack::ops::{StaticFieldAction, StaticFieldKind, VesOps},
+    stack::{
+        VesContext,
+        ops::{
+            EvalStackOps, ExceptionOps, IntrinsicDispatchOps, LoaderOps, RawMemoryOps,
+            StaticFieldAction, StaticFieldKind, ThreadOps, VmRawMemoryOps, VmReflectionOps,
+            VmResolutionOps, VmStackOps,
+        },
+    },
     sync::Ordering as AtomicOrdering,
 };
 use dotnet_types::{generics::GenericLookup, members::FieldDescription};
@@ -15,6 +22,7 @@ use dotnet_value::{
     object::{CTSValue, ValueType},
     pointer::ManagedPtrInfo,
 };
+use dotnet_vm_ops::ops::MemoryOps;
 
 const ACCESS_VIOLATION_MSG: &str = "Attempted to read or write protected memory.";
 
@@ -27,8 +35,8 @@ const ACCESS_VIOLATION_MSG: &str = "Attempted to read or write protected memory.
 /// access violation, so report it as one, naming the field and the stub to extend.
 #[cold]
 #[inline(never)]
-fn stub_field_gap<'gc, T: VesOps<'gc>>(
-    ctx: &T,
+fn stub_field_gap<'gc>(
+    ctx: &VesContext<'_, 'gc>,
     parent: &StackValue<'gc>,
     field: &FieldDescription,
 ) -> Option<StepResult> {
@@ -83,7 +91,7 @@ pub(crate) fn canonical_static_lookup(
     )
 }
 
-fn static_field_thread<'gc, T: VesOps<'gc>>(ctx: &T, field: &FieldDescription) -> Option<u64> {
+fn static_field_thread(ctx: &VesContext<'_, '_>, field: &FieldDescription) -> Option<u64> {
     let resolution = field.parent.resolution.definition();
     let attributes = resolution
         .field_index(field.parent.index, field.index)
@@ -99,8 +107,8 @@ fn static_field_thread<'gc, T: VesOps<'gc>>(ctx: &T, field: &FieldDescription) -
         .then(|| ctx.thread_id().as_u64())
 }
 
-fn static_field_storage<'gc, T: VesOps<'gc>>(
-    ctx: &T,
+fn static_field_storage(
+    ctx: &VesContext<'_, '_>,
     field: &FieldDescription,
     generics: &GenericLookup,
 ) -> Result<
@@ -119,7 +127,7 @@ fn static_field_storage<'gc, T: VesOps<'gc>>(
 }
 
 #[dotnet_instruction(LoadField { param0, volatile })]
-pub fn ldfld<'gc, T: VesOps<'gc>>(ctx: &mut T, param0: &FieldSource, volatile: bool) -> StepResult {
+pub fn ldfld(ctx: &mut VesContext<'_, '_>, param0: &FieldSource, volatile: bool) -> StepResult {
     let (field, lookup) = dotnet_vm_ops::vm_try!(ctx.locate_field(*param0));
 
     // Special fields check (intrinsic fields)
@@ -247,7 +255,7 @@ pub fn ldfld<'gc, T: VesOps<'gc>>(ctx: &mut T, param0: &FieldSource, volatile: b
 }
 
 #[dotnet_instruction(StoreField { param0, volatile })]
-pub fn stfld<'gc, T: VesOps<'gc>>(ctx: &mut T, param0: &FieldSource, volatile: bool) -> StepResult {
+pub fn stfld(ctx: &mut VesContext<'_, '_>, param0: &FieldSource, volatile: bool) -> StepResult {
     let (field, lookup) = dotnet_vm_ops::vm_try!(ctx.locate_field(*param0));
 
     let value = vm_pop!(ctx);
@@ -310,11 +318,7 @@ pub fn stfld<'gc, T: VesOps<'gc>>(ctx: &mut T, param0: &FieldSource, volatile: b
 }
 
 #[dotnet_instruction(LoadStaticField { param0, volatile })]
-pub fn ldsfld<'gc, T: VesOps<'gc>>(
-    ctx: &mut T,
-    param0: &FieldSource,
-    volatile: bool,
-) -> StepResult {
+pub fn ldsfld(ctx: &mut VesContext<'_, '_>, param0: &FieldSource, volatile: bool) -> StepResult {
     let (field, lookup): (_, GenericLookup) = dotnet_vm_ops::vm_try!(ctx.locate_field(*param0));
     let static_lookup = canonical_static_lookup(&field, &lookup);
 
@@ -324,7 +328,7 @@ pub fn ldsfld<'gc, T: VesOps<'gc>>(
         return ctx.execute_intrinsic_field(field, type_generics, false);
     }
 
-    ctx.start_static_field(StaticFieldAction {
+    ctx.start_static_field_effect(StaticFieldAction {
         field,
         generics: static_lookup,
         kind: StaticFieldKind::Load { volatile },
@@ -453,8 +457,8 @@ macro_rules! static_field_try {
     };
 }
 
-pub(crate) fn static_field_leaf<'gc, T: VesOps<'gc>>(
-    ctx: &T,
+pub(crate) fn static_field_leaf<'gc>(
+    ctx: &VesContext<'_, 'gc>,
     input: StaticFieldLeafInput<'gc>,
 ) -> Result<StaticFieldLeafResult<'gc>, StaticFieldLeafError> {
     match input {
@@ -620,8 +624,8 @@ pub(crate) fn static_field_leaf<'gc, T: VesOps<'gc>>(
     }
 }
 
-fn complete_static_field_leaf<'gc, T: VesOps<'gc>>(
-    ctx: &mut T,
+fn complete_static_field_leaf<'gc>(
+    ctx: &mut VesContext<'_, 'gc>,
     result: Result<StaticFieldLeafResult<'gc>, StaticFieldLeafError>,
 ) -> StepResult {
     match result {
@@ -638,15 +642,11 @@ fn complete_static_field_leaf<'gc, T: VesOps<'gc>>(
 }
 
 #[dotnet_instruction(StoreStaticField { param0, volatile })]
-pub fn stsfld<'gc, T: VesOps<'gc>>(
-    ctx: &mut T,
-    param0: &FieldSource,
-    volatile: bool,
-) -> StepResult {
+pub fn stsfld(ctx: &mut VesContext<'_, '_>, param0: &FieldSource, volatile: bool) -> StepResult {
     let (field, lookup): (_, GenericLookup) = dotnet_vm_ops::vm_try!(ctx.locate_field(*param0));
     let static_lookup = canonical_static_lookup(&field, &lookup);
 
-    ctx.start_static_field(StaticFieldAction {
+    ctx.start_static_field_effect(StaticFieldAction {
         field,
         generics: static_lookup,
         kind: StaticFieldKind::Store { volatile },
@@ -654,7 +654,7 @@ pub fn stsfld<'gc, T: VesOps<'gc>>(
 }
 
 #[dotnet_instruction(LoadFieldAddress(param0))]
-pub fn ldflda<'gc, T: VesOps<'gc>>(ctx: &mut T, param0: &FieldSource) -> StepResult {
+pub fn ldflda(ctx: &mut VesContext<'_, '_>, param0: &FieldSource) -> StepResult {
     let (field, lookup) = dotnet_vm_ops::vm_try!(ctx.locate_field(*param0));
 
     // Special fields check (intrinsic fields)
@@ -792,8 +792,9 @@ pub fn ldflda<'gc, T: VesOps<'gc>>(ctx: &mut T, param0: &FieldSource) -> StepRes
 
         // Deserialize through the caller-owned cache. It retains only rooted
         // Heap handles; the VM still resolves a fresh storage base on every hit.
-        let gc = ctx.gc_with_token(&ctx.no_active_borrows_token());
-        let info = match ctx.read_managed_ptr_with_heap_cache(&ptr_bytes, gc.mutation()) {
+        // SAFETY: F1.GcHandleRooted; F10.RawMemoryAccessValid — the read copied the complete encoding
+        // from a live ManagedPtr field, whose storage keeps its encoded Heap handle rooted.
+        let info = match unsafe { ctx.read_managed_ptr_with_heap_cache(&ptr_bytes) } {
             Ok(i) => i,
             Err(e) => {
                 return StepResult::internal_error(format!(
@@ -824,19 +825,19 @@ pub fn ldflda<'gc, T: VesOps<'gc>>(ctx: &mut T, param0: &FieldSource) -> StepRes
 }
 
 #[dotnet_instruction(LoadStaticFieldAddress(param0))]
-pub fn ldsflda<'gc, T: VesOps<'gc>>(ctx: &mut T, param0: &FieldSource) -> StepResult {
+pub fn ldsflda(ctx: &mut VesContext<'_, '_>, param0: &FieldSource) -> StepResult {
     let (field, lookup): (_, GenericLookup) = dotnet_vm_ops::vm_try!(ctx.locate_field(*param0));
     let static_lookup = canonical_static_lookup(&field, &lookup);
 
-    ctx.start_static_field(StaticFieldAction {
+    ctx.start_static_field_effect(StaticFieldAction {
         field,
         generics: static_lookup,
         kind: StaticFieldKind::Address,
     })
 }
 
-pub(crate) fn complete_static_field<'gc, T: VesOps<'gc>>(
-    ctx: &mut T,
+pub(crate) fn complete_static_field(
+    ctx: &mut VesContext<'_, '_>,
     action: StaticFieldAction,
 ) -> StepResult {
     let input = match action.kind {

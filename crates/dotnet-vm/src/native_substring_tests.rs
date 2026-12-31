@@ -7215,7 +7215,7 @@ fn static_store_operand_released_after_abandonment() {
 }
 
 fn static_store_operand_collection(complete: bool) {
-    use crate::stack::ops::{StaticFieldAction, StaticFieldKind, VmStaticsOps};
+    use crate::stack::ops::{StaticFieldAction, StaticFieldKind};
     use dotnet_types::members::FieldDescription;
     let (mut executor, _) = boundary_executor_with_initializer(false, true);
     let mut assembly = Resolution::new(Module::new("StaticStore.dll"));
@@ -7264,7 +7264,7 @@ fn static_store_operand_collection(complete: bool) {
                 engine.stack.local.heap.needs_full_collect.set(true);
                 let mut ctx = engine.ves_context(gc);
                 ctx.push(StackValue::ObjectRef(object));
-                ctx.start_static_field(StaticFieldAction {
+                ctx.start_static_field_effect(StaticFieldAction {
                     field,
                     generics: GenericLookup::default(),
                     kind: StaticFieldKind::Store { volatile: false },
@@ -7415,7 +7415,7 @@ fn static_store_operand_collection(complete: bool) {
                 );
                 let mut ctx = engine.ves_context(gc);
                 assert_eq!(
-                    ctx.start_static_field(StaticFieldAction {
+                    ctx.start_static_field_effect(StaticFieldAction {
                         field,
                         generics: GenericLookup::default(),
                         kind: StaticFieldKind::Load { volatile: false },
@@ -7457,7 +7457,7 @@ fn static_store_operand_collection(complete: bool) {
                     matches!(reflected_read, StackValue::ObjectRef(value) if value == reflected)
                 );
                 assert_eq!(
-                    ctx.start_static_field(StaticFieldAction {
+                    ctx.start_static_field_effect(StaticFieldAction {
                         field,
                         generics: GenericLookup::default(),
                         kind: StaticFieldKind::Load { volatile: false },
@@ -7522,7 +7522,7 @@ fn cold_static_field_operation(
     store_displaced_static_pointer: bool,
 ) {
     use crate::stack::ops::{
-        RawMemoryOps, StaticFieldAction, StaticFieldKind, ThreadOps, VmResolutionOps, VmStaticsOps,
+        RawMemoryOps, StaticFieldAction, StaticFieldKind, ThreadOps, VmResolutionOps,
     };
     use dotnet_types::members::FieldDescription;
     use dotnet_value::pointer::ManagedPtr;
@@ -7606,7 +7606,7 @@ fn cold_static_field_operation(
                         None => StackValue::Int32(42),
                     });
                 }
-                ctx.start_static_field(StaticFieldAction {
+                ctx.start_static_field_effect(StaticFieldAction {
                     field,
                     generics: GenericLookup::default(),
                     kind: kind.clone(),
@@ -11359,7 +11359,7 @@ fn recursive_static_fields_complete_without_activation() {
 }
 
 fn static_fields_complete_without_activation(recursive: bool) {
-    use crate::stack::ops::{StaticFieldAction, StaticFieldKind, VmResolutionOps, VmStaticsOps};
+    use crate::stack::ops::{StaticFieldAction, StaticFieldKind, VmResolutionOps};
     use crate::statics::StaticInitResult;
     use dotnet_types::members::FieldDescription;
     use dotnet_vm_ops::VesInternals;
@@ -11421,7 +11421,7 @@ fn static_fields_complete_without_activation(recursive: bool) {
                         StaticFieldKind::Address,
                     ] {
                         assert_eq!(
-                            ctx.start_static_field(StaticFieldAction {
+                            ctx.start_static_field_effect(StaticFieldAction {
                                 field,
                                 generics: generics.clone(),
                                 kind: kind.clone(),
@@ -12830,7 +12830,7 @@ fn resumed_native_reflection_rejects_surplus_lookup_after_child() {
 #[cfg(feature = "multithreading")]
 #[test]
 fn operation_thread_static_byref_rejects_retired_owner_and_lease() {
-    use crate::stack::ops::{StaticFieldAction, StaticFieldKind, VmStaticsOps};
+    use crate::stack::ops::{StaticFieldAction, StaticFieldKind};
     use dotnet_types::error::PointerDeserializationError;
     use dotnet_types::members::FieldDescription;
     use dotnet_value::pointer::{ManagedPtr, PointerOrigin};
@@ -12916,7 +12916,7 @@ fn operation_thread_static_byref_rejects_retired_owner_and_lease() {
                             let gc = unsafe { test_gc_handle(gc, engine) };
                             engine
                                 .ves_context(gc)
-                                .start_static_field(StaticFieldAction {
+                                .start_static_field_effect(StaticFieldAction {
                                     field: worker_field,
                                     generics: GenericLookup::default(),
                                     kind: StaticFieldKind::Address,

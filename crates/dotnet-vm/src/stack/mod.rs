@@ -17,7 +17,7 @@
 //!   - Evaluation stack operations (push/pop values)
 //!   - Call frame management (method invocation/return)
 //!   - Exception handling state
-//!   - Memory and type operations via trait-based abstractions
+//!   - Memory and type operations
 //!
 //! - **[`EvaluationStack`]**: Stack of values being computed during instruction execution.
 //!   Stores [`StackValue`] instances (primitives, object references, managed pointers).
@@ -36,10 +36,11 @@
 //! - [`VmCallOps`](VmCallOps): Method invocation and frame management
 //! - [`ExceptionOps`](ExceptionOps): Exception throwing and handling
 //! - [`ResolutionOps`](ResolutionOps): Type and method resolution
-//! - [`VesOps`](VesOps): Unified trait combining all operations
+//! - [`VesOps`](VesOps): Combined capabilities for intrinsic dispatch and VM helpers
 //!
-//! These traits enable instruction handlers and intrinsics to depend only on the
-//! operations they need, rather than coupling to the full `VesContext` struct.
+//! Generic instruction handlers and intrinsics use these traits to name their required
+//! operations. VM-local field handlers can also call inherent `VesContext` methods for
+//! accessing static storage and decoding cached managed pointers.
 //!
 //! # Garbage Collection
 //!
@@ -89,7 +90,7 @@ pub use ops::{
     IntrinsicDispatchOps, LoaderOps, LocalOps, PInvokeContext, RawMemoryOps, ReflectionLookupOps,
     ReflectionOps, ResolutionOps, StackOps, StringStackOps, ThreadOps, TypedStackOps, VariableOps,
     VesBaseOps, VesInternals, VesOps, VmCallOps, VmLoaderOps, VmRawMemoryOps, VmReflectionOps,
-    VmResolutionOps, VmStackOps, VmStaticsOps,
+    VmResolutionOps, VmStackOps,
 };
 
 pub(crate) fn receiver_object_generics(receiver: ObjectRef<'_>) -> GenericLookup {

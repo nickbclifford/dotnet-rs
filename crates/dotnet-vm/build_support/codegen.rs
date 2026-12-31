@@ -7,8 +7,8 @@ pub fn generate_instruction_table(out_dir: &OsStr, entries: &[InstructionEntry])
     // Inlined into each driver loop: an out-of-line table costs a call and result spill per
     // interpreted instruction.
     table_code.push_str("#[inline(always)]\n");
-    table_code.push_str("pub fn dispatch_monomorphic<'gc, T: crate::stack::ops::VesOps<'gc>>(\n");
-    table_code.push_str("    ctx: &mut T,\n");
+    table_code.push_str("pub fn dispatch_monomorphic(\n");
+    table_code.push_str("    ctx: &mut crate::stack::VesContext<'_, '_>,\n");
     table_code.push_str("    instr: &Instruction,\n");
     table_code.push_str(") -> crate::StepResult {\n");
     table_code.push_str("    match instr {\n");

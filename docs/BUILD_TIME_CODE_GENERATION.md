@@ -215,8 +215,8 @@ The build process emits three files into the `OUT_DIR`.
 
 **1. `instruction_dispatch.rs`**
 ```rust
-pub fn dispatch_monomorphic<'gc, T: crate::stack::ops::VesOps<'gc>>(
-    ctx: &mut T,
+pub fn dispatch_monomorphic(
+    ctx: &mut crate::stack::VesContext<'_, '_>,
     instr: &Instruction,
 ) -> crate::StepResult {
     match instr {

@@ -290,46 +290,20 @@ on each access and empty themselves when it has moved.
 
 ## Trait Architecture
 
-The core VES trait tower is split between `dotnet-vm-ops` and `dotnet-vm` to
-avoid circular dependencies. Intrinsic crates extend the lower layer with
-crate-local composite host traits: they depend on `dotnet-vm-ops`, never on
-`dotnet-vm`.
+Instruction handlers run against `VesContext`. Use the smallest set of operations that
+expresses what a handler needs. For example, [`duplicate`](../crates/dotnet-vm/src/instructions/stack_ops.rs)
+needs only `EvalStackOps`. It can run against a standalone evaluation stack or a live VM.
+The live implementation also updates the frame height and emits trace events.
 
-### Base Traits (`dotnet-vm-ops/src/ops.rs`)
-Foundational traits that instruction handlers and intrinsics can target without depending on `dotnet-vm`:
-- `EvalStackOps`, `TypedStackOps`, `LocalOps`, `ArgumentOps`, `VariableOps`
-- `ExceptionOps`, `RawMemoryOps`, `ThreadOps`, `LoaderOps`
-- `MemoryOps`, `ResolutionOps`, `ReflectionOps`, `TypeLayoutOps`
-- `VesBaseOps`, `VesInternals`, `ExceptionContext`, `PInvokeContext`
-- `SpanBaseOps`, `ThreadingBaseOps`, `ReflectionBaseOps`, `UnsafeBaseOps` (base capability aliases extended by their corresponding intrinsic crates)
-
-### Extended Traits (`dotnet-vm/src/stack/ops.rs`)
-VM-specific extensions (all `Vm`-prefixed) that add resolver, shared state, and reflection capabilities on top of the base traits:
-- `VmStackOps` (extends `StackOps` with frame access and slot operations)
-- `VmRawMemoryOps` (extends `RawMemoryOps` with address resolution and `localloc`)
-- `VmResolutionOps` (extends `ResolutionOps` with `ResolutionContext`)
-- `VmReflectionOps` (extends `ReflectionOps` + `IntrinsicDispatchOps` + `ReflectionLookupOps`)
-- `VmLoaderOps` (extends `LoaderOps` with `VmResolverService` and `SharedGlobalState`)
-- `VmStaticsOps` (`StaticStorageManager` access)
-- `VmCallOps` (VM-local frame construction and method dispatch)
-- `RuntimeAsyncOps` (suspending and resuming the frames of runtime-async methods)
-- `VesOps`: The unified trait combining `PInvokeContext + VmStackOps + VmRawMemoryOps + VmResolutionOps + VmReflectionOps + EnumInfoCacheOps + VmLoaderOps + VmStaticsOps + ThreadOps + VmCallOps + RuntimeAsyncOps` plus `NativeIntrinsicHost` (the native-effect entry from `dotnet-vm-ops`), `VmManagedPtrDecodeCacheOps`, `VmSimdIntrinsicHost` and the composite host traits defined by the `dotnet-intrinsics-*` crates. These crate-level composites (`IntrinsicStringHost`, `DelegateInvokeHost`, `ReflectionIntrinsicHost`, `SpanIntrinsicHost`, `ThreadingIntrinsicHost` and `UnsafeIntrinsicHost`) are the names bound directly in `VesOps`; the corresponding `*BaseOps` aliases remain in `dotnet-vm-ops`. `VesOps` is the primary generic bound for instruction handlers.
+The [shared operation traits](../crates/dotnet-vm-ops/src/ops.rs) let intrinsic, exception and
+P/Invoke crates call VM services without depending on `dotnet-vm`. An intrinsic crate can
+define a host trait for services specific to its handlers. The VM implements these traits
+on `VesContext`. See the [VM operations](../crates/dotnet-vm/src/stack/ops.rs) for the
+bounds used by dispatch.
 
 Intrinsic handlers read a callee's generic slots through `MethodDescription::own_method_arg`
 and `MethodDescription::own_type_arg`, which check the declaring metadata arity before consulting
 the call lookup.
-
-### Usage Pattern
-```rust
-pub fn handle_instruction<'gc, T: VesOps<'gc>>(
-    ctx: &mut T,
-    instr: &Instruction,
-) -> StepResult {
-    let value = ctx.pop_i32();
-    ctx.push_i32(value * 2);
-    StepResult::Continue
-}
-```
 
 ## Assembly Isolation and Load Contexts
 

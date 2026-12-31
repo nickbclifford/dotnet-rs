@@ -1,9 +1,8 @@
 //! CIL instruction handlers for the .NET virtual machine.
 //!
-//! This module contains implementations of all Common Intermediate Language (CIL)
-//! instructions defined in the ECMA-335 specification (Partition III). Each handler
-//! manipulates the evaluation stack and execution state through the capability traits in
-//! [`crate::stack::ops`].
+//! This module implements Common Intermediate Language (CIL) instructions defined in
+//! ECMA-335 Partition III. The VM dispatches instructions with a
+//! [`VesContext`](crate::stack::VesContext).
 //!
 //! # Architecture
 //!
@@ -26,9 +25,9 @@
 //! `dotnet-macros`, which registers it with the
 //! [`InstructionRegistry`](crate::dispatch::InstructionRegistry). Operands named in the
 //! attribute pattern (for example `Branch(target)`) become extra parameters after `ctx`.
-//! Handlers are generic over the narrowest capability traits they need rather than the
-//! full [`VesOps`](crate::stack::ops::VesOps); [`stack_ops::duplicate`] (the `dup` opcode)
-//! only needs [`EvalStackOps`](crate::stack::ops::EvalStackOps).
+//! VM-local field handlers take `VesContext` directly. Standalone handlers such as
+//! [`stack_ops::duplicate`] (the `dup` opcode) can stay generic over a narrow capability
+//! such as [`EvalStackOps`](crate::stack::ops::EvalStackOps).
 //!
 //! Every handler returns a [`StepResult`](crate::StepResult), which tells the dispatch loop
 //! whether to advance, jump, enter or leave a frame, unwind an exception, yield, or stop

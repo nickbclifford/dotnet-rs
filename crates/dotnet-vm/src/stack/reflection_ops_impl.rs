@@ -5,10 +5,10 @@ use crate::{
         context::VesContext,
         ops::{
             IntrinsicDispatchOps, LoaderOps, ReflectionLookupOps, ThreadOps, VmCallOps,
-            VmLoaderOps, VmReflectionOps, VmResolutionOps, VmStaticsOps,
+            VmLoaderOps, VmReflectionOps, VmResolutionOps,
         },
     },
-    state::{ReflectionRegistry, SharedGlobalState, StaticStorageManager},
+    state::{ReflectionRegistry, SharedGlobalState},
     sync::Arc,
 };
 use dotnet_types::{
@@ -145,17 +145,6 @@ impl<'a, 'gc> VmLoaderOps for VesContext<'a, 'gc> {
     #[inline]
     fn shared(&self) -> &Arc<SharedGlobalState> {
         self.shared
-    }
-}
-
-impl<'a, 'gc> VmStaticsOps<'gc> for VesContext<'a, 'gc> {
-    #[inline]
-    fn statics(&self) -> &StaticStorageManager {
-        &self.shared.statics
-    }
-
-    fn start_static_field(&mut self, action: crate::stack::ops::StaticFieldAction) -> StepResult {
-        self.start_static_field_effect(action)
     }
 }
 

@@ -1,12 +1,11 @@
 //! Virtual Execution System (VES) operations and trait definitions.
 //!
-//! This module defines the trait hierarchy used by instruction handlers and intrinsics
-//! to interact with the VM state. This abstraction layer decouples the execution logic
-//! from the concrete `VesContext` implementation.
+//! These traits describe the capabilities generic instruction handlers and intrinsics
+//! use to interact with VM state.
 //!
 //! # Trait Hierarchy
 //!
-//! - [`VesOps`]: The unified trait that combines all other operational traits.
+//! - [`VesOps`]: Combined capabilities for intrinsic dispatch and VM helpers.
 //! - [`VmStackOps`]: VM-local stack operations (frame and slot access helpers).
 //! - [`VmCallOps`]: VM-local frame management and method dispatch operations.
 //! - [`RuntimeAsyncOps`]: Suspending and resuming the frames of runtime-async methods.
@@ -17,20 +16,20 @@
 //!
 //! # Usage
 //!
-//! Handlers and intrinsics bound their context parameter by the narrowest traits they use
-//! (for example `T: EvalStackOps<'gc>` or `T: TypedStackOps<'gc>`); `VesOps` is for code
-//! that genuinely needs the whole VM surface.
+//! Generic handlers and intrinsics use the narrowest bounds that cover their operations,
+//! such as `T: EvalStackOps<'gc>` or `T: TypedStackOps<'gc>`. VM-local handlers can take
+//! [`VesContext`](crate::stack::VesContext) directly.
 //!
 use crate::{
     ByteOffset, MethodInfo, ResolutionContext, StackSlotIndex, StepResult,
     resolver::VmResolverService,
     stack::StackFrame,
-    state::{ReflectionRegistry, SharedGlobalState, StaticStorageManager},
+    state::{ReflectionRegistry, SharedGlobalState},
     sync::Arc,
 };
 use dotnet_types::{
     TypeDescription,
-    error::{ExecutionError, MemoryAccessError, PointerDeserializationError, TypeResolutionError},
+    error::{ExecutionError, MemoryAccessError, TypeResolutionError},
     generics::{ConcreteType, GenericLookup},
     members::{FieldDescription, MethodDescription},
     runtime::RuntimeType,
@@ -38,11 +37,10 @@ use dotnet_types::{
 use dotnet_value::{
     StackValue,
     object::{Object as ObjectInstance, ObjectRef},
-    pointer::{ManagedPtrInfo, PointerOrigin},
+    pointer::PointerOrigin,
 };
 use dotnet_vm_data::frame_alloc::FrameAllocationError;
 use dotnetdll::prelude::{FieldSource, MethodSource, MethodType};
-use gc_arena::Mutation;
 
 pub use dotnet_runtime_memory::ops::HeapOps;
 pub use dotnet_vm_ops::ops::{
@@ -83,19 +81,6 @@ pub trait VmRawMemoryOps<'gc>: RawMemoryOps<'gc> {
     ) -> Result<std::ptr::NonNull<u8>, MemoryAccessError>;
 
     fn localloc(&mut self, size: usize) -> Result<std::ptr::NonNull<u8>, FrameAllocationError>;
-}
-
-/// Decodes serialized managed pointers through the CallStack-owned Heap cache.
-pub trait VmManagedPtrDecodeCacheOps<'gc> {
-    /// Reads one complete serialized pointer using a caller-owned, traced cache.
-    ///
-    /// The mutation token brands decoded Heap handles with the active arena
-    /// lifetime. FrameHome and Static bases are still resolved by the VM context.
-    fn read_managed_ptr_with_heap_cache(
-        &mut self,
-        source: &[u8],
-        gc: &Mutation<'gc>,
-    ) -> Result<ManagedPtrInfo<'gc>, PointerDeserializationError>;
 }
 
 pub trait VmResolutionOps<'gc>: ResolutionOps<'gc> {
@@ -374,11 +359,6 @@ pub struct StaticFieldAction {
     pub kind: StaticFieldKind,
 }
 
-pub trait VmStaticsOps<'gc> {
-    fn statics(&self) -> &StaticStorageManager;
-    fn start_static_field(&mut self, action: StaticFieldAction) -> StepResult;
-}
-
 pub trait VmCallOps<'gc>: CallArgumentBufferOps<'gc> {
     fn return_frame(&mut self) -> StepResult;
 
@@ -542,12 +522,10 @@ pub trait VesOps<'gc>:
     + VesInternals<'gc>
     + VmStackOps<'gc>
     + VmRawMemoryOps<'gc>
-    + VmManagedPtrDecodeCacheOps<'gc>
     + VmResolutionOps<'gc>
     + VmReflectionOps<'gc>
     + EnumInfoCacheOps<'gc>
     + VmLoaderOps
-    + VmStaticsOps<'gc>
     + ThreadOps
     + VmCallOps<'gc>
     + RuntimeAsyncOps<'gc>

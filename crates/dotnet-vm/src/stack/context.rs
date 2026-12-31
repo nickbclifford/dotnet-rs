@@ -21,8 +21,9 @@ use dotnet_value::{
     storage::FieldStorage,
 };
 use dotnet_vm_data::{AsyncEntry, AsyncReceiver, frame_homes::FrameHomeLayout};
+use dotnet_vm_ops::ops::MemoryOps;
 use dotnetdll::prelude::*;
-use gc_arena::{Collect, Mutation};
+use gc_arena::Collect;
 use std::ptr::NonNull;
 
 pub use dotnet_vm_data::{BasePointer, EvaluationStack, ExceptionState, FrameStack, PinnedLocals};
@@ -647,12 +648,21 @@ impl<'a, 'gc, 'resolver> ManagedPtrResolver<'resolver> for VesManagedPtrResolver
     }
 }
 
-impl<'a, 'gc> VmManagedPtrDecodeCacheOps<'gc> for VesContext<'a, 'gc> {
-    fn read_managed_ptr_with_heap_cache(
+impl<'gc> VesContext<'_, 'gc> {
+    /// Reads one complete serialized pointer using the CallStack's traced cache.
+    ///
+    /// Uses the active arena's mutation token to brand decoded Heap handles. The
+    /// resolver obtains the current bases of FrameHome and Static pointers.
+    ///
+    /// # Safety
+    ///
+    /// `source` must contain a complete, valid `ManagedPtr` encoding from live managed
+    /// storage. An encoded Heap handle must be live in this context's arena.
+    pub(crate) unsafe fn read_managed_ptr_with_heap_cache(
         &mut self,
         source: &[u8],
-        gc: &Mutation<'gc>,
     ) -> Result<ManagedPtrInfo<'gc>, dotnet_types::error::PointerDeserializationError> {
+        let gc = self.gc_with_token(&self.no_active_borrows_token());
         let resolver = VesManagedPtrResolver {
             frame_stack: &*self.frame_stack,
             parked_finalizer_caller: self.parked_finalizer_caller,
@@ -660,22 +670,24 @@ impl<'a, 'gc> VmManagedPtrDecodeCacheOps<'gc> for VesContext<'a, 'gc> {
             actor: self.thread_id().as_u64(),
             borrows: &self.static_storage_borrows,
         };
-        // SAFETY: F10.RawMemoryAccessValid — The field reader supplies one complete ManagedPtr encoding
-        // from live managed storage. The cache is rooted by this CallStack and
-        // GCArena::finish_cycle invalidates its serialized-handle keys after
-        // each collection epoch.
+        // SAFETY: F10.RawMemoryAccessValid — the caller supplies a complete encoding from live
+        // storage. The CallStack traces the cache, and GCArena::finish_cycle invalidates its
+        // serialized-handle keys after each collection epoch.
         unsafe {
             ManagedPtr::read_resolved_branded_with_heap_cache_unchecked(
                 source,
-                gc,
+                gc.mutation(),
                 &resolver,
                 self.heap_managed_ptr_decode_cache,
             )
         }
     }
-}
 
-impl<'a, 'gc> VesContext<'a, 'gc> {
+    #[inline]
+    pub(crate) fn statics(&self) -> &StaticStorageManager {
+        &self.shared.statics
+    }
+
     pub(crate) fn static_storage_for_metadata(
         &self,
         metadata: &StaticMetadata,
