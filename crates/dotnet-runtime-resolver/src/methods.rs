@@ -471,12 +471,11 @@ where
         Ok(None)
     }
 
-    pub fn resolve_virtual_method<Ctx: ResolverExecutionContext>(
+    pub fn resolve_virtual_method(
         &self,
         base_method: MethodDescription,
         this_type: TypeDescription,
         generics: &GenericLookup,
-        _ctx: &Ctx,
     ) -> Result<MethodDescription, TypeResolutionError> {
         // `callvirt` is used for both virtual and non-virtual instance calls.
         // For non-virtual members, dispatch target is the referenced method itself.

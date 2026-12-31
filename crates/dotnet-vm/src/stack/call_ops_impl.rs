@@ -741,12 +741,13 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
         known_argument_count: Option<usize>,
     ) -> StepResult {
         let _gc = self.gc;
-        let signature = method.signature();
-        let argument_count = known_argument_count
-            .unwrap_or_else(|| signature.parameters.len() + usize::from(signature.instance));
-        debug_assert_eq!(
-            argument_count,
+        let signature_argument_count = || {
+            let signature = method.signature();
             signature.parameters.len() + usize::from(signature.instance)
+        };
+        let argument_count = known_argument_count.unwrap_or_else(signature_argument_count);
+        debug_assert!(
+            known_argument_count.is_none() || argument_count == signature_argument_count()
         );
         let destination = match self.invocation_destination_for_count(argument_count) {
             Ok(destination) => destination,
@@ -1247,15 +1248,17 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
         lookup: GenericLookup,
         destination: dotnet_vm_data::FrameReturnDestination,
     ) -> Option<StepResult> {
-        if !method.signature().instance
+        let signature = method.signature();
+        if !signature.instance
             || !method.method().virtual_member
             || !method.method().abstract_member
         {
             return None;
         }
 
-        let num_args = 1 + method.signature().parameters.len();
-        let this_value = self.peek_stack_at(num_args - 1);
+        let receiver_offset = signature.parameters.len();
+        let num_args = 1 + receiver_offset;
+        let this_value = self.peek_stack_at(receiver_offset);
         let this_type = match this_value {
             StackValue::ObjectRef(ObjectRef(None)) => {
                 self.drop_top(num_args);
@@ -1264,7 +1267,7 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
                 );
             }
             StackValue::ObjectRef(ObjectRef(Some(o))) => {
-                match self.current_context().get_heap_description(o) {
+                match self.resolver().get_heap_description(o) {
                     Ok(v) => v,
                     Err(e) => return Some(StepResult::Error(e.into())),
                 }
@@ -1280,13 +1283,12 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
         };
 
         let mut dispatch_lookup = lookup;
-        self.merge_receiver_lookup_for_virtual_dispatch(&method, &mut dispatch_lookup);
+        self.merge_receiver_lookup_for_virtual_dispatch(receiver_offset, &mut dispatch_lookup);
 
         let resolved = match self.resolver().resolve_virtual_method(
             method.clone(),
             this_type,
             &dispatch_lookup,
-            &self.current_context(),
         ) {
             Ok(v) => v,
             Err(e) => {
@@ -1309,7 +1311,7 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
         self.rebind_lookup_to_resolved_method(&mut dispatch_lookup, &resolved);
         #[cfg(test)]
         crate::dispatch::ABSTRACT_REDIRECTS.with(|count| count.set(count.get() + 1));
-        let has_return = method.signature().return_type.1.is_some();
+        let has_return = signature.return_type.1.is_some();
         Some(self.queue_redirect_with_contract(
             resolved,
             dispatch_lookup,
@@ -1358,8 +1360,6 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
         dispatch_label: &str,
         dispatch_fn: fn(&mut Self, MethodDescription, GenericLookup, usize) -> StepResult,
     ) -> StepResult {
-        let context = self.current_context();
-
         tracing::debug!(
             "{}: pre_resolved={}, this_type={:?}",
             dispatch_label,
@@ -1369,6 +1369,7 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
 
         let (resolved, mut lookup) = match target {
             UnifiedDispatchTarget::Source(source) => {
+                let context = self.current_context();
                 match self.resolver().find_generic_method(source, &context) {
                     Ok(MethodTokenTarget::Method(method, lookup)) => (method, lookup),
                     // The VES runs an accessor in place, so there is no frame to push or, for a
@@ -1393,7 +1394,10 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
         }
 
         if this_type.is_some() {
-            self.merge_receiver_lookup_for_virtual_dispatch(&resolved, &mut lookup);
+            self.merge_receiver_lookup_for_virtual_dispatch(
+                resolved_signature.parameters.len(),
+                &mut lookup,
+            );
         }
 
         let had_receiver = this_type.is_some();
@@ -1404,12 +1408,10 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
             if vmt_dispatch_shadow_enabled() {
                 crate::resolver::take_vmt_cache_hit();
             }
-            match self.resolver().resolve_virtual_method(
-                resolved.clone(),
-                this_type,
-                &lookup,
-                &context,
-            ) {
+            match self
+                .resolver()
+                .resolve_virtual_method(resolved.clone(), this_type, &lookup)
+            {
                 Ok(v) => {
                     #[cfg(feature = "validation-all")]
                     if vmt_dispatch_shadow_enabled() && crate::resolver::take_vmt_cache_hit() {
@@ -1418,7 +1420,6 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
                                 resolved.clone(),
                                 this_type,
                                 &lookup,
-                                &context,
                             )
                         })
                         .expect("uncached VMT resolution failed during dispatch shadow check");
@@ -1492,14 +1493,13 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
 
     fn merge_receiver_lookup_for_virtual_dispatch(
         &self,
-        resolved: &MethodDescription,
+        receiver_offset: usize,
         lookup: &mut GenericLookup,
     ) {
         // Virtual/interface calls can originate from non-generic call sites (e.g. IEnumerator)
         // while the receiver object itself is a closed generic type. Preserve that receiver
         // generic context for downstream field/type resolution when caller lookup is empty.
-        let num_args = 1 + resolved.signature().parameters.len();
-        let this_value = self.peek_stack_at(num_args - 1);
+        let this_value = self.peek_stack_at(receiver_offset);
 
         let receiver_lookup = match this_value {
             StackValue::ObjectRef(ObjectRef(Some(obj))) => {
@@ -1518,7 +1518,7 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
             // Preserve them even when the caller already has same-arity type generics from an
             // unrelated generic context (e.g. Expression<TDelegate>), otherwise `typeof(!0)` in
             // the callee can resolve against the caller and leak incorrect runtime types.
-            lookup.set_type_generics(receiver_lookup.type_generics.clone());
+            lookup.set_type_generics(receiver_lookup.type_generics);
         }
     }
 

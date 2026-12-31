@@ -1979,12 +1979,10 @@ impl<'gc> NativeBackend<'gc> for Adapter<'_, '_, 'gc> {
             if !receiver_generics.type_generics.is_empty() {
                 generics.set_type_generics(receiver_generics.type_generics);
             }
-            method = self.context.resolver().resolve_virtual_method(
-                method,
-                this_type,
-                &generics,
-                &self.context.current_context(),
-            )?;
+            method = self
+                .context
+                .resolver()
+                .resolve_virtual_method(method, this_type, &generics)?;
             let arity = method.parent.definition().generic_parameters.len();
             if arity == 0 {
                 generics.set_type_generics(Vec::new().into());

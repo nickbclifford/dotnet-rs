@@ -1368,7 +1368,6 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
 
         if let Some(instance) = instance {
             self.local.heap.processing_finalizer.set(true);
-            let ctx = self.current_context();
 
             if self.tracer_enabled() {
                 let ptr = instance
@@ -1415,7 +1414,7 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
 
                         Some((
                             self.resolver()
-                                .resolve_virtual_method(method_desc, obj_type, &generics, &ctx)
+                                .resolve_virtual_method(method_desc, obj_type, &generics)
                                 .expect("Failed to resolve finalizer"),
                             generics,
                         ))

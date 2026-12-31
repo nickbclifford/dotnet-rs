@@ -2,7 +2,6 @@ use crate::{
     StepResult,
     instructions::NULL_REF_MSG,
     layout::type_layout,
-    resolution::TypeResolutionExt,
     stack::{
         ops::{UnifiedDispatchTarget, VesOps, VmCallOps, VmLoaderOps, VmResolutionOps},
         receiver_object_generics,
@@ -65,39 +64,26 @@ pub fn call<'gc, T: VmCallOps<'gc>>(
     }
 }
 
-/// Runs `source` if it names an array accessor, without `Address`'s element type check. The
-/// prefix is only valid on `Address` (ECMA-335 III.2.3); on any other method it has nothing to
-/// change, and the caller runs the call as if it were not there.
-fn call_readonly_accessor<'gc, T: VesOps<'gc>>(
-    ctx: &mut T,
-    source: &MethodSource,
-) -> Option<StepResult> {
-    match ctx
-        .resolver()
-        .find_generic_method(source, &ctx.current_context())
-    {
-        Ok(MethodTokenTarget::ArrayAccessor(target)) => {
-            Some(call_accessor(ctx, &target, ElementTypeCheck::Skipped))
-        }
-        Ok(MethodTokenTarget::Method(..)) => None,
-        Err(error) => Some(StepResult::Error(error.into())),
-    }
-}
-
 #[dotnet_instruction(CallReadonly(param0))]
 pub fn call_readonly<'gc, T: VesOps<'gc>>(ctx: &mut T, param0: &MethodSource) -> StepResult {
-    match call_readonly_accessor(ctx, param0) {
-        Some(result) => result,
-        None => ctx.unified_dispatch(UnifiedDispatchTarget::Source(param0), None),
+    // ECMA-335 III.2.3 gives the prefix meaning only for array Address.
+    let target = dotnet_vm_ops::vm_try!(
+        ctx.resolver()
+            .find_generic_method(param0, &ctx.current_context())
+    );
+    match target {
+        MethodTokenTarget::ArrayAccessor(target) => {
+            call_accessor(ctx, &target, ElementTypeCheck::Skipped)
+        }
+        MethodTokenTarget::Method(method, lookup) => {
+            ctx.unified_dispatch(UnifiedDispatchTarget::Resolved(method, lookup), None)
+        }
     }
 }
 
 #[dotnet_instruction(CallVirtualReadonly(param0))]
 pub fn callvirt_readonly<'gc, T: VesOps<'gc>>(ctx: &mut T, param0: &MethodSource) -> StepResult {
-    match call_readonly_accessor(ctx, param0) {
-        Some(result) => result,
-        None => dispatch_callvirt(ctx, param0, false),
-    }
+    dispatch_callvirt(ctx, param0, false, ElementTypeCheck::Skipped)
 }
 
 #[dotnet_instruction(CallIndirect { param0, tail_call })]
@@ -178,9 +164,10 @@ pub fn calli<'gc, T: VesOps<'gc>>(
     let Some((method, lookup)) = target else {
         return unsupported();
     };
-    if method.signature().calling_convention != CallingConvention::Default
-        || method.signature().explicit_this
-        || method.signature().varargs.is_some()
+    let method_signature = method.signature();
+    if method_signature.calling_convention != CallingConvention::Default
+        || method_signature.explicit_this
+        || method_signature.varargs.is_some()
     {
         return unsupported();
     }
@@ -204,7 +191,7 @@ pub fn calli<'gc, T: VesOps<'gc>>(
         &signature,
         Some(current.generics),
         &method.resolution(),
-        method.signature(),
+        method_signature,
         Some(&lookup),
     ) {
         return unsupported();
@@ -222,25 +209,25 @@ fn dispatch_callvirt<'gc, T: VesOps<'gc>>(
     ctx: &mut T,
     param0: &MethodSource,
     tail_call: bool,
+    element_type_check: ElementTypeCheck,
 ) -> StepResult {
-    // Determine number of arguments to extract this_type
-    let target = dotnet_vm_ops::vm_try!(
-        ctx.resolver()
-            .find_generic_method(param0, &ctx.current_context())
-    );
+    let resolver = ctx.resolver();
+    let target =
+        dotnet_vm_ops::vm_try!(resolver.find_generic_method(param0, &ctx.current_context()));
     let (base_method, lookup) = match target {
         MethodTokenTarget::Method(method, lookup) => (method, lookup),
         MethodTokenTarget::ArrayAccessor(target) => {
-            return call_accessor(ctx, &target, ElementTypeCheck::Exact);
+            return call_accessor(ctx, &target, element_type_check);
         }
     };
-    if base_method.signature().calling_convention == CallingConvention::Vararg {
+    let signature = base_method.signature();
+    if signature.calling_convention == CallingConvention::Vararg {
         return ctx.throw_by_name_with_message(
             "System.InvalidProgramException",
             "Vararg calling convention not supported.",
         );
     }
-    let num_args = 1 + base_method.signature().parameters.len();
+    let num_args = 1 + signature.parameters.len();
     let this_value = ctx.peek_stack_at(num_args - 1);
 
     // Extract runtime type from this argument (value types are passed as managed pointers - I.8.9.7)
@@ -251,7 +238,7 @@ fn dispatch_callvirt<'gc, T: VesOps<'gc>>(
             return ctx.throw_by_name_with_message("System.NullReferenceException", NULL_REF_MSG);
         }
         StackValue::ObjectRef(ObjectRef(Some(o))) => {
-            dotnet_vm_ops::vm_try!(ctx.current_context().get_heap_description(o))
+            dotnet_vm_ops::vm_try!(resolver.get_heap_description(o))
         }
         StackValue::ManagedPtr(m) => m.inner_type(),
         rest => {
@@ -260,16 +247,11 @@ fn dispatch_callvirt<'gc, T: VesOps<'gc>>(
         }
     };
 
+    let target = UnifiedDispatchTarget::Resolved(base_method, lookup);
     if tail_call {
-        ctx.unified_dispatch_tail(
-            UnifiedDispatchTarget::Resolved(base_method, lookup),
-            Some(this_type),
-        )
+        ctx.unified_dispatch_tail(target, Some(this_type))
     } else {
-        ctx.unified_dispatch(
-            UnifiedDispatchTarget::Resolved(base_method, lookup),
-            Some(this_type),
-        )
+        ctx.unified_dispatch(target, Some(this_type))
     }
 }
 
@@ -277,14 +259,14 @@ fn dispatch_callvirt<'gc, T: VesOps<'gc>>(
 pub fn callvirt<'gc, T: VesOps<'gc>>(ctx: &mut T, param0: &MethodSource) -> StepResult {
     // Use unified dispatch pipeline for virtual calls
     // Only inspect `this` from the current stack state; avoid pop/push argument churn.
-    dispatch_callvirt(ctx, param0, false)
+    dispatch_callvirt(ctx, param0, false, ElementTypeCheck::Exact)
 }
 
 #[dotnet_instruction(CallVirtualTail(param0))]
 pub fn callvirt_tail<'gc, T: VesOps<'gc>>(ctx: &mut T, param0: &MethodSource) -> StepResult {
     // Tail-prefixed callvirt: extract runtime this type (and perform null check), then request
     // tail dispatch.
-    dispatch_callvirt(ctx, param0, true)
+    dispatch_callvirt(ctx, param0, true, ElementTypeCheck::Exact)
 }
 
 #[dotnet_instruction(CallConstrained(constraint, source))]
@@ -311,11 +293,12 @@ fn dispatch_constrained_static<'gc, T: VmCallOps<'gc> + VmResolutionOps<'gc> + V
     source: &MethodSource,
     tail_call: bool,
 ) -> StepResult {
-    let constraint_type = dotnet_vm_ops::vm_try!(ctx.current_context().make_concrete(constraint));
-    let target = dotnet_vm_ops::vm_try!(
-        ctx.resolver()
-            .find_generic_method(source, &ctx.current_context())
-    );
+    let (constraint_type, target) = {
+        let current = ctx.current_context();
+        let constraint_type = dotnet_vm_ops::vm_try!(current.make_concrete(constraint));
+        let target = dotnet_vm_ops::vm_try!(ctx.resolver().find_generic_method(source, &current));
+        (constraint_type, target)
+    };
     let (method, lookup) = match target {
         MethodTokenTarget::Method(method, lookup) => (method, lookup),
         MethodTokenTarget::ArrayAccessor(target) => {
@@ -400,7 +383,8 @@ fn dispatch_constrained_virtual<'gc, T: VesOps<'gc>>(
     };
 
     // Pop all arguments (this + parameters)
-    let num_args = 1 + base_method.signature().parameters.len();
+    let base_signature = base_method.signature();
+    let num_args = 1 + base_signature.parameters.len();
     ctx.pop_call_args_into_buffer(num_args);
     let mut args = std::mem::take(ctx.call_args_buffer_mut());
 
@@ -428,9 +412,7 @@ fn dispatch_constrained_virtual<'gc, T: VesOps<'gc>>(
     // Determine dispatch strategy based on constraint type. Each branch yields the
     // resolved method plus the generic lookup the callee frame must run under.
     let (method, dispatch_lookup) = if dotnet_vm_ops::vm_try!(
-        constraint_type
-            .clone()
-            .is_value_type(&ctx.current_context())
+        ctx.resolver().is_value_type(constraint_type)
     ) {
         // Value type: check for direct override first. A support stub declares only part of
         // its type, so an override it lacks may still exist on the CoreLib definition it
@@ -439,7 +421,7 @@ fn dispatch_constrained_virtual<'gc, T: VesOps<'gc>>(
             ctx.loader().find_method_in_type_internal(
                 declaring,
                 &base_method.method().name,
-                base_method.signature(),
+                base_signature,
                 base_method.resolution(),
                 Some(&lookup),
                 Some(&constraint_lookup),
@@ -455,7 +437,7 @@ fn dispatch_constrained_virtual<'gc, T: VesOps<'gc>>(
         if let Some(overriding_method) = overriding_method {
             // Value type has its own implementation: run it under the constraint
             // type's instantiation.
-            (Ok(overriding_method), constraint_lookup.clone())
+            (Ok(overriding_method), constraint_lookup)
         } else {
             // No override: box the value and use base implementation
             let m = dotnet_vm_ops::vm_try!(args[0].try_as_managed_ptr());
@@ -464,9 +446,8 @@ fn dispatch_constrained_virtual<'gc, T: VesOps<'gc>>(
                     .throw_by_name_with_message("System.NullReferenceException", NULL_REF_MSG);
             }
 
-            let constraint_concrete = dotnet_vm_ops::vm_try!(ctx.make_concrete(constraint));
             let layout = dotnet_vm_ops::vm_try!(type_layout(
-                constraint_concrete.clone(),
+                constraint_type_source.clone(),
                 &ctx.current_context()
             ));
 
@@ -496,12 +477,9 @@ fn dispatch_constrained_virtual<'gc, T: VesOps<'gc>>(
             args[0] = StackValue::ObjectRef(boxed);
             let this_type = dotnet_vm_ops::vm_try!(ctx.get_heap_description(boxed));
             let dispatch_lookup = merge_receiver_type_generics_into_lookup(&lookup, boxed);
-            let resolved = ctx.resolver().resolve_virtual_method(
-                base_method,
-                this_type,
-                &dispatch_lookup,
-                &ctx.current_context(),
-            );
+            let resolved =
+                ctx.resolver()
+                    .resolve_virtual_method(base_method, this_type, &dispatch_lookup);
             (resolved, dispatch_lookup)
         }
     } else {
@@ -579,12 +557,9 @@ fn dispatch_constrained_virtual<'gc, T: VesOps<'gc>>(
         // dispatches `ToString` to the receiver's override.
         let this_type = dotnet_vm_ops::vm_try!(ctx.get_heap_description(obj_ref));
         let dispatch_lookup = merge_receiver_type_generics_into_lookup(&lookup, obj_ref);
-        let resolved = ctx.resolver().resolve_virtual_method(
-            base_method,
-            this_type,
-            &dispatch_lookup,
-            &ctx.current_context(),
-        );
+        let resolved =
+            ctx.resolver()
+                .resolve_virtual_method(base_method, this_type, &dispatch_lookup);
         (resolved, dispatch_lookup)
     };
 

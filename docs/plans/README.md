@@ -428,11 +428,11 @@ Evidence and IDs (p01…, R01…) are defined in the
 - **Cast cost:** a cached `castclass`/`isinst` still normalises both types and probes two caches
   (about 5,000 instructions in a release build). `stelem` avoids it with a per-thread memo in
   `instructions/objects/arrays.rs`; the casts themselves have no such front.
-- **Per-call resolution contexts:** `VesContext::current_context` clones the resolution state,
-  source resolution, owner type and method on every call, and one `callvirt` builds three
-  contexts. It is 1.8% mean inclusive over the 29 `end_to_end` captures of 2026-12-24 (3.8% at
-  most), and dropping each context's `Arc<ResolutionShared>` is another 1.1%
-  ([closeout review](evidence/36-closeout-review.md#re-capture-and-cache-hit-batch-2026-12-24)).
+- **Per-call resolution contexts:** Ordinary `callvirt` now builds one `ResolutionContext` for
+  token lookup. The heap and virtual method lookups use the resolver directly. The remaining
+  context still clones the shared state and the method descriptor. The
+  [December 24 profile](evidence/36-closeout-review.md#re-capture-and-cache-hit-batch-2026-12-24)
+  measured the previous path, which built three contexts.
   The type-name half of this entry is done: comparisons against a literal use
   `TypeDescription::has_type_name`. `type_name()` still formats for the callers that look the
   name up (`is_type_or_ancestor_named`, `reflection_index_field`, `Ancestors`), about 1% together.

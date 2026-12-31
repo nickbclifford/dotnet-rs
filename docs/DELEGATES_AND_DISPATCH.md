@@ -143,13 +143,13 @@ throw `NotSupportedException`.
 
 ### Virtual Dispatch Algorithm (`callvirt` in `instructions/calls.rs`)
 
-1. **Resolve**: `dispatch_callvirt` resolves the base method with `find_generic_method` (a vararg target throws `InvalidProgramException`; an array accessor runs in place, see below).
-2. **Peek receiver**: it reads `this` with `peek_stack_at(num_args - 1)`; arguments stay on the stack.
-3. **Null Check**: If `this` is a null `ObjectRef`, it drops the arguments and throws `System.NullReferenceException` (a non-reference receiver is a type error).
-4. **Type Extraction**: The runtime type of `this` is taken from its heap descriptor, or from the managed pointer's `inner_type` for value types.
-5. **Unified Dispatch**: it calls `ctx.unified_dispatch(UnifiedDispatchTarget::Resolved(base_method, lookup), Some(this_type))` (or `unified_dispatch_tail` under `tail.`).
-6. **Resolution**: `unified_dispatch_common` calls `resolve_virtual_method`, which walks the inheritance chain and interface implementation tables for the most-derived implementation; the result is cached in the VMT cache (the key includes the generic lookup).
-7. **Execution**: the resolved method goes to `dispatch_method_with_arguments` (or `dispatch_method_tail`) and on to `dispatch_resolved_method`.
+1. `dispatch_callvirt` builds the caller's resolution context once for `find_generic_method`. A vararg target throws `InvalidProgramException`. An array accessor runs in place.
+2. The handler reads `this` below the method arguments and leaves the arguments on the stack.
+3. If `this` is a null `ObjectRef`, it drops the arguments and throws `System.NullReferenceException` (a non-reference receiver is a type error).
+4. The runtime type of `this` is taken from its heap descriptor, or from the managed pointer's `inner_type` for value types.
+5. The handler calls `ctx.unified_dispatch(UnifiedDispatchTarget::Resolved(base_method, lookup), Some(this_type))` (or `unified_dispatch_tail` under `tail.`).
+6. `resolve_virtual_method` returns a nonvirtual target directly. For a virtual target the resolver uses the receiver type and generic lookup to find the most-derived implementation and caches the result in the VMT.
+7. The resolved method goes to `dispatch_method_with_arguments` (or `dispatch_method_tail`) and on to `dispatch_resolved_method`.
 
 *Note on Constrained Calls*: `callvirt` prefixed with `constrained.` uses `callvirt_constrained` to avoid boxing value types if they directly implement the method. It checks for a direct override before falling back to boxing and virtual dispatch.
 
@@ -217,15 +217,17 @@ The `MethodSource` enum (from the `dotnetdll` crate) represents an unresolved me
 
 `VesContext::unified_dispatch(target: UnifiedDispatchTarget, this_type: Option<TypeDescription>)`
 (declared in `stack/ops.rs`, implemented in `stack/call_ops_impl.rs`) resolves ordinary method
-calls. `UnifiedDispatchTarget` is `Source(&MethodSource)` or `Resolved(MethodDescription, GenericLookup)`;
-`call` passes `Source`, while `callvirt` and `calli` pass `Resolved`. The shared
-`unified_dispatch_common`:
-1. Resolves a `Source` with `find_generic_method`. An array accessor runs in place and returns here.
-2. Throws `InvalidProgramException` for the vararg calling convention.
-3. If `this_type` is provided, merges the receiver's generic arguments into the lookup, performs
+calls. `UnifiedDispatchTarget` is `Source(&MethodSource)` or `Resolved(MethodDescription, GenericLookup)`.
+An ordinary `call` passes `Source`. The `callvirt`, managed `calli` and `readonly.` handlers
+pass the method they already resolved. This avoids rebuilding the caller's resolution context
+or looking up the same token twice. Both paths use `unified_dispatch_common` to dispatch the call.
+
+1. Resolve a `Source` with `find_generic_method`. An array accessor runs in place and returns here.
+2. Throw `InvalidProgramException` for the vararg calling convention.
+3. If `this_type` is provided, merge the receiver's generic arguments into the lookup, perform
    virtual dispatch via `resolve_virtual_method` (an interface method the receiver does not
-   implement throws `InvalidCastException`), and rebinds the lookup to the resolved method.
-4. Forwards to `dispatch_method_with_arguments` (or `dispatch_method_tail` for `unified_dispatch_tail`),
+   implement throws `InvalidCastException`), and rebind the lookup to the resolved method.
+4. Forward to `dispatch_method_with_arguments` (or `dispatch_method_tail` for `unified_dispatch_tail`),
    which reach `dispatch_resolved_method`.
 
 ### Array Accessors

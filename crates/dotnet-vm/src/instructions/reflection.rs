@@ -54,8 +54,7 @@ pub fn ldvirtftn<'gc, T: VesOps<'gc>>(
     let resolved_method = dotnet_vm_ops::vm_try!(ctx.resolver().resolve_virtual_method(
         base_method,
         this_type,
-        &lookup,
-        &ctx.current_context()
+        &lookup
     ));
 
     // Enrich the stored lookup with the receiver's instantiated type generics and rebind to
