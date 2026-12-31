@@ -1,6 +1,7 @@
 # Trace storage through its reference slots only
 
-**Status:** In progress. Slices 1 and 2 implemented. [Measurements and Miri results](evidence/45-collector-raw-tracing.md).
+**Status:** In progress. Implementation and local checks are complete. CI confirmation and
+the [allocation benchmark review](evidence/45-collector-raw-tracing.md#allocation-repeat) remain open.
 **Outcome:** A collection reads the reference slots of objects, arrays, statics and frame homes, and forms no Rust
 reference to any other byte of them. The Miri tests in [slice 2](#slices), in which another thread writes to a field beside a
 reference during a trace, report a data race before the change and pass after it.
@@ -9,11 +10,12 @@ reference during a trace, report a data race before the change and pass after it
 
 ## Problem before slice 2
 
-Since plan 44 a thread in native code counts as stopped, and a collector traces its arena while the call runs. Native code
-can write to a block at the same moment as the collector traces it. The collector uses only the reference slots of the block, but it reaches them
-through a `&[u8]` over all of it. In Rust's memory model that is a read of the whole block, and a data race with the write.
+Since plan 44, the collector can trace a thread's arena while a native call is still
+running. The old collector read the reference slots through a shared slice of the
+whole block. In Rust's memory model, creating that slice read every byte and raced
+with native writes to adjacent fields.
 
-These places form such a reference, from reading the code:
+The old collector formed these shared slices.
 
 | Storage | Where | Extent of the reference |
 |---|---|---|
@@ -22,7 +24,7 @@ These places form such a reference, from reading the code:
 | Arrays | `Vector::trace` (`crates/dotnet-value/src/object/types.rs`) | From each element to the end of the array. An array without references returns before it reads |
 | Frame homes of locals and arguments | `FrameHomes::trace` (`crates/dotnet-vm-data/src/frame_homes.rs`) | The whole block, if it has a reference |
 
-`GcDesc::trace`, `FieldLayoutManager::trace` and `LayoutManager::trace` (`crates/dotnet-value/src/layout.rs`) take the slice and cut it
+`GcDesc::trace`, `FieldLayoutManager::trace` and `LayoutManager::trace` (`crates/dotnet-value/src/layout.rs`) took the slice and cut it
 into smaller ones, each reaching to the end of the block.
 
 **How native code gets such an address.** `marshal_argument` (`crates/dotnet-pinvoke/src/call.rs`) passes the payload address of
@@ -30,18 +32,18 @@ an object argument and the target address of a `ref` argument. The target can be
 `ref_out_arguments_42` does this for `ref box.Whole` and `ref whole`. A `fixed` pointer arrives as a plain address, and
 its object can belong to another thread.
 
-**A native call does not have to be in progress.** A native library can keep the address of a pinned buffer and write to it from a
+**A native call need not be in progress.** A native library can keep the address of a pinned buffer and write to it from a
 thread of its own after the call has returned. The VM does not know that thread, so no stop covers it. This also applies without
-`multithreading`, where the collector runs between turns of the executor. It follows from the code; no program was tried.
+`multithreading`, where the collector runs between turns of the executor. This case follows from the code and has no fixture.
 
 **Reproduced under Miri.** With and without `multithreading`, a test placed an object reference at offset zero and
 an `int` at offset eight. One thread wrote a byte of the integer while the other called `FieldStorage::trace`.
 Miri reported a data race at offset eight between the trace's retag read and the non-atomic write.
 
-The Miri test of plan 44,
-`a_lent_arena_is_swept_while_native_code_writes_to_its_buffer` (`crates/dotnet-vm/src/lent_arena_tests.rs`), misses the race because its buffer
-is a `byte[]`. `Vector::trace` returns at `is_or_contains_refs` for that element type and never touches the storage. An object
-with one `int` field would have been enough, since `FieldStorage::trace` forms the slice before it looks at the layout.
+The original Miri test of plan 44,
+`a_lent_arena_is_swept_while_native_code_writes_to_its_buffer` (`crates/dotnet-vm/src/lent_arena_tests.rs`), missed the race because its only buffer
+was a `byte[]`. `Vector::trace` returns at `is_or_contains_refs` for that element type and never touches the storage. The old `FieldStorage::trace` formed the slice before looking at the layout,
+so an object containing only an `int` was also affected.
 
 ### What was checked and is not affected
 
@@ -60,7 +62,7 @@ with one `int` field would have been enough, since `FieldStorage::trace` forms t
 
 `ThreadSafeLock` (a `parking_lot::RwLock`, or `gc_arena::lock::RefLock` without `multithreading`) guards `ObjectInner`. Its
 `trace` takes a read lock. `FieldStorage` has a second lock around the descriptor of its buffer, which
-`raw_data_unsynchronized` skips. The payload is a separate `Vec<u8>` or `RawBlock` allocation. The `UnsafeCell` in either lock covers the
+the old `raw_data_unsynchronized` skipped. The payload is a separate `Vec<u8>` or `RawBlock` allocation. The `UnsafeCell` in either lock covers the
 descriptor and does not extend to the payload, so `&[u8]` promises that the bytes do not change.
 
 Before plan 44 a native call held a read lock on each object argument and ran inside the arena mutation, so no
@@ -77,8 +79,8 @@ collection could overlap it. Now the locks are free, and native code never took 
 - **Native code, by layout:** a valid layout has no byte that is both. The layout factory refuses an explicit layout in which a
   reference overlaps another field, apart from `MethodTable` types in `System.Runtime.CompilerServices`, where it logs a warning.
 
-The comment in `FieldStorage::trace` says that native code does not write to references. That is an assumption that nothing enforces. If it
-is broken, the slot holds a forged pointer, and the next trace fails whether the write overlapped it or not
+The native boundary assumes that native code leaves reference slots intact (`F11.NativeWritesNoReferences`).
+Writing an invalid pointer into a slot can break the next collection even if the write finishes before the trace
 ([decision 1](#decisions-for-the-maintainer)).
 
 ## Scope
@@ -150,7 +152,7 @@ array paths panic. Both keep doing that.
 ### Provenance
 
 The repository cannot use strict provenance; Miri runs Tree Borrows ([R13](../pointer-provenance/INVENTORY.md#finding-to-work-map)).
-The design converts no pointer to an integer:
+Tracing preserves the provenance of the stored reference.
 
 - The base comes from the `Vec` or `RawBlock` that owns the allocation. `slot` derives its address with `wrapping_add` after checking the range. Native code gets an address
   derived from the same base (`raw_data_ptr`, `observe_data_base_for_pointer`, `RawBlock::ptr_at`).
@@ -159,19 +161,15 @@ The design converts no pointer to an integer:
 
 ### Soundness argument
 
-`F1.StwParked` excludes managed writers. The new part is about native code, and it gets a row of its own in
-`docs/INVARIANT_REGISTRY.md`, `F11.NativeWritesNoReferences`: native code does not write to a reference slot of a block that the
-collector traces. Its enforcement column says "nothing — assumed" and names the arguments listed above. The `SAFETY` comments of the
-three `TracedBlock::new` calls cite it. The sentence about the known gap leaves `F1.StwParked`.
+`F1.StwParked` excludes managed writers. The collector also assumes that native code
+leaves reference slots intact. The [registry](../INVARIANT_REGISTRY.md) records that
+assumption as `F11.NativeWritesNoReferences`. The three `TracedBlock::new` calls cite it.
 
 ### Cost
 
-Tracing is hot. Per slot, the design replaces a slice operation with its length check by an addition with a length check, and the
-decoder checks the length of an array whose size is a constant. An object without references no longer forms a slice. I expect no
-measurable change. This is an inference from the code.
-
-`runtime_primitives/vector_trace_i32` cannot show a change, because it traces an array without references. Slice 1 adds benchmarks that can.
-The gate is wall time of interleaved builds. Instruction counts may explain a difference and do not decide.
+The [measurements](evidence/45-collector-raw-tracing.md#trace-time) compare the two
+collector implementations. A trace of one object with one reference and an integer
+cost about 0.2 ns more. Primitive arrays still return before building a block.
 
 ### Alternatives
 
