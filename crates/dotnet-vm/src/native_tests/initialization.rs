@@ -693,11 +693,13 @@ fn native_initializer_failure_is_published_with_original_inner() {
                     .failed_exception(subject, &GenericLookup::default(), gc)
                     .expect("cached failure");
                 let inner = cached.as_object(|object| {
-                    object
+                    let field = object
                         .instance_storage
                         .field::<ObjectRef>(exception_type, "_innerException")
-                        .unwrap()
-                        .read()
+                        .unwrap();
+                    // SAFETY: F1.GcHandleRooted — the cached exception is a traced static root
+                    // and this field retains its inner exception.
+                    unsafe { field.read_reference() }
                 });
                 // SAFETY: F1.GcHandleRooted — the active arena mutation confines the witness to this operation.
                 let original = unsafe { engine.stack.shared.gc_handles.get(0) }.unwrap().0;
@@ -1508,10 +1510,11 @@ fn native_initializer_failure_survives_owner_retirement_and_collection() {
             self.0.shutdown_workers();
         }
     }
-    let (initial, exception_type) = boundary_executor_with_initializer(false, true);
+    let (initial, exception_type) = boundary_executor_with_initializer(true, true);
     let shared = initial.shared.clone();
     let _shutdown = Shutdown(shared.clone());
     let mut executor = initial;
+    let receiver = executor.thread_id;
     let subject = initializer_test_subject(&executor, "RetiredFailureSubject");
     let caller = executor
         .with_arena(|arena| {
@@ -1609,6 +1612,30 @@ fn native_initializer_failure_survives_owner_retirement_and_collection() {
     }
     executor.perform_full_gc().unwrap();
     executor.perform_full_gc().unwrap();
+    // Give the waiter a cached failure without a stack trace so it must write one
+    // into the exception object whose owner has retired.
+    executor
+        .with_arena(|arena| {
+            arena.mutate_root(|gc, engine| {
+                // SAFETY: F1.GcHandleRooted — the engine remains the live arena root.
+                let gc = unsafe { test_gc_handle(gc, engine) };
+                let cached = engine
+                    .stack
+                    .shared
+                    .statics
+                    .failed_exception(subject, &GenericLookup::default(), gc)
+                    .unwrap();
+                cached.as_object(|object| {
+                    let field = object
+                        .instance_storage
+                        .field::<ObjectRef>(exception_type, "_stackTraceString")
+                        .unwrap();
+                    // SAFETY: F1.GcHandleRooted — null adds no reference needing a barrier.
+                    unsafe { field.write_reference(ObjectRef(None)) };
+                });
+            })
+        })
+        .unwrap();
     let result = resume(&mut executor);
     assert!(
         matches!(result, StepResult::MethodThrew(ref exception) if exception.type_name == "System.TypeInitializationException"),
@@ -1626,14 +1653,23 @@ fn native_initializer_failure_survives_owner_retirement_and_collection() {
                     .statics
                     .failed_exception(subject, &GenericLookup::default(), gc)
                     .unwrap();
-                let inner = cached.as_object(|object| {
-                    object
-                        .instance_storage
-                        .field::<ObjectRef>(exception_type, "_innerException")
-                        .unwrap()
-                        .read()
+                let (inner, trace) = cached.as_object(|object| {
+                    let read_field = |name| {
+                        let field = object
+                            .instance_storage
+                            .field::<ObjectRef>(exception_type, name)
+                            .unwrap();
+                        // SAFETY: F1.GcHandleRooted — the cached exception is a traced static
+                        // root and retains both references through its traced fields.
+                        unsafe { field.read_reference() }
+                    };
+                    (
+                        read_field("_innerException"),
+                        read_field("_stackTraceString"),
+                    )
                 });
                 assert_eq!(inner, original);
+                assert_eq!(trace.as_ptr_info().unwrap().1, receiver);
             })
         })
         .unwrap();

@@ -130,23 +130,28 @@ fn owner_metadata<'gc, T: ReflectionIntrinsicHost<'gc>>(
             let accessor = receiver.try_as_object(|instance| {
                 let storage = &instance.instance_storage;
                 if owner_name == "DotnetRs.EventInfo" {
-                    ctx.loader()
+                    let field = ctx
+                        .loader()
                         .event_info_add_field(storage, desc)
-                        .expect("event add slot")
-                        .read()
+                        .expect("event add slot");
+                    // SAFETY: F1.GcHandleRooted — The live event wrapper traces its add accessor in this slot.
+                    unsafe { field.read_reference() }
                 } else {
-                    let getter = ctx
+                    let field = ctx
                         .loader()
                         .property_info_getter_field(storage, desc)
-                        .expect("property getter slot")
-                        .read();
+                        .expect("property getter slot");
+                    // SAFETY: F1.GcHandleRooted — The live property wrapper retains its getter through this slot.
+                    let getter = unsafe { field.read_reference() };
                     if getter.0.is_some() {
                         getter
                     } else {
-                        ctx.loader()
+                        let field = ctx
+                            .loader()
                             .property_info_setter_field(storage, desc)
-                            .expect("property setter slot")
-                            .read()
+                            .expect("property setter slot");
+                        // SAFETY: F1.GcHandleRooted — The live property wrapper retains its setter through this slot.
+                        unsafe { field.read_reference() }
                     }
                 }
             })?;
@@ -262,10 +267,13 @@ pub fn read_attribute_data<'gc, T: ReflectionIntrinsicHost<'gc>>(
                 )
                 .expect("attribute constructor slot")
                 .write(index);
-            ctx.loader()
+            let field = ctx
+                .loader()
                 .custom_attribute_data_blob_field(&instance.instance_storage, data_class)
-                .expect("attribute blob slot")
-                .write(blob);
+                .expect("attribute blob slot");
+            // SAFETY: F1.GcHandleRooted — The blob vector was allocated in this mutation, and
+            // the new attribute data object will trace it once published.
+            unsafe { field.write_reference(blob) };
             ctx.loader()
                 .custom_attribute_data_owner_index_field(&instance.instance_storage, data_class)
                 .expect("attribute owner slot")

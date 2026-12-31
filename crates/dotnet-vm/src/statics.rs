@@ -614,19 +614,25 @@ impl StaticStorageManager {
     }
 
     /// Publish one traced completion placeholder and return its stable identity.
-    pub(crate) fn pool_placeholder<'gc>(&self, candidate: ObjectRef<'gc>) -> ObjectRef<'gc> {
+    pub(crate) fn pool_placeholder<'gc>(
+        &self,
+        _gc: dotnet_utils::gc::GCHandle<'gc>,
+        candidate: ObjectRef<'gc>,
+    ) -> ObjectRef<'gc> {
         let _lock = self.pool_placeholder_lock.lock();
         let slot = self
             .pool_placeholder
             .field_at_offset::<ObjectRef<'gc>>(0)
             .expect("pool placeholder layout");
-        // INVARIANT: F6.PoolPlaceholderRoot — the candidate is live in the current mutation and
-        // the published slot is traced by every CallStack before its object can be collected.
-        let existing = slot.read();
+        // SAFETY: F6.PoolPlaceholderRoot — the published slot is traced by every CallStack,
+        // retaining the placeholder, and the GC handle brands it for this mutation.
+        let existing = unsafe { slot.read_reference() };
         if existing.0.is_some() {
             existing
         } else {
-            slot.write(candidate);
+            // SAFETY: F6.PoolPlaceholderRoot — the current mutation holds the candidate live
+            // until publication in this shared traced slot between safepoints.
+            unsafe { slot.write_reference(candidate) };
             candidate
         }
     }
@@ -824,19 +830,19 @@ impl StaticStorageManager {
         _gc: dotnet_utils::gc::GCHandle<'gc>,
     ) -> Option<ObjectRef<'gc>> {
         let storage = self.get(description, generics);
-        // INVARIANT: F6.InitializerFailureRoot — the traced carrier and its owner remain live
-        // while this mutation decodes the reference into its GC-handle brand.
         let failure = storage.failure.read();
         failure.as_ref().map(|carrier| {
-            carrier
+            let slot = carrier
                 .field_at_offset::<ObjectRef<'gc>>(0)
-                .expect("exception carrier layout")
-                .read()
+                .expect("exception carrier layout");
+            // SAFETY: F6.InitializerFailureRoot — the traced carrier and its owner remain live
+            // while this mutation decodes the reference into its GC-handle brand.
+            unsafe { slot.read_reference() }
         })
     }
 
     /// Publish a failed initializer and retain its exception through coordinated collections.
-    pub fn mark_failed_with_exception(
+    pub(crate) fn mark_failed_with_exception(
         &self,
         description: TypeDescription,
         generics: &GenericLookup,
@@ -866,12 +872,12 @@ impl StaticStorageManager {
             }),
             vec![0; ObjectRef::SIZE],
         );
-        // INVARIANT: F6.InitializerFailureRoot — the current exception state or the
-        // native activation retains this object until the traced carrier is published.
-        carrier
+        let slot = carrier
             .field_at_offset::<ObjectRef>(0)
-            .expect("exception carrier layout")
-            .write(exception);
+            .expect("exception carrier layout");
+        // SAFETY: F6.InitializerFailureRoot — the current exception state or native activation
+        // retains this object until publication of the new carrier as a shared traced root.
+        unsafe { slot.write_reference(exception) };
         {
             let _lock = storage.initialization.mutex.lock();
             *storage.failure.write() = Some(carrier);

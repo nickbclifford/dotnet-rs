@@ -1377,12 +1377,14 @@ impl<'gc> NativeBackend<'gc> for Adapter<'_, '_, 'gc> {
             }
             .into());
         };
-        let target = self
+        let field = self
             .context
             .loader()
             .rth_value_field(&handle.instance_storage, handle.description)
-            .expect("validated RuntimeTypeHandle support slot")
-            .read();
+            .expect("validated RuntimeTypeHandle support slot");
+        // SAFETY: F1.GcHandleRooted — The VM supplied the RuntimeTypeHandle in the current mutation.
+        // Its traced value slot retains the referenced runtime type.
+        let target = unsafe { field.read_reference() };
         let ty = dotnet_intrinsics_reflection::common::resolve_runtime_type(self.context, target)?;
         let loader = self.context.loader();
         let description = loader.find_concrete_type(ty.to_concrete(loader.as_ref()))?;

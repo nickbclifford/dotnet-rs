@@ -170,11 +170,13 @@ pub fn intrinsic_method_base_get_method_from_handle<'gc, T: ReflectionIntrinsicH
 
     let handle_type =
         dotnet_vm_ops::vm_try!(ctx.loader().corlib_wkt(WellKnown::RuntimeMethodHandle));
-    let method_obj = ctx
+    let field = ctx
         .loader()
         .rmh_value_field(&handle.instance_storage, handle_type)
-        .expect("validated RuntimeMethodHandle support slot")
-        .read();
+        .expect("validated RuntimeMethodHandle support slot");
+    // SAFETY: F1.GcHandleRooted — The method handle was read in this mutation and its traced
+    // ObjectRef slot contains the original managed method reference.
+    let method_obj = unsafe { field.read_reference() };
     if method_obj.0.is_none() {
         return ctx.throw_by_name_with_message(
             "System.ArgumentException",
@@ -467,10 +469,13 @@ pub fn runtime_method_info_intrinsic_call<'gc, T: ReflectionIntrinsicHost<'gc>>(
                 .corlib_wkt(WellKnown::RuntimeMethodHandle)
                 .expect("System.RuntimeMethodHandle must exist");
             let instance = dotnet_vm_ops::vm_try!(ctx.new_object(rmh));
-            ctx.loader()
+            let field = ctx
+                .loader()
                 .rmh_value_field(&instance.instance_storage, rmh)
-                .expect("validated RuntimeMethodHandle support slot")
-                .write(obj);
+                .expect("validated RuntimeMethodHandle support slot");
+            // SAFETY: F1.GcHandleRooted — The method reference belongs to the current VM mutation, and
+            // the new RuntimeMethodHandle is traced when placed on the evaluation stack.
+            unsafe { field.write_reference(obj) };
 
             ctx.push(StackValue::ValueType(Box::new(instance)));
             Some(StepResult::Continue)
@@ -837,11 +842,13 @@ pub fn intrinsic_method_handle_get_function_pointer<'gc, T: ReflectionIntrinsicH
             return ctx.throw_by_name_with_message("System.InvalidCastException", &message);
         }
     };
-    let method_obj = ctx
+    let field = ctx
         .loader()
         .rmh_value_field(&handle.instance_storage, handle_type)
-        .expect("validated RuntimeMethodHandle support slot")
-        .read();
+        .expect("validated RuntimeMethodHandle support slot");
+    // SAFETY: F1.GcHandleRooted — The method handle was read in this mutation and its traced
+    // ObjectRef slot contains the original managed method reference.
+    let method_obj = unsafe { field.read_reference() };
     if method_obj.0.is_none() {
         return ctx.throw_by_name_with_message(
             "System.ArgumentNullException",

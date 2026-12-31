@@ -4154,10 +4154,13 @@ fn assert_validation_exception<'gc>(
     );
     let exception_type = ctx.shared.loader.corlib_type("System.Exception").unwrap();
     let text = exception.as_object(|obj| {
-        obj.instance_storage
+        let field = obj
+            .instance_storage
             .field::<ObjectRef>(exception_type, "_message")
-            .unwrap()
-            .read()
+            .unwrap();
+        // SAFETY: F1.GcHandleRooted — the exception is live in this mutation and its
+        // traced string field retains the text being asserted.
+        unsafe { field.read_reference() }
     });
     assert_eq!(
         {
@@ -4177,10 +4180,13 @@ fn assert_validation_exception<'gc>(
             .corlib_type("System.ArgumentException")
             .unwrap();
         let text = exception.as_object(|obj| {
-            obj.instance_storage
+            let field = obj
+                .instance_storage
                 .field::<ObjectRef>(argument_type, "_paramName")
-                .unwrap()
-                .read()
+                .unwrap();
+            // SAFETY: F1.GcHandleRooted — the exception is live in this mutation and its
+            // traced string field retains the text being asserted.
+            unsafe { field.read_reference() }
         });
         assert_eq!(
             {
@@ -4307,10 +4313,13 @@ fn exception_fields_are_optional_and_empty_message_stays_null() {
                 };
                 let owner = ctx.shared.loader.corlib_type("System.Exception").unwrap();
                 let message = exception.as_object(|obj| {
-                    obj.instance_storage
+                    let field = obj
+                        .instance_storage
                         .field::<ObjectRef>(owner, "_message")
-                        .unwrap()
-                        .read()
+                        .unwrap();
+                    // SAFETY: F1.GcHandleRooted — the exception is live in this mutation and its
+                    // traced string field retains the text being asserted.
+                    unsafe { field.read_reference() }
                 });
                 assert!(message.0.is_none());
             })

@@ -382,15 +382,21 @@ where
         .field::<u8>(enum_info_type, "ValuesAreSequentialFromZero")
         .expect("EnumInfo<TStorage>.ValuesAreSequentialFromZero exists in CoreLib")
         .write(u8::from(sequential_from_zero));
-    info.instance_storage
+    let slot = info
+        .instance_storage
         .field::<ObjectRef<'gc>>(enum_info_type, "Values")
-        .expect("EnumInfo<TStorage>.Values is an array reference")
-        .write(values_array);
+        .expect("EnumInfo<TStorage>.Values is an array reference");
+    // SAFETY: F1.GcHandleRooted — the values array is live in this mutation, and the new
+    // EnumInfo instance will trace its Values field once published.
+    unsafe { slot.write_reference(values_array) };
     if let Some(names_array) = names_array {
-        info.instance_storage
+        let slot = info
+            .instance_storage
             .field::<ObjectRef<'gc>>(enum_info_type, "Names")
-            .expect("EnumInfo<TStorage>.Names is an array reference")
-            .write(names_array);
+            .expect("EnumInfo<TStorage>.Names is an array reference");
+        // SAFETY: F1.GcHandleRooted — the names array was allocated in this mutation and
+        // will be traced through the EnumInfo's Names slot.
+        unsafe { slot.write_reference(names_array) };
     }
 
     let gc = ctx.gc_with_token(&ctx.no_active_borrows_token());
@@ -560,11 +566,15 @@ pub(super) fn runtime_type_enum_info<'gc, T: VesOps<'gc>>(
     let field = if want_names { "Names" } else { "Values" };
     let array = info
         .try_as_heap_storage(|storage| match storage {
-            dotnet_value::object::HeapStorage::Obj(object) => object
-                .instance_storage
-                .field::<ObjectRef<'gc>>(info_type, field)
-                .expect("EnumInfo array field")
-                .read(),
+            dotnet_value::object::HeapStorage::Obj(object) => {
+                let slot = object
+                    .instance_storage
+                    .field::<ObjectRef<'gc>>(info_type, field)
+                    .expect("EnumInfo array field");
+                // SAFETY: F1.GcHandleRooted — the live EnumInfo holds its array in this
+                // traced slot in the current mutation.
+                unsafe { slot.read_reference() }
+            }
             _ => unreachable!("EnumInfo is an object"),
         })
         .expect("EnumInfo is accessible");
@@ -655,11 +665,13 @@ pub(super) fn enum_internal_box_enum<
 ) -> StepResult {
     let value = ctx.pop_i64();
     let handle = ctx.pop_value_type();
-    let runtime_type_object = ctx
+    let field = ctx
         .loader()
         .rth_value_field(&handle.instance_storage, handle.description)
-        .expect("validated RuntimeTypeHandle support slot")
-        .read();
+        .expect("validated RuntimeTypeHandle support slot");
+    // SAFETY: F1.GcHandleRooted — The VM supplied the RuntimeTypeHandle in the current mutation.
+    // Its traced value slot retains the referenced runtime type.
+    let runtime_type_object = unsafe { field.read_reference() };
     if runtime_type_object.0.is_none() {
         return type_mismatch("a non-null RuntimeTypeHandle", runtime_type_object);
     }

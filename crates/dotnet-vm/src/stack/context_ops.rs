@@ -548,7 +548,7 @@ impl<'a, 'gc> dotnet_intrinsics_threading::StackSlotWriteHost<'gc> for VesContex
 const THREAD_NOT_STARTABLE: &str = "Thread is running or terminated; it cannot restart.";
 
 /// Writes a field that CoreLib's `System.Threading.Thread` declares. A `bool` field is a `u8`.
-pub(crate) fn write_thread_field<'gc, V: dotnet_value::layout::FieldType>(
+pub(crate) fn write_thread_field<'gc, V: dotnet_value::layout::PrimitiveFieldType>(
     thread: ObjectRef<'gc>,
     field: &str,
     value: V,
@@ -565,11 +565,13 @@ pub(crate) fn write_thread_field<'gc, V: dotnet_value::layout::FieldType>(
 /// Reads a reference that CoreLib's `System.Threading.Thread` declares.
 pub(crate) fn read_thread_reference<'gc>(thread: ObjectRef<'gc>, field: &str) -> ObjectRef<'gc> {
     thread.as_object(|object| {
-        object
+        let slot = object
             .instance_storage
             .field::<ObjectRef<'gc>>(object.description, field)
-            .expect("System.Threading.Thread field")
-            .read()
+            .expect("System.Threading.Thread field");
+        // SAFETY: F1.GcHandleRooted — the live managed thread retains this object through its
+        // traced field in the current VM mutation.
+        unsafe { slot.read_reference() }
     })
 }
 
@@ -599,8 +601,11 @@ fn take_start_helper<'gc>(thread: ObjectRef<'gc>) -> ObjectRef<'gc> {
             .instance_storage
             .field::<ObjectRef<'gc>>(object.description, "_startHelper")
             .expect("System.Threading.Thread field");
-        let helper = field.read();
-        field.write(ObjectRef(None));
+        // SAFETY: F1.GcHandleRooted — the live thread retains the helper until this
+        // mutation reads it. Clearing the slot adds no edge requiring a write barrier.
+        let helper = unsafe { field.read_reference() };
+        // SAFETY: F1.GcHandleRooted — null introduces no reference or owner lifetime.
+        unsafe { field.write_reference(ObjectRef(None)) };
         helper
     })
 }
@@ -1029,7 +1034,7 @@ impl<'a, 'gc> dotnet_intrinsics_threading::PoolHost<'gc> for VesContext<'a, 'gc>
         let object = dotnet_vm_ops::vm_try!(self.new_object(ty));
         let candidate = ObjectRef::new(self.gc, HeapStorage::Obj(Box::new(object)));
         self.register_new_object(&candidate);
-        let placeholder = self.shared.statics.pool_placeholder(candidate);
+        let placeholder = self.shared.statics.pool_placeholder(self.gc, candidate);
         self.push_obj(placeholder);
         StepResult::Continue
     }

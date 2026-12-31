@@ -56,10 +56,13 @@ pub fn intrinsic_runtime_field_handle_from_int_ptr<'gc, T: ReflectionIntrinsicHo
     };
     let field_object = crate::common::get_runtime_field_obj(ctx, field, lookup);
     let handle = dotnet_vm_ops::vm_try!(ctx.new_object(handle_type));
-    ctx.loader()
+    let field = ctx
+        .loader()
         .rfh_value_field(&handle.instance_storage, handle_type)
-        .expect("validated RuntimeFieldHandle support slot")
-        .write(field_object);
+        .expect("validated RuntimeFieldHandle support slot");
+    // SAFETY: F1.GcHandleRooted — The reflected field object is live in the current mutation, and
+    // the new RuntimeFieldHandle is traced when placed on the evaluation stack.
+    unsafe { field.write_reference(field_object) };
     let layout = dotnet_vm_ops::vm_try!(ctx.type_layout(ConcreteType::from(handle_type)));
     // SAFETY: F2.DescriptorMatchesEcmaLayout; F10.RawMemoryAccessValid — `pointer` is the
     // by-reference `this` argument for RuntimeFieldHandle::.ctor, and the complete value is written
@@ -86,11 +89,13 @@ pub fn intrinsic_runtime_field_handle_to_int_ptr<'gc, T: ReflectionIntrinsicHost
     let handle = ctx.pop_value_type();
     let handle_type =
         dotnet_vm_ops::vm_try!(ctx.loader().corlib_wkt(WellKnown::RuntimeFieldHandle));
-    let field_object = ctx
+    let field = ctx
         .loader()
         .rfh_value_field(&handle.instance_storage, handle_type)
-        .expect("validated RuntimeFieldHandle support slot")
-        .read();
+        .expect("validated RuntimeFieldHandle support slot");
+    // SAFETY: F1.GcHandleRooted — The field handle comes from the current execution context, and
+    // its traced ObjectRef slot retains the reflected field.
+    let field_object = unsafe { field.read_reference() };
     if field_object.0.is_none() {
         ctx.push_isize(0);
     } else {
@@ -941,11 +946,13 @@ pub fn intrinsic_field_info_get_field_from_handle<'gc, T: ReflectionIntrinsicHos
 
     let handle_type =
         dotnet_vm_ops::vm_try!(ctx.loader().corlib_wkt(WellKnown::RuntimeFieldHandle));
-    let field_obj = ctx
+    let field = ctx
         .loader()
         .rfh_value_field(&handle.instance_storage, handle_type)
-        .expect("validated RuntimeFieldHandle support slot")
-        .read();
+        .expect("validated RuntimeFieldHandle support slot");
+    // SAFETY: F1.GcHandleRooted — The field handle comes from the current execution context, and
+    // its traced ObjectRef slot retains the reflected field.
+    let field_obj = unsafe { field.read_reference() };
     if field_obj.0.is_none() {
         return ctx.throw_by_name_with_message("System.ArgumentException", "Invalid handle.");
     }
@@ -964,10 +971,13 @@ pub fn intrinsic_field_info_get_field_handle<'gc, T: ReflectionIntrinsicHost<'gc
 
     let rfh = dotnet_vm_ops::vm_try!(ctx.loader().corlib_wkt(WellKnown::RuntimeFieldHandle));
     let instance = dotnet_vm_ops::vm_try!(ctx.new_object(rfh));
-    ctx.loader()
+    let field = ctx
+        .loader()
         .rfh_value_field(&instance.instance_storage, rfh)
-        .expect("validated RuntimeFieldHandle support slot")
-        .write(obj_ref);
+        .expect("validated RuntimeFieldHandle support slot");
+    // SAFETY: F1.GcHandleRooted — The reflected field object is live in the current mutation, and
+    // the new RuntimeFieldHandle is traced when placed on the evaluation stack.
+    unsafe { field.write_reference(obj_ref) };
 
     ctx.push(StackValue::ValueType(Box::new(instance)));
     StepResult::Continue

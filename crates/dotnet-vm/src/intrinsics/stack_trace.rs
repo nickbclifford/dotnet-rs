@@ -235,7 +235,11 @@ pub fn exception_capture_dispatch_state<'gc, T: VesOps<'gc>>(
         object
             .instance_storage
             .field::<ObjectRef<'gc>>(exception_type, "_remoteStackTraceString")
-            .map(|field| field.read())
+            .map(|field| {
+                // SAFETY: F1.GcHandleRooted — the live exception's traced field retains the
+                // remote trace for this mutation.
+                unsafe { field.read_reference() }
+            })
     });
     for (name, value) in [("StackTrace", trace), ("RemoteStackTrace", remote_trace)] {
         if let (Some(value), Some(field)) = (
@@ -244,7 +248,9 @@ pub fn exception_capture_dispatch_state<'gc, T: VesOps<'gc>>(
                 .instance_storage
                 .field::<ObjectRef<'gc>>(state_type, name),
         ) {
-            field.write(value);
+            // SAFETY: F1.GcHandleRooted — both traces are live in this mutation and the
+            // new dispatch state will trace them when placed on the evaluation stack.
+            unsafe { field.write_reference(value) };
         }
     }
     ctx.push_value_type(state);

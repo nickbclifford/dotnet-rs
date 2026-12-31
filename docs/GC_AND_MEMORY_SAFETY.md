@@ -591,7 +591,13 @@ A critical abstraction providing memory safety over unsafe heap storage. The cor
 Provides atomic-capable raw byte storage for object fields:
 - Backed by `dotnet_utils::sync::RwLock<FieldBytes>` in every build configuration. `FieldBytes` is `Ordinary` (a plain `Vec<u8>`, built by `FieldStorage::new`) or `Aligned` (an over-allocated buffer with an offset that places the payload at the layout's alignment, built by `FieldStorage::new_aligned`). Static storage uses the aligned form; instance storage uses the ordinary one. The synchronization boundary selects `parking_lot::RwLock` with `multithreading` and the `RefCell`-based compatibility lock otherwise.
 - Supports synchronised/atomic field access (`get_field_atomic`, `set_field_atomic`) under various memory ordering models.
-- Provides `raw_data_ptr()` returning `*mut u8` for low-level access. `trace` and `resurrect` read the bytes as a shared slice without taking the lock (`raw_data_unsynchronized`), relying on stop-the-world.
+- `FieldRef::read` and `write` accept primitive values only. Construction rejects a primitive
+  range that intersects an object reference or managed pointer. For `read_reference` and
+  `write_reference`, the caller must establish the GC lifetime, valid encoding and any
+  write barrier required by the owner. A field offset alone cannot establish these.
+- `raw_data_ptr()` exposes the payload address. During a collection, `TracedBlock::slot` borrows
+  only the bytes of the reference being traced. Native writers may update adjacent fields
+  but must leave the reference slots untouched (`F11.NativeWritesNoReferences`).
 - Atomic field access does not define ordering against overlapping non-atomic, different-width
   or raw-alias accesses to the same bytes; there is no common shared-memory access protocol
   ([not yet planned](plans/README.md#not-yet-planned)).
@@ -732,25 +738,21 @@ the memory-access write barrier.
   classifies only those IDs as `Scalar::ObjectRef`. The ID lookup is bound to the loader's exact
   support `TypeDescription`, rather than a type name, so a same-named user type cannot select the
   override. The normal layout GC descriptor consequently visits the embedded reference.
-  `ObjectRef` and `usize` have the same size, so the explicit `rth_value_usize_field` view used by
-  the `IntPtr` API remains valid.
+  `RuntimeTypeHandle.ToIntPtr` returns zero for null or the runtime type index plus one.
+  The constructor resolves that token back to a runtime type before storing its reference.
 - **Why this is an accepted boundary:** The managed signature and Rust representation intentionally
   differ, a fact the type system cannot express. Changing the C# field to `object` would break the
   BCL-compatible `IntPtr` surface; a separate GC handle table or explicit per-object rooting would
   be a substantially larger and more fragile subsystem.
 - **Invariant relied upon:** The validated support-slot registry limits the override to the three
-  generated IDs above. Every write through a handle slot must serialize an `ObjectRef`; later code
-  may interpret its bytes only as that `ObjectRef` or as the contract's same-width `usize` view
-  for `IntPtr`. Raw method indices are instead stored in the distinct `DelegateMethodIndex` slot
-  (`Delegate._method`), which is native-int storage rather than a handle and is not GC-traced. The
-  public `FromIntPtr` APIs therefore carry the same provenance precondition as their native handle
-  surface: the argument must be null or the `IntPtr` view of a valid runtime handle; an arbitrary
-  integer is not a valid `ObjectRef` payload.
+  generated IDs above. Every write through a handle slot must serialize an `ObjectRef`.
+  The generated accessors expose that type alone. `Delegate._method` has its own
+  native-integer slot, `DelegateMethodIndex`, which stores a method index.
 - **Violation detection:** The `runtime_handle_value_slots_use_object_ref_layout` unit test checks
   all three support descriptors for both `Scalar::ObjectRef` field layout and a matching GC
-  descriptor entry. Support-contract tests also round-trip a non-null `ObjectRef` through the
-  width-checked `usize` view. The `F2.HandleValueOverride` invariant, exact generated-contract
-  validation, and descriptor-identity lookup reject incompatible declarations and prevent the
-  override from expanding to a same-named non-support type.
+  descriptor entry. The support-contract test round-trips a non-null reference and checks
+  that the storage refuses a `usize` field at the same offset. The `F2.HandleValueOverride`
+  invariant, generated contract validation and descriptor lookup prevent the override
+  from applying to a same-named type outside the support assembly.
 - **Scope:** This is deliberately limited to the support assembly's three runtime-handle value
   types. BCL and user-assembly `nint` fields retain their ECMA-335-derived layouts.

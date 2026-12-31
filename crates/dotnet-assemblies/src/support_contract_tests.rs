@@ -412,8 +412,14 @@ fn runtime_type_handle_traces_and_preserves_its_reference() {
         let field = loader
             .rth_value_field(&storage, desc)
             .expect("ObjectRef handle view");
-        field.write(object);
-        assert_eq!(field.read(), object);
+        // SAFETY: F1.GcHandleRooted — this unshared storage is used only within the arena
+        // mutation that allocated the object.
+        unsafe { field.write_reference(object) };
+        assert!(storage.field_at_offset::<usize>(0).is_none());
+        // SAFETY: F1.GcHandleRooted — the slot still holds the original encoding and its
+        // allocation is live in this mutation.
+        let decoded = unsafe { field.read_reference() };
+        assert_eq!(decoded, object);
     });
 }
 

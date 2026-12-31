@@ -299,11 +299,13 @@ pub fn intrinsic_get_from_handle<'gc, T: TypedStackOps<'gc> + MemoryOps<'gc> + L
 ) -> StepResult {
     let _gc = ctx.gc_with_token(&ctx.no_active_borrows_token());
     let handle = ctx.pop_value_type();
-    let target = ctx
+    let field = ctx
         .loader()
         .rth_value_field(&handle.instance_storage, handle.description)
-        .expect("validated RuntimeTypeHandle support slot")
-        .read();
+        .expect("validated RuntimeTypeHandle support slot");
+    // SAFETY: F1.GcHandleRooted — The VM supplied the RuntimeTypeHandle in the current mutation.
+    // Its traced value slot retains the referenced runtime type.
+    let target = unsafe { field.read_reference() };
     ctx.push_obj(target);
     StepResult::Continue
 }
@@ -317,11 +319,13 @@ pub fn intrinsic_type_handle_to_int_ptr<'gc, T: ReflectionIntrinsicHost<'gc>>(
     _generics: &GenericLookup,
 ) -> StepResult {
     let handle = ctx.pop_value_type();
-    let target = ctx
+    let field = ctx
         .loader()
         .rth_value_field(&handle.instance_storage, handle.description)
-        .expect("validated RuntimeTypeHandle support slot")
-        .read();
+        .expect("validated RuntimeTypeHandle support slot");
+    // SAFETY: F1.GcHandleRooted — The VM supplied the RuntimeTypeHandle in the current mutation.
+    // Its traced value slot retains the referenced runtime type.
+    let target = unsafe { field.read_reference() };
     if target.0.is_none() {
         ctx.push_isize(0);
     } else {
@@ -658,10 +662,13 @@ pub fn intrinsic_type_get_type_handle<'gc, T: ReflectionIntrinsicHost<'gc>>(
 
     let rth = dotnet_vm_ops::vm_try!(ctx.loader().corlib_wkt(WellKnown::RuntimeTypeHandle));
     let instance = dotnet_vm_ops::vm_try!(ctx.new_object(rth));
-    ctx.loader()
+    let field = ctx
+        .loader()
         .rth_value_field(&instance.instance_storage, rth)
-        .expect("validated RuntimeTypeHandle support slot")
-        .write(type_object);
+        .expect("validated RuntimeTypeHandle support slot");
+    // SAFETY: F1.GcHandleRooted — The runtime type is live through its reflection cache, and the new
+    // RuntimeTypeHandle is traced when placed on the evaluation stack.
+    unsafe { field.write_reference(type_object) };
 
     ctx.push_value_type(instance);
     StepResult::Continue
@@ -704,10 +711,13 @@ pub fn intrinsic_runtime_type_handle_from_int_ptr<'gc, T: ReflectionIntrinsicHos
     };
 
     let handle = dotnet_vm_ops::vm_try!(ctx.new_object(handle_type));
-    ctx.loader()
+    let field = ctx
+        .loader()
         .rth_value_field(&handle.instance_storage, handle_type)
-        .expect("validated RuntimeTypeHandle support slot")
-        .write(type_object);
+        .expect("validated RuntimeTypeHandle support slot");
+    // SAFETY: F1.GcHandleRooted — The runtime type is live through its reflection cache, and the new
+    // RuntimeTypeHandle is traced when placed on the evaluation stack.
+    unsafe { field.write_reference(type_object) };
     let layout = dotnet_vm_ops::vm_try!(ctx.type_layout(ConcreteType::from(handle_type)));
     // SAFETY: F2.DescriptorMatchesEcmaLayout; F10.RawMemoryAccessValid — `pointer` is the
     // by-reference `this` argument for RuntimeTypeHandle::.ctor, and the complete value is written
@@ -1507,10 +1517,13 @@ pub fn handle_get_type_handle<'gc, T: ReflectionIntrinsicHost<'gc>>(
     let obj = ctx.pop_obj();
     let rth = dotnet_vm_ops::vm_try!(ctx.loader().corlib_wkt(WellKnown::RuntimeTypeHandle));
     let instance = dotnet_vm_ops::vm_try!(ctx.new_object(rth));
-    ctx.loader()
+    let field = ctx
+        .loader()
         .rth_value_field(&instance.instance_storage, rth)
-        .expect("validated RuntimeTypeHandle support slot")
-        .write(obj);
+        .expect("validated RuntimeTypeHandle support slot");
+    // SAFETY: F1.GcHandleRooted — The runtime type is live through its reflection cache, and the new
+    // RuntimeTypeHandle is traced when placed on the evaluation stack.
+    unsafe { field.write_reference(obj) };
 
     ctx.push(StackValue::ValueType(Box::new(instance)));
     StepResult::Continue

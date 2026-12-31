@@ -101,10 +101,13 @@ pub(crate) fn complete_type_token<'gc>(
     let res_ctx = ctx.current_context();
     let rth = ctx.loader().corlib_wkt(WellKnown::RuntimeTypeHandle)?;
     let instance = res_ctx.new_object(rth)?;
-    ctx.loader()
+    let field = ctx
+        .loader()
         .rth_value_field(&instance.instance_storage, rth)
-        .expect("validated RuntimeTypeHandle support slot")
-        .write(rt_obj);
+        .expect("validated RuntimeTypeHandle support slot");
+    // SAFETY: F1.GcHandleRooted — The runtime type is live through its reflection cache, and the new
+    // RuntimeTypeHandle is traced when placed on the evaluation stack.
+    unsafe { field.write_reference(rt_obj) };
 
     Ok(StackValue::ValueType(Box::new(instance)))
 }
@@ -142,10 +145,13 @@ pub(crate) fn complete_method_token<'gc>(
     let res_ctx = ctx.current_context();
     let rmh = ctx.loader().corlib_wkt(WellKnown::RuntimeMethodHandle)?;
     let instance = res_ctx.new_object(rmh)?;
-    ctx.loader()
+    let field = ctx
+        .loader()
         .rmh_value_field(&instance.instance_storage, rmh)
-        .expect("validated RuntimeMethodHandle support slot")
-        .write(method_obj);
+        .expect("validated RuntimeMethodHandle support slot");
+    // SAFETY: F1.GcHandleRooted — The method reference belongs to the current VM mutation, and
+    // the new RuntimeMethodHandle is traced when placed on the evaluation stack.
+    unsafe { field.write_reference(method_obj) };
 
     Ok(StackValue::ValueType(Box::new(instance)))
 }
@@ -174,10 +180,13 @@ pub(crate) fn complete_field_token<'gc>(
     let res_ctx = ctx.current_context();
     let rfh = ctx.loader().corlib_wkt(WellKnown::RuntimeFieldHandle)?;
     let instance = res_ctx.new_object(rfh)?;
-    ctx.loader()
+    let field = ctx
+        .loader()
         .rfh_value_field(&instance.instance_storage, rfh)
-        .expect("validated RuntimeFieldHandle support slot")
-        .write(field_obj);
+        .expect("validated RuntimeFieldHandle support slot");
+    // SAFETY: F1.GcHandleRooted — The reflected field object is live in the current mutation, and
+    // the new RuntimeFieldHandle is traced when placed on the evaluation stack.
+    unsafe { field.write_reference(field_obj) };
 
     Ok(StackValue::ValueType(Box::new(instance)))
 }

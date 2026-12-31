@@ -276,10 +276,13 @@ pub fn intrinsic_as_span<'gc, T: SpanIntrinsicHost<'gc>>(
         false,
         Some(offset),
     );
-    ctx.loader()
+    let field = ctx
+        .loader()
         .span_or_readonly_span_reference_field(&span.instance_storage, span.description)
-        .expect("validated Span<T>/ReadOnlySpan<T> support slot")
-        .write(managed);
+        .expect("validated Span<T>/ReadOnlySpan<T> support slot");
+    // SAFETY: F6.NoEscapeAcrossArena — The new span retains an array-backed origin, or a null
+    // reference for an empty span.
+    unsafe { field.write_reference(managed) };
     ctx.loader()
         .span_or_readonly_span_length_field(&span.instance_storage, span.description)
         .expect("validated Span<T>/ReadOnlySpan<T> support slot")
@@ -304,11 +307,13 @@ pub fn intrinsic_runtime_helpers_create_span<'gc, T: SpanIntrinsicHost<'gc>>(
     let field_handle = ctx.pop_value_type();
 
     let (field_desc, lookup) = {
-        let obj_ref = ctx
+        let field = ctx
             .loader()
             .rfh_value_field(&field_handle.instance_storage, field_handle.description)
-            .expect("validated RuntimeFieldHandle support slot")
-            .read();
+            .expect("validated RuntimeFieldHandle support slot");
+        // SAFETY: F1.GcHandleRooted — The field handle comes from the current execution context, and
+        // its traced ObjectRef slot retains the reflected field.
+        let obj_ref = unsafe { field.read_reference() };
         dotnet_vm_ops::vm_try!(ctx.span_resolve_runtime_field(obj_ref))
     };
     let field = field_desc.field();
@@ -350,13 +355,16 @@ pub fn intrinsic_runtime_helpers_create_span<'gc, T: SpanIntrinsicHost<'gc>>(
             false,
             None,
         );
-        ctx.loader()
+        let field = ctx
+            .loader()
             .readonly_span_reference_field(
                 &span_instance.instance_storage,
                 span_instance.description,
             )
-            .expect("validated Span<T>/ReadOnlySpan<T> support slot")
-            .write(managed);
+            .expect("validated Span<T>/ReadOnlySpan<T> support slot");
+        // SAFETY: F6.NoEscapeAcrossArena — The pointer denotes assembly-backed initial data, whose storage
+        // outlives the new read-only span.
+        unsafe { field.write_reference(managed) };
 
         let element_count = (array_size / element_size.as_usize()) as i32;
         ctx.loader()
@@ -391,22 +399,26 @@ pub fn intrinsic_runtime_helpers_get_span_data_from<'gc, T: SpanIntrinsicHost<'g
 
     // Resolve field
     let (field_desc, _) = {
-        let obj_ref = ctx
+        let field = ctx
             .loader()
             .rfh_value_field(&field_handle.instance_storage, field_handle.description)
-            .expect("validated RuntimeFieldHandle support slot")
-            .read();
+            .expect("validated RuntimeFieldHandle support slot");
+        // SAFETY: F1.GcHandleRooted — The field handle comes from the current execution context, and
+        // its traced ObjectRef slot retains the reflected field.
+        let obj_ref = unsafe { field.read_reference() };
         dotnet_vm_ops::vm_try!(ctx.span_resolve_runtime_field(obj_ref))
     };
     let field = field_desc.field();
 
     // Resolve type
     let element_type_runtime = {
-        let obj_ref = ctx
+        let field = ctx
             .loader()
             .rth_value_field(&type_handle.instance_storage, type_handle.description)
-            .expect("validated RuntimeTypeHandle support slot")
-            .read();
+            .expect("validated RuntimeTypeHandle support slot");
+        // SAFETY: F1.GcHandleRooted — The VM supplied the RuntimeTypeHandle in the current mutation.
+        // Its traced value slot retains the referenced runtime type.
+        let obj_ref = unsafe { field.read_reference() };
         dotnet_vm_ops::vm_try!(ctx.span_resolve_runtime_type(obj_ref))
     };
 
@@ -471,11 +483,13 @@ pub fn intrinsic_runtime_helpers_initialize_array<'gc, T: SpanIntrinsicHost<'gc>
             .throw_by_name_with_message("System.ArgumentNullException", "Value cannot be null.");
     };
 
-    let field_obj_ref = ctx
+    let field = ctx
         .loader()
         .rfh_value_field(&field_handle.instance_storage, field_handle.description)
-        .expect("validated RuntimeFieldHandle support slot")
-        .read();
+        .expect("validated RuntimeFieldHandle support slot");
+    // SAFETY: F1.GcHandleRooted — The field handle comes from the current execution context, and
+    // its traced ObjectRef slot retains the reflected field.
+    let field_obj_ref = unsafe { field.read_reference() };
 
     if field_obj_ref.0.is_none() {
         return ctx
@@ -758,10 +772,13 @@ pub fn intrinsic_span_slice<'gc, T: SpanIntrinsicHost<'gc>>(
     let span = dotnet_vm_ops::vm_try!(
         ctx.span_new_object_with_type_generics(method.parent, vec![element_type.clone()],)
     );
-    ctx.loader()
+    let field = ctx
+        .loader()
         .span_or_readonly_span_reference_field(&span.instance_storage, span.description)
-        .expect("validated Span<T>/ReadOnlySpan<T> support slot")
-        .write(reference);
+        .expect("validated Span<T>/ReadOnlySpan<T> support slot");
+    // SAFETY: F6.NoEscapeAcrossArena — The resulting byref-like value keeps the source pointer
+    // origin in its traced reference field.
+    unsafe { field.write_reference(reference) };
     ctx.loader()
         .span_or_readonly_span_length_field(&span.instance_storage, span.description)
         .expect("validated Span<T>/ReadOnlySpan<T> support slot")
@@ -869,10 +886,13 @@ pub fn intrinsic_span_to_readonly_span<'gc, T: SpanIntrinsicHost<'gc>>(
     let span = dotnet_vm_ops::vm_try!(
         ctx.span_new_object_with_type_generics(return_span, vec![element_type.clone()],)
     );
-    ctx.loader()
+    let field = ctx
+        .loader()
         .span_or_readonly_span_reference_field(&span.instance_storage, span.description)
-        .expect("validated ReadOnlySpan<T> support slot")
-        .write(reference);
+        .expect("validated ReadOnlySpan<T> support slot");
+    // SAFETY: F6.NoEscapeAcrossArena — The resulting byref-like value keeps the source pointer
+    // origin in its traced reference field.
+    unsafe { field.write_reference(reference) };
     ctx.loader()
         .span_or_readonly_span_length_field(&span.instance_storage, span.description)
         .expect("validated ReadOnlySpan<T> support slot")

@@ -4300,7 +4300,7 @@ fn pool_placeholder_is_retained_and_shared_across_collection() {
                     .stack
                     .shared
                     .statics
-                    .pool_placeholder(candidate)
+                    .pool_placeholder(gc, candidate)
                     .as_ptr()
                     .unwrap()
             })
@@ -4314,7 +4314,7 @@ fn pool_placeholder_is_retained_and_shared_across_collection() {
                 let gc = unsafe { test_gc_handle(gc, engine) };
                 let candidate = ObjectRef::new(gc, HeapStorage::Str(CLRString::from("other")));
                 engine.ves_context(gc).register_new_object(&candidate);
-                let placeholder = engine.stack.shared.statics.pool_placeholder(candidate);
+                let placeholder = engine.stack.shared.statics.pool_placeholder(gc, candidate);
                 assert_eq!(placeholder.as_ptr(), Some(original));
                 assert_ne!(placeholder.as_ptr(), candidate.as_ptr());
             })

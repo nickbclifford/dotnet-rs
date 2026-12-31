@@ -13,12 +13,15 @@
 
 use dotnet_types::{
     TypeDescription, WellKnown,
-    error::{TypeResolutionError, VmError},
+    error::{MemoryAccessError, TypeResolutionError, VmError},
     members::MethodDescription,
 };
 use dotnet_utils::{StackSlotIndex, gc::GCHandle};
 use dotnet_value::{
+    StackValue,
+    layout::{LayoutManager, Scalar},
     object::{HeapStorage, Object, ObjectRef},
+    pointer::PointerOrigin,
     string::CLRString,
 };
 use dotnet_vm_data::{
@@ -46,7 +49,9 @@ fn read_exception_string_field<'gc>(
         .instance_storage
         .field::<ObjectRef<'gc>>(*exception_type, field_name)
         .expect("Exception string field must be an object reference");
-    let field_ref = field.read();
+    // SAFETY: F1.GcHandleRooted — the live exception traces its string field, and the
+    // current GC handle carries the lifetime of the decoded reference.
+    let field_ref = unsafe { field.read_reference() };
     let field_inner = field_ref.0?;
 
     let storage = &field_inner.borrow().storage;
@@ -57,27 +62,46 @@ fn read_exception_string_field<'gc>(
     }
 }
 
-fn write_exception_string_field<'gc>(
+fn write_exception_reference<'gc>(
     ctx: &mut dyn ExceptionContext<'gc>,
-    gc: GCHandle<'gc>,
-    obj: &Object<'gc>,
-    exception_type: &TypeDescription,
+    exception: ObjectRef<'gc>,
+    exception_type: TypeDescription,
     field_name: &str,
-    value: String,
-) {
-    if !obj.instance_storage.has_field(*exception_type, field_name) {
-        return;
-    }
+    value: impl FnOnce(&dyn ExceptionContext<'gc>) -> ObjectRef<'gc>,
+) -> Result<(), MemoryAccessError> {
+    let offset = exception.as_object(|obj| {
+        let field = obj
+            .instance_storage
+            .layout()
+            .get_field(exception_type, field_name)?;
+        assert!(matches!(
+            field.layout.as_ref(),
+            LayoutManager::Scalar(Scalar::ObjectRef)
+        ));
+        Some(field.position)
+    });
+    let Some(offset) = offset else {
+        return Ok(());
+    };
 
-    let clr_str = CLRString::from(value);
-    let str_obj = ObjectRef::new(gc, HeapStorage::Str(clr_str));
-    ctx.register_new_object(&str_obj);
+    let origin = PointerOrigin::Heap(exception);
+    #[cfg(feature = "multithreading")]
+    let origin = match exception.as_ptr_info() {
+        Some((ptr, owner)) if owner != dotnet_utils::sync::get_current_thread_id() => {
+            let lease = dotnet_utils::gc::try_acquire_lease(owner)
+                .ok_or(MemoryAccessError::CrossArenaViolation)?;
+            // SAFETY: F1.ArenaGenerationMatch; F1.GcHandleRooted — exception is live in this
+            // mutation, and the lease pins the registration of its recorded owner.
+            let origin = unsafe { dotnet_value::pointer::CrossArenaOrigin::new(ptr, &lease) };
+            PointerOrigin::CrossArenaObjectRef(origin)
+        }
+        _ => origin,
+    };
 
-    let field = obj
-        .instance_storage
-        .field::<ObjectRef<'gc>>(*exception_type, field_name)
-        .expect("Exception string field must be an object reference");
-    field.write(str_obj);
+    let value = StackValue::ObjectRef(value(ctx));
+    // SAFETY: F10.RawMemoryAccessValid — the live exception's layout identifies this exact
+    // reference slot. The VM memory operation takes the write guard and applies the barrier.
+    unsafe { ctx.write_unaligned(origin, offset, value, &Scalar::ObjectRef.into()) }
 }
 
 /// Extracts human-readable information from a managed exception object.
@@ -227,7 +251,9 @@ impl ExceptionHandlingSystem {
             Err(e) => return StepResult::Error(e.into()),
         };
 
-        trace::begin(ctx, gc, exception, exception_type, preserve_stack_trace);
+        if let Err(error) = trace::begin(ctx, gc, exception, exception_type, preserve_stack_trace) {
+            return StepResult::Error(error.into());
+        }
 
         let mut existing_trace = None;
         if preserve_stack_trace {
@@ -304,16 +330,19 @@ impl ExceptionHandlingSystem {
                 }
             }
 
-            exception.as_object(|obj| {
-                write_exception_string_field(
-                    ctx,
-                    gc,
-                    obj,
-                    &exception_type,
-                    "_stackTraceString",
-                    trace,
-                );
-            });
+            if let Err(error) = write_exception_reference(
+                ctx,
+                exception,
+                exception_type,
+                "_stackTraceString",
+                |ctx| {
+                    let text = ObjectRef::new(gc, HeapStorage::Str(CLRString::from(trace)));
+                    ctx.register_new_object(&text);
+                    text
+                },
+            ) {
+                return StepResult::Error(error.into());
+            }
         }
 
         // A filter that is running stays suspended in the frame stack: if this exception is not

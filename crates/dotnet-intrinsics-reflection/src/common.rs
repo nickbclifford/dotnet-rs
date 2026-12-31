@@ -296,7 +296,11 @@ pub fn resolve_runtime_type<'gc>(
                     .instance_storage
                     .field::<ObjectRef<'gc>>(owner, "typeImpl")
             })
-            .map(|f| f.read())
+            .map(|field| {
+                // SAFETY: F1.GcHandleRooted — the live TypeDelegator's traced typeImpl field
+                // retains the delegated type in the current mutation.
+                unsafe { field.read_reference() }
+            })
         {
             return resolve_runtime_type(ctx, type_impl);
         }

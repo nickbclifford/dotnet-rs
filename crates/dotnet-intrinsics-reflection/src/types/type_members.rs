@@ -67,11 +67,13 @@ pub fn intrinsic_runtime_assembly_get_name<'gc, T: ReflectionIntrinsicHost<'gc>>
 
     assembly_name_obj.as_object_mut(gc, |instance| {
         // `AssemblyName._name` is private BCL layout, so it is looked up by name at run time.
-        instance
+        let field = instance
             .instance_storage
             .field::<ObjectRef<'gc>>(assembly_name_type, "_name")
-            .expect("AssemblyName._name field must exist")
-            .write(name_obj);
+            .expect("AssemblyName._name field must exist");
+        // SAFETY: F1.GcHandleRooted — the name string is live in this mutation and the
+        // new assembly name's traced field retains it.
+        unsafe { field.write_reference(name_obj) };
     });
 
     ctx.push_obj(assembly_name_obj);
@@ -370,7 +372,9 @@ fn write_constructor_arg_to_field<'gc, T: ReflectionIntrinsicHost<'gc>>(
                     }
                     None => ObjectRef(None),
                 };
-                field.write(value);
+                // SAFETY: F1.GcHandleRooted — this initializer writes a new string from
+                // this mutation, or null, to the attribute's traced reference field.
+                unsafe { field.write_reference(value) };
                 true
             } else {
                 false
@@ -1307,26 +1311,42 @@ fn create_runtime_event_obj<'gc, T: ReflectionIntrinsicHost<'gc>>(
         | (if event.runtime_special_name { 0x400 } else { 0 });
     obj.as_object_mut(gc, |instance| {
         let storage = &instance.instance_storage;
-        ctx.loader()
-            .event_info_name_field(storage, ty)
-            .expect("validated event name slot")
-            .write(name);
-        ctx.loader()
-            .event_info_add_field(storage, ty)
-            .expect("validated event add slot")
-            .write(add);
-        ctx.loader()
-            .event_info_remove_field(storage, ty)
-            .expect("validated event remove slot")
-            .write(remove);
-        ctx.loader()
-            .event_info_raise_field(storage, ty)
-            .expect("validated event raise slot")
-            .write(raise);
-        ctx.loader()
-            .event_info_other_field(storage, ty)
-            .expect("validated event other slot")
-            .write(others);
+        for (field, value) in [
+            (
+                ctx.loader()
+                    .event_info_name_field(storage, ty)
+                    .expect("validated event name slot"),
+                name,
+            ),
+            (
+                ctx.loader()
+                    .event_info_add_field(storage, ty)
+                    .expect("validated event add slot"),
+                add,
+            ),
+            (
+                ctx.loader()
+                    .event_info_remove_field(storage, ty)
+                    .expect("validated event remove slot"),
+                remove,
+            ),
+            (
+                ctx.loader()
+                    .event_info_raise_field(storage, ty)
+                    .expect("validated event raise slot"),
+                raise,
+            ),
+            (
+                ctx.loader()
+                    .event_info_other_field(storage, ty)
+                    .expect("validated event other slot"),
+                others,
+            ),
+        ] {
+            // SAFETY: F1.GcHandleRooted — the event name and accessor array were allocated in this mutation,
+            // and the reflection cache retains the other accessors. The new event wrapper traces all slots.
+            unsafe { field.write_reference(value) };
+        }
         ctx.loader()
             .event_info_attributes_field(storage, ty)
             .expect("validated event attributes slot")
@@ -2190,26 +2210,48 @@ fn create_runtime_property_obj<'gc, T: ReflectionIntrinsicHost<'gc>>(
     ctx.register_new_object(&name_obj);
 
     property_info_obj.as_object_mut(gc, |instance| {
-        ctx.loader()
-            .property_info_name_field(&instance.instance_storage, property_info_type)
-            .expect("validated DotnetRs.PropertyInfo name support slot")
-            .write(name_obj);
-        ctx.loader()
-            .property_info_getter_field(&instance.instance_storage, property_info_type)
-            .expect("validated DotnetRs.PropertyInfo getter support slot")
-            .write(getter_obj);
-        ctx.loader()
-            .property_info_setter_field(&instance.instance_storage, property_info_type)
-            .expect("validated DotnetRs.PropertyInfo setter support slot")
-            .write(setter_obj);
-        ctx.loader()
-            .property_info_declaring_type_field(&instance.instance_storage, property_info_type)
-            .expect("validated DotnetRs.PropertyInfo declaring-type support slot")
-            .write(declaring_type_obj);
-        ctx.loader()
-            .property_info_property_type_field(&instance.instance_storage, property_info_type)
-            .expect("validated DotnetRs.PropertyInfo property-type support slot")
-            .write(property_type_obj);
+        for (field, value) in [
+            (
+                ctx.loader()
+                    .property_info_name_field(&instance.instance_storage, property_info_type)
+                    .expect("validated DotnetRs.PropertyInfo name support slot"),
+                name_obj,
+            ),
+            (
+                ctx.loader()
+                    .property_info_getter_field(&instance.instance_storage, property_info_type)
+                    .expect("validated DotnetRs.PropertyInfo getter support slot"),
+                getter_obj,
+            ),
+            (
+                ctx.loader()
+                    .property_info_setter_field(&instance.instance_storage, property_info_type)
+                    .expect("validated DotnetRs.PropertyInfo setter support slot"),
+                setter_obj,
+            ),
+            (
+                ctx.loader()
+                    .property_info_declaring_type_field(
+                        &instance.instance_storage,
+                        property_info_type,
+                    )
+                    .expect("validated DotnetRs.PropertyInfo declaring-type support slot"),
+                declaring_type_obj,
+            ),
+            (
+                ctx.loader()
+                    .property_info_property_type_field(
+                        &instance.instance_storage,
+                        property_info_type,
+                    )
+                    .expect("validated DotnetRs.PropertyInfo property-type support slot"),
+                property_type_obj,
+            ),
+        ] {
+            // SAFETY: F1.GcHandleRooted — this mutation allocated the name and obtained the accessors and
+            // type objects from the reflection cache. The new property wrapper traces each slot.
+            unsafe { field.write_reference(value) };
+        }
     });
 
     Ok(if let Some(accessor) = accessor {

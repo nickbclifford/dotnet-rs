@@ -1,4 +1,7 @@
-use crate::layout::{FieldLayoutManager, FieldType, HasLayout, LayoutRef, Scalar};
+use crate::layout::{
+    FieldLayoutManager, FieldType, HasLayout, LayoutRef, PrimitiveFieldType, ReferenceFieldType,
+    Scalar,
+};
 
 #[cfg(any(feature = "memory-validation", debug_assertions))]
 use crate::ValidationTag;
@@ -98,21 +101,66 @@ fn allocate_aligned_bytes(bytes: Vec<u8>, alignment: usize) -> AlignedBytes {
 pub type FieldDataReadGuard<'a> = MappedRwLockReadGuard<'a, [u8]>;
 pub type FieldDataWriteGuard<'a> = MappedRwLockWriteGuard<'a, [u8]>;
 
-/// A reference to a specific field, carrying its layout type
+/// A reference to a specific field, carrying its layout type.
+///
+/// Callers establish the lifetime of a stored object reference when reading it.
+/// ```compile_fail,E0133
+/// use dotnet_value::{ObjectRef, storage::FieldStorage};
+/// fn escape(storage: &FieldStorage) -> ObjectRef<'static> {
+///     storage.field_at_offset::<ObjectRef<'static>>(0).unwrap().read_reference()
+/// }
+/// ```
+/// The same restriction applies to managed pointers.
+/// ```compile_fail,E0133
+/// use dotnet_value::{ManagedPtr, storage::FieldStorage};
+/// fn escape(storage: &FieldStorage) -> ManagedPtr<'static> {
+///     storage.field_at_offset::<ManagedPtr<'static>>(0).unwrap().read_reference()
+/// }
+/// ```
 pub struct FieldRef<'a, T: FieldType> {
     storage: &'a FieldStorage,
     offset: usize,
     _type: PhantomData<T>,
 }
 
-impl<T: FieldType> FieldRef<'_, T> {
+impl<T: PrimitiveFieldType> FieldRef<'_, T> {
     pub fn read(&self) -> T {
         self.storage.with_data(|data| {
-            // SAFETY: F2.DescriptorMatchesEcmaLayout — construction checks the reference slot kind and the storage guard protects its bytes.
+            // SAFETY: F2.DescriptorMatchesEcmaLayout — every bit pattern is valid for T and
+            // construction checked the range against the layout.
             unsafe { T::read_from(&data[self.offset..]) }
         })
     }
+
     pub fn write(&self, value: T) {
+        self.storage
+            .with_data_mut(|data| value.write_to(&mut data[self.offset..]))
+    }
+}
+
+impl<T: ReferenceFieldType> FieldRef<'_, T> {
+    /// Reads the reference currently stored in this slot.
+    ///
+    /// # Safety
+    /// The slot must contain a valid encoding of `T` when read. The reference must
+    /// have the brand selected by `T`, and its allocation and any pointer origin
+    /// must remain live for the returned value's lifetime.
+    pub unsafe fn read_reference(&self) -> T {
+        self.storage.with_data(|data| {
+            // SAFETY: F1.GcHandleRooted — the caller supplies the encoding, brand and liveness
+            // proof; construction checks the slot kind and the storage guard protects the bytes.
+            unsafe { T::read_from(&data[self.offset..]) }
+        })
+    }
+
+    /// Writes a reference into this slot.
+    ///
+    /// # Safety
+    /// The stored value must remain valid whenever this storage is traced or
+    /// read, including through copies of the storage. The caller must ensure
+    /// the destination can retain this reference and perform any write-barrier
+    /// bookkeeping required by its owner.
+    pub unsafe fn write_reference(&self, value: T) {
         self.storage
             .with_data_mut(|data| value.write_to(&mut data[self.offset..]))
     }
@@ -854,8 +902,11 @@ mod safe_api_tests {
         assert!(object.field_at_offset::<ObjectRef>(1).is_none());
         assert!(object.field_at_offset::<ManagedPtr>(0).is_none());
         let field = object.field_at_offset::<ObjectRef>(0).unwrap();
-        field.write(ObjectRef(None));
-        assert_eq!(field.read(), ObjectRef(None));
+        // SAFETY: F1.GcHandleRooted — the standalone storage receives a null reference,
+        // which has no owner.
+        unsafe { field.write_reference(ObjectRef(None)) };
+        // SAFETY: F1.GcHandleRooted — the slot contains the encoded null just written above.
+        assert_eq!(unsafe { field.read_reference() }, ObjectRef(None));
         let managed = storage(Scalar::ManagedPtr);
         assert!(managed.field_at_offset::<ObjectRef>(0).is_none());
         assert!(
@@ -863,7 +914,12 @@ mod safe_api_tests {
                 .field::<ObjectRef>(TypeDescription::NULL, "slot")
                 .is_none()
         );
-        assert!(managed.field_at_offset::<ManagedPtr>(0).is_some());
+        let field = managed.field_at_offset::<ManagedPtr>(0).unwrap();
+        let null = ManagedPtr::new(None, TypeDescription::NULL, None, false, None);
+        // SAFETY: F1.GcHandleRooted — this null managed pointer has no live origin to retain.
+        unsafe { field.write_reference(null.clone()) };
+        // SAFETY: F1.GcHandleRooted — the slot contains the null encoding written above.
+        assert_eq!(unsafe { field.read_reference() }, null);
     }
 
     #[test]

@@ -147,11 +147,14 @@ impl<'a, 'gc, T: LoaderOps> DelegateView<'a, 'gc, T> {
 
     pub(super) fn target(&self) -> ObjectRef<'gc> {
         self.obj.as_object(|instance| {
-            self.ctx
+            let field = self
+                .ctx
                 .loader()
                 .delegate_target_field(&instance.instance_storage, self.delegate_type)
-                .expect("validated System.Delegate target support slot")
-                .read()
+                .expect("validated System.Delegate target support slot");
+            // SAFETY: F1.GcHandleRooted — The delegate object is live in this mutation, and its target
+            // is retained by the traced Delegate field.
+            unsafe { field.read_reference() }
         })
     }
 
@@ -178,12 +181,14 @@ impl<'a, 'gc, T: LoaderOps> DelegateView<'a, 'gc, T> {
                 .loader()
                 .corlib_wkt(WellKnown::MulticastDelegate)
                 .expect("System.MulticastDelegate must exist");
-            let targets_ref = self
+            let field = self
                 .ctx
                 .loader()
                 .multicast_delegate_targets_field(&instance.instance_storage, multicast_type)
-                .expect("validated System.MulticastDelegate targets support slot")
-                .read();
+                .expect("validated System.MulticastDelegate targets support slot");
+            // SAFETY: F1.GcHandleRooted — The live multicast delegate retains its invocation
+            // vector in this traced field.
+            let targets_ref = unsafe { field.read_reference() };
             if targets_ref.0.is_some() {
                 Some(targets_ref)
             } else {
@@ -241,11 +246,14 @@ impl<'a, 'gc, T: LoaderOps + MemoryOps<'gc>> DelegateViewMut<'a, 'gc, T> {
     pub(super) fn set_target_method(&self, target: ObjectRef<'gc>, method_index: usize) {
         let gc = self.ctx.gc_with_token(&self.ctx.no_active_borrows_token());
         self.obj.as_object_mut(gc, |instance| {
-            self.ctx
+            let field = self
+                .ctx
                 .loader()
                 .delegate_target_field(&instance.instance_storage, self.delegate_type)
-                .expect("validated System.Delegate target support slot")
-                .write(target);
+                .expect("validated System.Delegate target support slot");
+            // SAFETY: F1.GcHandleRooted — The target is live in this mutation and this GC mutable
+            // borrow makes the delegate trace its fields after the store.
+            unsafe { field.write_reference(target) };
             self.ctx
                 .loader()
                 .delegate_method_index_field(&instance.instance_storage, self.delegate_type)
@@ -262,11 +270,14 @@ impl<'a, 'gc, T: LoaderOps + MemoryOps<'gc>> DelegateViewMut<'a, 'gc, T> {
                 .loader()
                 .corlib_wkt(WellKnown::MulticastDelegate)
                 .expect("System.MulticastDelegate must exist");
-            self.ctx
+            let field = self
+                .ctx
                 .loader()
                 .multicast_delegate_targets_field(&instance.instance_storage, multicast_type)
-                .expect("validated System.MulticastDelegate targets support slot")
-                .write(targets);
+                .expect("validated System.MulticastDelegate targets support slot");
+            // SAFETY: F1.GcHandleRooted — The target vector is live in this mutation, and
+            // the delegate write borrow makes the new field visible to tracing.
+            unsafe { field.write_reference(targets) };
         });
     }
 }

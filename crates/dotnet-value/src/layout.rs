@@ -664,9 +664,16 @@ pub trait FieldType: Sized + sealed::Sealed {
     fn write_to(&self, bytes: &mut [u8]);
 }
 
+/// A field type whose serialized bytes can be decoded for any bit pattern.
+pub trait PrimitiveFieldType: FieldType {}
+
+/// A field type whose serialized bytes may carry a GC reference or pointer origin.
+pub trait ReferenceFieldType: FieldType {}
+
 macro_rules! impl_scalar_field_type {
     ($type:ty, $scalar:expr) => {
         impl sealed::Sealed for $type {}
+        impl PrimitiveFieldType for $type {}
         impl FieldType for $type {
             const SCALAR: Scalar = $scalar;
             unsafe fn read_from(bytes: &[u8]) -> Self {
@@ -697,6 +704,7 @@ impl_scalar_field_type!(isize, Scalar::NativeInt);
 impl_scalar_field_type!(usize, Scalar::NativeInt);
 
 impl sealed::Sealed for ObjectRef<'_> {}
+impl ReferenceFieldType for ObjectRef<'_> {}
 impl<'gc> FieldType for ObjectRef<'gc> {
     const SCALAR: Scalar = Scalar::ObjectRef;
     unsafe fn read_from(bytes: &[u8]) -> Self {
@@ -709,6 +717,7 @@ impl<'gc> FieldType for ObjectRef<'gc> {
 }
 
 impl sealed::Sealed for ManagedPtr<'_> {}
+impl ReferenceFieldType for ManagedPtr<'_> {}
 impl<'gc> FieldType for ManagedPtr<'gc> {
     const SCALAR: Scalar = Scalar::ManagedPtr;
     unsafe fn read_from(bytes: &[u8]) -> Self {

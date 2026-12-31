@@ -582,6 +582,7 @@ pub trait ExceptionContext<'gc>:
     + ReflectionOps<'gc>
     + LoaderOps
     + MemoryOps<'gc>
+    + RawMemoryOps<'gc>
     + VesInternals<'gc>
     + VesBaseOps
 {

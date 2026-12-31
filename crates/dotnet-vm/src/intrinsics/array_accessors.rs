@@ -164,10 +164,13 @@ pub fn handle_of<'gc, T: VesOps<'gc>>(
     let method = ctx.pop_obj();
     let handle_type = vm_try!(ctx.loader().corlib_wkt(WellKnown::RuntimeMethodHandle));
     let handle = vm_try!(ctx.new_object(handle_type));
-    ctx.loader()
+    let field = ctx
+        .loader()
         .rmh_value_field(&handle.instance_storage, handle_type)
-        .expect("validated RuntimeMethodHandle support slot")
-        .write(method);
+        .expect("validated RuntimeMethodHandle support slot");
+    // SAFETY: F1.GcHandleRooted — The method reference belongs to the current VM mutation, and
+    // the new RuntimeMethodHandle is traced when placed on the evaluation stack.
+    unsafe { field.write_reference(method) };
     ctx.push(StackValue::ValueType(Box::new(handle)));
     StepResult::Continue
 }

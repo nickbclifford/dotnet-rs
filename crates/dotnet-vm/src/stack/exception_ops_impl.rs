@@ -101,7 +101,9 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
         exception.as_object_mut(gc, |obj| match field {
             ExceptionStringField::Message => {
                 if let Some(slot) = obj.instance_storage.field::<ObjectRef>(owner, "_message") {
-                    slot.write(text);
+                    // SAFETY: F1.GcHandleRooted — text is live in this mutation and the
+                    // exception's mutable GC borrow barriers its new message reference.
+                    unsafe { slot.write_reference(text) };
                 }
             }
             ExceptionStringField::ParameterName => {
@@ -110,7 +112,9 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
                         .instance_storage
                         .field::<ObjectRef>(owner, "_paramName")
                         .expect("ArgumentException._paramName must be an object-reference field");
-                    slot.write(text);
+                    // SAFETY: F1.GcHandleRooted — the exception write borrow barriers
+                    // this field, and the parameter text is live in the same mutation.
+                    unsafe { slot.write_reference(text) };
                 }
             }
         });
@@ -184,10 +188,13 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
         let wrapper_type = self.shared.loader.corlib_type(WRAPPER)?;
         let gc = self.gc;
         wrapper.as_object_mut(gc, |obj| {
-            obj.instance_storage
+            let slot = obj
+                .instance_storage
                 .field::<ObjectRef>(wrapper_type, "_wrappedException")
-                .expect("RuntimeWrappedException._wrappedException must be a reference field")
-                .write(thrown);
+                .expect("RuntimeWrappedException._wrappedException must be a reference field");
+            // SAFETY: F1.GcHandleRooted — thrown is live in this mutation and the new
+            // wrapper has a GC write borrow covering this edge.
+            unsafe { slot.write_reference(thrown) };
         });
         Ok(wrapper)
     }
@@ -251,7 +258,9 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
                     .instance_storage
                     .field::<ObjectRef>(exception_type, "_typeName")
                 {
-                    field.write(name_ref);
+                    // SAFETY: F1.GcHandleRooted — name_ref is live in this mutation and
+                    // the exception's GC write borrow covers the new field edge.
+                    unsafe { field.write_reference(name_ref) };
                 }
             });
         }
@@ -348,7 +357,9 @@ impl<'a, 'gc> ExceptionOps<'gc> for VesContext<'a, 'gc> {
                 .instance_storage
                 .field::<ObjectRef>(base_exception_type, "_innerException")
             {
-                field.write(inner);
+                // SAFETY: F1.GcHandleRooted — the inner exception is live during this
+                // mutation and the wrapper's GC write borrow barriers the store.
+                unsafe { field.write_reference(inner) };
             }
         });
 

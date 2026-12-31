@@ -31,7 +31,10 @@ pub(crate) fn encode_reference(obj: ObjectRef<'_>) -> dotnet_value::storage::Fie
         }),
         vec![0; ObjectRef::SIZE],
     );
-    storage.field_at_offset::<ObjectRef>(0).unwrap().write(obj);
+    let slot = storage.field_at_offset::<ObjectRef>(0).unwrap();
+    // SAFETY: F1.GcHandleRooted — the test handoff keeps the source allocation rooted
+    // in its owner arena throughout transport. This carrier is private until decoded.
+    unsafe { slot.write_reference(obj) };
     storage
 }
 
@@ -56,9 +59,12 @@ pub(crate) fn decode_reference<'gc>(
                 .instance_storage
                 .field_at_offset::<ObjectRef>(0)
                 .unwrap();
-            let reference = field.read();
+            // SAFETY: F1.GcHandleRooted — the handoff retains the original object and
+            // its owner, and this receiving VM mutation supplies the lifetime of the result.
+            let reference = unsafe { field.read_reference() };
             // The temporary carrier must never become an additional collection root.
-            field.write(ObjectRef(None));
+            // SAFETY: F1.GcHandleRooted — clearing the slot introduces no managed edge.
+            unsafe { field.write_reference(ObjectRef(None)) };
             reference
         })
         .unwrap()

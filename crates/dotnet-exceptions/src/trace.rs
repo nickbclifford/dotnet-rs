@@ -4,7 +4,9 @@
 //! and `Exception.TargetSite` read it, and its presence is how CoreLib tells that an exception was
 //! thrown. Here that object is a [`HeapStorage::Opaque`] whose record is an [`ExceptionTrace`].
 
-use dotnet_types::{TypeDescription, WellKnown, members::MethodDescription};
+use dotnet_types::{
+    TypeDescription, WellKnown, error::MemoryAccessError, members::MethodDescription,
+};
 use dotnet_utils::gc::GCHandle;
 use dotnet_value::object::{HeapStorage, ObjectRef, OpaqueState};
 use dotnet_vm_data::FrameAddress;
@@ -100,7 +102,11 @@ pub fn trace_object<'gc>(
         object
             .instance_storage
             .field::<ObjectRef<'gc>>(exception_type, "_stackTrace")
-            .map(|field| field.read())
+            .map(|field| {
+                // SAFETY: F1.GcHandleRooted — the live exception retains its trace object
+                // through this field in the current mutation.
+                unsafe { field.read_reference() }
+            })
     })?;
     object.0.is_some().then_some(object)
 }
@@ -108,14 +114,14 @@ pub fn trace_object<'gc>(
 /// Gives `exception` the trace its search will extend: the one it has if this throw `continues`
 /// an earlier one, the captured one if `ExceptionDispatchInfo` restored it, or else a new one.
 pub(crate) fn begin<'gc>(
-    ctx: &dyn ExceptionContext<'gc>,
+    ctx: &mut dyn ExceptionContext<'gc>,
     gc: GCHandle<'gc>,
     exception: ObjectRef<'gc>,
     exception_type: TypeDescription,
     continues: bool,
-) {
+) -> Result<(), MemoryAccessError> {
     let trace = match ExceptionTrace::of(exception, exception_type).as_deref() {
-        Some(ExceptionTrace::Growing(_)) if continues => return,
+        Some(ExceptionTrace::Growing(_)) if continues => return Ok(()),
         Some(ExceptionTrace::Captured(frames)) => {
             let mut frames = frames.clone();
             if let Some(last) = frames.last_mut() {
@@ -129,16 +135,10 @@ pub(crate) fn begin<'gc>(
     if let Some(method) = ctx.current_intrinsic() {
         record.push(None, TraceFrame::new(method, None));
     }
-    let object = new_record_object(ctx, gc, record);
-    exception.as_object(|instance| {
-        // Test CoreLibs declare Exception without its private fields.
-        if let Some(field) = instance
-            .instance_storage
-            .field::<ObjectRef<'gc>>(exception_type, "_stackTrace")
-        {
-            field.write(object);
-        }
-    });
+    // Test CoreLibs can declare Exception without its private fields.
+    super::write_exception_reference(ctx, exception, exception_type, "_stackTrace", |ctx| {
+        new_record_object(ctx, gc, record)
+    })
 }
 
 impl ExceptionTrace {
