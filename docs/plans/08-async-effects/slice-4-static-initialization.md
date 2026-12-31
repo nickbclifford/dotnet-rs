@@ -40,7 +40,7 @@ workload it improved every pair, by −39.37% (ST) and −34.17% (MT) on average
   exception) and the other `statics/cctor_filter_*_42.cs` triggers; `cctor_wait_{success,failure}_42`
   and `cctor_wait_triggers_{success,failure}_42` under `multithreading`; `circular_init_42` and
   `circular_init_mt_42`.
-- Pinned Tree Borrows Miri singletons in `executor::native_substring_tests`:
+- Pinned Tree Borrows Miri singletons in `executor::native_tests::initialization`:
   `static_store_operand_released_after_abandonment` and
   `native_initializer_failure_is_published_with_original_inner` (both configurations),
   `native_initializer_failure_survives_owner_retirement_and_collection` and

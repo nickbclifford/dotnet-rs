@@ -3832,7 +3832,7 @@ fn p40_jmp_forwards_modified_home_argument() {
 
 #[test]
 fn p44_native_substring_gc_resume() {
-    crate::executor::native_substring_tests::native_substring_gc_control();
+    crate::executor::native_tests::native_substring_gc_control();
 }
 
 // ---- Batched execution of the reviewed controls ------------------------------------------------

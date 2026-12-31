@@ -1967,8 +1967,8 @@ mod tests {
 }
 
 #[cfg(test)]
-#[path = "native_substring_tests.rs"]
-pub(crate) mod native_substring_tests;
+#[path = "native_tests/mod.rs"]
+pub(crate) mod native_tests;
 #[cfg(test)]
 #[path = "runtime_async_tests.rs"]
 mod runtime_async_tests;

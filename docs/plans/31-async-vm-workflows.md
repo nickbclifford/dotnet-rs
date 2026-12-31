@@ -73,7 +73,7 @@ Existing regressions: `native_initializer_preserves_registered_cctor_intercept`,
 `native_initializer_child_cleanup_precedes_outer_filter`,
 `native_initializer_wait_rechecks_cycle_after_real_collection`,
 `native_initializer_failure_survives_owner_retirement_and_collection` and
-`trigger_initializer_host_error_releases_waiter` in `native_substring_tests.rs`
+`trigger_initializer_host_error_releases_waiter` in `native_tests/initialization.rs`
 (rename a test if its asserted behavior survives but its implementation-specific name does not).
 Run statics' `cctor_filter_{call,delegate,delegate_multicast,reflection,run_class_constructor}_42.cs`,
 `cctor_success_triggers_42.cs`, `cctor_recursive_triggers_42.cs`,

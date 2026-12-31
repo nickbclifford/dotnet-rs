@@ -201,7 +201,7 @@ invariant citations on implementation.
 
 - **Real initialization and collection:** adapt
   `static_store_operand_survives_initializer_and_collection` and
-  `static_store_operand_released_after_abandonment` in `native_substring_tests.rs`;
+  `static_store_operand_released_after_abandonment` in `native_tests/initialization.rs`;
   replace the obsolete variant assertion with the ownership contract (a weak witness,
   collection with the operand only in activation ownership, same value published once on
   success, weak witness cleared after abandonment). Exercise actual initialized storage

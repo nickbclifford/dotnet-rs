@@ -194,7 +194,7 @@ in plan 11 remains.
    `native_capture_filters_and_child_cleanup_precede_outer_search`,
    `native_call_in_filter_does_not_reply_to_suspended_call`,
    `native_call_in_handler_preserves_ambient_unwind` and
-   `native_activations_follow_nested_filter_segments` in `native_substring_tests.rs`.
+   `native_activations_follow_nested_filter_segments` in `native_tests/exception_boundaries.rs`.
    Exercise fuzz budgets and timeout ring snapshots; benchmark dispatch before proceeding.
 2. **Owned park tickets.** Switch every existing PendingWait variant to explicit engine
    publication. Replace executor's top-activation inspection and sleep selection; use

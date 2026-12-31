@@ -37,14 +37,15 @@ live heap was 238,036,434 bytes before and 239,091,826 bytes after (whole proces
 
 ## Checks
 
-The tests live in `executor::native_substring_tests` (`crates/dotnet-vm/src/native_substring_tests.rs`):
+The tests live in `executor::native_tests::substring_copy`
+(`crates/dotnet-vm/src/native_tests/substring_copy.rs`):
 `pending_finalizer_runs_in_separate_segment_during_copy`,
-`substring_dispatch_admits_only_inline_calls`,
+`substring_dispatch_and_tail_calls_use_common_driver`,
 `indirect_opcode_refuses_invalid_target_without_consuming_operands`, and the ignored release
 control `measure_whole_copy_with_and_without_collection`.
 
 ```bash
-cargo test -p dotnet-vm --no-default-features --features bench-instrumentation --lib native_substring_tests -- --nocapture
+cargo test -p dotnet-vm --no-default-features --features bench-instrumentation --lib native_tests::substring_copy -- --nocapture
 bash scripts/pointer_provenance.sh controls --configuration CONFIG --shard 44   # p44_native_substring_gc_resume
 ```
 

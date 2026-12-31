@@ -174,7 +174,7 @@ assert_async_intrinsic_wiring() (
     local root="crates/dotnet-intrinsics-string/src"
     local lib="$root/lib.rs" probe="$root/async_build_probe.rs"
     local conflict="crates/dotnet-vm/src/intrinsics/.async_selector_conflict.rs"
-    local backup test_backup vm_backup test_file="crates/dotnet-vm/src/native_substring_tests.rs"
+    local backup test_backup vm_backup test_file="crates/dotnet-vm/src/native_tests/mod.rs"
     local vm_lib="crates/dotnet-vm/src/intrinsics/mod.rs" vm_probe="crates/dotnet-vm/src/intrinsics/async_nested_probe.rs"
     backup="$(mktemp)"
     test_backup="$(mktemp)"

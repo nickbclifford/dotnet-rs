@@ -208,7 +208,7 @@ Exercise `native_initializer_wait_rechecks_cycle_after_real_collection`,
 `native_initializer_wait_replies_before_collection_when_owner_is_busy`,
 `native_initializer_wait_abort_removes_graph_edge`,
 `native_initializer_executor_wait_wakes_after_registration` and
-`trigger_initializer_host_error_releases_waiter` in `native_substring_tests.rs`;
+`trigger_initializer_host_error_releases_waiter` in `native_tests/initialization.rs`;
 `completion_observation_waits_for_owner_cleanup` and
 `completion_wait_wakes_on_publication_and_after_publication` in
 `threading/workers.rs`; and `canonical_homing_finalizer_wait_and_join_race`

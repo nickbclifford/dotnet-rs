@@ -256,7 +256,7 @@ features. Relevant existing coverage:
   `native_activation_calls_suspending_intrinsic`, `native_activation_inline_call_budget`,
   `native_activation_rejects_call_with_unconsumed_operands`,
   `native_activation_rejects_each_changed_caller_component` and
-  `native_activation_nested_abort_retires_managed_children` in `native_substring_tests.rs`.
+  `native_activation_nested_abort_retires_managed_children` in `native_tests/mod.rs`.
   Replace `native_activation_defers_nested_entry_at_limit`'s implementation-specific recursion
   threshold with an actual bounded-work/safepoint contract.
 - `native_activation_retries_target_after_initializer` (assert one committed invocation, not
