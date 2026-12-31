@@ -3,6 +3,7 @@
 #[cfg(feature = "multithreading")]
 use super::WAIT_TEST_HOOK;
 use super::*;
+use crate::stack::context::NativeActivity;
 use crate::{
     StepResult,
     error::{ExecutionError, VmError},
@@ -1477,7 +1478,7 @@ fn foreign_source_survives_coordinated_collections_between_chunks() {
                 .with_arena(|arena| {
                     arena.mutate_root(|_, engine| {
                         if let Some(native) = engine.stack.execution.call_state.native.pop() {
-                            native.cleanup();
+                            drop(native);
                         }
                     })
                 })
@@ -3366,7 +3367,13 @@ fn native_activation_managed_calls_through_frames() {
                         .call_state
                         .native
                         .iter()
-                        .map(|work| (work.id.0, work.pending.is_some(), work.caller_depth))
+                        .map(|work| {
+                            (
+                                work.id.0,
+                                matches!(work.activity, NativeActivity::Calling(_)),
+                                work.caller_depth,
+                            )
+                        })
                         .collect::<Vec<_>>(),
                 )
             })
@@ -3594,7 +3601,10 @@ fn native_operation_destination_is_segment_bound_and_single_use() {
                     );
                     assert!(ctx.deliver_native_return(destination, None).is_err());
                     assert_eq!(ctx.call_state.native.len(), 1);
-                    assert!(ctx.call_state.native.last().unwrap().pending.is_none());
+                    assert!(matches!(
+                        ctx.call_state.native.last().unwrap().activity,
+                        NativeActivity::Runnable
+                    ));
                 }
                 engine.cleanup_native_execution();
             })
@@ -5059,7 +5069,7 @@ fn committed_redirect_initializer_resumes_without_replay() {
                         .call_state
                         .native
                         .iter()
-                        .any(|work| work.pending.is_some())
+                        .any(|work| matches!(work.activity, NativeActivity::Calling(_)))
                 );
                 assert_eq!(
                     crate::stack::native_effects::COMMITTED_CALL_TRANSFERS.get(),
@@ -5663,7 +5673,10 @@ fn committed_sync_invocation_selects_and_completes_once() {
                     .expect("the selected target packet survives its safepoint yield");
                 assert_eq!(pending.arguments.len(), 1);
                 assert_eq!(execution.call_state.native.len(), 1);
-                assert!(execution.call_state.native[0].pending.is_some());
+                assert!(matches!(
+                    execution.call_state.native[0].activity,
+                    NativeActivity::Calling(_)
+                ));
             })
         })
         .unwrap();
@@ -5810,7 +5823,10 @@ fn committed_call_gc_stop_precedes_sync_child_completion() {
                 assert_eq!(execution.evaluation_stack.stack.len(), 0);
                 assert_eq!(execution.call_state.native.len(), 1);
                 assert!(
-                    execution.call_state.native[0].pending.is_some(),
+                    matches!(
+                        execution.call_state.native[0].activity,
+                        NativeActivity::Calling(_)
+                    ),
                     "the committed child remains pending across the stop"
                 );
             })
@@ -5843,7 +5859,10 @@ fn committed_call_gc_stop_precedes_sync_child_completion() {
                 assert_eq!(execution.evaluation_stack.stack.len(), 0);
                 assert_eq!(execution.call_state.native.len(), 1);
                 assert!(
-                    execution.call_state.native[0].pending.is_some(),
+                    matches!(
+                        execution.call_state.native[0].activity,
+                        NativeActivity::Calling(_)
+                    ),
                     "the committed child remains pending after full collection"
                 );
                 assert!(
@@ -6296,11 +6315,25 @@ fn native_initializer_preserves_registered_cctor_intercept() {
 
 #[test]
 fn native_nested_activation_progresses_without_recursive_polls() {
+    native_nested_activation(false);
+}
+
+#[test]
+fn committed_call_operands_survive_collection_before_dispatch() {
+    native_nested_activation(true);
+}
+
+fn native_nested_activation(collect_before_dispatch: bool) {
+    use crate::stack::native_effects::{
+        COMMITTED_CALL_STOP_AFTER_TRANSFER, COMMITTED_CALL_TRANSFERS,
+    };
     use dotnet_vm_ops::effects::{NativeDispatchMode, NativeIntrinsicHost};
     let mut executor = executor();
     let method = substring_method(&executor, true);
     CALL_TARGET.with(|slot| *slot.borrow_mut() = Some(method.clone()));
     crate::stack::native_effects::NATIVE_DRIVER_MAX_DEPTH.set(0);
+    COMMITTED_CALL_TRANSFERS.set(0);
+    COMMITTED_CALL_STOP_AFTER_TRANSFER.set(collect_before_dispatch);
     let first = executor
         .with_arena(|arena| {
             arena.mutate_root(|gc, engine| {
@@ -6322,19 +6355,38 @@ fn native_nested_activation_progresses_without_recursive_polls() {
             })
         })
         .unwrap();
-    assert!(matches!(
-        first,
-        StepResult::Yield | StepResult::NativeSuspended(_)
-    ));
-    executor
-        .with_arena(|arena| {
-            arena.mutate(|_, engine| {
-                let work = &engine.stack.execution.call_state;
-                assert_eq!(work.native.len(), 2);
-                assert_eq!(work.native.last().unwrap().operands.len(), 3);
+    if collect_before_dispatch {
+        assert_eq!(first, StepResult::Yield);
+        assert_eq!(COMMITTED_CALL_TRANSFERS.get(), 1);
+        executor
+            .with_arena(|arena| {
+                arena.mutate(|_, engine| {
+                    let execution = &engine.stack.execution;
+                    assert_eq!(execution.call_state.native.len(), 1);
+                    assert!(matches!(
+                        execution.call_state.native[0].activity,
+                        NativeActivity::Calling(_)
+                    ));
+                    assert!(execution.evaluation_stack.stack.is_empty());
+                })
             })
-        })
-        .unwrap();
+            .unwrap();
+        collect(&mut executor);
+    } else {
+        assert!(matches!(
+            first,
+            StepResult::Yield | StepResult::NativeSuspended(_)
+        ));
+        executor
+            .with_arena(|arena| {
+                arena.mutate(|_, engine| {
+                    let work = &engine.stack.execution.call_state;
+                    assert_eq!(work.native.len(), 2);
+                    assert_eq!(work.native.last().unwrap().operands.len(), 3);
+                })
+            })
+            .unwrap();
+    }
 
     for _ in 0..8 {
         let result = executor
@@ -6377,6 +6429,7 @@ fn native_nested_activation_progresses_without_recursive_polls() {
         crate::stack::native_effects::NATIVE_DRIVER_MAX_DEPTH.get(),
         1
     );
+    assert_eq!(COMMITTED_CALL_TRANSFERS.get(), 1);
     CALL_TARGET.with(|slot| *slot.borrow_mut() = None);
 }
 
@@ -6451,7 +6504,7 @@ fn native_activation_rejects_reply_from_wrong_root_set() {
                     .control
                     .reply_call(destination.generation, NativeValue::Value(wrong))
                     .unwrap();
-                work.pending = None;
+                work.activity = NativeActivity::Runnable;
                 engine.step(handle)
             })
         })
@@ -6595,7 +6648,7 @@ fn native_activation_foreign_child_return_survives_collection() {
             arena.mutate(|_, engine| {
                 assert_eq!(engine.stack.execution.frame_stack.len(), 2);
                 let work = engine.stack.execution.call_state.native.last().unwrap();
-                assert!(work.pending.is_some());
+                assert!(matches!(work.activity, NativeActivity::Calling(_)));
                 assert!(work.operands.is_empty());
                 assert!(work.outputs.is_empty());
             })
@@ -8056,9 +8109,7 @@ fn initializer_child_cleanup_precedes_outer_filter(native_parent: bool) {
                     assert!(
                         state.suspended_native.iter().any(|segment| {
                             segment.iter().any(|work| {
-                                work.pending
-                                    .as_ref()
-                                    .is_some_and(|call| call.initializer_failed())
+                                matches!(&work.activity, NativeActivity::Calling(call) if call.initializer_failed())
                             })
                         }),
                         "the native parent must abandon the call before the outer filter runs"
@@ -8953,7 +9004,7 @@ fn native_capture_destination_does_not_match_a_stale_same_depth_frame() {
                     .native
                     .iter()
                     .rev()
-                    .find(|work| work.pending.is_some())
+                    .find(|work| matches!(work.activity, NativeActivity::Calling(_)))
                     .map(|work| (work.caller_frame, work.caller_depth))
             })
         })

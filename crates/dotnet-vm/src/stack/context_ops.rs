@@ -1,4 +1,4 @@
-use super::VesContext;
+use super::{VesContext, context::NativeActivity};
 use crate::{
     MethodState, StepResult,
     resolution::ValueResolution,
@@ -1196,8 +1196,10 @@ impl<'a, 'gc> VesInternals<'gc> for VesContext<'a, 'gc> {
             if work.caller_frame != caller {
                 return None;
             }
-            let pending = work.pending.as_ref()?;
-            (pending.capture
+            let NativeActivity::Calling(pending) = &work.activity else {
+                return None;
+            };
+            (pending.ambient_exception.is_some()
                 && pending.destination.segment == caller.segment
                 && pending.destination.id == work.id)
                 .then_some(pending.destination)

@@ -1,4 +1,7 @@
-use super::native_call::NativeCallState;
+use super::{
+    native_call::NativeCallState,
+    native_effects::{PendingCall, PendingWait},
+};
 use crate::{
     MethodInfo, ResolutionContext, StepResult,
     resolution::{TypeResolutionExt, ValueResolution},
@@ -66,15 +69,19 @@ pub(crate) enum InitializerResumeTarget<'gc> {
 
 #[derive(Collect)]
 #[collect(no_drop, gc_lifetime = 'gc)]
+pub(crate) enum NativeActivity<'gc> {
+    Runnable,
+    Waiting(#[collect(require_static)] PendingWait),
+    Calling(PendingCall<'gc>),
+}
+
+#[derive(Collect)]
+#[collect(no_drop, gc_lifetime = 'gc)]
 pub(crate) struct NativeActivation<'gc> {
     // Registrations retire before the future, and the future before its root set.
-    #[collect(require_static)]
-    pub wait: Option<super::native_effects::PendingWait>,
+    pub activity: NativeActivity<'gc>,
     #[collect(require_static)]
     pub owner: NativeFutureOwner,
-    #[collect(require_static)]
-    pub pending: Option<super::native_effects::PendingCall>,
-    pub ambient_exception: Option<ExceptionState<'gc>>,
     pub roots: gc_arena::DynamicRootSet<'gc>,
     pub operands: Vec<StackValue<'gc>>,
     pub outputs: Vec<StackValue<'gc>>,
@@ -289,22 +296,18 @@ impl<'gc> CallState<'gc> {
                 .iter_mut()
                 .flat_map(|segment| segment.iter_mut()),
         ) {
-            use super::native_effects::PendingWait;
-            if matches!(work.wait, Some(PendingWait::Condition(..))) {
-                let Some(super::native_effects::PendingWait::Condition(
-                    generation,
-                    registration,
-                    subscription,
-                )) = work.wait.take()
-                else {
-                    unreachable!("condition wait changed")
-                };
-                drop(subscription);
-                drop(registration);
-                work.owner.control.reply_condition(generation)?;
-            } else if let Some(wait) = work.wait.as_mut() {
-                // Keep the guest wait and its roots; a resumed probe subscribes again if needed.
-                wait.detach_wake_subscriptions();
+            match &mut work.activity {
+                NativeActivity::Waiting(PendingWait::Condition(generation, _, subscription)) => {
+                    let generation = *generation;
+                    drop(subscription.take());
+                    work.activity = NativeActivity::Runnable;
+                    work.owner.control.reply_condition(generation)?;
+                }
+                NativeActivity::Waiting(wait) => {
+                    // Keep the guest wait and its roots; a resumed probe subscribes again if needed.
+                    wait.detach_wake_subscriptions();
+                }
+                NativeActivity::Runnable | NativeActivity::Calling(_) => {}
             }
         }
         Ok(())
@@ -372,7 +375,7 @@ impl<'gc> CallState<'gc> {
         // A filter can suspend a child while an older activation remains active below it.
         retired.sort_unstable_by_key(|work| std::cmp::Reverse(work.id.0));
         for work in retired {
-            work.cleanup();
+            drop(work);
         }
     }
 }
@@ -494,7 +497,7 @@ impl DriverAction {
                 frame.segment == work.caller_frame.segment
                     && frame.identity == work.caller_frame.frame
             });
-            work.pending.is_none()
+            !matches!(work.activity, NativeActivity::Calling(_))
                 || (matches!(
                     exception_mode,
                     ExceptionState::None
@@ -1125,7 +1128,7 @@ impl<'gc> VesContext<'_, 'gc> {
             if work.synchronized_entry {
                 self.cancel_synchronized_entry(work.caller_frame);
             }
-            work.cleanup();
+            drop(work);
         }
     }
 

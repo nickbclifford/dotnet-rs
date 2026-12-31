@@ -159,22 +159,29 @@ impl<'gc> ExecutionEngine<'gc> {
         gc: GCHandle<'gc>,
         finalizers_only: bool,
     ) -> Result<FinalizerAdmission, crate::error::VmError> {
+        self.admit_pending_finalizer_with_force(gc, finalizers_only, self.force_pending_finalizer())
+    }
+
+    fn force_pending_finalizer(&self) -> bool {
         #[cfg(not(feature = "multithreading"))]
-        let force = self
-            .stack
-            .execution
-            .call_state
-            .native
-            .last()
-            .is_some_and(|work| {
-                matches!(
-                    work.wait,
-                    Some(crate::stack::native_effects::PendingWait::Finalizers(..))
-                )
-            });
+        {
+            use crate::stack::{context::NativeActivity, native_effects::PendingWait};
+            self.stack
+                .execution
+                .call_state
+                .native
+                .last()
+                .is_some_and(|work| {
+                    matches!(
+                        work.activity,
+                        NativeActivity::Waiting(PendingWait::Finalizers(..))
+                    )
+                })
+        }
         #[cfg(feature = "multithreading")]
-        let force = false;
-        self.admit_pending_finalizer_with_force(gc, finalizers_only, force)
+        {
+            false
+        }
     }
 
     fn admit_pending_finalizer_with_force(
@@ -256,27 +263,7 @@ impl<'gc> ExecutionEngine<'gc> {
 
     #[cfg(test)]
     pub(crate) fn process_pending_finalizers(&mut self, gc: GCHandle<'gc>) -> StepResult {
-        let force = {
-            #[cfg(not(feature = "multithreading"))]
-            {
-                self.stack
-                    .execution
-                    .call_state
-                    .native
-                    .last()
-                    .is_some_and(|work| {
-                        matches!(
-                            work.wait,
-                            Some(crate::stack::native_effects::PendingWait::Finalizers(..))
-                        )
-                    })
-            }
-            #[cfg(feature = "multithreading")]
-            {
-                false
-            }
-        };
-        self.process_pending_finalizers_with_force(gc, force)
+        self.process_pending_finalizers_with_force(gc, self.force_pending_finalizer())
     }
 
     #[cfg(test)]

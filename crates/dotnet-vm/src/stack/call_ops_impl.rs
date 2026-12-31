@@ -5,7 +5,7 @@ use crate::{
     },
     resolution::{TypeResolutionExt, ValueResolution},
     stack::{
-        context::VesContext,
+        context::{NativeActivity, VesContext},
         ops::{
             ArgumentOps, CallArgumentBufferOps, EvalStackOps, ExceptionOps, IntrinsicDispatchOps,
             LoaderOps, ThreadOps, UnifiedDispatchTarget, VmCallOps, VmLoaderOps, VmResolutionOps,
@@ -768,7 +768,9 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
     ) -> Result<dotnet_vm_data::FrameReturnDestination, crate::error::VmError> {
         if let Some(destination) = self.call_state.native.last().and_then(|work| {
             let caller = self.frame_stack.frames.last()?;
-            let pending = work.pending.as_ref()?;
+            let NativeActivity::Calling(pending) = &work.activity else {
+                return None;
+            };
             (work.caller_depth == self.frame_stack.len()
                 && work.caller_frame.segment == caller.segment
                 && work.caller_frame.frame == caller.identity)

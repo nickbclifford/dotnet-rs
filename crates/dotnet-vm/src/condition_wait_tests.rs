@@ -3,6 +3,7 @@ use super::super::RETIRED_QUIESCENCE_TEST_HOOK;
 use super::*;
 #[cfg(feature = "multithreading")]
 use crate::error::ExecutionError;
+use crate::stack::context::NativeActivity;
 use crate::{error::VmError, executor::WAIT_TEST_HOOK, test_utils::parameterless_i32_signature};
 use dotnet_utils::{ArenaId, ByteOffset};
 #[cfg(feature = "multithreading")]
@@ -404,8 +405,10 @@ fn finalizer_wait_executor(test_self_wait: bool, cctor: bool) {
                         .native
                         .last()
                         .unwrap()
-                        .wait,
-                    Some(crate::stack::native_effects::PendingWait::Finalizers(..))
+                        .activity,
+                    NativeActivity::Waiting(crate::stack::native_effects::PendingWait::Finalizers(
+                        ..
+                    ))
                 ));
                 if test_self_wait {
                     assert_eq!(
@@ -1042,14 +1045,14 @@ fn condition_wait_deadline_survives_real_collection() {
         executor
             .with_arena(|arena| {
                 arena.mutate(|_, engine| {
-                    let Some(PendingWait::Monitor(wait)) = &engine
+                    let NativeActivity::Waiting(PendingWait::Monitor(wait)) = &engine
                         .stack
                         .execution
                         .call_state
                         .native
                         .last()
                         .unwrap()
-                        .wait
+                        .activity
                     else {
                         panic!("missing monitor wait")
                     };
@@ -1095,7 +1098,7 @@ fn condition_wait_deadlines_and_notifications_are_activation_local() {
             .with_arena(|arena| {
                 arena.mutate(|_, engine| {
                     let work = engine.stack.execution.call_state.native.last().unwrap();
-                    let Some(PendingWait::Monitor(wait)) = &work.wait else {
+                    let NativeActivity::Waiting(PendingWait::Monitor(wait)) = &work.activity else {
                         panic!("missing monitor wait")
                     };
                     (work.id, wait.deadline.unwrap())
@@ -1789,7 +1792,7 @@ fn monitor_static_timed_wait_survives_collection_and_writes_result() {
                 crate::intrinsics::MethodIntrinsicId::System_Threading_Monitor_TryEnter_a8f16726fa8c35c7,
                 &mut ctx, method.clone(), &Default::default(), NativeDispatchMode::Call,
             ), StepResult::Yield);
-            let Some(PendingWait::Monitor(wait)) = &ctx.call_state.native.last().unwrap().wait else { panic!("monitor wait missing") };
+            let NativeActivity::Waiting(PendingWait::Monitor(wait)) = &ctx.call_state.native.last().unwrap().activity else { panic!("monitor wait missing") };
             (block, wait.deadline.unwrap())
         })).unwrap();
         MONITOR_FLAG_WRITES.with(|writes| assert!(writes.borrow().as_ref().unwrap().is_empty()));
@@ -1797,14 +1800,14 @@ fn monitor_static_timed_wait_survives_collection_and_writes_result() {
         executor
             .with_arena(|arena| {
                 arena.mutate_root(|_, engine| {
-                    let Some(PendingWait::Monitor(wait)) = &mut engine
+                    let NativeActivity::Waiting(PendingWait::Monitor(wait)) = &mut engine
                         .stack
                         .execution
                         .call_state
                         .native
                         .last_mut()
                         .unwrap()
-                        .wait
+                        .activity
                     else {
                         panic!("monitor wait missing")
                     };
@@ -1872,7 +1875,7 @@ fn monitor_unmanaged_timed_wait_survives_collection_and_writes_result() {
                 crate::intrinsics::MethodIntrinsicId::System_Threading_Monitor_TryEnter_a8f16726fa8c35c7,
                 &mut ctx, method.clone(), &Default::default(), NativeDispatchMode::Call,
             ), StepResult::Yield);
-            let Some(PendingWait::Monitor(wait)) = &ctx.call_state.native.last().unwrap().wait else { panic!("monitor wait missing") };
+            let NativeActivity::Waiting(PendingWait::Monitor(wait)) = &ctx.call_state.native.last().unwrap().activity else { panic!("monitor wait missing") };
             (block, wait.deadline.unwrap())
         })).unwrap();
         MONITOR_FLAG_WRITES.with(|writes| assert!(writes.borrow().as_ref().unwrap().is_empty()));
@@ -1880,14 +1883,14 @@ fn monitor_unmanaged_timed_wait_survives_collection_and_writes_result() {
         executor
             .with_arena(|arena| {
                 arena.mutate_root(|_, engine| {
-                    let Some(PendingWait::Monitor(wait)) = &mut engine
+                    let NativeActivity::Waiting(PendingWait::Monitor(wait)) = &mut engine
                         .stack
                         .execution
                         .call_state
                         .native
                         .last_mut()
                         .unwrap()
-                        .wait
+                        .activity
                     else {
                         panic!("monitor wait missing")
                     };
@@ -2015,15 +2018,16 @@ fn monitor_timed_byref_alias_writes_once_for_timeout_and_acquisition() {
             executor
                 .with_arena(|arena| {
                     arena.mutate_root(|_, engine| {
-                        let Some(crate::stack::native_effects::PendingWait::Monitor(wait)) =
-                            &mut engine
-                                .stack
-                                .execution
-                                .call_state
-                                .native
-                                .last_mut()
-                                .unwrap()
-                                .wait
+                        let NativeActivity::Waiting(
+                            crate::stack::native_effects::PendingWait::Monitor(wait),
+                        ) = &mut engine
+                            .stack
+                            .execution
+                            .call_state
+                            .native
+                            .last_mut()
+                            .unwrap()
+                            .activity
                         else {
                             panic!("missing monitor wait");
                         };
@@ -2457,21 +2461,21 @@ fn monitor_timed_dispatch_keeps_deadline_across_collection() {
             crate::intrinsics::MethodIntrinsicId::System_Threading_Monitor_TryEnter_a8f16726fa8c35c7,
             &mut ctx, method, &Default::default(), NativeDispatchMode::Call,
         ), StepResult::Yield);
-        let Some(PendingWait::Monitor(wait)) = &ctx.call_state.native.last().unwrap().wait else { panic!("monitor wait missing") };
+        let NativeActivity::Waiting(PendingWait::Monitor(wait)) = &ctx.call_state.native.last().unwrap().activity else { panic!("monitor wait missing") };
         (block, serial, wait.deadline.unwrap())
     })).unwrap();
     collect(&mut executor);
     executor
         .with_arena(|arena| {
             arena.mutate_root(|_, engine| {
-                let Some(PendingWait::Monitor(wait)) = &mut engine
+                let NativeActivity::Waiting(PendingWait::Monitor(wait)) = &mut engine
                     .stack
                     .execution
                     .call_state
                     .native
                     .last_mut()
                     .unwrap()
-                    .wait
+                    .activity
                 else {
                     panic!("monitor wait missing")
                 };
@@ -2943,13 +2947,13 @@ fn park_abort_at_pre_sleep_boundary_preserves_deadline_and_drains_registration()
     let deadline = executor
         .with_arena(|arena| {
             arena.mutate(|_, engine| {
-                let Some(PendingWait::Sleep(_, deadline)) = engine
+                let Some(NativeActivity::Waiting(PendingWait::Sleep(_, deadline))) = engine
                     .stack
                     .execution
                     .call_state
                     .native
                     .last()
-                    .and_then(|work| work.wait.as_ref())
+                    .map(|work| &work.activity)
                 else {
                     panic!("sleep registration missing")
                 };
@@ -2970,8 +2974,8 @@ fn park_abort_at_pre_sleep_boundary_preserves_deadline_and_drains_registration()
                         .call_state
                         .native
                         .last()
-                        .and_then(|work| work.wait.as_ref()),
-                    Some(PendingWait::Sleep(_, current)) if *current == deadline
+                        .map(|work| &work.activity),
+                    Some(NativeActivity::Waiting(PendingWait::Sleep(_, current))) if *current == deadline
                 )
             })
         })
@@ -3018,18 +3022,16 @@ fn sleep_deadline_survives_collection_and_expires() {
     let deadline = executor
         .with_arena(|arena| {
             arena.mutate(|_, engine| {
-                match engine
+                match &engine
                     .stack
                     .execution
                     .call_state
                     .native
                     .last()
                     .unwrap()
-                    .wait
-                    .as_ref()
-                    .unwrap()
+                    .activity
                 {
-                    PendingWait::Sleep(_, deadline) => *deadline,
+                    NativeActivity::Waiting(PendingWait::Sleep(_, deadline)) => *deadline,
                     _ => panic!("expected sleep"),
                 }
             })
@@ -3040,18 +3042,16 @@ fn sleep_deadline_survives_collection_and_expires() {
     executor
         .with_arena(|arena| {
             arena.mutate_root(|_, engine| {
-                match engine
+                match &mut engine
                     .stack
                     .execution
                     .call_state
                     .native
                     .last_mut()
                     .unwrap()
-                    .wait
-                    .as_mut()
-                    .unwrap()
+                    .activity
                 {
-                    PendingWait::Sleep(_, current) => {
+                    NativeActivity::Waiting(PendingWait::Sleep(_, current)) => {
                         assert_eq!(*current, deadline);
                         *current = Some(std::time::Instant::now());
                     }
@@ -4817,18 +4817,16 @@ fn event_wait_deadline_survives_collection() {
     let deadline = executor
         .with_arena(|arena| {
             arena.mutate(|_, engine| {
-                match engine
+                match &engine
                     .stack
                     .execution
                     .call_state
                     .native
                     .last()
                     .unwrap()
-                    .wait
-                    .as_ref()
-                    .unwrap()
+                    .activity
                 {
-                    PendingWait::Event(wait) => wait.wait.deadline,
+                    NativeActivity::Waiting(PendingWait::Event(wait)) => wait.wait.deadline,
                     _ => panic!("expected event wait"),
                 }
             })
@@ -4840,18 +4838,18 @@ fn event_wait_deadline_survives_collection() {
     executor
         .with_arena(|arena| {
             arena.mutate(|_, engine| {
-                match engine
+                match &engine
                     .stack
                     .execution
                     .call_state
                     .native
                     .last()
                     .unwrap()
-                    .wait
-                    .as_ref()
-                    .unwrap()
+                    .activity
                 {
-                    PendingWait::Event(wait) => assert_eq!(wait.wait.deadline, deadline),
+                    NativeActivity::Waiting(PendingWait::Event(wait)) => {
+                        assert_eq!(wait.wait.deadline, deadline)
+                    }
                     _ => panic!("expected event wait"),
                 }
             })

@@ -108,17 +108,24 @@ execution segment, runs a requested child as an ordinary frame, and resumes the 
 [Cross-GC-Safe-Point Continuations](GC_AND_MEMORY_SAFETY.md#cross-gc-safe-point-continuations) and
 plans [08](plans/08-async-effects.md) and [13](plans/13-async-intrinsic-api.md).
 
+Each activation has one `NativeActivity`. Only a `Runnable` activation can be polled.
+`Waiting` owns the wait and its registrations. `Calling` owns the pending call and any
+exception state the parent saved before the call.
+
 A pending poll transfers one `NativeRequest` and its generation to the driver. A reply
 must match the outstanding operation and generation. A type initializer, a thread join
 and a canonical object lookup can each supply a `NativeCondition` that the driver checks
 again after a wake or collection.
 
-Plan 31 moved suspending VM workflows onto this protocol, so each owns its progress to exactly-once
-completion: managed `newobj` retains operands and the receiver home until the constructor succeeds
-and publishes one result; canonical lookups return rooted objects to literal, token, reflection and
-synchronized-entry callers; synchronized entry publishes frame ownership on acquisition; and
-reflection/Activator calls retain their resolved invocation through initializer waits. The shared
-engine driver consumes handler transitions such as `Continue`, branch, frame installation, child
+When committing a child call, the parent validates the arguments and keeps the same
+rooted handles until dispatch. The driver resolves them again after the GC checkpoint.
+A value crossing into another activation's root set still needs a new root there.
+
+A managed `newobj` keeps its operands and receiver home until the constructor succeeds.
+Synchronized entry records ownership on the frame when it acquires the monitor. Reflection
+calls keep their resolved target across type initialization.
+
+The engine driver consumes handler transitions such as `Continue`, branch, frame installation, child
 suspension and exception search internally. At a segment boundary it reports a `DriverOutcome`:
 `Runnable`, `SafepointRequested`, `Parked(ParkTicket)`, `NativeCall`, `Completed`,
 `UnhandledManagedException`, or `HostFailure`. Return-value validation and consumption happen while

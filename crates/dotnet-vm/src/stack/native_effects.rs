@@ -2,7 +2,7 @@ use super::{
     VesContext,
     context::{
         InitializerResumeTarget, InvocationInitialization, InvocationResultShape, NativeActivation,
-        NativeFutureOwner, NativeOutput, PendingInvocation, PendingSyncInvocation,
+        NativeActivity, NativeFutureOwner, NativeOutput, PendingInvocation, PendingSyncInvocation,
         SelectedSyncBackend,
     },
     exception_ops_impl::ExceptionStringField,
@@ -132,9 +132,12 @@ fn reflection_prepare_error<'gc>(
     }
 }
 
-pub(crate) struct PendingCall {
-    pub(super) capture: bool,
+#[derive(gc_arena::Collect)]
+#[collect(no_drop, gc_lifetime = 'gc)]
+pub(crate) struct PendingCall<'gc> {
+    pub(super) ambient_exception: Option<dotnet_vm_data::ExceptionState<'gc>>,
     pub(super) destination: dotnet_vm_data::NativeReturnDestination,
+    #[collect(require_static)]
     stage: PendingCallStage,
 }
 
@@ -158,7 +161,7 @@ pub(crate) struct CommittedNativeCall {
     arguments: Vec<RootedValue>,
 }
 
-impl PendingCall {
+impl PendingCall<'_> {
     fn result_shape(&self) -> Option<InvocationResultShape> {
         match &self.stage {
             PendingCallStage::Ready(call) => Some(call.result),
@@ -170,46 +173,14 @@ impl PendingCall {
         }
     }
 
-    #[allow(clippy::result_large_err)]
-    fn begin_initialization(self) -> Result<Self, Self> {
-        let Self {
-            capture,
-            destination,
-            stage,
-        } = self;
-        match stage {
-            PendingCallStage::Request(call) => Ok(Self {
-                capture,
-                destination,
-                stage: PendingCallStage::Initializing(call),
-            }),
-            stage => Err(Self {
-                capture,
-                destination,
-                stage,
-            }),
-        }
-    }
-
-    #[allow(clippy::result_large_err)]
-    fn finish_initialization(self) -> Result<Self, Self> {
-        let Self {
-            capture,
-            destination,
-            stage,
-        } = self;
-        match stage {
-            PendingCallStage::Initializing(call) => Ok(Self {
-                capture,
-                destination,
-                stage: PendingCallStage::Permitted(call),
-            }),
-            stage => Err(Self {
-                capture,
-                destination,
-                stage,
-            }),
-        }
+    fn finish_initialization(&mut self) -> bool {
+        let stage = std::mem::replace(&mut self.stage, PendingCallStage::InitializerFailed);
+        let (stage, finished) = match stage {
+            PendingCallStage::Initializing(call) => (PendingCallStage::Permitted(call), true),
+            stage => (stage, false),
+        };
+        self.stage = stage;
+        finished
     }
 
     #[cfg(test)]
@@ -217,25 +188,12 @@ impl PendingCall {
         matches!(self.stage, PendingCallStage::InitializerFailed)
     }
 
-    #[allow(clippy::result_large_err)]
-    fn await_child(self) -> Result<Self, Self> {
-        let Self {
-            capture,
-            destination,
-            stage,
-        } = self;
-        match stage {
-            PendingCallStage::Ready(call) => Ok(Self {
-                capture,
-                destination,
-                stage: PendingCallStage::AwaitingChild(call.result),
-            }),
-            stage => Err(Self {
-                capture,
-                destination,
-                stage,
-            }),
-        }
+    fn await_child(&mut self) -> bool {
+        let PendingCallStage::Ready(call) = &self.stage else {
+            return false;
+        };
+        self.stage = PendingCallStage::AwaitingChild(call.result);
+        true
     }
 }
 
@@ -448,10 +406,7 @@ impl ParkIdentity {
             && self.caller_ip == work.caller_ip
             && self.stack_height == work.stack_height
             && self.activation == work.id
-            && work
-                .wait
-                .as_ref()
-                .is_some_and(|wait| wait.identity() == self.wait)
+            && matches!(&work.activity, NativeActivity::Waiting(wait) if wait.identity() == self.wait)
     }
 }
 
@@ -2349,13 +2304,6 @@ fn multicast_entry(fx: VmEffects) -> NativeFuture {
     Box::pin(multicast_body(fx))
 }
 
-impl NativeActivation<'_> {
-    pub(crate) fn cleanup(mut self) {
-        drop(self.wait.take());
-        drop(self);
-    }
-}
-
 impl<'gc> NativeIntrinsicHost<'gc> for VesContext<'_, 'gc> {
     fn start_native(
         &mut self,
@@ -2395,11 +2343,7 @@ impl<'gc> VesContext<'_, 'gc> {
         let Some(work) = self.call_state.native.last() else {
             return false;
         };
-        self.frame_stack.len() == work.caller_depth
-            && !self.frame_stack.is_empty()
-            && self.frame_stack.segment_id() == work.caller_frame.segment
-            && self.frame_stack.current_frame().identity == work.caller_frame.frame
-            && self.state().ip == work.caller_ip
+        self.native_caller_is_current(work)
             && self.top_of_stack() == work.stack_height
             && identity.matches_activation(work)
     }
@@ -2409,7 +2353,9 @@ impl<'gc> VesContext<'_, 'gc> {
             || self.local.heap.processing_finalizer.get()
             || self.shared.has_pending_finalizers();
         let ticket = self.call_state.native.last().and_then(|work| {
-            let wait = work.wait.as_ref()?;
+            let NativeActivity::Waiting(wait) = &work.activity else {
+                return None;
+            };
             let plan = wait.park_plan(|| finalizers_active)?;
             if wait.is_guest_wait() {
                 self.local.managed_threads.control().set_waiting(true);
@@ -3244,13 +3190,11 @@ impl<'gc> VesContext<'_, 'gc> {
             frame: self.frame_stack.current_frame().identity,
         };
         self.call_state.native.push(NativeActivation {
-            ambient_exception: None,
+            activity: NativeActivity::Runnable,
             owner: NativeFutureOwner {
                 control,
                 future: Some(future),
             },
-            pending: None,
-            wait: None,
             roots,
             resume_target,
             id: dotnet_vm_data::NativeId(
@@ -3307,7 +3251,7 @@ impl<'gc> VesContext<'_, 'gc> {
         if work.synchronized_entry {
             self.cancel_synchronized_entry(work.caller_frame);
         }
-        work.cleanup();
+        drop(work);
     }
 
     fn fail_native_synchronized_entry(&mut self, work: &NativeActivation<'gc>) {
@@ -3318,6 +3262,7 @@ impl<'gc> VesContext<'_, 'gc> {
 
     fn native_caller_is_current(&self, work: &NativeActivation<'gc>) -> bool {
         self.frame_stack.len() == work.caller_depth
+            && self.frame_stack.segment_id() == work.caller_frame.segment
             && self.frame_stack.frames.last().is_some_and(|caller| {
                 caller.segment == work.caller_frame.segment
                     && caller.identity == work.caller_frame.frame
@@ -3330,7 +3275,9 @@ impl<'gc> VesContext<'_, 'gc> {
         destination: dotnet_vm_data::NativeReturnDestination,
     ) -> Option<(bool, crate::StackSlotIndex)> {
         let work = self.call_state.native.last()?;
-        let pending = work.pending.as_ref()?;
+        let NativeActivity::Calling(pending) = &work.activity else {
+            return None;
+        };
         if destination != pending.destination
             || destination.segment != self.frame_stack.segment_id()
             || work.id != destination.id
@@ -3555,10 +3502,8 @@ impl<'gc> VesContext<'_, 'gc> {
                 destination.segment == invocation.caller.segment
                     && self.call_state.native.last().is_some_and(|parent| {
                         parent.id == destination.id
-                            && parent
-                                .pending
-                                .as_ref()
-                                .is_some_and(|pending| pending.destination == destination)
+                            && matches!(&parent.activity, NativeActivity::Calling(pending)
+                                if pending.destination == destination)
                     })
             }
             dotnet_vm_data::FrameReturnDestination::SegmentRoot(segment) => {
@@ -3731,7 +3676,7 @@ impl<'gc> VesContext<'_, 'gc> {
         mut wait: PendingMonitor,
     ) -> DriverTransition {
         if self.native_collection_pressure() {
-            work.wait = Some(PendingWait::Monitor(wait));
+            work.activity = NativeActivity::Waiting(PendingWait::Monitor(wait));
             self.call_state.native.push(work);
             return DriverTransition::Step(StepResult::Yield);
         }
@@ -3791,7 +3736,7 @@ impl<'gc> VesContext<'_, 'gc> {
                     "monitor entry would deadlock in single-threaded mode",
                 ));
             }
-            work.wait = Some(PendingWait::Monitor(wait));
+            work.activity = NativeActivity::Waiting(PendingWait::Monitor(wait));
             self.call_state.native.push(work);
             if !self.native_collection_pressure() {
                 return self.native_park();
@@ -3854,7 +3799,7 @@ impl<'gc> VesContext<'_, 'gc> {
                 return self.finish_monitor_wait(work, pending.generation, end);
             }
         }
-        work.wait = Some(PendingWait::MonitorWait(pending));
+        work.activity = NativeActivity::Waiting(PendingWait::MonitorWait(pending));
         self.call_state.native.push(work);
         if !stopped && !self.native_collection_pressure() {
             return self.native_park();
@@ -3904,7 +3849,7 @@ impl<'gc> VesContext<'_, 'gc> {
                 ));
             }
         }
-        work.wait = Some(PendingWait::Event(pending));
+        work.activity = NativeActivity::Waiting(PendingWait::Event(pending));
         self.call_state.native.push(work);
         if !stopped && !self.native_collection_pressure() {
             return self.native_park();
@@ -3939,7 +3884,8 @@ impl<'gc> VesContext<'_, 'gc> {
                 #[cfg(feature = "multithreading")]
                 subscriptions.push(self.shared.finalizers.subscribe_wake(&self.local.wake));
             }
-            work.wait = Some(PendingWait::Finalizers(generation, target, subscriptions));
+            work.activity =
+                NativeActivity::Waiting(PendingWait::Finalizers(generation, target, subscriptions));
             #[cfg(all(test, feature = "multithreading"))]
             wait_test_hook(WaitTestPoint::FinalizersRegistered);
             // Recheck after registration without moving a branded queue outside the mutation.
@@ -3950,7 +3896,7 @@ impl<'gc> VesContext<'_, 'gc> {
                 }
                 return DriverTransition::Step(StepResult::Yield);
             }
-            drop(work.wait.take());
+            work.activity = NativeActivity::Runnable;
         }
         if let Err(error) = work.owner.control.reply_finalizers(generation) {
             return DriverTransition::Step(StepResult::Error(error));
@@ -3976,7 +3922,7 @@ impl<'gc> VesContext<'_, 'gc> {
             self.call_state.native.push(work);
             DriverTransition::Step(StepResult::Continue)
         } else {
-            work.wait = Some(PendingWait::Sleep(generation, deadline));
+            work.activity = NativeActivity::Waiting(PendingWait::Sleep(generation, deadline));
             self.call_state.native.push(work);
             if !stopped && !self.native_collection_pressure() {
                 return self.native_park();
@@ -4010,7 +3956,8 @@ impl<'gc> VesContext<'_, 'gc> {
             #[cfg(test)]
             wait_test_hook(WaitTestPoint::Registered);
             if !wait.ready() {
-                work.wait = Some(PendingWait::Condition(generation, wait, subscription));
+                work.activity =
+                    NativeActivity::Waiting(PendingWait::Condition(generation, wait, subscription));
                 self.call_state.native.push(work);
                 if !self.native_collection_pressure() {
                     return self.native_park();
@@ -4032,6 +3979,22 @@ impl<'gc> VesContext<'_, 'gc> {
         }
     }
 
+    fn with_native_region<R>(
+        &mut self,
+        work: &mut NativeActivation<'gc>,
+        f: impl FnOnce(&NativeRegion<'gc, '_>) -> R,
+    ) -> R {
+        let gc = self.gc;
+        let mut adapter = Adapter {
+            context: self,
+            operands: &mut work.operands,
+            outputs: &mut work.outputs,
+            entry_generics: &work.generics,
+            entry_method: &work.method.0,
+        };
+        f(&NativeRegion::new(gc.mutation(), work.roots, &mut adapter))
+    }
+
     fn advance_native_effect_once(&mut self) -> DriverTransition {
         #[cfg(test)]
         let _depth = NativeDriverDepthGuard::enter();
@@ -4050,49 +4013,50 @@ impl<'gc> VesContext<'_, 'gc> {
         let Some(mut work) = self.call_state.native.pop() else {
             return DriverTransition::Step(StepResult::internal_error("missing native activation"));
         };
-        if self.frame_stack.len() != work.caller_depth
-            || self.frame_stack.is_empty()
-            || self.frame_stack.segment_id() != work.caller_frame.segment
-            || self.frame_stack.current_frame().identity != work.caller_frame.frame
-            || self.state().ip != work.caller_ip
-            || (work.pending.is_none() && self.top_of_stack() != work.stack_height)
+        if !self.native_caller_is_current(&work)
+            || (!matches!(work.activity, NativeActivity::Calling(_))
+                && self.top_of_stack() != work.stack_height)
         {
             // The caller mismatch can leave a child frame live. Keep its activation
             // on the stack so terminal cleanup retires that frame before the future.
             self.call_state.native.push(work);
             return DriverTransition::Step(StepResult::internal_error("native caller changed"));
         }
-        if let Some(wait) = work.wait.take() {
-            let transition = match wait {
-                PendingWait::Monitor(wait) => self.advance_monitor(work, wait),
-                PendingWait::MonitorWait(wait) => self.advance_monitor_wait(work, wait),
-                PendingWait::Event(wait) => self.advance_event_wait(work, wait),
-                PendingWait::Finalizers(generation, target, subscriptions) => {
-                    self.advance_finalizers(work, generation, target, subscriptions)
+        match std::mem::replace(&mut work.activity, NativeActivity::Runnable) {
+            NativeActivity::Waiting(wait) => {
+                let transition = match wait {
+                    PendingWait::Monitor(wait) => self.advance_monitor(work, wait),
+                    PendingWait::MonitorWait(wait) => self.advance_monitor_wait(work, wait),
+                    PendingWait::Event(wait) => self.advance_event_wait(work, wait),
+                    PendingWait::Finalizers(generation, target, subscriptions) => {
+                        self.advance_finalizers(work, generation, target, subscriptions)
+                    }
+                    PendingWait::Sleep(generation, deadline) => {
+                        self.advance_sleep(work, generation, deadline)
+                    }
+                    PendingWait::Condition(generation, wait, subscription) => {
+                        self.advance_condition(work, generation, wait, subscription)
+                    }
+                };
+                let still_waiting = self
+                    .call_state
+                    .native
+                    .last()
+                    .is_some_and(|work| matches!(work.activity, NativeActivity::Waiting(_)));
+                if !still_waiting {
+                    self.local.managed_threads.control().set_waiting(false);
                 }
-                PendingWait::Sleep(generation, deadline) => {
-                    self.advance_sleep(work, generation, deadline)
-                }
-                PendingWait::Condition(generation, wait, subscription) => {
-                    self.advance_condition(work, generation, wait, subscription)
-                }
-            };
-            let still_waiting = self
-                .call_state
-                .native
-                .last()
-                .is_some_and(|work| work.wait.is_some());
-            if !still_waiting {
-                self.local.managed_threads.control().set_waiting(false);
+                return transition;
             }
-            return transition;
-        }
-        if work.pending.is_some() {
-            if self.native_collection_pressure() {
-                self.call_state.native.push(work);
-                return DriverTransition::Step(StepResult::Yield);
+            NativeActivity::Calling(pending) => {
+                if self.native_collection_pressure() {
+                    work.activity = NativeActivity::Calling(pending);
+                    self.call_state.native.push(work);
+                    return DriverTransition::Step(StepResult::Yield);
+                }
+                return DriverTransition::Step(self.dispatch_pending_native_call(work, pending));
             }
-            return DriverTransition::Step(self.dispatch_pending_native_call(work));
+            NativeActivity::Runnable => {}
         }
         let mut future = work
             .owner
@@ -4174,20 +4138,11 @@ impl<'gc> VesContext<'_, 'gc> {
                     )
                 }
                 NativeRequest::Monitor(object, deadline, operation) if work.operands.is_empty() => {
-                    let value = {
-                        let mut adapter = Adapter {
-                            context: self,
-                            operands: &mut work.operands,
-                            outputs: &mut work.outputs,
-                            entry_generics: &work.generics,
-                            entry_method: &work.method.0,
-                        };
-                        let region = NativeRegion::new(gc.mutation(), work.roots, &mut adapter);
-                        match region.fetch(&object) {
+                    let value =
+                        match self.with_native_region(&mut work, |region| region.fetch(&object)) {
                             Ok(value) => value,
                             Err(error) => return DriverTransition::Step(StepResult::Error(error)),
-                        }
-                    };
+                        };
                     let StackValue::ObjectRef(object_ref @ ObjectRef(Some(_))) = value else {
                         return DriverTransition::Step(StepResult::internal_error(
                             "invalid monitor object",
@@ -4238,14 +4193,13 @@ impl<'gc> VesContext<'_, 'gc> {
                 }
                 NativeRequest::Call(call, capture) if work.operands.is_empty() => {
                     // A captured exception must resume the interrupted filter or handler.
-                    work.ambient_exception = capture.then_some(*self.exception_mode);
                     let destination = dotnet_vm_data::NativeReturnDestination {
                         segment: self.frame_stack.segment_id(),
                         id: work.id,
                         generation,
                     };
-                    work.pending = Some(PendingCall {
-                        capture,
+                    work.activity = NativeActivity::Calling(PendingCall {
+                        ambient_exception: capture.then_some(*self.exception_mode),
                         destination,
                         stage: PendingCallStage::Request(call),
                     });
@@ -4332,23 +4286,12 @@ impl<'gc> VesContext<'_, 'gc> {
                                         if parent.id != destination.id {
                                             return false;
                                         }
-                                        let Some(pending) = parent.pending.take() else {
+                                        let NativeActivity::Calling(pending) = &mut parent.activity
+                                        else {
                                             return false;
                                         };
-                                        if pending.destination != destination {
-                                            parent.pending = Some(pending);
-                                            return false;
-                                        }
-                                        match pending.finish_initialization() {
-                                            Ok(pending) => {
-                                                parent.pending = Some(pending);
-                                                true
-                                            }
-                                            Err(pending) => {
-                                                parent.pending = Some(pending);
-                                                false
-                                            }
-                                        }
+                                        pending.destination == destination
+                                            && pending.finish_initialization()
                                     });
                                 self.cleanup_native_activation(work);
                                 if !resumed {
@@ -4373,33 +4316,14 @@ impl<'gc> VesContext<'_, 'gc> {
                         // INVARIANT: F6.NativeRootTransfer — fetch from the child's set, copy
                         // into the parent's set, then release the child's root.
                         let output = work.outputs.pop();
-                        let rooted = {
-                            let mut adapter = Adapter {
-                                context: self,
-                                operands: &mut work.operands,
-                                outputs: &mut work.outputs,
-                                entry_generics: &work.generics,
-                                entry_method: &work.method.0,
-                            };
-                            let region = NativeRegion::new(gc.mutation(), work.roots, &mut adapter);
-                            match output.map(|value| region.root(value)).transpose() {
-                                Ok(value) => value,
-                                Err(error) => return StepResult::Error(error),
-                            }
-                        };
-                        let value = {
-                            let mut adapter = Adapter {
-                                context: self,
-                                operands: &mut work.operands,
-                                outputs: &mut work.outputs,
-                                entry_generics: &work.generics,
-                                entry_method: &work.method.0,
-                            };
-                            let region = NativeRegion::new(gc.mutation(), work.roots, &mut adapter);
-                            match rooted.as_ref().map(|value| region.fetch(value)).transpose() {
-                                Ok(value) => value,
-                                Err(error) => return StepResult::Error(error),
-                            }
+                        let (rooted, value) = match self.with_native_region(&mut work, |region| {
+                            let rooted = output.map(|value| region.root(value)).transpose()?;
+                            let value =
+                                rooted.as_ref().map(|root| region.fetch(root)).transpose()?;
+                            Ok((rooted, value))
+                        }) {
+                            Ok(pair) => pair,
+                            Err(error) => return StepResult::Error(error),
                         };
                         let result = self.deliver_native_return(destination, value);
                         drop(rooted);
@@ -4430,7 +4354,8 @@ impl<'gc> VesContext<'_, 'gc> {
                                     if parent.id != destination.id {
                                         return false;
                                     }
-                                    let Some(pending) = parent.pending.as_mut() else {
+                                    let NativeActivity::Calling(pending) = &mut parent.activity
+                                    else {
                                         return false;
                                     };
                                     if pending.destination != destination
@@ -4453,16 +4378,8 @@ impl<'gc> VesContext<'_, 'gc> {
                         }
                         None => {}
                     }
-                    let fetched = {
-                        let mut adapter = Adapter {
-                            context: self,
-                            operands: &mut work.operands,
-                            outputs: &mut work.outputs,
-                            entry_generics: &work.generics,
-                            entry_method: &work.method.0,
-                        };
-                        NativeRegion::new(gc.mutation(), work.roots, &mut adapter).fetch(&exception)
-                    };
+                    let fetched =
+                        self.with_native_region(&mut work, |region| region.fetch(&exception));
                     let result = match fetched {
                         Ok(StackValue::ObjectRef(exception @ ObjectRef(Some(_)))) => {
                             self.throw_from_native(exception)
@@ -4478,134 +4395,28 @@ impl<'gc> VesContext<'_, 'gc> {
             })()),
         }
     }
-    fn fetch_requested_call_operands(
-        &mut self,
-        work: &mut NativeActivation<'gc>,
-    ) -> Result<Vec<StackValue<'gc>>, VmError> {
-        let request = work
-            .pending
-            .as_ref()
-            .and_then(|pending| match &pending.stage {
-                PendingCallStage::Request(call) | PendingCallStage::Permitted(call) => Some(call),
-                _ => None,
-            })
-            .ok_or_else(|| {
-                dotnet_types::error::ExecutionError::InternalError(
-                    "native call request was transferred more than once".into(),
-                )
-            })?;
-        let gc = self.gc;
-        let mut adapter = Adapter {
-            context: self,
-            operands: &mut work.operands,
-            outputs: &mut work.outputs,
-            entry_generics: &work.generics,
-            entry_method: &work.method.0,
-        };
-        let region = NativeRegion::new(gc.mutation(), work.roots, &mut adapter);
-        request
-            .arguments
-            .iter()
-            .map(|argument| region.fetch(argument))
-            .collect()
-    }
 
-    fn root_committed_call_operands(
+    fn dispatch_pending_native_call(
         &mut self,
-        work: &mut NativeActivation<'gc>,
-        values: &[StackValue<'gc>],
-    ) -> Result<Vec<RootedValue>, VmError> {
-        let gc = self.gc;
-        let mut adapter = Adapter {
-            context: self,
-            operands: &mut work.operands,
-            outputs: &mut work.outputs,
-            entry_generics: &work.generics,
-            entry_method: &work.method.0,
-        };
-        let region = NativeRegion::new(gc.mutation(), work.roots, &mut adapter);
-        values
-            .iter()
-            .cloned()
-            .map(|value| region.root(value))
-            .collect()
-    }
-
-    fn fetch_committed_call_operands(
-        &mut self,
-        work: &mut NativeActivation<'gc>,
-    ) -> Result<Vec<StackValue<'gc>>, VmError> {
-        let arguments = work
-            .pending
-            .as_ref()
-            .and_then(|pending| match &pending.stage {
-                PendingCallStage::Ready(call) => Some(&call.arguments),
-                _ => None,
-            })
-            .ok_or_else(|| {
-                dotnet_types::error::ExecutionError::InternalError(
-                    "native call continuation was not committed".into(),
-                )
-            })?
-            .clone();
-        let gc = self.gc;
-        let mut adapter = Adapter {
-            context: self,
-            operands: &mut work.operands,
-            outputs: &mut work.outputs,
-            entry_generics: &work.generics,
-            entry_method: &work.method.0,
-        };
-        let region = NativeRegion::new(gc.mutation(), work.roots, &mut adapter);
-        arguments
-            .iter()
-            .map(|argument| region.fetch(argument))
-            .collect()
-    }
-
-    fn dispatch_pending_native_call(&mut self, mut work: NativeActivation<'gc>) -> StepResult {
-        let (method, generics, argument_count, destination, request_stage, needs_initialization) = {
-            let Some(pending) = work.pending.as_ref() else {
-                return StepResult::internal_error("missing pending native call");
-            };
-            match &pending.stage {
-                PendingCallStage::Request(call) => (
-                    call.method.clone(),
-                    call.generics.clone(),
-                    call.arguments.len(),
-                    pending.destination,
-                    true,
-                    true,
-                ),
-                PendingCallStage::Permitted(call) => (
-                    call.method.clone(),
-                    call.generics.clone(),
-                    call.arguments.len(),
-                    pending.destination,
-                    true,
-                    false,
-                ),
-                PendingCallStage::Ready(call) => (
-                    call.method.clone(),
-                    call.generics.clone(),
-                    call.arguments.len(),
-                    pending.destination,
-                    false,
-                    false,
-                ),
-                PendingCallStage::Initializing(_) => {
-                    return StepResult::internal_error(
-                        "initializer call resumed before completion",
-                    );
-                }
-                PendingCallStage::InitializerFailed => {
-                    return StepResult::internal_error("failed initialization resumed its call");
-                }
-                PendingCallStage::AwaitingChild(_) => {
-                    return StepResult::internal_error(
-                        "native call dispatched while awaiting its child",
-                    );
-                }
+        mut work: NativeActivation<'gc>,
+        pending: PendingCall<'gc>,
+    ) -> StepResult {
+        let destination = pending.destination;
+        let (method, argument_count) = match &pending.stage {
+            PendingCallStage::Request(call) | PendingCallStage::Permitted(call) => {
+                (&call.method, call.arguments.len())
+            }
+            PendingCallStage::Ready(call) => (&call.method, call.arguments.len()),
+            PendingCallStage::Initializing(_) => {
+                return StepResult::internal_error("initializer call resumed before completion");
+            }
+            PendingCallStage::InitializerFailed => {
+                return StepResult::internal_error("failed initialization resumed its call");
+            }
+            PendingCallStage::AwaitingChild(_) => {
+                return StepResult::internal_error(
+                    "native call dispatched while awaiting its child",
+                );
             }
         };
         let signature = method.signature();
@@ -4618,29 +4429,20 @@ impl<'gc> VesContext<'_, 'gc> {
             return StepResult::internal_error("native call argument count mismatch");
         }
 
-        if request_stage {
-            let initialization = if needs_initialization {
-                match self.method_initialization_target(&method, &generics) {
-                    Ok(target) => target,
-                    Err(error) => return StepResult::Error(error),
-                }
-            } else {
-                None
-            };
+        let initialization = match &pending.stage {
+            PendingCallStage::Request(call) => {
+                dotnet_vm_ops::vm_try!(self.method_initialization_target(method, &call.generics))
+            }
+            // A cycle break permits entry even if another thread still owns initialization.
+            _ => None,
+        };
+        if let PendingCallStage::Request(call) | PendingCallStage::Permitted(call) = pending.stage {
             if let Some(description) = initialization {
-                let Some(pending) = work.pending.take() else {
-                    return StepResult::internal_error("missing native call before initialization");
-                };
-                let pending = match pending.begin_initialization() {
-                    Ok(pending) => pending,
-                    Err(pending) => {
-                        work.pending = Some(pending);
-                        return StepResult::internal_error(
-                            "native call changed before initialization",
-                        );
-                    }
-                };
-                work.pending = Some(pending);
+                let generics = call.generics.clone();
+                work.activity = NativeActivity::Calling(PendingCall {
+                    stage: PendingCallStage::Initializing(call),
+                    ..pending
+                });
                 self.call_state.native.push(work);
                 let result = self.initialize_type_then(
                     description,
@@ -4659,22 +4461,12 @@ impl<'gc> VesContext<'_, 'gc> {
                             "completed initializer lost its native parent",
                         );
                     };
-                    let Some(pending) = parent.pending.take() else {
+                    let NativeActivity::Calling(pending) = &mut parent.activity else {
                         return StepResult::internal_error(
                             "completed initializer lost its pending native call",
                         );
                     };
-                    let resumed = match pending.finish_initialization() {
-                        Ok(pending) => {
-                            parent.pending = Some(pending);
-                            true
-                        }
-                        Err(pending) => {
-                            parent.pending = Some(pending);
-                            false
-                        }
-                    };
-                    if !resumed {
+                    if !pending.finish_initialization() {
                         return StepResult::internal_error(
                             "completed initializer resumed the wrong call stage",
                         );
@@ -4685,37 +4477,20 @@ impl<'gc> VesContext<'_, 'gc> {
                 return result;
             }
 
-            // INVARIANT: F6.NativeRootTransfer — source roots stay live until each fetched
-            // value is copied into the committed continuation's own roots.
-            let values = match self.fetch_requested_call_operands(&mut work) {
-                Ok(values) => values,
-                Err(error) => return StepResult::Error(error),
-            };
-            let arguments = match self.root_committed_call_operands(&mut work, &values) {
-                Ok(arguments) => arguments,
-                Err(error) => return StepResult::Error(error),
-            };
-            let Some(pending) = work.pending.take() else {
-                return StepResult::internal_error("missing native request at commitment");
-            };
-            let PendingCall {
-                capture,
-                destination,
-                stage,
-            } = pending;
-            let (PendingCallStage::Request(call) | PendingCallStage::Permitted(call)) = stage
-            else {
-                work.pending = Some(PendingCall {
-                    capture,
-                    destination,
-                    stage,
-                });
-                return StepResult::internal_error("native request changed before commitment");
-            };
+            // INVARIANT: F6.NativeRootTransfer — both stages use this activation's root set.
+            // Validate the operands before moving their handles into the ready call.
+            if let Err(error) = self.with_native_region(&mut work, |region| {
+                for argument in &call.arguments {
+                    region.fetch(argument)?;
+                }
+                Ok(())
+            }) {
+                return StepResult::Error(error);
+            }
             let NativeCall {
                 method,
                 generics,
-                arguments: _,
+                arguments,
             } = call;
             #[cfg(test)]
             {
@@ -4730,9 +4505,7 @@ impl<'gc> VesContext<'_, 'gc> {
                     _ => {}
                 }
             }
-            work.pending = Some(PendingCall {
-                capture,
-                destination,
+            work.activity = NativeActivity::Calling(PendingCall {
                 stage: PendingCallStage::Ready(CommittedNativeCall {
                     method,
                     generics,
@@ -4741,6 +4514,7 @@ impl<'gc> VesContext<'_, 'gc> {
                     ),
                     arguments,
                 }),
+                ..pending
             });
             self.call_state.native.push(work);
             #[cfg(test)]
@@ -4754,7 +4528,18 @@ impl<'gc> VesContext<'_, 'gc> {
         if self.top_of_stack() != work.stack_height {
             return StepResult::internal_error("committed call changed its caller stack window");
         }
-        let dispatch_values = match self.fetch_committed_call_operands(&mut work) {
+        let PendingCallStage::Ready(call) = &pending.stage else {
+            return StepResult::internal_error("native call continuation was not committed");
+        };
+        let method = call.method.clone();
+        let generics = call.generics.clone();
+        // Resolve pointer descriptors again after the commitment transition.
+        let dispatch_values = match self.with_native_region(&mut work, |region| {
+            call.arguments
+                .iter()
+                .map(|argument| region.fetch(argument))
+                .collect::<Result<Vec<_>, _>>()
+        }) {
             Ok(values) => values,
             Err(error) => return StepResult::Error(error),
         };
@@ -4770,6 +4555,7 @@ impl<'gc> VesContext<'_, 'gc> {
             self.push(value);
         }
         // Keep committed roots traced through callee selection and installation.
+        work.activity = NativeActivity::Calling(pending);
         self.call_state.native.push(work);
         let invocation_destination = dotnet_vm_data::FrameReturnDestination::Native(destination);
         let result = if string_constructor {
@@ -4794,17 +4580,12 @@ impl<'gc> VesContext<'_, 'gc> {
                     .iter_mut()
                     .rev()
                     .find(|activation| activation.id == id)
-                    && let Some(pending) = parent.pending.take()
+                    && let NativeActivity::Calling(pending) = &mut parent.activity
+                    && !pending.await_child()
                 {
-                    parent.pending = match pending.await_child() {
-                        Ok(pending) => Some(pending),
-                        Err(pending) => {
-                            parent.pending = Some(pending);
-                            return StepResult::internal_error(
-                                "installed child lost its ready native call",
-                            );
-                        }
-                    };
+                    return StepResult::internal_error(
+                        "installed child lost its ready native call",
+                    );
                 }
                 StepResult::NativeSuspended(id)
             }
@@ -4826,30 +4607,26 @@ impl<'gc> VesContext<'_, 'gc> {
                     .iter_mut()
                     .rev()
                     .find(|activation| activation.id == id)
-                    && let Some(pending) = parent.pending.take()
+                    && let NativeActivity::Calling(pending) = &mut parent.activity
+                    && !pending.await_child()
                 {
-                    parent.pending = match pending.await_child() {
-                        Ok(pending) => Some(pending),
-                        Err(pending) => {
-                            parent.pending = Some(pending);
-                            return StepResult::internal_error(
-                                "native child lost its ready parent call",
-                            );
-                        }
-                    };
+                    return StepResult::internal_error("native child lost its ready parent call");
                 }
                 result
             }
             StepResult::Yield
                 if self.frame_stack.len() == depth
                     && self.call_state.native.last().is_some_and(|activation| {
-                        activation.id == id && activation.pending.is_some()
+                        activation.id == id
+                            && matches!(activation.activity, NativeActivity::Calling(_))
                     }) =>
             {
                 let mut activation = self.call_state.native.pop().expect("validated native call");
                 if let Some(selected) = self.call_state.pending_sync_invocation.as_ref() {
                     let backend = &selected.backend;
-                    let pending = activation.pending.as_ref().expect("validated pending call");
+                    let NativeActivity::Calling(pending) = &mut activation.activity else {
+                        unreachable!("validated pending call");
+                    };
                     if backend.destination
                         != Some(dotnet_vm_data::FrameReturnDestination::Native(
                             pending.destination,
@@ -4864,22 +4641,12 @@ impl<'gc> VesContext<'_, 'gc> {
                             "selected native child continuation changed destination",
                         );
                     }
-                    let Some(pending) = activation.pending.take() else {
+                    if !pending.await_child() {
                         self.call_state.native.push(activation);
                         return StepResult::internal_error(
-                            "selected native child lost its pending call",
+                            "selected native child lost its committed operands",
                         );
-                    };
-                    activation.pending = match pending.await_child() {
-                        Ok(pending) => Some(pending),
-                        Err(pending) => {
-                            activation.pending = Some(pending);
-                            self.call_state.native.push(activation);
-                            return StepResult::internal_error(
-                                "selected native child lost its committed operands",
-                            );
-                        }
-                    };
+                    }
                     self.call_state.native.push(activation);
                     return StepResult::Yield;
                 }
@@ -4919,10 +4686,8 @@ impl<'gc> VesContext<'_, 'gc> {
                 && work.stack_height >= self.frame_stack.current_frame().base.stack
                 && work.stack_height <= self.top_of_stack()
                 && work.id == destination.id
-                && work
-                    .pending
-                    .as_ref()
-                    .is_some_and(|pending| pending.capture && pending.destination == destination)
+                && matches!(&work.activity, NativeActivity::Calling(pending)
+                    if pending.ambient_exception.is_some() && pending.destination == destination)
         });
         if !matches {
             return Err(dotnet_types::error::ExecutionError::InternalError(
@@ -4941,28 +4706,22 @@ impl<'gc> VesContext<'_, 'gc> {
             .stack_height
             .checked_sub(frame.base.stack.as_usize())
             .expect("validated native capture window");
-        let gc = self.gc;
         // INVARIANT: F6.NativeRootTransfer — the exception remains traced by the
         // unwind state until it is copied into the waiting activation's root set.
-        let root = {
-            let mut adapter = Adapter {
-                context: self,
-                operands: &mut work.operands,
-                outputs: &mut work.outputs,
-                entry_generics: &work.generics,
-                entry_method: &work.method.0,
-            };
-            NativeRegion::new(gc.mutation(), work.roots, &mut adapter)
-                .root(StackValue::ObjectRef(exception))?
-        };
+        let root = self.with_native_region(&mut work, |region| {
+            region.root(StackValue::ObjectRef(exception))
+        })?;
         work.owner
             .control
             .reply_exception(destination.generation, root)?;
-        work.pending = None;
-        *self.exception_mode = work
+        let NativeActivity::Calling(pending) =
+            std::mem::replace(&mut work.activity, NativeActivity::Runnable)
+        else {
+            unreachable!("validated native capture destination");
+        };
+        *self.exception_mode = pending
             .ambient_exception
-            .take()
-            .unwrap_or(dotnet_vm_data::ExceptionState::None);
+            .expect("validated native capture exception state");
         self.call_state.native.push(work);
         Ok(())
     }
@@ -4981,10 +4740,8 @@ impl<'gc> VesContext<'_, 'gc> {
                     caller.base.stack + caller.stack_height == work.stack_height
                 }
                 && work.id == destination.id
-                && work
-                    .pending
-                    .as_ref()
-                    .is_some_and(|pending| pending.destination == destination)
+                && matches!(&work.activity, NativeActivity::Calling(pending)
+                    if pending.destination == destination)
         });
         if !matches {
             return Err(dotnet_types::error::ExecutionError::InternalError(
@@ -5006,20 +4763,11 @@ impl<'gc> VesContext<'_, 'gc> {
             .native
             .pop()
             .expect("validated native return destination");
-        let gc = self.gc;
         // INVARIANT: F6.NativeRootTransfer — the frame result is copied into the waiting
         // activation's set in the same mutation, before a collection can intervene.
-        let value = {
-            let mut adapter = Adapter {
-                context: self,
-                operands: &mut work.operands,
-                outputs: &mut work.outputs,
-                entry_generics: &work.generics,
-                entry_method: &work.method.0,
-            };
-            let region = NativeRegion::new(gc.mutation(), work.roots, &mut adapter);
-            value.map(|value| region.root(value)).transpose()?
-        };
+        let value = self.with_native_region(&mut work, |region| {
+            value.map(|value| region.root(value)).transpose()
+        })?;
         work.owner.control.reply_call(
             destination.generation,
             match value {
@@ -5027,13 +4775,16 @@ impl<'gc> VesContext<'_, 'gc> {
                 None => NativeValue::Void,
             },
         )?;
-        work.pending = None;
+        let NativeActivity::Calling(pending) =
+            std::mem::replace(&mut work.activity, NativeActivity::Runnable)
+        else {
+            unreachable!("validated native return destination");
+        };
         if matches!(*self.exception_mode, dotnet_vm_data::ExceptionState::None)
-            && let Some(ambient) = work.ambient_exception.take()
+            && let Some(ambient) = pending.ambient_exception
         {
             *self.exception_mode = ambient;
         }
-        work.ambient_exception = None;
         self.call_state.native.push(work);
         Ok(())
     }
