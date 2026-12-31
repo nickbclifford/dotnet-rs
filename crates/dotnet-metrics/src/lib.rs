@@ -4,7 +4,7 @@ use dotnet_utils::sync::Arc;
 use dotnet_utils::sync::Mutex;
 use serde::Serialize;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
@@ -277,6 +277,21 @@ pub struct AllocationPressureSnapshot {
 }
 
 impl OpcodeCategory {
+    #[cfg(feature = "bench-instrumentation")]
+    const ALL: [Self; 11] = [
+        Self::Arithmetic,
+        Self::Calls,
+        Self::Comparisons,
+        Self::Conversions,
+        Self::Exceptions,
+        Self::Flow,
+        Self::Memory,
+        Self::Objects,
+        Self::Reflection,
+        Self::Stack,
+        Self::Other,
+    ];
+
     pub fn as_key(self) -> &'static str {
         match self {
             Self::Arithmetic => "arithmetic",
@@ -390,7 +405,7 @@ pub struct RuntimeMetrics {
     arena_gc_pressure_by_arena: Mutex<BTreeMap<String, ArenaGcPressureSnapshot>>,
     /// Cache hit/miss counters indexed by [`CacheKind`].
     cache_counters: [CacheCounters; CacheKind::COUNT],
-    gc_pause_samples_us: Mutex<Vec<u64>>,
+    gc_pause_samples_us: Mutex<VecDeque<u64>>,
     #[cfg(feature = "bench-instrumentation")]
     gc_fixed_point_cycle_count: AtomicU64,
     #[cfg(feature = "bench-instrumentation")]
@@ -414,27 +429,7 @@ pub struct RuntimeMetrics {
     #[cfg(feature = "bench-instrumentation")]
     opcode_dispatch_total: AtomicU64,
     #[cfg(feature = "bench-instrumentation")]
-    opcode_dispatch_arithmetic: AtomicU64,
-    #[cfg(feature = "bench-instrumentation")]
-    opcode_dispatch_calls: AtomicU64,
-    #[cfg(feature = "bench-instrumentation")]
-    opcode_dispatch_comparisons: AtomicU64,
-    #[cfg(feature = "bench-instrumentation")]
-    opcode_dispatch_conversions: AtomicU64,
-    #[cfg(feature = "bench-instrumentation")]
-    opcode_dispatch_exceptions: AtomicU64,
-    #[cfg(feature = "bench-instrumentation")]
-    opcode_dispatch_flow: AtomicU64,
-    #[cfg(feature = "bench-instrumentation")]
-    opcode_dispatch_memory: AtomicU64,
-    #[cfg(feature = "bench-instrumentation")]
-    opcode_dispatch_objects: AtomicU64,
-    #[cfg(feature = "bench-instrumentation")]
-    opcode_dispatch_reflection: AtomicU64,
-    #[cfg(feature = "bench-instrumentation")]
-    opcode_dispatch_stack: AtomicU64,
-    #[cfg(feature = "bench-instrumentation")]
-    opcode_dispatch_other: AtomicU64,
+    opcode_dispatch_by_category: [AtomicU64; OpcodeCategory::ALL.len()],
     #[cfg(feature = "bench-instrumentation")]
     intrinsic_call_total: AtomicU64,
     #[cfg(feature = "bench-instrumentation")]
@@ -462,9 +457,9 @@ impl RuntimeMetrics {
 
         let mut samples = self.gc_pause_samples_us.lock();
         if samples.len() == GC_PAUSE_SAMPLE_WINDOW {
-            samples.remove(0);
+            samples.pop_front();
         }
-        samples.push(duration_us);
+        samples.push_back(duration_us);
     }
 
     pub fn record_lock_contention(&self, duration: Duration) {
@@ -510,46 +505,7 @@ impl RuntimeMetrics {
     #[inline]
     pub fn record_opcode_dispatch(&self, category: OpcodeCategory) {
         self.opcode_dispatch_total.fetch_add(1, Ordering::Relaxed);
-        match category {
-            OpcodeCategory::Arithmetic => {
-                self.opcode_dispatch_arithmetic
-                    .fetch_add(1, Ordering::Relaxed);
-            }
-            OpcodeCategory::Calls => {
-                self.opcode_dispatch_calls.fetch_add(1, Ordering::Relaxed);
-            }
-            OpcodeCategory::Comparisons => {
-                self.opcode_dispatch_comparisons
-                    .fetch_add(1, Ordering::Relaxed);
-            }
-            OpcodeCategory::Conversions => {
-                self.opcode_dispatch_conversions
-                    .fetch_add(1, Ordering::Relaxed);
-            }
-            OpcodeCategory::Exceptions => {
-                self.opcode_dispatch_exceptions
-                    .fetch_add(1, Ordering::Relaxed);
-            }
-            OpcodeCategory::Flow => {
-                self.opcode_dispatch_flow.fetch_add(1, Ordering::Relaxed);
-            }
-            OpcodeCategory::Memory => {
-                self.opcode_dispatch_memory.fetch_add(1, Ordering::Relaxed);
-            }
-            OpcodeCategory::Objects => {
-                self.opcode_dispatch_objects.fetch_add(1, Ordering::Relaxed);
-            }
-            OpcodeCategory::Reflection => {
-                self.opcode_dispatch_reflection
-                    .fetch_add(1, Ordering::Relaxed);
-            }
-            OpcodeCategory::Stack => {
-                self.opcode_dispatch_stack.fetch_add(1, Ordering::Relaxed);
-            }
-            OpcodeCategory::Other => {
-                self.opcode_dispatch_other.fetch_add(1, Ordering::Relaxed);
-            }
-        }
+        self.opcode_dispatch_by_category[category as usize].fetch_add(1, Ordering::Relaxed);
     }
 
     #[cfg(not(feature = "bench-instrumentation"))]
@@ -725,7 +681,7 @@ impl RuntimeMetrics {
     }
 
     fn gc_pause_histogram_snapshot(&self) -> (u64, u64, u64, u64, u64) {
-        let mut gc_pause_samples = self.gc_pause_samples_us.lock().clone();
+        let mut gc_pause_samples = Vec::from(self.gc_pause_samples_us.lock().clone());
         gc_pause_samples.sort_unstable();
         let gc_pause_sample_count = gc_pause_samples.len() as u64;
         let gc_pause_p50_us = percentile_sorted(&gc_pause_samples, 50);
@@ -747,51 +703,15 @@ impl RuntimeMetrics {
         let (gc_pause_samples, gc_pause_p50_us, gc_pause_p95_us, gc_pause_p99_us, gc_pause_max_us) =
             self.gc_pause_histogram_snapshot();
 
-        let mut opcode_dispatch_by_category = BTreeMap::new();
-        opcode_dispatch_by_category.insert(
-            OpcodeCategory::Arithmetic.as_key().to_string(),
-            self.opcode_dispatch_arithmetic.load(Ordering::Relaxed),
-        );
-        opcode_dispatch_by_category.insert(
-            OpcodeCategory::Calls.as_key().to_string(),
-            self.opcode_dispatch_calls.load(Ordering::Relaxed),
-        );
-        opcode_dispatch_by_category.insert(
-            OpcodeCategory::Comparisons.as_key().to_string(),
-            self.opcode_dispatch_comparisons.load(Ordering::Relaxed),
-        );
-        opcode_dispatch_by_category.insert(
-            OpcodeCategory::Conversions.as_key().to_string(),
-            self.opcode_dispatch_conversions.load(Ordering::Relaxed),
-        );
-        opcode_dispatch_by_category.insert(
-            OpcodeCategory::Exceptions.as_key().to_string(),
-            self.opcode_dispatch_exceptions.load(Ordering::Relaxed),
-        );
-        opcode_dispatch_by_category.insert(
-            OpcodeCategory::Flow.as_key().to_string(),
-            self.opcode_dispatch_flow.load(Ordering::Relaxed),
-        );
-        opcode_dispatch_by_category.insert(
-            OpcodeCategory::Memory.as_key().to_string(),
-            self.opcode_dispatch_memory.load(Ordering::Relaxed),
-        );
-        opcode_dispatch_by_category.insert(
-            OpcodeCategory::Objects.as_key().to_string(),
-            self.opcode_dispatch_objects.load(Ordering::Relaxed),
-        );
-        opcode_dispatch_by_category.insert(
-            OpcodeCategory::Reflection.as_key().to_string(),
-            self.opcode_dispatch_reflection.load(Ordering::Relaxed),
-        );
-        opcode_dispatch_by_category.insert(
-            OpcodeCategory::Stack.as_key().to_string(),
-            self.opcode_dispatch_stack.load(Ordering::Relaxed),
-        );
-        opcode_dispatch_by_category.insert(
-            OpcodeCategory::Other.as_key().to_string(),
-            self.opcode_dispatch_other.load(Ordering::Relaxed),
-        );
+        let opcode_dispatch_by_category = OpcodeCategory::ALL
+            .into_iter()
+            .map(|category| {
+                (
+                    category.as_key().to_string(),
+                    self.opcode_dispatch_by_category[category as usize].load(Ordering::Relaxed),
+                )
+            })
+            .collect();
         let intrinsic_calls_by_signature = self.intrinsic_calls_by_signature.lock().clone();
         let allocation_pressure_by_source = AllocationPressureSource::ALL
             .into_iter()
@@ -1231,6 +1151,40 @@ mod tests {
 
     #[cfg(feature = "bench-instrumentation")]
     #[test]
+    fn opcode_dispatch_snapshot_reports_every_category() {
+        let metrics = RuntimeMetrics::new();
+        let categories = [
+            (OpcodeCategory::Arithmetic, "arithmetic"),
+            (OpcodeCategory::Calls, "calls"),
+            (OpcodeCategory::Comparisons, "comparisons"),
+            (OpcodeCategory::Conversions, "conversions"),
+            (OpcodeCategory::Exceptions, "exceptions"),
+            (OpcodeCategory::Flow, "flow"),
+            (OpcodeCategory::Memory, "memory"),
+            (OpcodeCategory::Objects, "objects"),
+            (OpcodeCategory::Reflection, "reflection"),
+            (OpcodeCategory::Stack, "stack"),
+            (OpcodeCategory::Other, "other"),
+        ];
+        let mut expected_counts = BTreeMap::new();
+        for (count, (category, key)) in categories.into_iter().enumerate() {
+            for _ in 0..count {
+                metrics.record_opcode_dispatch(category);
+            }
+            expected_counts.insert(key.to_string(), count as u64);
+        }
+
+        let snapshot = metrics.bench_snapshot(empty_cache_sizes());
+
+        assert_eq!(snapshot.opcode_dispatch_by_category, expected_counts);
+        assert_eq!(
+            snapshot.opcode_dispatch_total,
+            expected_counts.values().sum::<u64>()
+        );
+    }
+
+    #[cfg(feature = "bench-instrumentation")]
+    #[test]
     fn generic_cache_instrumentation_uses_indexed_counters() {
         let metrics = RuntimeMetrics::new();
         metrics.record_cache_key_clones(CacheKind::MethodInfo, 2);
@@ -1412,6 +1366,23 @@ mod tests {
             assert_eq!(snapshot.bench.gc_pause_samples, 1);
             assert_eq!(snapshot.bench.gc_pause_p99_us, 0);
         }
+    }
+
+    #[test]
+    fn pause_window_evicts_the_oldest_sample_only() {
+        let metrics = RuntimeMetrics::new();
+        for micros in [100, 50] {
+            metrics.record_gc_pause(Duration::from_micros(micros));
+        }
+        for _ in 1..GC_PAUSE_SAMPLE_WINDOW {
+            metrics.record_gc_pause(Duration::ZERO);
+        }
+
+        let sizes = empty_cache_sizes();
+        let snapshot = metrics.snapshot(metrics.cache_statistics(sizes), sizes);
+        assert_eq!(snapshot.gc_pause_count, GC_PAUSE_SAMPLE_WINDOW as u64 + 1);
+        assert_eq!(snapshot.gc_pause_samples, GC_PAUSE_SAMPLE_WINDOW as u64);
+        assert_eq!(snapshot.gc_pause_max_us, 50);
     }
 
     #[test]
