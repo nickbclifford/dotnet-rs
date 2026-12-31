@@ -340,6 +340,24 @@ pub trait RawMemoryOps<'gc>: BorrowScopeOps {
         pointer.checked_range(&dotnet_value::pointer::NoManagedPtrResolver, size)
     }
 
+    /// Copy the next portion of a retained range in memmove order. Copies into traced
+    /// slots validate and publish the destination references before returning.
+    ///
+    /// # Safety
+    /// The addresses must come from `retained_range` for the corresponding operands and `total`.
+    /// The source must be readable and initialized, the destination writable, and both
+    /// accesses synchronized. Any reference encodings copied into traced slots must be
+    /// valid, and unmanaged aliases must handle any destination owner barrier.
+    /// `done` must count bytes already copied by this operation and `limit` must be positive.
+    unsafe fn copy_retained_block(
+        &self,
+        source: (&RetainedPtr<'gc>, *const u8),
+        destination: (&RetainedPtr<'gc>, *mut u8),
+        total: usize,
+        done: usize,
+        limit: usize,
+    ) -> Result<usize, MemoryAccessError>;
+
     fn as_borrow_scope(&self) -> &dyn BorrowScopeOps;
 
     /// # Safety

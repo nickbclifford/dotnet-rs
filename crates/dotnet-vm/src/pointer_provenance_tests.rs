@@ -2444,6 +2444,87 @@ fn byte_memmove_ignores_leaked_method_generics() {
     );
 }
 
+#[test]
+fn bulk_reference_copy_publishes_to_a_marked_destination() {
+    use crate::{stack::CallStack, state::ArenaLocalState};
+    use dotnet_types::error::MemoryAccessError;
+    use dotnet_value::{object::ObjectHandle, pointer::RetainedPtr, string::CLRString};
+    use dotnet_vm_ops::ops::RawMemoryOps;
+    use gc_arena::Gc;
+
+    #[allow(clippy::arc_with_non_send_sync)]
+    let shared = Arc::new(SharedGlobalState::new(get_mock_loader()));
+    let mut arena = new_test_arena(&shared);
+    let (source, destination, child) = arena.mutate_root(|mc, engine| {
+        // SAFETY: F1.GcHandleRooted — the test arena root remains live for this mutation.
+        let gc = unsafe { test_gc_handle(mc, engine) };
+        let child = ObjectRef::new(gc, HeapStorage::Str(CLRString::new(vec![42])));
+        let references = |bytes| {
+            ObjectRef::new(
+                gc,
+                HeapStorage::Vec(Box::new(Vector::new(
+                    ConcreteType::new(ResolutionS::NULL, BaseType::Object),
+                    ArrayLayoutManager {
+                        element_layout: Arc::new(LayoutManager::Scalar(Scalar::ObjectRef)),
+                        length: 1,
+                    },
+                    bytes,
+                ))),
+            )
+        };
+        let mut source = vec![0; ObjectRef::SIZE];
+        child.write(&mut source);
+        let source = references(source);
+        let destination = references(vec![0; ObjectRef::SIZE]);
+        engine
+            .ves_context(gc)
+            .push(StackValue::ObjectRef(destination));
+        (
+            Gc::as_ptr(source.0.unwrap()).cast::<()>(),
+            Gc::as_ptr(destination.0.unwrap()).cast::<()>(),
+            Gc::as_ptr(child.0.unwrap()).cast::<()>(),
+        )
+    });
+    let child_marked = |arena: &mut crate::stack::GCArena| {
+        arena.finish_marking().unwrap().finalize(|fc, _| {
+            // SAFETY: F1.GcHandleRooted — marking has completed, but no sweep has occurred.
+            !Gc::is_dead(fc, unsafe { ObjectHandle::from_ptr(child.cast()) })
+        })
+    };
+    assert!(!child_marked(&mut arena));
+
+    arena.mutate(|mc, engine| {
+        // SAFETY: F1.GcHandleRooted — this callback uses the original live arena and has not swept.
+        let gc = unsafe { test_gc_handle(mc, engine) };
+        let mut stack = CallStack::new(shared.clone(), ArenaLocalState::new());
+        let ctx = stack.ves_context(gc);
+        let retained = |object| {
+            RetainedPtr::try_from_stack_value(StackValue::ManagedPtr(
+                ManagedPtr::new(None, TypeDescription::NULL, Some(object), false, None).into(),
+            ))
+            .unwrap()
+        };
+        // SAFETY: F1.GcHandleRooted — these pointers were obtained in this arena and no sweep has occurred.
+        let source = retained(ObjectRef(Some(unsafe { Gc::from_ptr(source.cast()) })));
+        // SAFETY: F1.GcHandleRooted — the destination remains rooted in the arena's stack.
+        let destination = retained(ObjectRef(Some(unsafe { Gc::from_ptr(destination.cast()) })));
+        let src = ctx.retained_range(&source, ObjectRef::SIZE).unwrap();
+        let dst = ctx.retained_range(&destination, ObjectRef::SIZE).unwrap();
+        // SAFETY: F10.RawMemoryAccessValid — the short range fits the checked allocation and
+        // the backend must reject the incomplete reference write before performing it.
+        let partial =
+            unsafe { ctx.copy_retained_block((&source, src), (&destination, dst), 1, 0, 1) };
+        assert!(matches!(partial, Err(MemoryAccessError::TypeMismatch(_))));
+        // SAFETY: F10.RawMemoryAccessValid — both checked ranges contain synchronized ObjectRef slots.
+        let copied = unsafe {
+            ctx.copy_retained_block((&source, src), (&destination, dst), ObjectRef::SIZE, 0, 1)
+        };
+        assert_eq!(copied.unwrap(), ObjectRef::SIZE);
+    });
+
+    assert!(child_marked(&mut arena));
+}
+
 use Instruction as I;
 
 // These controls each use one fresh localloc

@@ -1,4 +1,4 @@
-use crate::mem_helpers::{copy_one_chunk, fill_one_chunk};
+use crate::mem_helpers::fill_one_chunk;
 use crate::{NULL_REF_MSG, UnsafeIntrinsicHost, marshal::offset_ptr, ptr_info};
 use dotnet_macros::dotnet_intrinsic;
 use dotnet_types::{generics::GenericLookup, members::MethodDescription};
@@ -916,9 +916,12 @@ pub fn intrinsic_unsafe_copy_block<
     validate_atomic_access(source, false);
     validate_atomic_access(destination, false);
 
-    // SAFETY: F10.RawMemoryAccessValid — retained_range checked the full managed range; retained operands stay alive through the call. Unmanaged validity and synchronization follow the guest intrinsic contract.
-
-    unsafe { copy_one_chunk(source, destination, size) }
+    // SAFETY: F10.RawMemoryAccessValid — both checked ranges stay retained through the copy.
+    // Unmanaged validity and synchronization follow the guest intrinsic contract.
+    dotnet_vm_ops::vm_try!(unsafe {
+        ctx.copy_retained_block((&src, source), (&dest, destination), size, 0, usize::MAX)
+    });
+    StepResult::Continue
 }
 
 #[dotnet_intrinsic(

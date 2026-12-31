@@ -791,6 +791,18 @@ impl<'gc> FrameStack<'gc> {
             .find_map(|frame| frame.homes.block_for(serial))
     }
 
+    /// The storage layout of a home block in an active or suspended frame.
+    pub fn home_block_layout(
+        &self,
+        serial: FrameHomeSerial,
+    ) -> Option<&dotnet_value::layout::FieldLayoutManager> {
+        self.frames
+            .iter()
+            .rev()
+            .chain(self.suspended_frames().rev())
+            .find_map(|frame| frame.homes.block_layout(serial))
+    }
+
     /// Recognizes serialized byref variables in active and suspended frames.
     pub fn is_byref_home(&self, serial: FrameHomeSerial, offset: usize) -> bool {
         self.frames

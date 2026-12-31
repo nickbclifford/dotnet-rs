@@ -89,11 +89,14 @@ Evidence and IDs (p01…, R01…) are defined in the
   The barrier half overlaps the bulk-operation entry below (R10/R11).
   Typed, local and atomic field access now borrows only the selected field. Raw-memory operations still
   use whole-payload callbacks that can race with native writes to a different field.
-- **Bulk-operation barriers and count width (R10/R11):** `Memmove`, `ClearWithoutReferences` and
-  byte `Fill` already keep progress across safepoints, and `cpblk`/`initblk` run to completion by
-  design ([plan 16](16-retire-legacy-continuations.md#bulk-operations)). Open: GC write barriers
-  for bulk copies of reference slots (reference-containing `Span<T>.CopyTo` stays element-wise),
-  and the general count width.
+  Start by narrowing the borrows in `RawMemoryAccess` and indirect static access. Then test the
+  same field through a managed byref and a raw address from `conv.u`. A lock keyed only by owner
+  misses the raw address. For volatile publication, have the reader check the payload after
+  observing the flag and before joining the writer, so the join cannot hide a missing ordering.
+- **Bulk operations (R10/R11):** [managed block copies](../GC_AND_MEMORY_SAFETY.md#how-references-are-recorded)
+  now validate reference slots and publish heap writes. Check count widths, fills into traced storage
+  and copies through raw addresses that have lost their owner. Verify foreign destinations during
+  collection. Reference-containing `Span<T>.CopyTo` still uses typed stores.
 - **Static field addresses (R03, p12):** `ldsflda; conv.u` writes and static payload alignment
   (`p12_ldsflda_convu_stind_static`, a suspected-UB diagnostic probe).
 - **Instance field alignment (R03, p12):** `FieldStorage` has an aligned representation

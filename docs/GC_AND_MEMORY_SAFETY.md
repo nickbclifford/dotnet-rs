@@ -437,10 +437,27 @@ parks at a safepoint.
 Registration rejects duplicate live IDs; checked generation and token allocation fail on exhaustion rather than wrap. VM managed IDs are monotonic, 1..=65535, and exhaustion fails before registration. The 64-bit compact `ObjectRef` codec supports registered IDs 0..=65535 and nonzero aligned addresses below 2^48, with release-enforced checks and unsigned ID decoding. Its one-word representation stores no generation: unsafe decode requires the original allocation to remain live, rooted and provenance-valid for the required lifetime, even if an ID has been reused.
 
 ### How References Are Recorded
-- Memory mutations occur through `RawMemoryAccess` (`dotnet-runtime-memory/src/access.rs`).
-- `RawMemoryAccess::write_value_internal` (and unaligned/atomic equivalents) checks the `ArenaId` of the written `ObjectRef` or `ManagedPtr` against the destination `MemoryOwner` (the enum is defined in `dotnet-runtime-memory/src/write_barrier.rs`).
-- If a cross-arena scenario is detected, it calls `record_objref_cross_arena_with_recorder` or `record_managedptr_cross_arena_with_recorder`.
-- Bulk operations like block copying (`initblk`, `cpblk`) use `record_refs_recursive_with_recorder` and `record_refs_in_range_with_recorder` to scan the layout's GC descriptor and record any contained references.
+
+A heap write can add a child to an object the collector already visited.
+`RawMemoryAccess` uses `Gc::write` to revisit a local parent. Only the owning
+arena can do this. The write barrier recorder compares the child's arena with
+the destination's and buffers foreign references. Flushing validates the
+registration. `record_cross_arena_ref` only appends to the collector's list
+during tracing, so a flush outside tracing cannot by itself keep an object alive.
+
+`cpblk`, `Unsafe.CopyBlock` and both paths through `Memmove` use
+`copy_retained_block`. For a managed destination, the layout identifies every
+reference the copy will touch. Each such slot must fit entirely in the write,
+and a managed source must have the same slot kind at the corresponding offset.
+The VM checks this before changing any byte. A copy into these slots completes
+in one poll, including the heap barrier and scan. A collection can therefore
+be delayed by a large copy, but cannot see half a reference between chunks.
+Other large `Memmove` calls keep their progress across polls and copy backward
+when the destination overlaps the source at a higher address.
+
+Raw addresses without owners still require the caller to preserve reference
+encodings and supply any required barrier. The copy requires synchronized
+access through publication. `initblk` and byte fills do not use this copy path.
 
 ### Weak References
 The VM supports `GCHandleType::Weak` and `WeakTrackResurrection` (§I.8.2.4) through
@@ -596,7 +613,10 @@ Callers of unmanaged operations must supply a live, synchronized memory range.
 
 Provides atomic-capable raw byte storage for object fields:
 - Backed by `dotnet_utils::sync::RwLock<FieldBytes>` in every build configuration. `FieldBytes` is `Ordinary` (a plain `Vec<u8>`, built by `FieldStorage::new`) or `Aligned` (an over-allocated buffer with an offset that places the payload at the layout's alignment, built by `FieldStorage::new_aligned`). Static storage uses the aligned form; instance storage uses the ordinary one. The synchronization boundary selects `parking_lot::RwLock` with `multithreading` and the `RefCell`-based compatibility lock otherwise.
-- Supports synchronised/atomic field access (`get_field_atomic`, `set_field_atomic`) under various memory ordering models.
+- Typed, local and atomic field access borrows only the requested bytes. An atomic store
+  must cover exactly one declared field. The caller of `unsafe set_field_atomic` supplies
+  valid reference encodings and any owner barrier. Whole-payload callbacks still require
+  synchronization across the entire buffer.
 - `FieldRef::read` and `write` accept primitive values only. Construction rejects a primitive
   range that intersects an object reference or managed pointer. For `read_reference` and
   `write_reference`, the caller must establish the GC lifetime, valid encoding and any

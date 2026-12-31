@@ -12,7 +12,7 @@ use dotnet_utils::{
 };
 use dotnet_value::{
     StackValue,
-    layout::{FieldLayoutManager, HasLayout, LayoutManager, OwnerLayout, Scalar},
+    layout::{FieldLayoutManager, HasLayout, LayoutManager, LayoutRef, OwnerLayout, Scalar},
     object::{HeapStorage, Object as ObjectInstance, ObjectRef},
     pointer::{ManagedPtr, NoManagedPtrResolver, PointerOrigin, unmanaged_ptr_from_addr},
     storage::FieldStorage,
@@ -181,7 +181,7 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
                 unsafe { op.execute(ptr) }.ok_or(MemoryAccessError::UnalignedAccess(ptr.addr()))
             })??;
             if written {
-                Self::backward_barrier_for_heap_atomic_write(gc, Some(owner));
+                Self::backward_barrier_for_heap_write(gc, Some(owner));
                 #[cfg(feature = "multithreading")]
                 {
                     let value = match op {
@@ -376,9 +376,8 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
                                 self.record_owner_refs_in_range_with_recorder(
                                     gc,
                                     base,
-                                    &layout,
-                                    offset.as_usize(),
-                                    offset.as_usize() + data.len(),
+                                    layout.as_layout_ref(),
+                                    offset.as_usize()..offset.as_usize() + data.len(),
                                     &mut _recorder,
                                 );
                             }
@@ -406,6 +405,43 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
                 ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len());
             }
             Ok(())
+        }
+    }
+
+    /// Publishes references in a heap range following a raw block copy.
+    ///
+    /// # Safety
+    /// `base` must be the live payload base of `owner`, `layout` must describe it, and
+    /// every reference slot in `range` must hold either null or a valid initialized
+    /// reference. No concurrent writer or collection may intervene through publication.
+    pub unsafe fn publish_bulk_copy(
+        &self,
+        gc: GCHandle<'gc>,
+        owner: MemoryOwner<'gc>,
+        _base: *const u8,
+        _layout: LayoutRef<'_>,
+        _range: std::ops::Range<usize>,
+    ) {
+        Self::backward_barrier_for_heap_write(gc, Some(owner));
+        #[cfg(feature = "multithreading")]
+        {
+            let owner_id = owner.owner_id();
+            let _flush_guard = WriteBarrierPanicFlushGuard;
+            WB_LOCAL_BUF.with(|buffer| {
+                let mut buffer = buffer.borrow_mut();
+                let mut recorder = WriteBarrierRecorder::new(owner_id, &mut buffer);
+                // SAFETY: F10.RawMemoryAccessValid — the caller supplies the live destination
+                // base, its layout and complete synchronized reference encodings.
+                unsafe {
+                    self.record_owner_refs_in_range_with_recorder(
+                        gc,
+                        _base,
+                        _layout,
+                        _range,
+                        &mut recorder,
+                    );
+                }
+            });
         }
     }
 
@@ -545,7 +581,7 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
             // Successful CAS mutates heap storage in-place. Treat it like any
             // other heap write so incremental GC revisits the parent object.
             if result.is_ok() {
-                Self::backward_barrier_for_heap_atomic_write(gc, Some(owner));
+                Self::backward_barrier_for_heap_write(gc, Some(owner));
             }
 
             result
@@ -638,7 +674,7 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
             })?;
 
             if result.is_ok() {
-                Self::backward_barrier_for_heap_atomic_write(gc, Some(owner));
+                Self::backward_barrier_for_heap_write(gc, Some(owner));
             }
 
             result
@@ -848,7 +884,7 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
             })?;
 
             if result.is_ok() {
-                Self::backward_barrier_for_heap_atomic_write(gc, Some(owner));
+                Self::backward_barrier_for_heap_write(gc, Some(owner));
             }
 
             result
@@ -1066,7 +1102,7 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
         // SAFETY: F10.RawMemoryAccessValid — `ptr` is readable for `ManagedPtr::SIZE` bytes with no concurrent writer per this function's `# Safety` contract, so this shared slice is valid for the call.
         let bytes = unsafe { std::slice::from_raw_parts(ptr, ManagedPtr::SIZE) };
         // SAFETY: F10.RawMemoryAccessValid — `bytes` is the complete live ManagedPtr representation validated above.
-        let info = unsafe { ManagedPtr::read_resolved_branded(bytes, &gc, &NoManagedPtrResolver) }
+        let info = unsafe { ManagedPtr::read_metadata_branded(bytes, &gc) }
             .expect("record_managedptr_at_ptr: failed to read ManagedPtr");
         match &info.origin {
             PointerOrigin::Heap(r) => {
@@ -1264,7 +1300,7 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
         }
     }
 
-    fn backward_barrier_for_heap_atomic_write(gc: GCHandle<'gc>, owner: Option<MemoryOwner<'gc>>) {
+    fn backward_barrier_for_heap_write(gc: GCHandle<'gc>, owner: Option<MemoryOwner<'gc>>) {
         let Some(MemoryOwner::Local(parent)) = owner else {
             return;
         };
@@ -1272,6 +1308,12 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
             return;
         };
 
+        // A heap pointer can refer to a foreign object. Only its owner arena can
+        // requeue it for marking. The recorder handles references between arenas.
+        #[cfg(feature = "multithreading")]
+        if MemoryOwner::Local(parent).owner_id() != dotnet_utils::sync::get_current_thread_id() {
+            return;
+        }
         let _ = gc_arena::Gc::write(gc.mutation(), parent_gc);
     }
 
@@ -1295,20 +1337,9 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
             _ => false,
         };
 
-        if !should_barrier {
-            return;
+        if should_barrier {
+            Self::backward_barrier_for_heap_write(gc, owner);
         }
-
-        let Some(MemoryOwner::Local(parent)) = owner else {
-            return;
-        };
-        let Some(parent_gc) = parent.0 else {
-            return;
-        };
-
-        // FieldStorage writes use interior mutability over raw bytes, so we must
-        // explicitly trigger a backward barrier before adopting new GC children.
-        let _ = gc_arena::Gc::write(gc.mutation(), parent_gc);
     }
 
     #[cfg(feature = "multithreading")]
@@ -1413,35 +1444,31 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
         &self,
         gc: GCHandle<'gc>,
         ptr: *const u8,
-        layout: &OwnerLayout,
-        range_start: usize,
-        range_end: usize,
+        layout: LayoutRef<'_>,
+        range: std::ops::Range<usize>,
         recorder: &mut WriteBarrierRecorder<'_, 'gc>,
     ) {
         let owner = recorder.arena_id;
         if owner == ArenaId::INVALID {
             return;
         }
-        let Ok(()) = layout.as_layout_ref().try_for_each_reference(
-            range_start..range_end,
-            |offset, kind| {
-                // SAFETY: F10.RawMemoryAccessValid — the layout supplies a complete slot
-                // of this kind within the live, synchronized storage.
-                let slot = unsafe { ptr.add(offset) };
-                match kind {
-                    // SAFETY: F10.RawMemoryAccessValid — the visitor selected an initialized ObjectRef.
-                    Scalar::ObjectRef => unsafe {
-                        self.record_objref_at_ptr_with_recorder(gc, slot, owner, recorder)
-                    },
-                    // SAFETY: F10.RawMemoryAccessValid — the visitor selected a complete ManagedPtr.
-                    Scalar::ManagedPtr => unsafe {
-                        self.record_managedptr_at_ptr_with_recorder(gc, slot, owner, recorder)
-                    },
-                    _ => unreachable!("only reference slots are visited"),
-                }
-                Ok::<_, std::convert::Infallible>(())
-            },
-        );
+        let Ok(()) = layout.try_for_each_reference(range, |offset, kind| {
+            // SAFETY: F10.RawMemoryAccessValid — the layout supplies a complete slot
+            // of this kind within the live, synchronized storage.
+            let slot = unsafe { ptr.add(offset) };
+            match kind {
+                // SAFETY: F10.RawMemoryAccessValid — the visitor selected an initialized ObjectRef.
+                Scalar::ObjectRef => unsafe {
+                    self.record_objref_at_ptr_with_recorder(gc, slot, owner, recorder)
+                },
+                // SAFETY: F10.RawMemoryAccessValid — the visitor selected a complete ManagedPtr.
+                Scalar::ManagedPtr => unsafe {
+                    self.record_managedptr_at_ptr_with_recorder(gc, slot, owner, recorder)
+                },
+                _ => unreachable!("only reference slots are visited"),
+            }
+            Ok::<_, std::convert::Infallible>(())
+        });
     }
 
     /// Reads a value of the provided layout from `ptr` without additional bounds checks.

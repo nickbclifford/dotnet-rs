@@ -651,13 +651,14 @@ pub trait NativeBackend<'gc> {
     fn push_output(&mut self, _value: StackValue<'gc>) -> Result<(), VmError> {
         Err(internal("native output unavailable"))
     }
-    /// Copy the next chunk of a `total`-byte memmove, `done` bytes of which are complete in
+    /// Copy the next portion of a `total`-byte memmove, `done` bytes of which are complete in
     /// iteration order, and return the number of bytes copied. Both ranges are resolved afresh
-    /// from the pointers, so no raw address survives a suspension.
+    /// from the pointers. If the destination overlaps traced slots, complete the whole move.
     ///
     /// # Safety
-    /// Unmanaged ranges must remain valid for `total` bytes with synchronized access; managed
-    /// ranges are checked by the backend.
+    /// Unmanaged ranges must remain valid for `total` bytes. Managed ranges are checked by the
+    /// backend. The caller must synchronize access to both ranges and ensure that any unmanaged
+    /// aliases preserve valid reference representations and handle the destination owner barrier.
     unsafe fn bulk_copy_chunk(
         &mut self,
         _source: StackValue<'gc>,
@@ -2279,11 +2280,10 @@ impl<'fx> VmAccess<'fx> {
     pub fn pop_native_int(&mut self) -> Result<isize, NativeFailure> {
         Ok(self.with(|region| region.pop_native_int())??)
     }
-    /// Copy one bounded chunk of a memmove and return its length.
+    /// Copy the next portion of a memmove and return its length.
     ///
     /// # Safety
-    /// Unmanaged ranges must stay valid for `total` bytes, with synchronized access. Managed
-    /// ranges are resolved and checked on every call.
+    /// As for [`NativeBackend::bulk_copy_chunk`].
     pub unsafe fn bulk_copy_chunk(
         &mut self,
         source: &RootedValue,

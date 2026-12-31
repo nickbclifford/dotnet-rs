@@ -37,13 +37,13 @@ pub fn cpblk<'gc, T: StackOps<'gc> + RawMemoryOps<'gc> + ExceptionOps<'gc>>(
     // The move runs to completion without polling for a collection: a retry would re-execute
     // the instruction from its start, and restarting a partial overlapping move corrupts it.
     // A long block therefore delays a stop-the-world request until it finishes.
-    // SAFETY: F10.RawMemoryAccessValid — The CIL `cpblk` contract requires non-null source and destination ranges valid
-    // for `size` bytes; `ptr::copy` preserves the instruction's overlap-permitted memmove semantics.
-    unsafe {
-        validate_atomic_access(src, false);
-        validate_atomic_access(dest, false);
-        ptr::copy(src, dest, size);
-    }
+    validate_atomic_access(src, false);
+    validate_atomic_access(dest, false);
+    // SAFETY: F10.RawMemoryAccessValid — the operands retain both checked ranges, and `cpblk`
+    // requires the ranges to be valid for synchronized access.
+    dotnet_vm_ops::vm_try!(unsafe {
+        ctx.copy_retained_block((&src_owner, src), (&dest_owner, dest), size, 0, usize::MAX)
+    });
     StepResult::Continue
 }
 

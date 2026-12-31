@@ -12,7 +12,7 @@ use dotnet_types::TypeDescription;
 use dotnet_utils::{BorrowScopeOps, GcScopeGuard, gc::GCHandle};
 use dotnet_value::{
     StackValue,
-    layout::{HasLayout, LayoutManager, Scalar},
+    layout::{HasLayout, LayoutManager, LayoutRef, Scalar},
     pointer::{
         FrameHomeSerial, PointerOrigin, RetainedPtr, frame_home_window, unmanaged_ptr_from_addr,
     },
@@ -54,6 +54,81 @@ impl VesContext<'_, '_> {
         } else {
             layout
         }
+    }
+}
+
+struct BulkStorage<'a, 'gc> {
+    owner: Option<MemoryOwner<'gc>>,
+    layout: LayoutRef<'a>,
+    offset: usize,
+}
+
+impl<'a, 'gc> BulkStorage<'a, 'gc> {
+    fn inline(layout: LayoutRef<'a>, offset: usize) -> Self {
+        Self {
+            owner: None,
+            layout,
+            offset,
+        }
+    }
+}
+
+impl<'gc> VesContext<'_, 'gc> {
+    fn with_bulk_storage<R>(
+        &self,
+        pointer: &RetainedPtr<'gc>,
+        use_storage: impl FnOnce(Option<BulkStorage<'_, 'gc>>) -> Result<R, MemoryAccessError>,
+    ) -> Result<R, MemoryAccessError> {
+        let Some(pointer) = pointer.managed_pointer() else {
+            return use_storage(None);
+        };
+        let origin = pointer.origin();
+        let offset = pointer.byte_offset()?.as_usize();
+        let owner = match origin {
+            PointerOrigin::Heap(owner) => MemoryOwner::Local(*owner),
+            #[cfg(feature = "multithreading")]
+            PointerOrigin::CrossArenaObjectRef(origin) => {
+                MemoryOwner::cross_arena(self.gc, *origin)
+            }
+            PointerOrigin::Static(metadata) => {
+                let storage = self.static_storage_for_metadata(metadata)?;
+                return use_storage(Some(BulkStorage::inline(
+                    LayoutRef::Field(storage.storage.layout()),
+                    offset,
+                )));
+            }
+            PointerOrigin::Transient(storage) => {
+                return use_storage(Some(BulkStorage::inline(
+                    LayoutRef::Field(storage.instance_storage.layout()),
+                    offset,
+                )));
+            }
+            PointerOrigin::FrameHome(serial) => {
+                let layout = self
+                    .frame_stack
+                    .home_block_layout(*serial)
+                    .or_else(|| {
+                        self.parked_finalizer_caller
+                            .as_ref()?
+                            .frame_stack
+                            .home_block_layout(*serial)
+                    })
+                    .ok_or(MemoryAccessError::InvalidOrigin)?;
+                return use_storage(Some(BulkStorage::inline(LayoutRef::Field(layout), offset)));
+            }
+            PointerOrigin::Unmanaged => return use_storage(None),
+        };
+        let memory = RawMemoryAccess::new(&self.local.heap);
+        let layout = memory.get_layout_from_owner(owner)?;
+        use_storage(Some(BulkStorage {
+            owner: Some(owner),
+            layout: layout
+                .as_ref()
+                .map_or(LayoutRef::Scalar(&Scalar::UInt8), |layout| {
+                    layout.as_layout_ref()
+                }),
+            offset,
+        }))
     }
 }
 
@@ -144,6 +219,86 @@ impl<'a, 'gc> RawMemoryOps<'gc> for VesContext<'a, 'gc> {
         size: usize,
     ) -> Result<*mut u8, MemoryAccessError> {
         pointer.checked_range(self, size)
+    }
+
+    unsafe fn copy_retained_block(
+        &self,
+        (source, src): (&RetainedPtr<'gc>, *const u8),
+        (destination, dst): (&RetainedPtr<'gc>, *mut u8),
+        total: usize,
+        done: usize,
+        limit: usize,
+    ) -> Result<usize, MemoryAccessError> {
+        let chunk = limit.min(total.saturating_sub(done));
+        if chunk == 0 || src == dst.cast_const() {
+            return Ok(chunk);
+        }
+        if src.is_null() || dst.is_null() {
+            return Err(MemoryAccessError::NullPointer("block copy"));
+        }
+
+        let _gc_scope = GcScopeGuard::enter(self, self.gc_ready_token());
+        if done == 0 {
+            let copied_references = self.with_bulk_storage(destination, |storage| {
+                let Some(storage) = storage else {
+                    return Ok(false);
+                };
+                let range = storage.offset..storage.offset + total;
+                if !storage.layout.overlaps_reference(range.clone()) {
+                    return Ok(false);
+                }
+                self.with_bulk_storage(source, |source| {
+                    dotnet_runtime_memory::validation::validate_bulk_copy(
+                        storage.layout,
+                        range.clone(),
+                        source.map(|s| (s.layout, s.offset)),
+                    )
+                })?;
+
+                // Complete the reference-containing move in one poll. In particular, a
+                // chunk boundary could bisect an unaligned or managed-pointer slot.
+                // SAFETY: F10.RawMemoryAccessValid — both complete ranges were resolved and the
+                // caller guarantees synchronization. `copy` preserves pointer provenance.
+                unsafe { std::ptr::copy(src, dst, total) };
+                if let Some(owner) = storage.owner {
+                    let memory = RawMemoryAccess::new(&self.local.heap);
+                    // SAFETY: F10.RawMemoryAccessValid — the reference validation above required
+                    // complete slots and the caller guarantees valid encodings and synchronization.
+                    unsafe {
+                        memory.publish_bulk_copy(
+                            self.gc,
+                            owner,
+                            dst.wrapping_sub(storage.offset),
+                            storage.layout,
+                            range,
+                        );
+                    }
+                }
+                Ok(true)
+            })?;
+            if copied_references {
+                return Ok(total);
+            }
+        }
+
+        let overlap = dst.addr().abs_diff(src.addr()) < total;
+        let backward = overlap && dst.addr() > src.addr();
+        let start = if backward { total - done - chunk } else { done };
+        #[expect(
+            clippy::multiple_unsafe_ops_per_block,
+            reason = "offsetting and moving the same chunk share one range proof"
+        )]
+        // SAFETY: F10.RawMemoryAccessValid — both full ranges were resolved before the call,
+        // `start + chunk <= total`, and `copy` permits overlap. Move from the end when a
+        // forward copy would clobber the source for a later chunk.
+        unsafe {
+            if overlap || limit == usize::MAX {
+                std::ptr::copy(src.add(start), dst.add(start), chunk);
+            } else {
+                dotnet_simd::copy_nonoverlapping_raw(dst.add(start), src.add(start), chunk);
+            }
+        };
+        Ok(chunk)
     }
 
     fn as_borrow_scope(&self) -> &dyn BorrowScopeOps {

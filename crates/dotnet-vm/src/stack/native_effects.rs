@@ -1631,31 +1631,17 @@ impl<'gc> NativeBackend<'gc> for Adapter<'_, '_, 'gc> {
         let destination = RetainedPtr::try_from_stack_value(destination)?;
         let src = self.context.retained_range(&source, total)?;
         let dst = self.context.retained_range(&destination, total)?;
-        let chunk = BULK_CHUNK_SIZE.min(total.saturating_sub(done));
-        if chunk == 0 || src == dst {
-            return Ok(chunk);
-        }
-        let overlap = src.addr() < dst.addr().saturating_add(total)
-            && dst.addr() < src.addr().saturating_add(total);
-        // A forward-overlapping move must run from the end, so `done` counts from the tail.
-        let backward = overlap && dst.addr() > src.addr();
-        let start = if backward { total - done - chunk } else { done };
-        #[expect(
-            clippy::multiple_unsafe_ops_per_block,
-            reason = "offsetting and moving the same chunk share one range proof"
-        )]
-        // SAFETY: F10.RawMemoryAccessValid — both full ranges were just resolved and checked;
-        // `start + chunk <= total`. Overlap is handled by `ptr::copy`, and chunk order
-        // preserves memmove semantics across suspensions because the direction is a pure
-        // function of the unchanged addresses.
-        unsafe {
-            if overlap {
-                std::ptr::copy(src.add(start), dst.add(start), chunk);
-            } else {
-                dotnet_simd::copy_nonoverlapping_raw(dst.add(start), src.add(start), chunk);
-            }
-        }
-        Ok(chunk)
+        // SAFETY: F10.RawMemoryAccessValid — both checked ranges stay retained through the copy.
+        // The caller guarantees synchronization and unmanaged validity.
+        Ok(unsafe {
+            self.context.copy_retained_block(
+                (&source, src),
+                (&destination, dst),
+                total,
+                done,
+                BULK_CHUNK_SIZE,
+            )?
+        })
     }
     unsafe fn bulk_fill_chunk(
         &mut self,

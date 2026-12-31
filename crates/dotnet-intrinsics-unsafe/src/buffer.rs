@@ -1,4 +1,4 @@
-use crate::mem_helpers::{copy_one_chunk, fill_one_chunk};
+use crate::mem_helpers::fill_one_chunk;
 use crate::{NULL_REF_MSG, UnsafeIntrinsicHost, ptr_info};
 use dotnet_macros::dotnet_intrinsic;
 use dotnet_types::{error::ExecutionError, generics::GenericLookup, members::MethodDescription};
@@ -93,8 +93,8 @@ pub fn memmove_select<'gc, T: UnsafeIntrinsicHost<'gc>>(
     }
 }
 
-/// Copies in bounded chunks. Pointers are rooted descriptors resolved afresh for every chunk,
-/// so a collection between chunks neither invalidates them nor restarts the move.
+/// Copies in chunks using rooted descriptors resolved afresh on each poll. A move into
+/// traced slots completes in one poll so the collector sees complete reference encodings.
 #[dotnet_intrinsic("static void DotnetRs.Internal::Memmove<T>(T&, T&, nuint)", select = memmove_select, fallback = intrinsic_buffer_memmove)]
 #[dotnet_intrinsic("static void System.Buffer::Memmove<T>(T&, T&, nuint)", select = memmove_select, fallback = intrinsic_buffer_memmove)]
 #[dotnet_intrinsic("static void System.SpanHelpers::Memmove(ref byte, ref byte, nuint)", select = memmove_select, fallback = intrinsic_buffer_memmove)]
@@ -125,7 +125,8 @@ pub async fn memmove_async(mut fx: VmEffects) -> NativeResult {
         {
             let mut vm = fx.vm().await?;
             // SAFETY: F10.RawMemoryAccessValid — managed ranges are resolved and checked for the
-            // full `total` bytes on every chunk; unmanaged ranges follow the guest contract.
+            // full `total` bytes on every chunk. The guest contract covers synchronization
+            // and unmanaged range validity.
             done += unsafe { vm.bulk_copy_chunk(&source, &destination, total, done)? };
         }
         if done < total {
@@ -161,8 +162,18 @@ pub fn intrinsic_buffer_memmove<'gc, T: UnsafeIntrinsicHost<'gc>>(
 
     let source = dotnet_vm_ops::vm_try!(ctx.retained_range(&src, total_count));
     let destination = dotnet_vm_ops::vm_try!(ctx.retained_range(&dst, total_count));
-    // SAFETY: F10.RawMemoryAccessValid — retained_range checked the full managed range; retained operands stay alive through the call. Unmanaged validity and synchronization follow the guest intrinsic contract.
-    unsafe { copy_one_chunk(source, destination, total_count) }
+    // SAFETY: F10.RawMemoryAccessValid — both checked ranges stay retained through the copy.
+    // Unmanaged validity and synchronization follow the guest intrinsic contract.
+    dotnet_vm_ops::vm_try!(unsafe {
+        ctx.copy_retained_block(
+            (&src, source),
+            (&dst, destination),
+            total_count,
+            0,
+            usize::MAX,
+        )
+    });
+    StepResult::Continue
 }
 
 pub fn clear_select<'gc, T: UnsafeIntrinsicHost<'gc>>(

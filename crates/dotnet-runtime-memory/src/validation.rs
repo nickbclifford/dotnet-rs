@@ -40,19 +40,46 @@ pub(crate) fn validate_ref_integrity(
     let end = offset
         .checked_add(src.size().as_usize())
         .ok_or(MemoryAccessError::InvalidOrigin)?;
-    dest.try_for_each_reference(offset..end, |start, kind| {
-        if start < offset || end - start < kind.size_const() {
+    validate_reference_write(dest, offset..end, Some((src.into(), 0)), true)
+}
+
+/// A byte copy can move unaligned slots. It must still write each slot in full
+/// and preserve its kind. An unmanaged source has no layout to check.
+pub fn validate_bulk_copy(
+    dest: LayoutRef<'_>,
+    range: std::ops::Range<usize>,
+    source: Option<(LayoutRef<'_>, usize)>,
+) -> Result<(), MemoryAccessError> {
+    validate_reference_write(dest, range, source, false)
+}
+
+fn validate_reference_write(
+    dest: LayoutRef<'_>,
+    range: std::ops::Range<usize>,
+    source: Option<(LayoutRef<'_>, usize)>,
+    require_alignment: bool,
+) -> Result<(), MemoryAccessError> {
+    dest.try_for_each_reference(range.clone(), |start, kind| {
+        if start < range.start || range.end - start < kind.size_const() {
             return Err(MemoryAccessError::TypeMismatch(
                 format!("Write partially overwrites {kind:?} at offset {start}").into(),
             ));
         }
-        if !LayoutRef::from(src).has_reference_at(start - offset, kind) {
-            return Err(MemoryAccessError::TypeMismatch(
-                format!("Cannot overwrite {kind:?} with incompatible data at offset {start}")
-                    .into(),
-            ));
+        if let Some((layout, offset)) = source {
+            let at = offset
+                .checked_add(start - range.start)
+                .ok_or(MemoryAccessError::InvalidOrigin)?;
+            if !layout.has_reference_at(at, kind) {
+                return Err(MemoryAccessError::TypeMismatch(
+                    format!("Cannot overwrite {kind:?} with incompatible data at offset {start}")
+                        .into(),
+                ));
+            }
         }
-        check_alignment(start, kind)
+        if require_alignment {
+            check_alignment(start, kind)?;
+        }
+        Ok(())
     })
 }
 
@@ -130,6 +157,23 @@ mod tests {
             assert_eq!(check_read_safety(src, Some(src.into()), 0), Ok(()));
             assert_eq!(validate_ref_integrity(src.into(), 0, src), Ok(()));
         }
+    }
+
+    #[test]
+    fn bulk_copies_match_slots_relative_to_both_operands() {
+        let objects = array(Scalar::ObjectRef, 4);
+        let byref = LayoutManager::Scalar(Scalar::ManagedPtr);
+        let word = ObjectRef::SIZE;
+        let dest = LayoutRef::from(&objects);
+        let first_two = 0..2 * word;
+        assert_eq!(
+            validate_bulk_copy(dest, first_two.clone(), Some((dest, word))),
+            Ok(())
+        );
+        assert!(validate_bulk_copy(dest, first_two.clone(), Some((dest, 1))).is_err());
+        assert!(validate_bulk_copy(dest, first_two, Some(((&byref).into(), 0))).is_err());
+        assert!(validate_bulk_copy(dest, 1..word, None).is_err());
+        assert!(validate_bulk_copy(dest, word..word + 1, None).is_err());
     }
 
     #[test]

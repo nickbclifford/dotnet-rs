@@ -281,6 +281,12 @@ impl FrameHomes {
         Some((homes.block.base(), homes.block.payload_len()))
     }
 
+    /// The field layout used to trace the live block with `serial`.
+    pub fn block_layout(&self, serial: FrameHomeSerial) -> Option<&FieldLayoutManager> {
+        let homes = self.blocks().find(|homes| homes.serial == serial)?;
+        Some(&homes.layout.block)
+    }
+
     /// Whether this offset names an entire byref variable in this live block.
     pub fn is_byref_home(&self, serial: FrameHomeSerial, offset: usize) -> bool {
         self.blocks().any(|homes| {
