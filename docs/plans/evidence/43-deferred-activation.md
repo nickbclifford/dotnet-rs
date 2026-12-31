@@ -275,3 +275,180 @@ multicast delegate and reflection. On `dotnet` 11.0.1:
 
 In the last case the caller's contexts are restored on the VM. `RuntimeWrappedException` is missing from the VM as a
 whole, not only here, and is listed under [Not yet planned](../README.md#not-yet-planned).
+
+## Slice 3
+
+Collected on 2026-12-30 with SDK 11.0.101 and the frameworks 10.0.16 and 11.0.1. Four release builds with default features, all
+compiled in the same directory:
+
+| Build | What it is |
+|---|---|
+| `2dbdb410` | the commit before slice 1 (`43947e70`, one commit) |
+| `051a581a` | the commit before slice 2 |
+| `6e3f2972` | slice 2 |
+| `11ea2b7d` | `main` |
+
+`2dbdb410` to `11ea2b7d` also contains slices 1 to 5 of [plan 44](../44-native-call-threads.md). `051a581a` to
+`6e3f2972` is slice 2 alone. VM runs were limited by `ulimit -v 4000000` and `timeout`.
+
+### Final instructions
+
+Method as above, two runs a figure. `N=20000` for the first six cases and `N=5000` for the others. The two runs of a build differ by
+up to 1.2% for `sync`, 1.0% for `plain` and `thrown`, 0.7% for `storedvt` and `vtleaf`, and 0.4% for the rest.
+
+| Case | `2dbdb410` | `051a581a` | `6e3f2972` | `11ea2b7d` | Plan 43 and 44 | Slice 2 alone |
+|---|---:|---:|---:|---:|---:|---:|
+| `stored` | 404,483 | 405,179 | 223,978 | 224,166 | −44.6% | −44.7% |
+| `storedvt` | 342,534 | 343,285 | 134,363 | 134,988 | −60.6% | −60.9% |
+| `storedvoid` | 275,308 | 276,272 | 106,838 | 106,760 | −61.2% | −61.3% |
+| `blocking` | 363,821 | 365,175 | 183,432 | 183,521 | −49.6% | −49.8% |
+| `tasksuspend` | 1,365,051 | 1,368,252 | 1,306,926 | 1,308,000 | −4.2% | −4.5% |
+| `sync` | 13,119 | 13,030 | 10,637 | 10,614 | −19.1% | −18.4% |
+| `plain` | 9,889 | 9,991 | 9,935 | 9,913 | +0.2% | −0.6% |
+| `suspend` | 794,613 | 796,703 | 797,626 | 797,852 | +0.4% | +0.1% |
+| `suspendcall` | 1,086,739 | 1,087,538 | 1,088,772 | 1,090,642 | +0.4% | +0.1% |
+| `thrown` | 2,184,048 | 2,187,210 | 1,677,308 | 1,693,437 | −22.5% | −23.3% |
+| `caught` | 1,560,250 | 1,569,783 | 1,561,927 | 1,560,270 | 0.0% | −0.5% |
+| `taskleaf` | 216,706 | 217,361 | 216,979 | 217,185 | +0.2% | −0.2% |
+| `vtleaf` | 127,578 | 127,454 | 127,202 | 127,527 | 0.0% | −0.2% |
+| `voidleaf` | 103,956 | 104,509 | 104,209 | 104,443 | +0.5% | −0.3% |
+| `blockingleaf` | 178,526 | 178,864 | 178,808 | 178,815 | +0.2% | 0.0% |
+
+The four cases that slice 2 changed most are within 0.5% of the prototype and 2% to 6% above their bounds (`taskleaf`, `vtleaf`,
+`voidleaf` and `blockingleaf`).
+
+Programs, in million instructions, one run a figure:
+
+| Program | Per run, `2dbdb410` | `051a581a` | `6e3f2972` | `11ea2b7d` | Plan 43 and 44 | Slice 2 alone | Once, plan 43 and 44 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `text` | 444 | 445 | 372 | 371 | −16.3% | −16.6% | −7.6% |
+| `files` | 1,736 | 1,742 | 1,518 | 1,522 | −12.3% | −12.8% | −8.7% |
+| `xmlwrite` | 1,052 | 1,055 | 931 | 932 | −11.4% | −11.7% | −6.9% |
+| `gzip` | 124 | 124 | 113 | 114 | −8.0% | −9.3% | −1.9% |
+| `xlinq` | 3,962 | 3,978 | 3,745 | 3,743 | −5.5% | −5.8% | −5.1% |
+| `zip` | 701 | 704 | 663 | 664 | −5.3% | −5.8% | −1.7% |
+| `xmlread` | 1,622 | 1,627 | 1,589 | 1,592 | −1.9% | −2.4% | −1.6% |
+| `json` | 368 | 369 | 369 | 369 | +0.2% | −0.2% | +0.2% |
+
+`semaphore` and `parallel` use the thread pool and vary between runs. In eight runs of each build, `semaphore` took 789 to 828 million and
+`parallel` 399 to 420 million, and the ranges of the four builds overlap.
+
+### Final wall time
+
+Five binaries ran one after the other in each round: the four builds and a second copy of `2dbdb410` as the control. The order was rotated
+between rounds and reversed in every second one. `VirtualDispatchStress` had 40 rounds, the others 24. Each run is a whole process.
+Six CI runner containers existed and used no CPU at the checks before and after the instruction runs. A browser, a music
+player and, from about the ninth program on, an editor were open; the load average was 2 to 4. A round started when less than 12% of the CPU was in use.
+
+Milliseconds. A change is that of the medians, followed by the range of the change within a round. `N` is 20,000 for
+`stored`, `storedvt`, `storedvoid` and `blocking`, 100,000 for `sync`, 5,000 for the other cost cases and 3 for the framework programs.
+
+| Program | `2dbdb410` | `11ea2b7d` | Plan 43 and 44 | Control | Slice 2 alone | `6e3f2972` to `11ea2b7d` |
+|---|---:|---:|---:|---:|---:|---:|
+| `VirtualDispatchStress` | 241.8 | 239.9 | −0.8% (−3.9% to +1.5%) | +0.9% (−1.8% to +5.1%) | +1.4% (−3.6% to +5.0%) | −2.7% (−6.7% to 0.0%) |
+| `AsyncAwaitBenchmark` | 69.8 | 69.8 | 0.0% (−13.1% to +12.0%) | +0.8% (−11.5% to +14.8%) | −0.3% (−10.2% to +13.2%) | +0.4% (−15.2% to +12.4%) |
+| the same, built for net11.0 with runtime-async | 82.5 | 82.4 | −0.1% (−8.6% to +8.0%) | −0.4% (−6.4% to +8.0%) | +0.4% (−12.5% to +6.2%) | +0.6% (−3.7% to +12.4%) |
+| `ExceptionMessages` | 74.5 | 73.7 | −1.0% (−12.3% to +5.8%) | +0.2% (−5.7% to +7.5%) | −0.8% (−9.4% to +10.2%) | −0.2% (−9.5% to +8.8%) |
+| `JsonBenchmark` | 99.0 | 99.4 | +0.4% (−7.6% to +4.8%) | +1.5% (−5.7% to +6.9%) | +0.1% (−6.2% to +4.4%) | −0.5% (−7.2% to +3.7%) |
+| `TightLoop` | 165.8 | 165.5 | −0.2% (−4.9% to +6.3%) | 0.0% (−5.1% to +3.7%) | +0.7% (−2.5% to +10.6%) | −0.2% (−5.5% to +5.1%) |
+| `StringOpsSimd` | 324.9 | 326.1 | +0.4% (−2.2% to +7.8%) | −0.3% (−3.3% to +8.7%) | −8.8% (−12.4% to −0.6%) | +9.9% (+4.2% to +13.4%) |
+| `stored` | 676.5 | 395.0 | −41.6% (−44.4% to −36.4%) | 0.0% (−3.1% to +2.4%) | −41.3% (−43.6% to −37.9%) | −1.2% (−6.0% to +2.8%) |
+| `storedvt` | 572.8 | 260.8 | −54.5% (−59.0% to −49.3%) | +0.3% (−13.4% to +9.1%) | −55.7% (−57.5% to −52.8%) | +0.5% (−6.0% to +5.3%) |
+| `storedvoid` | 463.7 | 218.8 | −52.8% (−55.7% to −51.3%) | +0.7% (−6.3% to +3.7%) | −53.5% (−55.0% to −51.7%) | −0.1% (−7.3% to +1.8%) |
+| `blocking` | 611.0 | 335.9 | −45.0% (−46.7% to −43.1%) | +0.9% (−1.6% to +2.9%) | −44.9% (−46.1% to −42.4%) | −1.1% (−5.5% to +4.6%) |
+| `tasksuspend` | 589.9 | 564.9 | −4.2% (−5.6% to −2.3%) | −0.1% (−2.6% to +2.9%) | −4.4% (−6.2% to −1.6%) | −0.1% (−2.3% to +2.1%) |
+| `thrown` | 621.9 | 492.6 | −20.8% (−26.9% to −15.1%) | +3.5% (−5.6% to +13.4%) | −21.0% (−30.3% to −15.0%) | −2.4% (−11.0% to +7.8%) |
+| `sync` | 133.1 | 120.2 | −9.7% (−13.0% to −4.5%) | +0.3% (−5.4% to +4.4%) | −8.6% (−13.3% to −5.3%) | −1.0% (−7.2% to +3.8%) |
+| `suspend` | 349.6 | 348.5 | −0.3% (−4.4% to +6.1%) | −0.1% (−5.5% to +4.0%) | −0.6% (−5.4% to +5.0%) | −0.8% (−3.5% to +3.8%) |
+| `suspendcall` | 456.8 | 459.5 | +0.6% (−2.1% to +4.0%) | +0.4% (−2.9% to +2.7%) | −0.1% (−2.2% to +2.0%) | +0.2% (−3.6% to +2.8%) |
+| `text` | 171.7 | 151.6 | −11.7% (−15.1% to −8.4%) | −0.2% (−2.6% to +3.4%) | −11.1% (−16.9% to −5.5%) | −1.3% (−5.0% to +0.8%) |
+| `files` | 492.9 | 429.7 | −12.8% (−15.1% to −10.3%) | +0.4% (−4.5% to +3.5%) | −12.3% (−16.3% to −10.4%) | −1.1% (−4.6% to +4.6%) |
+| `xmlwrite` | 332.8 | 299.1 | −10.1% (−13.0% to −7.2%) | −0.5% (−3.6% to +5.0%) | −9.7% (−15.3% to −5.7%) | −1.2% (−4.9% to +1.9%) |
+| `gzip` | 101.0 | 96.6 | −4.4% (−15.0% to +0.1%) | −0.3% (−10.6% to +24.1%) | −3.9% (−8.9% to +2.2%) | +0.6% (−4.6% to +7.3%) |
+| `xlinq` | 1010.5 | 935.8 | −7.4% (−8.9% to −5.6%) | +0.4% (−1.3% to +2.9%) | −7.1% (−8.4% to −2.7%) | −1.2% (−6.1% to +1.0%) |
+| `zip` | 303.6 | 293.4 | −3.4% (−6.7% to −0.7%) | +0.6% (−2.2% to +5.9%) | −3.4% (−8.9% to +1.1%) | −1.3% (−3.9% to +2.7%) |
+| `xmlread` | 449.2 | 435.1 | −3.1% (−7.0% to −0.3%) | +0.2% (−2.9% to +3.3%) | −2.1% (−4.1% to −0.2%) | −1.6% (−4.0% to +0.8%) |
+| `json` | 187.9 | 191.1 | +1.7% (−1.8% to +7.6%) | +1.1% (−2.3% to +7.0%) | +0.2% (−4.4% to +7.4%) | 0.0% (−7.9% to +5.1%) |
+
+- The programs that call runtime-async methods without awaiting them at once are faster in every round, except `gzip`, which was slower in
+  2 of 24. Wall time falls by about as much as instructions do in `text`, `files` and `xmlwrite`.
+- `AsyncAwaitBenchmark` does not change. Built for net10.0 it has state machines. Built with runtime-async it executes
+  0.9% fewer instructions, which its wall time is too noisy to show.
+- `VirtualDispatchStress` shows no regression over the whole range. Slice 2 alone made it 1.4% slower by medians and slower in 30 of 40
+  rounds; the copy of `2dbdb410` was 0.9% slower than the original and slower in 26. The later commits made it faster in every round. Slice 2 executes 0.13% fewer
+  instructions here. Code layout would explain a change that comes and goes like this. It was not tested.
+- `StringOpsSimd` got 8.8% faster with slice 2 and slower again by as much with the commits after it, at the same number of instructions. The first change
+  should not be counted as a saving, and the second is not a cost against the state before the plan.
+
+### Final comparison with `dotnet`
+
+`11ea2b7d` against `dotnet` 11.0.1, or 10.0.16 where the program is built for net10.0. "Before" is `2dbdb410`.
+
+| Case | Before | `main` | What differs on `main`, and why it stays |
+|---|---|---|---|
+| [`43-deferred-outcomes.cs`](43-deferred-outcomes.cs), 164 lines | 6 lines differ and 2 are extra | 5 lines differ | Type names. Three suspended tasks are `AsyncStateMachineBox`, not `RuntimeAsyncTask`: the VM keeps CoreLib's builder. Two canceled tasks are `Task<VoidTaskResult>`, not `Task`: no public API keeps the exception object ([decision 3](../43-deferred-activation.md#decisions-for-the-maintainer)) |
+| [`43-deferred-composition.cs`](43-deferred-composition.cs), 124 lines | same | same | |
+| The same with `TA` set: `OnCompleted` throws | differs | differs | `dotnet` calls the `UnhandledException` handler, prints the task's status and aborts. The VM reports the same exception and ends with status 1. General defect, not of async methods; logged |
+| `jmp` in a body, for the four return types, with handlers in the body, and through a delegate, a multicast delegate and reflection | runs the body, then stops | same except `HResult` | `HResult` is 0, not `0x8013153A`; logged |
+| `jmp` in a body that is awaited at once | not reached | same | |
+| `ldtoken` of a struct with a `Synchronized` method, called for a task | trace lacks the body, `HResult` 0 | same except `HResult` | `HResult` is 0, not `0x80131522`; logged |
+| The same, awaited at once | trace lacks the body | same | |
+| A thrown object that is not an `Exception` | differs | differs | No `RuntimeWrappedException`; logged |
+| [Program A of plan 40](40-runtime-async.md#program-a), for net10.0 and for net11.0 with runtime-async | same | same | |
+| [`42-framework-async.cs`](42-framework-async.cs): `text`, `files`, `xmlwrite`, `xmlread`, `xlinq`, `gzip`, `zip`, `json`, `semaphore`, `parallel` | same | same | |
+| The same program: `sockets`, `http` | right output, then never exits | same | Plan 44 fixed the exit |
+
+The [differences that plan 42 left](42-direct-async-calls.md#differences-from-dotnet-that-remain) were not probed again.
+
+The differential fixtures for net11.0 pass: 38 with default features and 30 with `--no-default-features`, which has no thread-pool
+fixtures.
+
+### Defects reproduced
+
+Each was reproduced once on `11ea2b7d` with a small program, and behaves the same on `2dbdb410`, so plan 43 did not cause it. None was fixed.
+All are under [Not yet planned](../README.md#not-yet-planned).
+
+| Trigger | `dotnet` | VM |
+|---|---|---|
+| `static int F(int d) { try { return d + M(d); } finally { N(); } }`, where `M` throws and the caller of `F` catches | `N` runs, the caller catches | "Internal error: invocation destination stack window is inconsistent", status 1; `N` does not run |
+| The same with `return M(d) + d;` | the same | the same as `dotnet` |
+| `throw Unsafe.As<Exception>(new object())` in a method called under `catch (Exception)`, then a bare `catch` | `catch (Exception)` gets a `RuntimeWrappedException` | the bare `catch` runs |
+| The same throw in a runtime-async method called for a task | `Faulted`, `RuntimeWrappedException` | the object reaches the caller |
+| `throw Unsafe.As<Exception>("text")` | as for `new object()` | panics: "called ObjectRef::as_object on non-object heap reference: variant=Str", status 101 |
+| `e.HResult` after `1 / zero` | `0x80020012` | 0 |
+| after a null dereference | `0x80004003` | 0 |
+| after `array[5]` of one element | `0x80131508` | 0 |
+| after a failed cast | `0x80004002` | 0 |
+| after an overflow in `checked`, and after `new int[-1]` | `0x80131516` | 0 |
+| after `throw new Exception()` or `throw new DivideByZeroException()` | nonzero | the same as `dotnet` |
+| A thread throws and `AppDomain.UnhandledException` has a handler | the handler runs, status 134 | the handler does not run, status 1 |
+
+### What a throw costs
+
+`thrown` and `caught` cost about 1.6 million instructions, which looks like the price of a throw. It is not. One loop on `11ea2b7d`, `N=5000`,
+mean of two runs that differ by up to 1%, net11.0; net10.0 is within 2%. The counts include the finalizer thread. Times are one loop of 5,000
+on the VM and one of 50,000 on `dotnet`, so they are rough:
+
+| Each iteration | Instructions | VM | `dotnet` 11.0.1 |
+|---|---:|---:|---:|
+| nothing | 24,500 | 2.5 µs | 0.1 µs |
+| `new Exception()` | 46,000 | 4.2 µs | 0.1 µs |
+| the same, thrown by a callee and caught | 78,100 | 6.5 µs | 0.9 µs |
+| `ExceptionDispatchInfo.Capture(new Exception())` | 87,900 | 7.3 µs | 0.1 µs |
+| `Task.FromException<int>(new Exception())` | 1,443,000 | 68 and 78 µs | 0.4 µs |
+| the same, and `Task.Exception` read | 2,237,000 | 174 µs | 0.4 µs |
+
+A throw and catch one frame up adds about 32,000 instructions to the exception. Recursion 50 deep adds about 3,800 a frame. Making the
+faulted task adds 1.4 million.
+
+A VM profile of the `Task.FromException` case (`N=20000`, 3,320 samples) has 37% of the CPU time in `TaskExceptionHolder.Finalize`, which runs for a
+task whose exception nobody read. 30% of the time is `SR.get_TaskExceptionHolder_UnhandledException`, a lookup by
+`ResourceManager`. Reading the exception avoids the finalizer's work but makes an `AggregateException`, and costs more. That its message
+is looked up the same way is likely, but this case was not profiled.
+
+### Not measured in slice 3
+
+- What fewer allocations do to collections. The wall times contain the effect, but it was not separated.
+- Why `sync` costs 18% fewer instructions since slice 2. It is also 9% faster in wall time.
+- `ef_inmemory` and the other `end_to_end` fixtures that are not in the table. Slice 2 measured them in seven rounds.
+- Server programs.

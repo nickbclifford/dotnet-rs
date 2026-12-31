@@ -11,7 +11,7 @@ Newest first. Each plan's own `Status:` line is the only record of its status.
 | ID | Plan | Note |
 |---|---|---|
 | 44 | [Native calls that do not return](44-native-call-threads.md) | Complete; native calls run outside the arena mutation and without object locks, a collection uses the arena of a thread that is in one, exit abandons such a thread, the main thread included, and string literals and reflection objects come from a thread that never makes one. A finalizer in a P/Invoke still stops exit, as on `dotnet`. The cheapest call takes 1,632 instructions (24%) more, and `EfInMemory` 3% to 5% more time ([measurements](evidence/44-native-call-threads.md#slice-6)) |
-| 43 | [Deferred activation of runtime-async methods](43-deferred-activation.md) | In progress; slices 1 and 2 of 3 done: a call that needs a task runs the body in a frame of its own and creates an activation only if it suspends, which costs 45% to 61% fewer instructions per synchronous call and 2% to 17% fewer in programs over text, files, XML and archives ([evidence](evidence/43-deferred-activation.md#slice-2)). Slice 3, the closing review, is open |
+| 43 | [Deferred activation of runtime-async methods](43-deferred-activation.md) | Complete; a call that needs a task runs the body in a frame of its own and creates an activation only if it suspends. A synchronous call costs 45% to 61% fewer instructions and takes 42% to 55% less time, and programs over text, files, XML and archives take 3% to 13% less ([measurements](evidence/43-deferred-activation.md#slice-3)) |
 | 42 | [Direct async-to-async calls](42-direct-async-calls.md) | Complete; `ValueTask<T>` results without a task; support frames hidden from stack traces; a callee that is awaited at once, with or without `ConfigureAwait`, runs as an ordinary callee, and suspends and resumes together with its callers ([measurements](evidence/42-direct-async-calls.md)). Deferred activation is [plan 43](43-deferred-activation.md) |
 | 41 | [Arrays with rank and lower bounds](41-array-shapes.md) | Complete; array objects record a vector or general shape, casts and store checks respect rank, the VES-supplied `Get`, `Set`, `Address` and constructors run, the `System.Array` and `Buffer` members work for any rank, `Array.CreateInstance` creates every shape, and reflection reports and invokes the array-type members |
 | 40 | [Execute runtime-async methods](40-runtime-async.md) | Complete; suspend and resume interpreter frames for impl flag 0x2000, with `AsyncHelpers` replaced at its public surface; the cost of a call that needs a task is the subject of [plan 43](43-deferred-activation.md); [observations](evidence/40-runtime-async.md) |
@@ -214,14 +214,30 @@ Evidence and IDs (p01…, R01…) are defined in the
 - **Thrown objects that are not exceptions:** CoreCLR wraps an object that does not derive from `Exception` in a
   `RuntimeWrappedException`, which `catch (Exception)` catches and which faults the task of a runtime-async method. The
   VM throws the object itself, so only `catch (object)` or a bare `catch` sees it, and it passes a runtime-async method
-  into the caller. If the object is a `string`, the VM panics in `ObjectRef::as_object`. Only IL can throw such an
-  object ([evidence](evidence/43-deferred-activation.md#rejected-bodies)).
-- **`HResult` of exceptions the VM creates:** it is 0 for an exception that the VM raises by name, such as the
-  `InvalidProgramException` of a runtime-async method with `jmp`. On CoreCLR that one has `0x8013153A`.
+  into the caller. If the object is a `string`, the VM panics in `ObjectRef::as_object` ("called ObjectRef::as_object
+  on non-object heap reference: variant=Str"). C# can throw such an object with `throw Unsafe.As<Exception>(o)`
+  ([evidence](evidence/43-deferred-activation.md#defects-reproduced)).
+- **`HResult` of exceptions the VM creates:** it is 0 for an exception that the VM raises by name: `1 / zero`, a null
+  dereference, an index out of range, a failed cast, an overflow in `checked`, `new int[-1]`, and the
+  `InvalidProgramException` and `TypeLoadException` of a rejected runtime-async body. `dotnet` gives each a nonzero
+  value, such as `0x80020012` for the division. An exception that a program creates with `new` has the right value
+  ([evidence](evidence/43-deferred-activation.md#defects-reproduced)).
 - **A `finally` that an exception enters while its frame has operands:** `try { return d + M(d); } finally { N(); }`
-  stops the VM with "invocation destination stack window is inconsistent" when `M` throws. The unwinder sets the
+  stops the VM with "invocation destination stack window is inconsistent" when `M` throws, before `N` runs. `dotnet`
+  runs `N`, and the caller catches the exception. `return M(d) + d;` works on both, because the stack is empty during
+  the call ([evidence](evidence/43-deferred-activation.md#defects-reproduced)). The unwinder sets the
   frame's stack height to zero for a `finally` or `fault` handler but leaves the operands on the evaluation stack
   (`ExceptionHandlingSystem::unwind`, `crates/dotnet-exceptions/src/lib.rs`); for a `catch` it removes them.
+- **Cost of a faulted task:** `Task.FromException` of a new exception takes 1.4 million instructions more than the
+  exception alone, on .NET 10 and 11, and reading `Task.Exception` another 0.8 million. It is what a runtime-async
+  method that throws, or `catch` with `Task.FromException`, mostly costs. The throw is not: throwing one frame up and
+  catching adds 32,000 instructions, about 2.5 µs against 0.8 to 1.0 µs on `dotnet`, plus about 3,800 a frame. In a profile of
+  unobserved tasks, 37% of the CPU time is the finalizer of `TaskExceptionHolder`, and most of that is
+  `ResourceManager` looking up the text of its exception (30%)
+  ([evidence](evidence/43-deferred-activation.md#what-a-throw-costs)).
+- **`AppDomain.UnhandledException` is not raised:** the VM reports an unhandled exception and ends the process with
+  status 1 without calling the handlers. The CLR calls them first and then aborts (status 134)
+  ([evidence](evidence/43-deferred-activation.md#defects-reproduced)).
 - **`Task t = M(); await t;` where the runtime-async `M` returns `Task<int>`:** CoreCLR 11.0.1 throws
   `InvalidProgramException` and the VM runs it. This is deliberate: the C# is valid, and the failure looks
   like a CoreCLR defect ([plan 42](42-direct-async-calls.md#decisions-for-the-maintainer), decision 4).

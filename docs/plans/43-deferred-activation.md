@@ -1,10 +1,10 @@
 # Deferred activation of runtime-async methods
 
-**Status:** In progress; slices 1 and 2 of 3 are done
+**Status:** Complete; [final measurements](evidence/43-deferred-activation.md#slice-3)
 **Outcome:** A call of a runtime-async method that needs a task runs the method's body at once, in a frame of its
 own. If the body returns or throws, the caller gets a finished task and no `AsyncActivation` was created; one is
 created only when the body suspends. Contexts, exceptions, handler order, task status and stack traces match
-`dotnet` 11.0.1 in differential fixtures.
+`dotnet` 11.0.1 in differential fixtures, except for what [Deviations](#deviations) lists.
 
 **Dependencies:** [plan 42](42-direct-async-calls.md) (complete).
 
@@ -218,9 +218,11 @@ Each slice runs the clippy and nextest lanes, `scripts/check_doc_drift.sh` and `
    operation is split: one part detaches the chain and returns the object, the contexts and the destination, and the
    test calls that part. New selectors go into the `async-chain` shards of `ci.yml` in both
    configurations, and into the `ASYNC` set of `scripts/tests/test_ci_cross_arena_manifest.py`.
-3. **Measure and close.** Slice 2 already repeated the instruction tables, compared wall time and updated
-   `docs/EXCEPTION_HANDLING.md` and the README entries. What is left is to review those figures and to decide whether anything
-   under "Not determined" needs work.
+3. **Measure and close (done; [evidence](evidence/43-deferred-activation.md#slice-3)).** No code changed. Against the commit before
+   slice 1, a synchronous call that needs a task costs 45% to 61% fewer instructions and takes 42% to 55% less time. Five
+   programs over text, files and XML and the two over archives take 3% to 13% less time, with N=3. `json`, the async
+   benchmark and the virtual dispatch benchmark did not change beyond noise. The programs in the evidence were compared with `dotnet` again. Nothing under
+   "Not determined" needs work before the plan closes.
 
 2 can remove the up-front path only after 1.
 
@@ -246,7 +248,8 @@ A program saves about what plan 42 calculated as its bound: `text` 16.4%, `files
 range is 0% to 9%.
 
 Not included in any of these: allocation and collection. Wall time was compared
-[after slice 2](evidence/43-deferred-activation.md#wall-time-after-slice-2).
+[after slice 2](evidence/43-deferred-activation.md#wall-time-after-slice-2) and
+[at the end](evidence/43-deferred-activation.md#final-wall-time).
 
 ## Verification
 
@@ -290,7 +293,27 @@ suspensions land as one slice. The slices above are numbered accordingly, and th
    the saving is real, and nothing depends on it. Recommended: after the three framework gaps that plan 42
    found, which stop or hang programs. Start now if programs like `text` and `files` matter more.
 
+## Deviations
+
+Differences between this plan and what was built, and between the VM and `dotnet` 11.0.1 where the plan touches them:
+
+- **Prediction for `thrown`.** The code costs 1,693,000 instructions, 7.5% less than the prototype. Every other case is
+  within 1% of it.
+- **`jmp`.** Slice 1 failed before it installed the body's frame. Slice 2 installs the frame and raises the exception in it, so
+  the trace names the body.
+- **An awaiter whose `OnCompleted` throws has no fixture.** The VM ends with status 1 without raising
+  `AppDomain.UnhandledException`, so the two processes cannot end alike.
+- **Type names.** A suspended task is an `AsyncStateMachineBox`, and a canceled `Task` without a result is a
+  `Task<VoidTaskResult>` (decision 3).
+- **`HResult` is 0** for the exception of a rejected body, as for every exception that the VM raises by name.
+- **An object that is not an `Exception`** passes the body and reaches the caller, because the VM has no `RuntimeWrappedException`.
+
+The last two, the missing event, the type names, a `finally` entered with operands on the stack, and the cost of a faulted task are under
+[Not yet planned](README.md#not-yet-planned). Each was reproduced on the final code
+([evidence](evidence/43-deferred-activation.md#defects-reproduced)).
+
 ## Not determined
 
-- What fewer allocations do to collections.
-- Why the prototype makes a direct call (`sync`) 17% cheaper. It changes nothing there on purpose. Slice 3 should not count it.
+- What fewer allocations do to collections. The final wall times contain it, but it was not separated.
+- Why a direct call (`sync`) is 18% cheaper since slice 2, and 9% faster. Nothing there changed on purpose, so the results above do
+  not count it.
