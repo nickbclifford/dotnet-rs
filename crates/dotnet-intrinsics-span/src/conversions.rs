@@ -129,6 +129,7 @@ fn extract_span_source<'gc, T: SpanIntrinsicHost<'gc>>(
     }
 }
 
+#[dotnet_intrinsic("static System.ReadOnlySpan<char> System.String::op_Implicit(string)")]
 #[dotnet_intrinsic("static System.ReadOnlySpan<char> System.MemoryExtensions::AsSpan(string)")]
 #[dotnet_intrinsic("static System.ReadOnlySpan<char> System.MemoryExtensions::AsSpan(string, int)")]
 #[dotnet_intrinsic(

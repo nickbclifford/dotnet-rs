@@ -591,15 +591,6 @@ pub fn intrinsic_string_copy_string_content<
     StepResult::Continue
 }
 
-#[dotnet_intrinsic("static System.ReadOnlySpan<char> System.String::op_Implicit(string)")]
-pub fn intrinsic_string_implicit_to_span<'gc, T: IntrinsicStringHost<'gc>>(
-    ctx: &mut T,
-    method: MethodDescription,
-    generics: &GenericLookup,
-) -> StepResult {
-    ctx.string_intrinsic_as_span(method, generics)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

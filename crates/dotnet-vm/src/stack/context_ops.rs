@@ -360,15 +360,6 @@ impl<'a, 'gc> dotnet_intrinsics_delegates::DelegateInvokeHost<'gc> for VesContex
 
 impl<'a, 'gc> dotnet_intrinsics_string::IntrinsicStringHost<'gc> for VesContext<'a, 'gc> {
     #[inline]
-    fn string_intrinsic_as_span(
-        &mut self,
-        method: MethodDescription,
-        generics: &GenericLookup,
-    ) -> StepResult {
-        dotnet_intrinsics_span::conversions::intrinsic_as_span(self, method, generics)
-    }
-
-    #[inline]
     fn string_with_span_data<R, F: FnOnce(&[u8]) -> R>(
         &self,
         span: Object<'_>,
