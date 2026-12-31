@@ -414,6 +414,8 @@ pub struct SharedGlobalState {
     pub sync_blocks: SyncBlockManager,
     pub thread_manager: Arc<ThreadManager>,
     pub(crate) workers: crate::threading::workers::WorkerRegistry,
+    #[cfg(feature = "multithreading")]
+    pub(crate) entry_thread: crate::threading::workers::EntryThread,
     pub(crate) pool: crate::threading::pool::ThreadPool,
     pub(crate) wait_objects: crate::threading::wait_objects::WaitObjects,
     pub(crate) process: crate::process::Process,
@@ -596,6 +598,8 @@ impl SharedGlobalState {
             sync_blocks: SyncBlockManager::new(),
             thread_manager: ThreadManager::new(stw_in_progress.clone()),
             workers: crate::threading::workers::WorkerRegistry::default(),
+            #[cfg(feature = "multithreading")]
+            entry_thread: Default::default(),
             pool: crate::threading::pool::ThreadPool::default(),
             wait_objects: crate::threading::wait_objects::WaitObjects::default(),
             process: crate::process::Process::from_host(),
@@ -652,6 +656,27 @@ impl SharedGlobalState {
             .set_coordinator(Arc::downgrade(&state.gc_coordinator));
 
         state
+    }
+
+    /// Sets what ends the host's process if the VM ends while the thread in
+    /// [`Executor::run`](crate::Executor::run) or
+    /// [`Executor::run_entrypoint`](crate::Executor::run_entrypoint) is in a native call.
+    ///
+    /// That thread is then abandoned and never returns to the host. The hook gets the result that
+    /// `run` would have returned. It is called at most once, on a VM thread that holds no lock and
+    /// borrows no arena, when every other thread of the VM has stopped or is abandoned in native
+    /// code. It has to end the process. It must not wait for the entry thread or call
+    /// [`Self::shutdown_workers`], which would wait for the thread that the hook runs on.
+    ///
+    /// Without a hook, `run` returns after the native call has. Threads other than the entry
+    /// thread do not need one.
+    ///
+    /// # Panics
+    /// If the VM has a hook already. A VM with a hook also panics if a second executor runs an
+    /// entry point while the first one does.
+    #[cfg(feature = "multithreading")]
+    pub fn set_exit_hook(&self, hook: crate::ExitHook) {
+        self.entry_thread.set_hook(hook);
     }
 
     /// Reap native workers after all executors that belong to this entry point have stopped.

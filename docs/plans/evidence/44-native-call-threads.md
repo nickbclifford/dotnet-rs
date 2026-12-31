@@ -220,3 +220,40 @@ before it (32.8 to 33.5 µs). `cold_setup_load`, which starts no service thread,
 
 With Criterion's default times, both versions of this benchmark end in "managed thread ID exhaustion". The runs above used
 `--warm-up-time 0.1 --measurement-time 0.15 --sample-size 10`.
+
+## Slice 5
+
+Collected on 2026-12-30 with the method of slice 1. "Before" is `main` at `c7717079`. Each value is one of three runs.
+
+| | Before | After | Change |
+|---|---:|---:|---:|
+| `getpid()` with its loop | 14,531, 14,535, 14,549 | 14,532, 14,541, 14,559 | |
+| the loop alone | 5,974, 5,988, 5,993 | 5,978, 5,983, 5,988 | |
+| one `getpid()` call | 8,547 | 8,558 | within the spread |
+| one `Console.WriteLine` | 1,395,689, 1,396,741, 1,397,281 | 1,397,202, 1,398,995, 1,399,402 | +0.2% between the medians |
+
+The change adds nothing to the path of a `Console.WriteLine`. The values after it are within the range of earlier slices.
+
+| Case | `dotnet` | Before | After |
+|---|---|---|---|
+| `main-in-native` | prints `exiting`, 4 | hangs | 4, same output |
+| `throw-main-in-native` | 134, exception on stderr | hangs | 1, exception on stderr |
+| `exit`, `collect`, `roots`, `array`, `return-during-gc`, `finalizer`, `exit-race` | 0 | not run again | 0, same output |
+| `foreground-exit` | 3 | not run again | 3, same output |
+| `finalizer-in-native` | prints `blocking`, `done`, hangs | not run again | same output, hangs |
+
+100 runs of each case and of each new fixture gave one output and exit code, on net10.0 with `dotnet` 10. `finalizer-in-native` was ended by
+`timeout 1`. `shapes` and `callback` were not run. One run each of `exit_main_in_native_call_42`, `exit_main_in_read_line_42` and
+`throw_main_in_native_call` on 11.0.1 gave the same results on both runtimes.
+
+### Finalizers at the end
+
+A finalizer runs when another thread ends the process. One run of each on `dotnet` and on the VM before slice 5, with the
+main thread in `Thread.Sleep(-1)`. After slice 5 the VM does the same with the main thread in `pause()`.
+
+| Finalizer | End | `dotnet` | VM |
+|---|---|---|---|
+| in `pause()` | unhandled exception | 134 at once | hangs |
+| in `usleep`, then prints a line | `Environment.Exit(4)` | the line, then `ProcessExit`, 4 | `ProcessExit`, no line, 4 |
+
+With the finalizer in `pause()`, `Environment.Exit` hangs on both. `dotnet` does not raise `ProcessExit` then. The VM does.

@@ -262,7 +262,8 @@ owner's `ArenaId`. The shared handle table and the finalizer queue also take the
 argument and not from the current thread. The states are described under
 [Native calls](THREADING_AND_SYNCHRONIZATION.md#native-calls).
 
-If the VM ends during the call, the thread is abandoned and its Box stays in the registry entry for good.
+If the VM ends during the call, the thread is abandoned and its Box stays in the registry entry for good. The entry
+thread is abandoned only if the host has an [exit hook](THREADING_AND_SYNCHRONIZATION.md#exit-hook).
 Collections that still happen trace and sweep it. No other arena is freed either
 (`ThreadManager::has_abandoned_thread`): `fixed` or a pinned handle can give native code the address of an object that
 another thread allocated, and nothing records which arenas a native call uses.

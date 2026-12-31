@@ -671,3 +671,71 @@ fn shutdown_races_with_a_returning_call_and_a_collector() {
         native.use_arena();
     });
 }
+
+/// The entry thread enters native code while two workers stop, one of which has ended the VM. The
+/// call returns only when the exit hook has run (`blocks`), or at once.
+fn entry_thread_in_native_code(blocks: bool) -> (usize, usize) {
+    use std::sync::atomic::{AtomicUsize as HostUsize, Ordering as HostOrdering};
+    let abandoned = std::sync::Arc::new(HostUsize::new(0));
+    let stopped = std::sync::Arc::new(HostUsize::new(0));
+    let (model_abandoned, model_stopped) = (abandoned.clone(), stopped.clone());
+    check(move || {
+        let registry = WorkerRegistry::default();
+        let entry = Arc::new(workers::EntryThread::default());
+        entry.set_hook(|_| unreachable!("the model counts instead"));
+        let abort = Arc::new(AtomicBool::new(false));
+        let hooks = Arc::new((Mutex::new(0), Condvar::new()));
+        let native = NativeThread::new();
+        for ends_vm in [true, false] {
+            let (entry, abort, hooks) = (entry.clone(), abort.clone(), hooks.clone());
+            registry.spawn_owner(move |running| {
+                if ends_vm {
+                    request_abort(&abort);
+                }
+                running.complete(ExecutorResult::Exited(0)).retire();
+                // `Executor::end_process_without_entry_thread`.
+                if abort.load(Ordering::SeqCst) && entry.abandon().is_some() {
+                    *hooks.0.lock().unwrap() += 1;
+                    hooks.1.notify_all();
+                }
+            });
+        }
+
+        let running = entry.run(native.clone());
+        native.use_arena();
+        if native.enter(&abort) && blocks {
+            // If no worker abandons this thread, loom reports a deadlock.
+            let mut count = hooks.0.lock().unwrap();
+            while *count == 0 {
+                count = hooks.1.wait(count).unwrap();
+            }
+        }
+        let returned = native.leave();
+        if returned {
+            native.use_arena();
+            drop(running);
+            model_stopped.fetch_add(1, HostOrdering::Relaxed);
+        } else {
+            std::mem::forget(running);
+            model_abandoned.fetch_add(1, HostOrdering::Relaxed);
+        }
+        registry.shutdown(|| {});
+        assert_eq!(*hooks.0.lock().unwrap(), usize::from(!returned));
+    });
+    (
+        abandoned.load(HostOrdering::Relaxed),
+        stopped.load(HostOrdering::Relaxed),
+    )
+}
+
+#[test]
+fn one_worker_ends_the_process_for_an_entry_thread_that_stays_in_native_code() {
+    let (abandoned, stopped) = entry_thread_in_native_code(true);
+    assert!(abandoned > 0 && stopped > 0);
+}
+
+#[test]
+fn the_exit_hook_runs_only_if_the_entry_thread_does_not_come_back() {
+    let (abandoned, stopped) = entry_thread_in_native_code(false);
+    assert!(abandoned > 0 && stopped > 0);
+}

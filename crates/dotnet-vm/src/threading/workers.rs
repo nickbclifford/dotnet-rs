@@ -28,6 +28,89 @@ pub(crate) trait NativeCaller: Send + Sync {
     fn abandon(&self) -> bool;
 }
 
+/// Ends the process of the host with the result that [`crate::Executor::run`] cannot return, because
+/// the entry thread is in native code. See [`crate::state::SharedGlobalState::set_exit_hook`].
+#[cfg(feature = "multithreading")]
+pub type ExitHook = fn(ExecutorResult) -> !;
+
+/// Whether the VM can end without the thread that runs the entry point.
+#[cfg(feature = "multithreading")]
+#[derive(Default)]
+enum EntryState {
+    /// The host has no hook, so the end of the VM waits until the entry point stops.
+    #[default]
+    Unhooked,
+    /// The entry point has not started, or has ended.
+    Hooked(ExitHook),
+    /// The entry point runs on this thread.
+    Running(ExitHook, Arc<dyn NativeCaller>),
+    /// The thread is abandoned. Whoever did that has the hook.
+    Abandoned,
+}
+
+/// The thread that runs the entry point, as the end of the VM sees it. It is not a worker: the host
+/// owns it.
+#[cfg(feature = "multithreading")]
+#[derive(Default)]
+pub(crate) struct EntryThread(Mutex<EntryState>);
+
+#[cfg(feature = "multithreading")]
+impl EntryThread {
+    /// `Unhooked → Hooked`.
+    pub(crate) fn set_hook(&self, hook: ExitHook) {
+        let mut state = self.0.lock();
+        assert!(
+            matches!(*state, EntryState::Unhooked),
+            "a VM has one exit hook"
+        );
+        *state = EntryState::Hooked(hook);
+    }
+
+    /// `Hooked → Running`, until the guard is dropped. Does nothing without a hook.
+    pub(crate) fn run(&self, caller: Arc<dyn NativeCaller>) -> RunningEntry<'_> {
+        let mut state = self.0.lock();
+        match *state {
+            EntryState::Unhooked => {}
+            EntryState::Hooked(hook) => *state = EntryState::Running(hook, caller),
+            EntryState::Running(..) | EntryState::Abandoned => {
+                panic!("a VM with an exit hook runs one entry point at a time")
+            }
+        }
+        RunningEntry(self)
+    }
+
+    /// `Running → Abandoned`, if the thread is in native code. The caller has seen the abort
+    /// request, and must end the process with the hook that this returns. At most one caller gets
+    /// it. If the thread is not in native code, it sees the request before it calls, so `run`
+    /// returns.
+    pub(crate) fn abandon(&self) -> Option<ExitHook> {
+        let mut state = self.0.lock();
+        let EntryState::Running(hook, caller) = &*state else {
+            return None;
+        };
+        let hook = *hook;
+        if !caller.abandon() {
+            return None;
+        }
+        *state = EntryState::Abandoned;
+        Some(hook)
+    }
+}
+
+/// Dropping it is `Running → Hooked`. An abandoned thread never does.
+#[cfg(feature = "multithreading")]
+pub(crate) struct RunningEntry<'a>(&'a EntryThread);
+
+#[cfg(feature = "multithreading")]
+impl Drop for RunningEntry<'_> {
+    fn drop(&mut self) {
+        let mut state = self.0.0.lock();
+        if let EntryState::Running(hook, _) = *state {
+            *state = EntryState::Hooked(hook);
+        }
+    }
+}
+
 /// What a worker is for.
 #[cfg(feature = "multithreading")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

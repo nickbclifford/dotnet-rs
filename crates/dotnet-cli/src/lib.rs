@@ -190,6 +190,8 @@ pub fn run_cli() -> ExitCode {
         reason = "the no-MT CLI executor confines shared state to its run thread"
     )]
     let shared = Arc::new(state::SharedGlobalState::new(loader));
+    #[cfg(feature = "multithreading")]
+    shared.set_exit_hook(end_process_from_worker);
     let mut executor = vm::Executor::new(shared.clone());
 
     let td = TypeDescription::new(resolution, entry_method.parent_type());
@@ -220,9 +222,22 @@ pub fn run_cli() -> ExitCode {
     let run = dotnet_profiler::phase(dotnet_profiler::HostPhase::Run);
     let result = executor.run();
     run.end();
+    finish_executor(executor, &shared);
+    end_process(result)
+}
+
+/// Ends the process while the main thread is in a native call that need not return. Every other VM
+/// thread has stopped or is abandoned in native code.
+#[cfg(feature = "multithreading")]
+fn end_process_from_worker(result: ExecutorResult) -> ! {
+    dotnet_profiler::finish();
+    end_process(result)
+}
+
+/// Reports `result` as the CLR would, and exits.
+fn end_process(result: ExecutorResult) -> ! {
     #[cfg(debug_assertions)]
     let result = inject_post_execution_error(result);
-    finish_executor(executor, &shared);
     match result {
         ExecutorResult::Exited(i) => exit_fast(i as i32),
         ExecutorResult::Threw(exc) => {

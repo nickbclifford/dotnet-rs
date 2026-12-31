@@ -226,8 +226,8 @@ in `Finalizing` does, so a finalizer that never returns there blocks `run`. Runn
 code observes it at safepoints, including in `Sleep`, and the entry executor keeps participating in
 GC until canceled workers stop. Workers in a native call are abandoned instead. A foreground worker in
 one delays the exit until something requests the abort, as on CoreCLR. A finalizer in a native call always
-delays it, also as on CoreCLR, and so does the entry thread
-([plan 44](plans/44-native-call-threads.md), slice 5).
+delays it. If the entry thread is in one, a worker ends the process through the host's
+[exit hook](#exit-hook), and without a hook the exit waits for the call.
 `Thread::InternalFinalize` has no native handle to release because the registry owns those handles.
 
 **Shutdown.** The CLI and in-process harness call `SharedGlobalState::shutdown_workers` after
@@ -377,10 +377,40 @@ join handle:
   its statics, metadata and native libraries.
 
 The CLI ends the process right after. An embedder keeps the VM and one parked OS thread for each abandoned
-one. The registry only knows the thread of a worker that has an executor and does not run finalizers. It never abandons
+worker. The registry only knows the thread of a worker that has an executor and does not run finalizers. It never abandons
 the finalizer thread or a retired owner that is `Finalizing`. While a finalizer is in native code, only other
 finalizers wait for it. New string literals and reflection objects come from the
 [canonical service thread](#canonical-allocation-service).
+
+#### Exit hook
+
+If the entry thread is in step 2, `Executor::run` is below the native call on its stack and cannot return. A host that
+can end its process sets a hook, `SharedGlobalState::set_exit_hook(fn(ExecutorResult) -> !)`. The CLI does, with
+`multithreading`. `EntryThread` in `threading/workers.rs` has the state:
+
+| State | Meaning |
+|---|---|
+| `Unhooked` | The host set no hook. |
+| `Hooked` | The entry point has not started, or has ended. |
+| `Running` | The entry point runs, and its thread can be abandoned. |
+| `Abandoned` | The entry thread is given up. The worker that did it calls the hook. |
+
+- Every worker that stops calls `Executor::end_process_without_entry_thread` when it has retired. After an abort request
+  this abandons the entry thread if it is in native code, with the same transitions as for a worker. The canonical
+  service thread stops after every abort request and is never in native code, so there is always such a worker. That
+  holds if a worker, a finalizer or the host itself requested the abort.
+- One worker gets the hook. It waits for the others as `run` does (`wait_for_foreground_workers`), so a finalizer in native code
+  still delays the exit. It then calls the hook with the result that `run` would have returned.
+- An entry thread that was not in native code sees the abort request before it calls. `run` returns, and the hook is
+  not called.
+
+The hook runs on that worker's thread, which holds no lock and borrows no arena. It must end the process, and must not
+call `shutdown_workers`, which would wait for the thread that the hook runs on. The CLI's hook writes the profile, prints an
+unhandled exception and exits, as after `run`.
+
+Without a hook the entry thread is never abandoned. The abort stops the managed code of the other threads, `run` returns after
+the native call has, and the VM can be freed if no worker was abandoned. A VM with a hook runs one entry point at
+a time.
 
 ### Executor wake protocol and bounded fallback audit
 

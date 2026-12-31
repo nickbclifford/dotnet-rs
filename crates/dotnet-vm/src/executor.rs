@@ -733,6 +733,7 @@ impl Executor {
     #[cfg(feature = "multithreading")]
     fn serve_retired(mut self, completed: crate::threading::workers::CompletedWorker) {
         let retired = completed.retire();
+        self.end_process_without_entry_thread();
         let shared = self.shared.clone();
         let wake = Arc::clone(&self.wake);
         self.clear_retired_roots();
@@ -853,6 +854,25 @@ impl Executor {
         let drained = retained.is_some_and(|arena| arena.drain(registration));
         drop(self);
         retired.finish_shutdown(drained);
+    }
+
+    /// Does what the entry thread would do after `run_inner`, if the VM has ended while that thread
+    /// is in native code and the host has an exit hook. It then never returns.
+    ///
+    /// Every worker that stops comes here, and the canonical service thread always stops after an
+    /// abort request. So it does not matter which thread ended the VM, or whether a host did.
+    #[cfg(feature = "multithreading")]
+    fn end_process_without_entry_thread(&mut self) {
+        if !self.shared.is_abort_requested() {
+            return;
+        }
+        let Some(exit) = self.shared.entry_thread.abandon() else {
+            return;
+        };
+        // This worker is retired, so it does not wait for itself.
+        self.wait_for_foreground_workers();
+        self.shared.tracer.flush();
+        exit(self.ended().unwrap_or_else(Self::aborted))
     }
 
     #[cfg(feature = "multithreading")]
@@ -1005,7 +1025,13 @@ impl Executor {
     pub fn run_entrypoint(&mut self) -> ExecutorResult {
         #[cfg(feature = "multithreading")]
         self.start_service_threads();
+        #[cfg(feature = "multithreading")]
+        let shared = Arc::clone(&self.shared);
+        #[cfg(feature = "multithreading")]
+        let running = shared.entry_thread.run(self.own_thread.native_caller());
         let result = self.run_inner(false);
+        #[cfg(feature = "multithreading")]
+        drop(running);
         if let ExecutorResult::Exited(code) = result
             && self.entry_returns_exit_code
         {
@@ -1276,24 +1302,39 @@ impl Executor {
         // Foreground workers can throw after the entry method has returned. Keep the entry
         // arena participating in GC until they stop, then return the first fatal exception.
         self.wait_for_foreground_workers();
-        match self.shared.process.ended() {
-            Some(ProcessEnd::Exited) => return self.exited(),
-            Some(ProcessEnd::Threw(exception)) => return ExecutorResult::Threw(exception),
-            None => {}
-        }
-        #[cfg(feature = "multithreading")]
-        if let Some(exception) = self.shared.fatal_exception() {
-            return ExecutorResult::Threw(exception);
-        }
-        #[cfg(feature = "multithreading")]
-        if let Some(error) = self.shared.fatal_worker_error() {
-            return ExecutorResult::Error(error);
+        if let Some(ended) = self.ended() {
+            return ended;
         }
         match result {
             // Foreground workers may have set `Environment.ExitCode` since.
             ExecutorResult::Exited(_) => self.exited(),
             failed => failed,
         }
+    }
+
+    /// The result of a VM that guest code or a failed worker ended.
+    fn ended(&self) -> Option<ExecutorResult> {
+        match self.shared.process.ended() {
+            Some(ProcessEnd::Exited) => return Some(self.exited()),
+            Some(ProcessEnd::Threw(exception)) => return Some(ExecutorResult::Threw(exception)),
+            None => {}
+        }
+        #[cfg(feature = "multithreading")]
+        if let Some(exception) = self.shared.fatal_exception() {
+            return Some(ExecutorResult::Threw(exception));
+        }
+        #[cfg(feature = "multithreading")]
+        if let Some(error) = self.shared.fatal_worker_error() {
+            return Some(ExecutorResult::Error(error));
+        }
+        None
+    }
+
+    /// The result of an executor that an abort request stopped.
+    fn aborted() -> ExecutorResult {
+        ExecutorResult::Error(VmError::Execution(ExecutionError::Aborted(
+            "Requested by user/timeout".into(),
+        )))
     }
 
     /// The host keeps the low byte of the exit code.
@@ -1324,9 +1365,7 @@ impl Executor {
                         *engine.stack.shared.last_instructions.lock() = engine.ring_buffer.clone();
                     })
                 });
-                break ExecutorResult::Error(VmError::Execution(ExecutionError::Aborted(
-                    "Requested by user/timeout".into(),
-                )));
+                break Self::aborted();
             }
 
             #[cfg(feature = "fuzzing")]

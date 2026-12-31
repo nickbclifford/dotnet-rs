@@ -82,6 +82,8 @@ pub use stack::{
     VmRawMemoryOps, VmReflectionOps, VmResolutionOps, VmStackOps, VmStaticsOps, ops,
 };
 pub use state::ReflectionRegistry;
+#[cfg(feature = "multithreading")]
+pub use threading::workers::ExitHook;
 
 #[cfg(feature = "multithreading")]
 pub use executor::ArenaGuard;

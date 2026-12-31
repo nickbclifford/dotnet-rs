@@ -328,6 +328,50 @@ diff_test!(
     "tests/fixtures/pinvoke/socket_exit_42.cs"
 );
 
+#[cfg(feature = "multithreading")]
+diff_test!(
+    exit_race_with_main_matches_dotnet,
+    "tests/fixtures/pinvoke/exit_race_with_main_42.cs"
+);
+
+// The main thread does not come back in these, so only a host with an exit hook can end them.
+#[cfg(feature = "multithreading")]
+diff_test!(
+    exit_while_main_is_in_native_code_matches_dotnet,
+    "tests/debug_fixtures/exit_main_in_native_call_42.cs"
+);
+#[cfg(feature = "multithreading")]
+diff_test!(
+    exit_while_main_reads_a_line_matches_dotnet,
+    "tests/debug_fixtures/exit_main_in_read_line_42.cs"
+);
+
+/// The exit code differs from the one of `dotnet`, as for every unhandled exception.
+#[cfg(all(feature = "multithreading", not(feature = "fuzzing")))]
+#[test]
+fn unhandled_exception_while_main_is_in_native_code_ends_the_process() {
+    use crate::integration_tests_impl::harness::TestHarness;
+    use std::path::Path;
+
+    let harness = TestHarness::get();
+    let dll = harness.ensure_dll(Path::new(
+        "tests/debug_fixtures/throw_main_in_native_call.cs",
+    ));
+    let expected = fixture_output(&mut clr_command(&dll), "CLR");
+    let actual = fixture_output(&mut harness.cli_command(&dll), "VM");
+    let stderr = String::from_utf8_lossy(&actual.stderr);
+    assert_eq!(String::from_utf8_lossy(&expected.stdout), "throwing\n");
+    assert_eq!(actual.stdout, expected.stdout, "{stderr}");
+    assert_eq!(actual.status.code(), Some(1), "{stderr}");
+    for output in [&expected, &actual] {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("System.InvalidOperationException: boom"),
+            "{stderr}"
+        );
+    }
+}
+
 /// The finalizer thread never returns from native code. The program still loads literals and
 /// `Type` objects that it had not used before, and `Main` returns, but the process does not exit.
 #[cfg(all(feature = "multithreading", not(feature = "fuzzing")))]

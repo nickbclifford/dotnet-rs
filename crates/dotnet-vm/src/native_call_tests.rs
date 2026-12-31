@@ -42,6 +42,18 @@ fn run(
     site: Site,
     hook: impl FnMut(&mut Executor, &mut dotnet_pinvoke::NativeCall) + 'static,
 ) -> ExecutorResult {
+    let mut executor = load(site);
+    let shared = Arc::clone(&executor.shared);
+    NATIVE_CALL_TEST_HOOK.set(Some(Box::new(hook)));
+    let result = executor.run_entrypoint();
+    NATIVE_CALL_TEST_HOOK.set(None);
+    executor.wait_for_foreground_workers();
+    shared.shutdown_workers();
+    result
+}
+
+/// The program of [`run`], before it has started.
+fn load(site: Site) -> Executor {
     let loader = AssemblyLoader::new(
         dotnet_assemblies::find_dotnet_app_path()
             .unwrap()
@@ -120,14 +132,9 @@ fn run(
         reason = "the single-thread configuration keeps shared state on its Executor's thread"
     )]
     let shared = Arc::new(SharedGlobalState::new(Arc::new(loader)));
-    let mut executor = Executor::new(shared.clone());
+    let mut executor = Executor::new(shared);
     executor.entrypoint(main).unwrap();
-    NATIVE_CALL_TEST_HOOK.set(Some(Box::new(hook)));
-    let result = executor.run_entrypoint();
-    NATIVE_CALL_TEST_HOOK.set(None);
-    executor.wait_for_foreground_workers();
-    shared.shutdown_workers();
-    result
+    executor
 }
 
 /// Calls `f` with the array that the running call has as its argument.
@@ -213,8 +220,9 @@ fn a_native_call_sees_the_errno_of_the_one_before() {
 mod other_threads {
     use super::*;
     use crate::{
-        gc::coordinator::GcCycleGuard, test_utils::reply_wait,
-        threading::native::HELD_WAIT_TEST_HOOK,
+        gc::coordinator::GcCycleGuard,
+        test_utils::reply_wait,
+        threading::native::{ABANDONED_TEST_HOOK, HELD_WAIT_TEST_HOOK},
     };
     use std::{
         sync::{
@@ -222,8 +230,126 @@ mod other_threads {
             mpsc,
         },
         thread,
-        time::Duration,
+        time::{Duration, Instant},
     };
+
+    fn recv<T>(receiver: &mpsc::Receiver<T>) -> T {
+        receiver
+            .recv_timeout(reply_wait(Duration::from_secs(60)))
+            .unwrap()
+    }
+
+    /// Waits until every worker of a VM that has ended has stopped.
+    fn wait_for_workers(shared: &SharedGlobalState) {
+        let deadline = Instant::now() + reply_wait(Duration::from_secs(60));
+        while !shared.workers.is_quiescent(|| true) {
+            assert!(Instant::now() < deadline, "a worker still runs");
+            thread::yield_now();
+        }
+    }
+
+    fn exit(shared: &SharedGlobalState, code: i32) {
+        shared.process.set_exit_code(code);
+        shared.end_process(ProcessEnd::Exited);
+    }
+
+    /// The host has no exit hook. Everything else has stopped when the native call returns.
+    #[test]
+    fn run_without_an_exit_hook_waits_for_the_native_call() {
+        let mut executor = load(Site::PInvoke);
+        let shared = Arc::clone(&executor.shared);
+        let returned = Rc::new(Cell::new(false));
+        let returning = Rc::clone(&returned);
+        NATIVE_CALL_TEST_HOOK.set(Some(Box::new(move |executor, _| {
+            let shared = Arc::clone(&executor.shared);
+            let other = thread::spawn(move || {
+                exit(&shared, 3);
+                wait_for_workers(&shared);
+            });
+            other.join().unwrap();
+            returning.set(true);
+        })));
+        let result = executor.run();
+        NATIVE_CALL_TEST_HOOK.set(None);
+        assert!(returned.get());
+        assert!(matches!(result, ExecutorResult::Exited(3)), "{result:?}");
+        assert!(!shared.thread_manager.has_abandoned_thread());
+        drop(executor);
+        shared.shutdown_workers();
+    }
+
+    /// Ends a VM with an exit hook while its entry thread is in native code. The hook of a host ends
+    /// the process. This one parks.
+    fn result_for_exit_hook(end: impl FnOnce(&SharedGlobalState)) -> ExecutorResult {
+        static ENDED: std::sync::Mutex<Option<mpsc::Sender<ExecutorResult>>> =
+            std::sync::Mutex::new(None);
+        fn exit_hook(result: ExecutorResult) -> ! {
+            ENDED
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .send(result)
+                .unwrap();
+            loop {
+                thread::park();
+            }
+        }
+
+        let (ended_tx, ended_rx) = mpsc::channel();
+        *ENDED.lock().unwrap() = Some(ended_tx);
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (parked_tx, parked_rx) = mpsc::channel();
+        let (return_tx, return_rx) = mpsc::channel::<()>();
+        thread::spawn(move || {
+            let mut executor = load(Site::PInvoke);
+            executor.shared.set_exit_hook(exit_hook);
+            ABANDONED_TEST_HOOK.set(Some(Box::new(move || parked_tx.send(()).unwrap())));
+            NATIVE_CALL_TEST_HOOK.set(Some(Box::new(move |executor, _| {
+                entered_tx.send(Arc::clone(&executor.shared)).unwrap();
+                let _ = return_rx.recv();
+            })));
+            let result = executor.run();
+            panic!("an abandoned entry thread returned {result:?}");
+        });
+        let shared = recv(&entered_rx);
+        assert!(!shared.thread_manager.has_abandoned_thread());
+        end(&shared);
+        let result = recv(&ended_rx);
+        assert!(shared.thread_manager.has_abandoned_thread());
+        assert!(shared.workers.is_quiescent(|| true), "the hook runs last");
+        drop(return_tx);
+        recv(&parked_rx);
+        assert!(ended_rx.try_recv().is_err(), "the hook runs once");
+        result
+    }
+
+    #[test]
+    fn the_exit_hook_gets_the_result_that_run_cannot_return() {
+        let result = result_for_exit_hook(|shared| exit(shared, 3));
+        assert!(matches!(result, ExecutorResult::Exited(3)), "{result:?}");
+
+        let exception = dotnet_vm_data::ManagedException {
+            type_name: "Boom".into(),
+            message: None,
+            stack_trace: None,
+        };
+        let result = result_for_exit_hook(|shared| shared.report_fatal_exception(exception));
+        assert!(
+            matches!(&result, ExecutorResult::Threw(exception) if exception.type_name == "Boom"),
+            "{result:?}"
+        );
+
+        // An abort by the host, from a thread that the VM does not know.
+        let result = result_for_exit_hook(|shared| shared.abort_signal().request_abort());
+        assert!(
+            matches!(
+                result,
+                ExecutorResult::Error(VmError::Execution(ExecutionError::Aborted(_)))
+            ),
+            "{result:?}"
+        );
+    }
 
     #[test]
     fn a_collection_on_another_thread_keeps_the_arguments() {
@@ -279,12 +405,6 @@ mod other_threads {
 
     #[test]
     fn a_call_that_returns_during_a_collection_waits_for_its_end() {
-        fn recv(receiver: &mpsc::Receiver<()>) {
-            receiver
-                .recv_timeout(reply_wait(Duration::from_secs(30)))
-                .unwrap();
-        }
-
         let collected = Arc::new(AtomicBool::new(false));
         let mut collector = None;
         let result = run(Site::PInvoke, move |executor, _| {

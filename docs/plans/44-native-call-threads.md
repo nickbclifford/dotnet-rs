@@ -1,6 +1,6 @@
 # Native calls that do not return
 
-**Status:** In progress; slices 1 to 4 are done
+**Status:** In progress; slices 1 to 5 are done
 **Outcome:** A managed thread inside a P/Invoke stops neither a collection nor the end of the process, for every
 native function and without a list of functions. The cases in
 [`44-native-calls.cs`](evidence/44-native-calls.cs) that are in scope print what they print on `dotnet` 10.
@@ -266,10 +266,30 @@ Each slice runs clippy and nextest in both configurations, `scripts/check_doc_dr
    `finalizer_that_never_returns_from_native_code_matches_dotnet` compares the output with `dotnet`, checks that neither process
    has exited, and kills both. `finalizer_thread_identity_42` now prints the two IDs. Two unit tests that had the
    finalizer thread serve requests while it slept in managed code were removed, because it no longer serves any.
-5. **The main thread in native code.** The hook, and its use in `dotnet-cli`.
+5. **The main thread in native code.** Done. `SharedGlobalState::set_exit_hook` takes a `fn(ExecutorResult) -> !`, and the CLI
+   sets one. `EntryThread` in `threading/workers.rs` has the states `Unhooked`, `Hooked`, `Running` and `Abandoned`.
+   `main-in-native` and `throw-main-in-native` now end, the first with the exit code of `dotnet` and the second with 1, as after every
+   unhandled exception. The call path costs the same ([evidence](evidence/44-native-call-threads.md#slice-5)). Without a hook `run`
+   returns after the native call has, as before. [Exit hook](../THREADING_AND_SYNCHRONIZATION.md#exit-hook) has the
+   contract.
 
-   *Verified by:* process tests for `main-in-native` and `throw-main-in-native`, with exit code and stderr. A teardown test
-   that `run` without a hook still returns after the closure is released.
+   Differences from the design above:
+   - The first worker that stops after the abort request calls the hook, not the thread that ended the VM. That thread
+     is inside an arena mutation in `Environment.Exit`, where it cannot wait for other threads, and an abort request can come from a
+     thread that the VM does not know. The canonical service thread stops after every request, so there is always
+     such a worker.
+   - That worker waits for the others before it calls the hook, as `run` does. The plan did not say this. Otherwise the
+     process would not wait for a finalizer in native code, as `dotnet` does after `Environment.Exit`.
+   - A VM with a hook runs one entry point at a time. Without one, several executors can run entry points as before.
+
+   Left as they were, with the main thread in native code or not: an unhandled exception waits for a finalizer
+   in native code, where `dotnet` aborts at once, and `ProcessExit` is raised before the wait for a finalizer
+   ([evidence](evidence/44-native-call-threads.md#finalizers-at-the-end)).
+
+   Fixtures, with `multithreading`: `exit_race_with_main_42`, also as a process. `exit_main_in_native_call_42`,
+   `exit_main_in_read_line_42` and `throw_main_in_native_call` run only as processes, against `dotnet`. `native_call_tests` covers `run` without
+   a hook, and what a hook gets after `Environment.Exit`, an unhandled exception and an abort by the host. `loom_workers` has two
+   models of two stopping workers and an entry thread that enters native code.
 6. **Measure and close.** Repeat the tables below. Update `docs/THREADING_AND_SYNCHRONIZATION.md`,
    `docs/GC_AND_MEMORY_SAFETY.md`, the registry rows `F1.StwParked` and `F1.ExecutorArenaRetained`, and the README entry.
 
