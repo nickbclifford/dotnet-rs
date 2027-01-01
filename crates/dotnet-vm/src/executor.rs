@@ -1909,7 +1909,8 @@ mod native_call_tests;
 #[path = "canonical_homing_tests.rs"]
 mod canonical_homing_tests;
 
-#[cfg(all(test, feature = "multithreading"))]
+// The module reads a per-thread count that `dotnet-utils` does not keep under loom.
+#[cfg(all(test, feature = "multithreading", not(loom)))]
 #[path = "shared_transfer_tests.rs"]
 mod shared_transfer_tests;
 
