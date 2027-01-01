@@ -280,6 +280,32 @@ impl<'gc> HeapStorage<'gc> {
         }
     }
 
+    /// Invokes `f` with the payload base and length, without constructing a slice over
+    /// the payload. See [`FieldStorage::with_data_block`].
+    pub fn with_data_block<T>(&self, f: impl FnOnce(*const u8, usize) -> T) -> T {
+        match self {
+            HeapStorage::Vec(v) => f(v.storage.as_ptr(), v.storage.len()),
+            HeapStorage::Str(s) => f(s.raw_data_ptr().cast(), s.len() * 2),
+            HeapStorage::Obj(o) => o.instance_storage.with_data_block(f),
+            HeapStorage::Boxed(o) => o.instance_storage.with_data_block(f),
+            HeapStorage::Opaque(_) => f(std::ptr::NonNull::dangling().as_ptr(), 0),
+        }
+    }
+
+    /// Like [`Self::with_data_block`], with a writable base.
+    pub fn with_data_block_mut<T>(&mut self, f: impl FnOnce(*mut u8, usize) -> T) -> T {
+        match self {
+            HeapStorage::Vec(v) => {
+                let len = v.storage.len();
+                f(v.storage.as_mut_ptr(), len)
+            }
+            HeapStorage::Str(_) => panic!("Cannot modify CLRString directly"),
+            HeapStorage::Obj(o) => o.instance_storage.with_data_block_mut(f),
+            HeapStorage::Boxed(o) => o.instance_storage.with_data_block_mut(f),
+            HeapStorage::Opaque(_) => f(std::ptr::NonNull::dangling().as_ptr(), 0),
+        }
+    }
+
     /// Returns the raw payload base without taking a field access guard.
     ///
     /// The pointer's allocation provenance does not retain the owner, root it, or

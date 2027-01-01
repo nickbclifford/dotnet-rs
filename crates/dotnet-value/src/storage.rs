@@ -359,6 +359,27 @@ impl FieldStorage {
         f(self.data.write().payload_mut())
     }
 
+    /// Invokes `f` with the payload base and length under the read guard, without
+    /// constructing a slice. Native code and unmanaged aliases can access bytes that
+    /// the caller does not touch, so the caller borrows or reads only its own range.
+    /// The base carries the allocation's provenance. It is dangling when the payload
+    /// is empty and must not be used after `f` returns.
+    pub fn with_data_block<T>(&self, f: impl FnOnce(*const u8, usize) -> T) -> T {
+        self.validate_magic();
+        let guard = self.data.read();
+        let (base, len) = guard.block();
+        f(base, len)
+    }
+
+    /// Like [`Self::with_data_block`], under the write guard and with a writable base.
+    pub fn with_data_block_mut<T>(&self, f: impl FnOnce(*mut u8, usize) -> T) -> T {
+        self.validate_magic();
+        let mut guard = self.data.write();
+        let (data, offset) = guard.parts_mut();
+        let len = data.len() - offset;
+        f(data.as_mut_ptr().wrapping_add(offset), len)
+    }
+
     /// Returns the logical payload length while excluding concurrent field writers.
     ///
     /// This reads Vec metadata only; it does not construct a slice over the payload bytes.

@@ -231,6 +231,44 @@ impl<'gc> MemoryOwner<'gc> {
         }
     }
 
+    /// Invokes `f` with the payload base and length, without constructing a slice over
+    /// the payload. A cross-arena lease covers `f`; the closure must not park at a safepoint.
+    pub fn with_data_block<T>(
+        &self,
+        f: impl FnOnce(*const u8, usize) -> T,
+    ) -> Result<T, MemoryAccessError> {
+        match self {
+            Self::Local(r) => Ok(r.with_data_block(f)),
+            #[cfg(feature = "multithreading")]
+            Self::CrossArena(origin, _) => {
+                let _lease = dotnet_utils::gc::try_acquire_lease_for_identity(origin.identity())
+                    .ok_or(MemoryAccessError::CrossArenaViolation)?;
+                // SAFETY: F1.ArenaGenerationMatch; F1.GcHandleRooted — `_lease` is held for the origin's exact identity across `f`; rooting rests on the `CrossArenaOrigin::new` contract, as in `with_data`.
+                let p = unsafe { origin.object_ptr() };
+                Ok(p.with_data_block(f))
+            }
+        }
+    }
+
+    /// Like [`Self::with_data_block`], under the owner's write lock and with a writable base.
+    pub fn with_data_block_mut<T>(
+        &self,
+        gc: GCHandle<'gc>,
+        f: impl FnOnce(*mut u8, usize) -> T,
+    ) -> Result<T, MemoryAccessError> {
+        match self {
+            Self::Local(r) => Ok(r.with_data_block_mut(gc, f)),
+            #[cfg(feature = "multithreading")]
+            Self::CrossArena(origin, _) => {
+                let _lease = dotnet_utils::gc::try_acquire_lease_for_identity(origin.identity())
+                    .ok_or(MemoryAccessError::CrossArenaViolation)?;
+                // SAFETY: F1.ArenaGenerationMatch; F1.GcHandleRooted — `_lease` is held for the origin's exact identity across `f`; rooting rests on the `CrossArenaOrigin::new` contract, as in `with_data`.
+                let p = unsafe { origin.object_ptr() };
+                Ok(p.with_data_block_mut(gc, f))
+            }
+        }
+    }
+
     /// A cross-arena lease covers `f`; the closure must not park at a safepoint.
     pub fn as_heap_storage<T>(
         &self,

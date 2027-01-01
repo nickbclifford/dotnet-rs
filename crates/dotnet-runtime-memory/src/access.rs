@@ -172,12 +172,10 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
         op: PointerAtomicOp,
     ) -> Result<*mut u8, MemoryAccessError> {
         if let Some(owner) = owner {
-            let (previous, written) = owner.with_data_mut(gc, |data| {
-                let base = data.as_mut_ptr();
-                let len = data.len();
+            let (previous, written) = owner.with_data_block_mut(gc, |base, len| {
                 let ptr = base.wrapping_add(offset.as_usize());
                 check_bounds(ptr, base, len, size_of::<*mut u8>())?;
-                // SAFETY: F10.RawMemoryAccessValid — `check_bounds` proved a pointer-sized slot inside `data`, `with_data_mut` holds the owner's write guard, and this function's `# Safety` contract says the slot holds an initialized object reference.
+                // SAFETY: F10.RawMemoryAccessValid — `check_bounds` proved a pointer-sized slot inside the payload, `with_data_block_mut` holds the owner's write guard, and this function's `# Safety` contract says the slot holds an initialized object reference.
                 unsafe { op.execute(ptr) }.ok_or(MemoryAccessError::UnalignedAccess(ptr.addr()))
             })??;
             if written {
@@ -286,10 +284,8 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
             // Get layout before acquiring field access to avoid deadlock/borrow re-entry.
             let src_layout = self.get_layout_from_owner(owner)?;
 
-            // `with_data` provides stable shared access for the duration of the closure.
-            owner.with_data(|data| {
-                let base = data.as_ptr();
-                let len = data.len();
+            // The read guard keeps the payload stable for the closure; no slice of it is formed.
+            owner.with_data_block(|base, len| {
                 let ptr = base.wrapping_add(offset.as_usize());
                 validate_atomic_access(ptr, false);
 
@@ -348,9 +344,7 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
                 let mut b = buf.borrow_mut();
                 let mut _recorder = WriteBarrierRecorder::new(owner.owner_id(), &mut b);
 
-                owner.with_data_mut(gc, |obj_data| {
-                    let base = obj_data.as_mut_ptr();
-                    let len = obj_data.len();
+                owner.with_data_block_mut(gc, |base, len| {
                     let ptr = base.wrapping_add(offset.as_usize());
                     validate_atomic_access(ptr as *const u8, false);
 
@@ -358,7 +352,7 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
                     check_bounds(ptr, base, len, data.len())?;
 
                     // Perform Write
-                    // SAFETY: F10.RawMemoryAccessValid — `ptr` points into `obj_data` at an offset that was
+                    // SAFETY: F10.RawMemoryAccessValid — `ptr` points into the owner's payload at an offset that was
                     // just bounds-checked.  `data` (the caller's source slice) is
                     // a separate allocation, so there is no aliasing.  Both
                     // pointers are valid for `data.len()` bytes.
@@ -371,7 +365,7 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
                         if let Some(layout) = layout {
                             #[cfg(feature = "bench-instrumentation")]
                             let layout_scan_start = Instant::now();
-                            // SAFETY: F10.RawMemoryAccessValid — `base` is the start of `obj_data` and `[offset, offset + data.len())` was bounds-checked above; the `with_data_mut` guard excludes concurrent writers for the scan.
+                            // SAFETY: F10.RawMemoryAccessValid — `base` is the start of the owner's payload and `[offset, offset + data.len())` was bounds-checked above; the `with_data_block_mut` guard excludes concurrent writers for the scan.
                             unsafe {
                                 self.record_owner_refs_in_range_with_recorder(
                                     gc,
@@ -481,17 +475,25 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
         dest: &mut [u8],
     ) -> Result<(), MemoryAccessError> {
         if let Some(owner) = owner {
-            owner.with_data(|data| {
+            owner.with_data_block(|base, len| {
                 let start = offset.as_usize();
-                let end = start
-                    .checked_add(dest.len())
-                    .filter(|&end| end <= data.len())
-                    .ok_or(MemoryAccessError::BoundsCheck {
+                if start.checked_add(dest.len()).is_none_or(|end| end > len) {
+                    return Err(MemoryAccessError::BoundsCheck {
                         offset: start,
                         size: dest.len(),
-                        len: data.len(),
-                    })?;
-                dest.copy_from_slice(&data[start..end]);
+                        len,
+                    });
+                }
+                // SAFETY: F10.RawMemoryAccessValid — the checked range lies in the owner's
+                // payload, which the read guard keeps stable. `dest` is a separate
+                // exclusive borrow. Only the requested bytes are read.
+                unsafe {
+                    ptr::copy_nonoverlapping(
+                        base.wrapping_add(start),
+                        dest.as_mut_ptr(),
+                        dest.len(),
+                    );
+                }
                 Ok(())
             })?
         } else {
@@ -553,9 +555,7 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
     ) -> Result<u64, CompareExchangeError> {
         if let Some(owner) = owner {
             let result = owner
-                .with_data_mut(gc, |data| {
-                    let base = data.as_mut_ptr();
-                    let len = data.len();
+                .with_data_block_mut(gc, |base, len| {
                     // Wrapping arithmetic: `offset` is unchecked here, and `check_bounds`
                     // rejects any result outside `base..base + len` before it is used.
                     let ptr = base.wrapping_add(offset.as_usize());
@@ -568,7 +568,7 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
                         ));
                     }
 
-                    // SAFETY: F4.WidthAligned — `check_bounds` and `is_ptr_aligned_to_field` above proved `ptr` lies within `data` and is aligned for `size`; `with_data_mut` holds the owner's write guard.
+                    // SAFETY: F4.WidthAligned — `check_bounds` and `is_ptr_aligned_to_field` above proved `ptr` lies within the payload and is aligned for `size`; `with_data_block_mut` holds the owner's write guard.
                     unsafe {
                         StandardAtomicAccess::compare_exchange_atomic_sized(
                             ptr, size, expected, new, success, failure,
@@ -654,9 +654,7 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
         ordering: dotnet_utils::sync::Ordering,
     ) -> Result<u64, MemoryAccessError> {
         if let Some(owner) = owner {
-            let result = owner.with_data_mut(gc, |data| {
-                let base = data.as_mut_ptr();
-                let len = data.len();
+            let result = owner.with_data_block_mut(gc, |base, len| {
                 // Wrapping arithmetic: `offset` is unchecked here, and `check_bounds`
                 // rejects any result outside `base..base + len` before it is used.
                 let ptr = base.wrapping_add(offset.as_usize());
@@ -667,7 +665,7 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
                     return Err(MemoryAccessError::UnalignedAccess(ptr.addr()));
                 }
 
-                // SAFETY: F4.WidthAligned — `check_bounds` and `is_ptr_aligned_to_field` above proved `ptr` lies within `data` and is aligned for `size`; `with_data_mut` holds the owner's write guard.
+                // SAFETY: F4.WidthAligned — `check_bounds` and `is_ptr_aligned_to_field` above proved `ptr` lies within the payload and is aligned for `size`; `with_data_block_mut` holds the owner's write guard.
                 Ok(unsafe {
                     StandardAtomicAccess::exchange_atomic_sized(ptr, size, value, ordering)
                 })
@@ -735,9 +733,7 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
         ordering: dotnet_utils::sync::Ordering,
     ) -> Result<u64, MemoryAccessError> {
         if let Some(owner) = owner {
-            owner.with_data_mut(gc, |data| {
-                let base = data.as_mut_ptr();
-                let len = data.len();
+            owner.with_data_block_mut(gc, |base, len| {
                 // Wrapping arithmetic: `offset` is unchecked here, and `check_bounds`
                 // rejects any result outside `base..base + len` before it is used.
                 let ptr = base.wrapping_add(offset.as_usize());
@@ -749,7 +745,7 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
                 }
 
                 Ok(
-                    // SAFETY: F4.WidthAligned — `check_bounds` and `is_ptr_aligned_to_field` above proved `ptr` lies within `data` and is aligned for `size`; `with_data_mut` holds the owner's write guard.
+                    // SAFETY: F4.WidthAligned — `check_bounds` and `is_ptr_aligned_to_field` above proved `ptr` lies within the payload and is aligned for `size`; `with_data_block_mut` holds the owner's write guard.
                     unsafe {
                         StandardAtomicAccess::exchange_add_atomic_sized(ptr, size, value, ordering)
                     },
@@ -812,9 +808,7 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
         ordering: dotnet_utils::sync::Ordering,
     ) -> Result<u64, MemoryAccessError> {
         if let Some(owner) = owner {
-            owner.with_data(|data| {
-                let base = data.as_ptr();
-                let len = data.len();
+            owner.with_data_block(|base, len| {
                 // Wrapping arithmetic: `offset` is unchecked here, and `check_bounds`
                 // rejects any result outside `base..base + len` before it is used.
                 let ptr = base.wrapping_add(offset.as_usize());
@@ -871,9 +865,7 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
         ordering: dotnet_utils::sync::Ordering,
     ) -> Result<(), MemoryAccessError> {
         if let Some(owner) = owner {
-            let result = owner.with_data_mut(gc, |data| {
-                let base = data.as_mut_ptr();
-                let len = data.len();
+            let result = owner.with_data_block_mut(gc, |base, len| {
                 // Wrapping arithmetic: `offset` is unchecked here, and `check_bounds`
                 // rejects any result outside `base..base + len` before it is used.
                 let ptr = base.wrapping_add(offset.as_usize());
@@ -971,9 +963,7 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
         WB_LOCAL_BUF.with(|buf| {
             let mut b = buf.borrow_mut();
             let mut recorder = WriteBarrierRecorder::new(owner.owner_id(), &mut b);
-            owner.with_data_mut(gc, |data| {
-                let base = data.as_mut_ptr();
-                let len = data.len();
+            owner.with_data_block_mut(gc, |base, len| {
                 let ptr = base.wrapping_add(offset.as_usize());
                 validate_atomic_access(ptr as *const u8, false);
 
@@ -983,7 +973,7 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
                 }
 
                 // SAFETY: F10.RawMemoryAccessValid — bounds/integrity are validated above; owner/data originate from
-                // a live heap object and with_data_mut guarantees exclusive access.
+                // a live heap object and with_data_block_mut holds the owner's write guard.
                 unsafe {
                     self.write_value_internal_with_recorder(
                         gc,

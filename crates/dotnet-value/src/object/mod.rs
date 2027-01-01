@@ -284,6 +284,31 @@ impl ObjectPtr {
         inner.storage.with_data(f)
     }
 
+    /// Invokes `f` with the payload base and length under the object's read lock,
+    /// without constructing a slice over the payload.
+    pub fn with_data_block<T>(&self, f: impl FnOnce(*const u8, usize) -> T) -> T {
+        // SAFETY: F10.BorrowedStorageStable — as in `with_data`: the pointer is non-null and
+        // aligned, the arena keeps the lock alive, and `borrow()` excludes writers.
+        let inner = unsafe { self.0.as_ref().borrow() };
+        inner.storage.with_data_block(f)
+    }
+
+    /// Like [`Self::with_data_block`], under the write lock and with a writable base.
+    /// The owner barrier is the caller's, as for [`Self::with_data_mut`].
+    pub fn with_data_block_mut<T>(
+        &self,
+        gc: GCHandle<'_>,
+        f: impl FnOnce(*mut u8, usize) -> T,
+    ) -> T {
+        // SAFETY: F1.GcHandleRooted — as in `with_data_mut`: the caller keeps the pointee
+        // live and rooted for this access.
+        let lock = unsafe { self.0.as_ref() };
+        // SAFETY: F1.GcHandleRooted — the unbarriered borrow is used for the reason given in
+        // `with_data_mut`, under the same caller premise about recorded stores.
+        let mut inner = unsafe { lock.borrow_mut_unbarriered(gc.mutation()) };
+        inner.storage.with_data_block_mut(f)
+    }
+
     pub fn with_data_mut<T>(&self, _gc: GCHandle<'_>, f: impl FnOnce(&mut [u8]) -> T) -> T {
         // SAFETY: F1.GcHandleRooted — `self.0` is non-null and aligned, and the caller keeps the
         // pointee live and rooted for this access (see `ObjectPtr::from_raw`).
@@ -988,6 +1013,43 @@ impl<'gc> ObjectRef<'gc> {
             }
             HeapStorage::Boxed(o) => o.instance_storage.with_data(f),
             HeapStorage::Opaque(_) => f(&[]),
+        }
+    }
+
+    /// Invokes `f` with the payload base and length under the object's read lock,
+    /// without constructing a slice over the payload. Bytes the caller does not touch
+    /// can be accessed concurrently by native code or through an unmanaged alias.
+    pub fn with_data_block<T>(&self, f: impl FnOnce(*const u8, usize) -> T) -> T {
+        let ObjectRef(Some(o)) = &self else {
+            panic!(
+                "NullReferenceException: called ObjectRef::with_data_block on NULL object reference"
+            )
+        };
+        let inner = o.borrow();
+        inner.validate_magic();
+        inner.storage.with_data_block(f)
+    }
+
+    /// Like [`Self::with_data_block`], under the write lock and with a writable base.
+    pub fn with_data_block_mut<T>(
+        &self,
+        gc: GCHandle<'gc>,
+        f: impl FnOnce(*mut u8, usize) -> T,
+    ) -> T {
+        let ObjectRef(Some(o)) = &self else {
+            panic!(
+                "NullReferenceException: called ObjectRef::with_data_block_mut on NULL object reference"
+            )
+        };
+        let mut inner = ThreadSafeLock::borrow_mut(*o, &gc);
+        inner.validate_magic();
+        match &mut inner.storage {
+            // Strings are writable through a byref here, as in `with_data_mut`.
+            HeapStorage::Str(s) => {
+                let len = s.len() * 2;
+                f(s.as_mut_slice().as_mut_ptr().cast(), len)
+            }
+            storage => storage.with_data_block_mut(f),
         }
     }
 
