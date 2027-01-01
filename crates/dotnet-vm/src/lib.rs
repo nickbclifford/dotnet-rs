@@ -63,6 +63,8 @@ mod tail_calls_tests;
 #[cfg(test)]
 mod test_utils;
 pub mod threading;
+#[cfg(test)]
+mod volatile_dispatch_tests;
 #[doc(hidden)]
 pub mod wake;
 

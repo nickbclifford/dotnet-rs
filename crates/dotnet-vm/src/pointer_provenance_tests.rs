@@ -549,7 +549,7 @@ fn void_sig() -> MethodSignature<CallingConvention, MethodType> {
     }
 }
 
-fn new_static_field(name: &str, ty: BaseType<MemberType>) -> Field<'static> {
+pub(crate) fn new_static_field(name: &str, ty: BaseType<MemberType>) -> Field<'static> {
     Field {
         attributes: vec![],
         name: name.to_string().into(),
@@ -915,7 +915,7 @@ fn p35_ldflda_on_stack_value_type_then_ldind() {
 
 /// Defines a value type `name` with one instance `Int32` field `F` (a `ref int` field when
 /// `ref_field`), marked byref-like through an embedded `IsByRefLikeAttribute` when `byref_like`.
-fn push_test_value_type(
+pub(crate) fn push_test_value_type(
     res: &mut Resolution<'static>,
     name: &str,
     byref_like: bool,

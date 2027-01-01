@@ -1,9 +1,8 @@
 # Shared raw-memory access
 
-**Status:** In progress. The `Interlocked.Add` fix from slice 1 is applied; the rest of
-slice 1 is ready. Slices 2 to 5 wait for the [lock policy](#choose-the-lock-policy)
-measurement against the 20% budget. The design was revised after two reviews; neither it nor the reviews
-have been tested beyond the [reproductions](evidence/46-shared-memory-access.md).
+**Status:** In progress. Slice 1 is implemented with the gaps listed under
+[Slices](#slices). Slices 2 to 5 wait for the [lock policy](#choose-the-lock-policy)
+measurement against the 20% budget. The design was revised after two reviews.
 
 **Outcome:** Within one VM, two guest threads that access the same field, array element,
 static or address-taken local, one through a managed byref and one through its address
@@ -302,24 +301,38 @@ is, take B and add its escape audit to slice 2. If neither is,
 1. **Fix what needs no lock.** Each item is its own commit.
    - Done: `wrapping_add` for the `Interlocked.Add` result at both widths, with the
      fixture `threading/interlocked_add_wraps_42.cs`.
-   - Commit the three reproductions as regressions. No blocking Miri job runs
-     `dotnet-runtime-memory` today; add a step that runs them in both configurations.
-     The tests build their object with `FieldStorage::new_aligned`, because
-     [instance storage is not aligned](README.md#memory-safety-and-soundness) and an
-     atomic test on it fails or takes the fallback under Miri.
-   - Narrow the owned operations of `RawMemoryAccess` and the indirect static and
-     transient operations to the accessed range, with pointers taken from the
-     allocation pointer. Cover adjacent native writes for fields, array elements and
-     statics, and address formation including `MemoryMarshal.GetArrayDataReference`.
-   - Route the seven unchecked arms through the shared range check, with a regression
-     for an offset past the storage in each. Replace the three writes through a shared
-     slice, with an in-range Miri test of a `Transient` exchange.
-   - Bind `volatile.` in `ldfld`, `stfld`, `ldind`, `stind`, `ldobj` and `stobj`, pass
-     the access kind to the transfer, and make aligned scalar transfers atomic
-     instructions as described. Test dispatch directly: for each of the six
-     instructions and the static pair, with and without the prefix, assert the kind
-     that reaches the transfer. A guest test such as `volatile_sharing_42` passes on
-     x86 whether or not the prefix arrives.
+   - Done: the reproductions are regressions, four with `multithreading` and two
+     without, and the blocking `miri-runtime-memory` job runs them in both
+     configurations. The tests build their object with `FieldStorage::new_aligned`,
+     because [instance storage is not aligned](README.md#memory-safety-and-soundness)
+     and an atomic test on it fails or takes the fallback under Miri.
+   - Done: the owned operations of `RawMemoryAccess` and the indirect static and
+     transient operations pass the allocation pointer and length to the transfer
+     (`with_data_block`) and form no slice over the payload. Miri covers adjacent
+     native writes for a field and an array. Open: no Miri test drives the static
+     arm from two threads, and none forms the address through
+     `MemoryMarshal.GetArrayDataReference`.
+   - Done: the static and transient arms go through `checked_slot`, with regressions
+     for an offset past the storage for the five atomic operations on both origins.
+     Those tests pass under Miri but no CI job runs them there.
+   - Done: `ldfld`, `stfld`, `ldind`, `stind`, `ldobj` and `stobj` bind `volatile.`
+     and pass `AccessKind` to the transfer; the static pair maps it through the same
+     two functions. Aligned 1, 2, 4 and 8 byte transfers are atomic instructions in
+     the `multithreading` build, pointer-typed at reference slots and for
+     pointer-sized byte ranges. `volatile_dispatch_tests` asserts the kind that
+     reaches the transfer for the eight instructions, with and without the prefix.
+     `cpblk` and `initblk` still ignore the prefix; bind them with the block
+     transfers in slice 3. Open: a pointer-sized `ldobj` or `stobj` of a struct with
+     two 4-byte fields is one 8-byte atomic access, which can overlap a 4-byte atomic
+     `stfld` from another thread through an unowned pointer. Rust leaves racing
+     atomic accesses of different sizes undefined, so slice 2's guard has to order
+     them or the byte transfer has to move such a struct field by field.
+   - The Miri from nightly-2026-05-27 panics on stores of different widths to the
+     same bytes once both are atomic
+     ([evidence](evidence/46-shared-memory-access.md#miri-stops-on-mixed-width-atomic-stores)),
+     so the pinned nightly moved to nightly-2026-12-29 with this slice.
+     [Cost](evidence/46-shared-memory-access.md#slice-1-cost): within 1.1% on eight
+     programs.
 2. **Order scalar access.** After the lock policy is chosen. Add `TransferLock`, the
    guard, the debug checks and the published views for scalar paths: plain, volatile
    and Interlocked operations on heap, static and frame-home storage, direct static

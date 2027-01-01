@@ -7,7 +7,11 @@ use dotnet_types::{
 };
 use dotnet_utils::{
     ArenaId, ByteOffset,
-    atomic::{Atomic, PointerAtomicOp, StandardAtomicAccess, validate_atomic_access},
+    atomic::{
+        AccessKind, Atomic, NativeWord, PointerAtomicOp, StandardAtomicAccess, load_bytes,
+        load_pointer_word, load_scalar, store_bytes, store_pointer_word, store_scalar,
+        validate_atomic_access,
+    },
     gc::GCHandle,
 };
 use dotnet_value::{
@@ -149,11 +153,19 @@ fn field_layout_contains_heap_refs(layout: &FieldLayoutManager) -> bool {
 /// Manages unsafe memory access, enforcing bounds checks, GC write barriers, and type integrity.
 pub struct RawMemoryAccess<'a, 'gc> {
     _heap: &'a HeapManager<'gc>,
+    /// The kind of the guest access this value performs. It selects the ordering of
+    /// every scalar the typed and byte transfers move.
+    kind: AccessKind,
 }
 
 impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
+    /// An accessor for plain (non-`volatile.`) accesses.
     pub fn new(heap: &'a HeapManager<'gc>) -> Self {
-        Self { _heap: heap }
+        Self::with_kind(heap, AccessKind::Plain)
+    }
+
+    pub fn with_kind(heap: &'a HeapManager<'gc>, kind: AccessKind) -> Self {
+        Self { _heap: heap, kind }
     }
 
     /// Performs a pointer-valued atomic operation on a GC reference slot.
@@ -353,12 +365,9 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
 
                     // Perform Write
                     // SAFETY: F10.RawMemoryAccessValid — `ptr` points into the owner's payload at an offset that was
-                    // just bounds-checked.  `data` (the caller's source slice) is
-                    // a separate allocation, so there is no aliasing.  Both
-                    // pointers are valid for `data.len()` bytes.
-                    unsafe {
-                        ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len());
-                    }
+                    // just bounds-checked, under the owner's write guard. `data` (the caller's source slice) is
+                    // a separate allocation, so there is no aliasing.
+                    unsafe { store_bytes(ptr, data, self.kind) };
 
                     #[cfg(feature = "multithreading")]
                     {
@@ -395,9 +404,7 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
             }
             validate_atomic_access(ptr as *const u8, false);
             // SAFETY: F10.RawMemoryAccessValid — `ptr` is non-null (checked above) and writable for `data.len()` bytes by this function's `# Safety` contract, which rules out overlap with the shared `data` borrow.
-            unsafe {
-                ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len());
-            }
+            unsafe { store_bytes(ptr, data, self.kind) };
             Ok(())
         }
     }
@@ -455,9 +462,7 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
         validate_atomic_access(ptr as *const u8, false);
         // SAFETY: F10.RawMemoryAccessValid — The caller guarantees that `ptr` is valid and writable for `data.len()`
         // bytes. `data` is the caller's separate source slice, so the regions do not alias.
-        unsafe {
-            ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len());
-        }
+        unsafe { store_bytes(ptr, data, self.kind) };
         Ok(())
     }
 
@@ -487,13 +492,7 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
                 // SAFETY: F10.RawMemoryAccessValid — the checked range lies in the owner's
                 // payload, which the read guard keeps stable. `dest` is a separate
                 // exclusive borrow. Only the requested bytes are read.
-                unsafe {
-                    ptr::copy_nonoverlapping(
-                        base.wrapping_add(start),
-                        dest.as_mut_ptr(),
-                        dest.len(),
-                    );
-                }
+                unsafe { load_bytes(base.wrapping_add(start), dest, self.kind) };
                 Ok(())
             })?
         } else {
@@ -506,9 +505,7 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
             }
             validate_atomic_access(ptr, false);
             // SAFETY: F10.RawMemoryAccessValid — `ptr` is non-null (checked above) and readable for `dest.len()` bytes by this function's `# Safety` contract; `dest` is an exclusive borrow, so it cannot overlap the source.
-            unsafe {
-                ptr::copy_nonoverlapping(ptr, dest.as_mut_ptr(), dest.len());
-            }
+            unsafe { load_bytes(ptr, dest, self.kind) };
             Ok(())
         }
     }
@@ -528,9 +525,7 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
         validate_atomic_access(ptr, false);
         // SAFETY: F10.RawMemoryAccessValid — The caller guarantees that `ptr` is valid and readable for `dest.len()`
         // bytes. `dest` is the caller's separate destination slice, so the regions do not alias.
-        unsafe {
-            ptr::copy_nonoverlapping(ptr, dest.as_mut_ptr(), dest.len());
-        }
+        unsafe { load_bytes(ptr, dest, self.kind) };
         Ok(())
     }
 
@@ -1173,44 +1168,30 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
             }
 
             Self::backward_barrier_for_heap_ref_write(gc, owner, &value, layout);
+            let kind = self.kind;
 
             match layout {
                 LayoutManager::Scalar(s) => match s {
-                    Scalar::Int8 => {
-                        let v = extract_int(value)? as i8;
-                        (ptr as *mut i8).write_unaligned(v);
+                    Scalar::Int8 | Scalar::UInt8 => {
+                        store_scalar(ptr, extract_int(value)? as u8, kind);
                     }
-                    Scalar::UInt8 => {
-                        let v = extract_int(value)? as u8;
-                        ptr.write_unaligned(v);
-                    }
-                    Scalar::Int16 => {
-                        let v = extract_int(value)? as i16;
-                        (ptr as *mut i16).write_unaligned(v);
-                    }
-                    Scalar::UInt16 => {
-                        let v = extract_int(value)? as u16;
-                        (ptr as *mut u16).write_unaligned(v);
+                    Scalar::Int16 | Scalar::UInt16 => {
+                        store_scalar(ptr, extract_int(value)? as u16, kind);
                     }
                     Scalar::Int32 => {
-                        let v = extract_int(value)?;
-                        (ptr as *mut i32).write_unaligned(v);
+                        store_scalar(ptr, extract_int(value)? as u32, kind);
                     }
                     Scalar::Int64 => {
-                        let v = extract_long(value)?;
-                        (ptr as *mut i64).write_unaligned(v);
+                        store_scalar(ptr, extract_long(value)? as u64, kind);
                     }
                     Scalar::NativeInt => {
-                        let v = extract_native_int(value)?;
-                        (ptr as *mut isize).write_unaligned(v);
+                        store_scalar(ptr, extract_native_int(value)? as NativeWord, kind);
                     }
                     Scalar::Float32 => {
-                        let v = extract_float(value)? as f32;
-                        (ptr as *mut f32).write_unaligned(v);
+                        store_scalar(ptr, (extract_float(value)? as f32).to_bits(), kind);
                     }
                     Scalar::Float64 => {
-                        let v = extract_float(value)?;
-                        (ptr as *mut f64).write_unaligned(v);
+                        store_scalar(ptr, extract_float(value)?.to_bits(), kind);
                     }
                     Scalar::ManagedPtr => {
                         if let StackValue::ManagedPtr(m) = value {
@@ -1235,9 +1216,9 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
                     }
                     Scalar::ObjectRef => {
                         if let StackValue::ObjectRef(r) = value {
-                            // Use ObjectRef::write() to properly serialize the pointer.
-                            // This ensures cross-arena references are tagged correctly.
-                            r.write(std::slice::from_raw_parts_mut(ptr, ObjectRef::SIZE));
+                            // The storage pointer carries the cross-arena tag and the
+                            // reference's provenance, so it moves as a pointer.
+                            store_pointer_word(ptr, r.to_storage_ptr(), kind);
 
                             #[cfg(feature = "multithreading")]
                             if let Some(owner) = owner {
@@ -1259,7 +1240,7 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
                         let size = flm.size().as_usize();
                         src_obj.instance_storage.with_data(|bytes| {
                             let source = checked_struct_bytes(bytes, size)?;
-                            ptr::copy_nonoverlapping(source.as_ptr(), ptr, size);
+                            store_bytes(ptr, source, kind);
                             Ok::<_, MemoryAccessError>(())
                         })?;
 
@@ -1486,30 +1467,30 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
                     "RawMemoryAccess::read_value_internal called with null pointer!",
                 ));
             }
+            let kind = self.kind;
 
             Ok(match layout {
                 LayoutManager::Scalar(s) => match s {
-                    Scalar::Int8 => StackValue::Int32((ptr as *const i8).read_unaligned() as i32),
-                    Scalar::UInt8 => StackValue::Int32(ptr.read_unaligned() as i32),
-                    Scalar::Int16 => StackValue::Int32((ptr as *const i16).read_unaligned() as i32),
-                    Scalar::UInt16 => {
-                        StackValue::Int32((ptr as *const u16).read_unaligned() as i32)
-                    }
-                    Scalar::Int32 => StackValue::Int32((ptr as *const i32).read_unaligned()),
-                    Scalar::Int64 => StackValue::Int64((ptr as *const i64).read_unaligned()),
+                    Scalar::Int8 => StackValue::Int32(load_scalar::<u8>(ptr, kind) as i8 as i32),
+                    Scalar::UInt8 => StackValue::Int32(load_scalar::<u8>(ptr, kind) as i32),
+                    Scalar::Int16 => StackValue::Int32(load_scalar::<u16>(ptr, kind) as i16 as i32),
+                    Scalar::UInt16 => StackValue::Int32(load_scalar::<u16>(ptr, kind) as i32),
+                    Scalar::Int32 => StackValue::Int32(load_scalar::<u32>(ptr, kind) as i32),
+                    Scalar::Int64 => StackValue::Int64(load_scalar::<u64>(ptr, kind) as i64),
                     Scalar::NativeInt => {
-                        StackValue::NativeInt((ptr as *const isize).read_unaligned())
+                        StackValue::NativeInt(load_scalar::<NativeWord>(ptr, kind) as isize)
                     }
                     Scalar::Float32 => {
-                        StackValue::NativeFloat((ptr as *const f32).read_unaligned() as f64)
+                        StackValue::NativeFloat(f32::from_bits(load_scalar::<u32>(ptr, kind)) as f64)
                     }
                     Scalar::Float64 => {
-                        StackValue::NativeFloat((ptr as *const f64).read_unaligned())
+                        StackValue::NativeFloat(f64::from_bits(load_scalar::<u64>(ptr, kind)))
                     }
                     Scalar::ObjectRef => {
-                        let mut buf = [0u8; ObjectRef::SIZE];
-                        ptr::copy_nonoverlapping(ptr, buf.as_mut_ptr(), ObjectRef::SIZE);
-                        StackValue::ObjectRef(ObjectRef::read_branded(&buf, &gc))
+                        // The slot holds a storage pointer; loading it as a pointer keeps
+                        // the reference's provenance. `gc` brands the result.
+                        let word = load_pointer_word(ptr, kind);
+                        StackValue::ObjectRef(ObjectRef::from_storage_ptr(word))
                     }
                     Scalar::ManagedPtr => {
                         let bytes = std::slice::from_raw_parts(ptr, ManagedPtr::SIZE);
@@ -1546,7 +1527,7 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
                     if let Some(desc) = type_desc {
                         let size = flm.size();
                         let mut data = vec![0u8; size.as_usize()];
-                        ptr::copy_nonoverlapping(ptr, data.as_mut_ptr(), size.as_usize());
+                        load_bytes(ptr, &mut data, kind);
 
                         let storage = FieldStorage::new(Arc::new(flm.clone()), data);
                         let obj = ObjectInstance::new(desc, GenericLookup::default(), storage);

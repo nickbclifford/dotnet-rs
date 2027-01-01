@@ -2,10 +2,11 @@
 
 ## Reproductions before slice 1
 
-Three temporary tests in the `tests` module of
+Three tests in the `tests` module of
 [`access.rs`](../../../crates/dotnet-runtime-memory/src/access.rs), run on `e95c5e66`
-with nightly-2026-05-27 and Tree Borrows. They are not committed: two of them fail until
-[slice 1](../46-shared-memory-access.md#slices), which adds them as regressions.
+with nightly-2026-05-27 and Tree Borrows. Two of them failed there.
+[Slice 1](../46-shared-memory-access.md#slices) fixed the races and committed the
+tests as regressions, with a fourth for `write_bytes`; all pass after it.
 
 ```sh
 export MIRIFLAGS="-Zmiri-tree-borrows -Zmiri-disable-isolation -Zmiri-ignore-leaks"
@@ -168,3 +169,64 @@ comments before committing them; the source lints require one on each `unsafe` b
         });
     }
 ```
+
+## Slice 1 cost
+
+Whole processes, the release CLI built from `ae4025b5` against the same commit with
+slice 1 applied, `multithreading` build, alternating with the order within a pair
+swapped each time, 20 pairs per program. Medians of user plus system CPU time in
+milliseconds. "Pair" is the median and the range of the change within a pair. The load
+average was 2.2 at the start and 2.4 at the end.
+
+| Program | Before | After | Change | Pair | Slower |
+|---|---:|---:|---:|---:|---:|
+| `heap_access` | 313.9 | 314.2 | +0.1% | +0.2% (−3.3 to +5.4) | 12 |
+| `memory` | 259.2 | 260.0 | +0.3% | +0.4% (−3.2 to +3.6) | 11 |
+| `unsafe_buffer` | 224.7 | 226.1 | +0.6% | +0.6% (−2.9 to +3.8) | 13 |
+| `linq_pipeline` | 281.0 | 279.3 | −0.6% | −0.9% (−3.7 to +2.0) | 6 |
+| `ef_inmemory` | 1409.4 | 1409.8 | +0.0% | −0.2% (−3.1 to +6.5) | 8 |
+| `span` | 177.8 | 179.7 | +1.1% | +0.5% (−5.7 to +4.3) | 12 |
+| `stack` | 375.0 | 372.3 | −0.7% | −0.7% (−4.4 to +2.4) | 8 |
+| `threading` | 72.2 | 72.4 | +0.3% | +0.4% (−6.2 to +12.9) | 12 |
+
+CPU time stands in for wall time here. Wall time of these processes moves in steps of
+50 ms (314.8, 264.7, 214.6, 164.4 and 64.4 ms for five of them), so it cannot show a
+change smaller than a step; in 20 wall-time pairs every program but `ef_inmemory`
+(−3.8%) changed by less than 0.1%. `static_fields` is a Criterion benchmark with no
+fixture process and was not measured.
+
+## Miri stops on mixed-width atomic stores
+
+With slice 1, `safe_api_tests::owned_origin_typed_access_checks_complete_range` makes
+Miri from nightly-2026-05-27 panic with `cannot have partially overlapping store
+buffer when previous write was atomic` (`weak_memory.rs:239`). The test stores one
+byte and then a 4-byte integer over it, both now atomic. The panic is in Miri, not a
+reported error in the program: this standalone program reproduces it only while a
+second thread is alive, and no two accesses in it race.
+
+```rust
+let mut word = [0u64; 2];
+let p = (&raw mut word).cast::<u8>();
+// with another thread parked on a channel:
+AtomicU32::from_ptr(p.cast()).store(1, Relaxed);
+AtomicU32::from_ptr(p.add(4).cast()).store(1, Relaxed);
+AtomicU64::from_ptr(p.cast()).store(42, Relaxed);
+```
+
+The same program passes on nightly-2026-12-29 (rustc 543beefeb, 2026-12-28) and on
+nightly-2026-05-27 with `-Zmiri-disable-weak-memory-emulation`. The pinned nightly
+moved to nightly-2026-12-29 with slice 1.
+
+Run locally on nightly-2026-12-29 with slice 1 applied, all passing:
+
+- every command of the `miri-value`, `miri-frame-blocks`, `miri-owner-retention` and
+  `miri-runtime-memory` jobs;
+- pointer batches 1 to 4 in both feature configurations
+  (`scripts/pointer_provenance.sh batch`);
+- the two `safe_api_tests` and the two `volatile_dispatch_tests` in `dotnet-vm` with
+  default features;
+- the provenance lints and the corpus replay of all four fuzz targets, which use the
+  same nightly.
+
+Not run locally: the `miri-cross-arena` shards, the 90 `miri-pointer-controls` shards
+and the advisory `miri.yml` jobs.

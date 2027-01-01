@@ -4,7 +4,10 @@ use crate::{
     ops::{ExceptionOps, RawMemoryOps, StackOps, VmRawMemoryOps, VmStackOps},
 };
 use dotnet_macros::dotnet_instruction;
-use dotnet_utils::{ByteOffset, atomic::validate_atomic_access};
+use dotnet_utils::{
+    ByteOffset,
+    atomic::{AccessKind, validate_atomic_access},
+};
 use dotnet_value::{
     StackValue,
     layout::{LayoutManager, Scalar},
@@ -90,10 +93,11 @@ pub fn localloc<'gc, T: StackOps<'gc> + VmRawMemoryOps<'gc> + ExceptionOps<'gc>>
     StepResult::Continue
 }
 
-#[dotnet_instruction(StoreIndirect { param0 })]
+#[dotnet_instruction(StoreIndirect { param0, volatile })]
 pub fn stind<'gc, T: StackOps<'gc> + VmStackOps<'gc> + ExceptionOps<'gc> + RawMemoryOps<'gc>>(
     ctx: &mut T,
     param0: StoreType,
+    volatile: bool,
 ) -> StepResult {
     let val = vm_pop!(ctx);
     let addr_val = vm_pop!(ctx);
@@ -114,9 +118,10 @@ pub fn stind<'gc, T: StackOps<'gc> + VmStackOps<'gc> + ExceptionOps<'gc> + RawMe
         StoreType::Object => LayoutManager::Scalar(Scalar::ObjectRef),
     };
 
+    let kind = AccessKind::from_volatile_prefix(volatile);
     // SAFETY: F10.RawMemoryAccessValid — `resolve_indirect_origin_and_offset` validates the pointer origin and offset;
     // `write_unaligned` checks bounds and applies the heap write barrier for `layout`.
-    match unsafe { ctx.write_unaligned(origin.clone(), offset, val, &layout) } {
+    match unsafe { ctx.write_unaligned_as(origin.clone(), offset, val, &layout, kind) } {
         Ok(_) => {}
         Err(error) => {
             if let Some(step) = super::stale_frame_home(&origin, &error) {
@@ -135,10 +140,11 @@ pub fn stind<'gc, T: StackOps<'gc> + VmStackOps<'gc> + ExceptionOps<'gc> + RawMe
     StepResult::Continue
 }
 
-#[dotnet_instruction(LoadIndirect { param0 })]
+#[dotnet_instruction(LoadIndirect { param0, volatile })]
 pub fn ldind<'gc, T: StackOps<'gc> + VmStackOps<'gc> + ExceptionOps<'gc> + RawMemoryOps<'gc>>(
     ctx: &mut T,
     param0: LoadType,
+    volatile: bool,
 ) -> StepResult {
     let addr_val = vm_pop!(ctx);
 
@@ -161,9 +167,10 @@ pub fn ldind<'gc, T: StackOps<'gc> + VmStackOps<'gc> + ExceptionOps<'gc> + RawMe
         LoadType::Object => LayoutManager::Scalar(Scalar::ObjectRef),
     };
 
+    let kind = AccessKind::from_volatile_prefix(volatile);
     // SAFETY: F10.RawMemoryAccessValid — `resolve_indirect_origin_and_offset` validates the pointer origin and offset;
     // `read_unaligned` checks that the requested `layout` fits the selected storage.
-    let val = match unsafe { ctx.read_unaligned(origin.clone(), offset, &layout, None) } {
+    let val = match unsafe { ctx.read_unaligned_as(origin.clone(), offset, &layout, None, kind) } {
         Ok(v) => v,
         Err(error) => {
             if let Some(step) = super::stale_frame_home(&origin, &error) {

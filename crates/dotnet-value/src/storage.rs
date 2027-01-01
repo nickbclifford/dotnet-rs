@@ -498,8 +498,7 @@ impl FieldStorage {
     /// protects a non-atomic memcpy fallback instead of a hardware atomic load.
     ///
     /// # Memory Ordering
-    /// For .NET volatile loads, `Ordering::Acquire` or `Ordering::SeqCst` should be used.
-    /// Using `Ordering::Relaxed` will trigger a validation warning.
+    /// Callers derive `ord` from `AccessKind`: acquire for a volatile load, relaxed otherwise.
     pub fn get_field_atomic(&self, owner: TypeDescription, name: &str, ord: Ordering) -> Vec<u8> {
         // Resolve the layout before taking the data lock to avoid borrow re-entry.
         let field = self.layout.get_field(owner, name).expect("Field not found");
@@ -540,8 +539,7 @@ impl FieldStorage {
     /// protects a non-atomic memcpy fallback instead of a hardware atomic store.
     ///
     /// # Memory Ordering
-    /// For .NET volatile stores, `Ordering::Release` or `Ordering::SeqCst` should be used.
-    /// Using `Ordering::Relaxed` will trigger a validation warning.
+    /// Callers derive `ord` from `AccessKind`: release for a volatile store, relaxed otherwise.
     ///
     /// # Safety
     /// Any references in `value` must be valid for this field, retain their storage

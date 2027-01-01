@@ -12,6 +12,7 @@ use dotnet_types::{
 };
 use dotnet_utils::{
     ArenaId, ArgumentIndex, BorrowScopeOps, ByteOffset, LocalIndex, StackSlotIndex,
+    atomic::AccessKind,
 };
 use dotnet_value::{
     CLRString, StackValue,
@@ -367,13 +368,31 @@ pub trait RawMemoryOps<'gc>: BorrowScopeOps {
     /// `offset` is an absolute live address valid for the complete access. The
     /// caller must ensure synchronization and valid initialized representations.
     /// The `layout` must match the expected type of `value`.
+    unsafe fn write_unaligned_as(
+        &mut self,
+        origin: PointerOrigin<'gc>,
+        offset: ByteOffset,
+        value: StackValue<'gc>,
+        layout: &LayoutManager,
+        kind: AccessKind,
+    ) -> Result<(), MemoryAccessError>;
+
+    /// A plain (non-`volatile.`) [`Self::write_unaligned_as`].
+    ///
+    /// # Safety
+    ///
+    /// Same as [`Self::write_unaligned_as`].
+    #[inline]
     unsafe fn write_unaligned(
         &mut self,
         origin: PointerOrigin<'gc>,
         offset: ByteOffset,
         value: StackValue<'gc>,
         layout: &LayoutManager,
-    ) -> Result<(), MemoryAccessError>;
+    ) -> Result<(), MemoryAccessError> {
+        // SAFETY: F10.RawMemoryAccessValid — this method's `# Safety` contract is `write_unaligned_as`'s.
+        unsafe { self.write_unaligned_as(origin, offset, value, layout, AccessKind::Plain) }
+    }
 
     /// # Safety
     ///
@@ -382,37 +401,89 @@ pub trait RawMemoryOps<'gc>: BorrowScopeOps {
     /// `offset` is an absolute live address valid for the complete access. The
     /// caller must ensure synchronization and valid initialized representations.
     /// The `layout` must match the expected type stored at the location.
+    unsafe fn read_unaligned_as(
+        &self,
+        origin: PointerOrigin<'gc>,
+        offset: ByteOffset,
+        layout: &LayoutManager,
+        type_desc: Option<TypeDescription>,
+        kind: AccessKind,
+    ) -> Result<StackValue<'gc>, MemoryAccessError>;
+
+    /// A plain (non-`volatile.`) [`Self::read_unaligned_as`].
+    ///
+    /// # Safety
+    ///
+    /// Same as [`Self::read_unaligned_as`].
+    #[inline]
     unsafe fn read_unaligned(
         &self,
         origin: PointerOrigin<'gc>,
         offset: ByteOffset,
         layout: &LayoutManager,
         type_desc: Option<TypeDescription>,
-    ) -> Result<StackValue<'gc>, MemoryAccessError>;
+    ) -> Result<StackValue<'gc>, MemoryAccessError> {
+        // SAFETY: F10.RawMemoryAccessValid — this method's `# Safety` contract is `read_unaligned_as`'s.
+        unsafe { self.read_unaligned_as(origin, offset, layout, type_desc, AccessKind::Plain) }
+    }
 
     /// Safely writes raw bytes to a memory location.
     ///
     /// # Safety
     ///
     /// The caller must ensure that `offset` represents a valid memory location relative to `origin`.
+    unsafe fn write_bytes_as(
+        &mut self,
+        origin: PointerOrigin<'gc>,
+        offset: ByteOffset,
+        data: &[u8],
+        kind: AccessKind,
+    ) -> Result<(), MemoryAccessError>;
+
+    /// A plain (non-`volatile.`) [`Self::write_bytes_as`].
+    ///
+    /// # Safety
+    ///
+    /// Same as [`Self::write_bytes_as`].
+    #[inline]
     unsafe fn write_bytes(
         &mut self,
         origin: PointerOrigin<'gc>,
         offset: ByteOffset,
         data: &[u8],
-    ) -> Result<(), MemoryAccessError>;
+    ) -> Result<(), MemoryAccessError> {
+        // SAFETY: F10.RawMemoryAccessValid — this method's `# Safety` contract is `write_bytes_as`'s.
+        unsafe { self.write_bytes_as(origin, offset, data, AccessKind::Plain) }
+    }
 
     /// Safely reads raw bytes from a memory location.
     ///
     /// # Safety
     ///
     /// The caller must ensure that `offset` represents a valid memory location relative to `origin`.
+    unsafe fn read_bytes_as(
+        &self,
+        origin: PointerOrigin<'gc>,
+        offset: ByteOffset,
+        dest: &mut [u8],
+        kind: AccessKind,
+    ) -> Result<(), MemoryAccessError>;
+
+    /// A plain (non-`volatile.`) [`Self::read_bytes_as`].
+    ///
+    /// # Safety
+    ///
+    /// Same as [`Self::read_bytes_as`].
+    #[inline]
     unsafe fn read_bytes(
         &self,
         origin: PointerOrigin<'gc>,
         offset: ByteOffset,
         dest: &mut [u8],
-    ) -> Result<(), MemoryAccessError>;
+    ) -> Result<(), MemoryAccessError> {
+        // SAFETY: F10.RawMemoryAccessValid — this method's `# Safety` contract is `read_bytes_as`'s.
+        unsafe { self.read_bytes_as(origin, offset, dest, AccessKind::Plain) }
+    }
 
     /// Atomically compares and exchanges a value in memory.
     ///

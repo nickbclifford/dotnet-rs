@@ -1,3 +1,5 @@
+#[cfg(test)]
+use crate::stack::raw_memory_ops_impl::access_log;
 use crate::{
     StepResult,
     instructions::{
@@ -14,10 +16,9 @@ use crate::{
             VmResolutionOps, VmStackOps,
         },
     },
-    sync::Ordering as AtomicOrdering,
 };
 use dotnet_types::{generics::GenericLookup, members::FieldDescription};
-use dotnet_utils::ByteOffset;
+use dotnet_utils::{ByteOffset, atomic::AccessKind};
 use dotnet_value::{
     object::{CTSValue, ValueType},
     pointer::ManagedPtrInfo,
@@ -178,11 +179,7 @@ pub fn ldfld(ctx: &mut VesContext<'_, '_>, param0: &FieldSource, volatile: bool)
     let name = &field.field().name;
     let t = dotnet_vm_ops::vm_try!(res_ctx.get_field_type(field));
 
-    let _ordering = if volatile {
-        AtomicOrdering::SeqCst
-    } else {
-        AtomicOrdering::Acquire
-    };
+    let kind = AccessKind::from_volatile_prefix(volatile);
 
     if let StackValue::ObjectRef(ObjectRef(Some(h))) = &parent
         && field
@@ -224,11 +221,12 @@ pub fn ldfld(ctx: &mut VesContext<'_, '_>, param0: &FieldSource, volatile: bool)
     // SAFETY: F1.GcHandleRooted; F10.RawMemoryAccessValid — `get_ptr_info` identifies the live parent storage, and the resolved field layout
     // supplies an in-bounds field offset and the representation read here.
     let value = match unsafe {
-        ctx.read_unaligned(
+        ctx.read_unaligned_as(
             origin.clone(),
             offset,
             field_layout.declared_layout(),
             Some(target_type),
+            kind,
         )
     } {
         Ok(v) => v,
@@ -275,11 +273,7 @@ pub fn stfld(ctx: &mut VesContext<'_, '_>, param0: &FieldSource, volatile: bool)
     let name = &field.field().name;
     let _t = dotnet_vm_ops::vm_try!(res_ctx.get_field_type(field));
 
-    let _ordering = if volatile {
-        AtomicOrdering::SeqCst
-    } else {
-        AtomicOrdering::Release
-    };
+    let kind = AccessKind::from_volatile_prefix(volatile);
 
     let layout = dotnet_vm_ops::vm_try!(instance_field_layout_cached(field.parent, &res_ctx));
     let field_layout = layout.get_field(field.parent, name.as_ref()).expect(
@@ -295,11 +289,12 @@ pub fn stfld(ctx: &mut VesContext<'_, '_>, param0: &FieldSource, volatile: bool)
     // SAFETY: F1.GcHandleRooted; F10.RawMemoryAccessValid — `get_ptr_info` identifies the live parent storage, and the resolved field layout
     // supplies an in-bounds field offset; `write_unaligned` also applies the required write barrier.
     match unsafe {
-        ctx.write_unaligned(
+        ctx.write_unaligned_as(
             origin.clone(),
             offset,
             value,
             field_layout.declared_layout(),
+            kind,
         )
     } {
         Ok(_) => {}
@@ -404,11 +399,10 @@ pub(crate) fn static_field_leaf<'gc>(
                 .current_context()
                 .for_type_with_generics(field.parent, &generics);
             let name = &field.field().name;
-            let ordering = if volatile {
-                AtomicOrdering::SeqCst
-            } else {
-                AtomicOrdering::Acquire
-            };
+            let kind = AccessKind::from_volatile_prefix(volatile);
+            #[cfg(test)]
+            access_log::record(access_log::Transfer::StaticLoad, kind);
+            let ordering = kind.load_ordering();
 
             // Thread-safe path: use GlobalState.
             let (storage, _) = static_field_try!(static_field_storage(ctx, &field, &generics));
@@ -449,11 +443,10 @@ pub(crate) fn static_field_leaf<'gc>(
             let res_ctx = ctx
                 .current_context()
                 .for_type_with_generics(field.parent, &generics);
-            let ordering = if volatile {
-                AtomicOrdering::SeqCst
-            } else {
-                AtomicOrdering::Release
-            };
+            let kind = AccessKind::from_volatile_prefix(volatile);
+            #[cfg(test)]
+            access_log::record(access_log::Transfer::StaticStore, kind);
+            let ordering = kind.store_ordering();
 
             // Thread-safe path: use GlobalState.
             let (storage, _) = static_field_try!(static_field_storage(ctx, &field, &generics));

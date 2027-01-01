@@ -53,12 +53,6 @@ fn validate_ordering(ordering: Ordering, is_load: bool) {
             }
             _ => {}
         }
-
-        if ordering == Ordering::Relaxed {
-            tracing::warn!(
-                "Relaxed ordering used for atomic access. Ensure this is intentional (e.g., not for a .NET volatile field)."
-            );
-        }
     }
 }
 
@@ -273,6 +267,223 @@ impl_atomic_repr!(u8, AtomicU8);
 impl_atomic_repr!(u16, AtomicU16);
 impl_atomic_repr!(u32, AtomicU32);
 impl_atomic_repr!(u64, AtomicU64);
+
+/// Whether a guest access carries the `volatile.` prefix (ECMA-335 III.2.6).
+///
+/// Handlers pass this to the transfer instead of choosing an [`Ordering`]; the two
+/// methods below are the only mapping from the prefix to an ordering (I.12.6.7).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AccessKind {
+    #[default]
+    Plain,
+    Volatile,
+}
+
+impl AccessKind {
+    pub const fn from_volatile_prefix(volatile: bool) -> Self {
+        if volatile {
+            Self::Volatile
+        } else {
+            Self::Plain
+        }
+    }
+
+    /// A volatile read acquires; a plain read is relaxed.
+    pub const fn load_ordering(self) -> Ordering {
+        match self {
+            Self::Plain => Ordering::Relaxed,
+            Self::Volatile => Ordering::Acquire,
+        }
+    }
+
+    /// A volatile write releases; a plain write is relaxed.
+    pub const fn store_ordering(self) -> Ordering {
+        match self {
+            Self::Plain => Ordering::Relaxed,
+            Self::Volatile => Ordering::Release,
+        }
+    }
+}
+
+/// The integer representation of a native word.
+#[cfg(target_pointer_width = "64")]
+pub type NativeWord = u64;
+/// The integer representation of a native word.
+#[cfg(target_pointer_width = "32")]
+pub type NativeWord = u32;
+
+/// Loads one scalar. In the `multithreading` build an aligned load is one atomic
+/// instruction of the scalar's width (ECMA-335 I.12.6.6); an unaligned load, and every
+/// load in the single-threaded build, is a plain copy.
+///
+/// # Safety
+///
+/// `ptr` must be valid for a read of `size_of::<R>()` initialized bytes. If it is not
+/// aligned for `R`, no other thread may write those bytes during the call.
+#[inline]
+pub unsafe fn load_scalar<R: AtomicRepr>(ptr: *const u8, kind: AccessKind) -> R {
+    if is_ptr_aligned_to_field(ptr, size_of::<R>()) {
+        // SAFETY: F4.WidthAligned — `ptr` was just checked aligned for `R`, and this function's `# Safety` contract makes it readable for `R`'s size.
+        unsafe { R::load(ptr, kind.load_ordering()) }
+    } else {
+        // SAFETY: F10.RawMemoryAccessValid — this function's `# Safety` contract makes `ptr` readable for `R`'s size and excludes writers on this unaligned path.
+        unsafe { ptr.cast::<R>().read_unaligned() }
+    }
+}
+
+/// Stores one scalar; the counterpart of [`load_scalar`].
+///
+/// # Safety
+///
+/// `ptr` must be valid for a write of `size_of::<R>()` bytes. If it is not aligned for
+/// `R`, no other thread may access those bytes during the call.
+#[inline]
+pub unsafe fn store_scalar<R: AtomicRepr>(ptr: *mut u8, value: R, kind: AccessKind) {
+    if is_ptr_aligned_to_field(ptr, size_of::<R>()) {
+        // SAFETY: F4.WidthAligned — `ptr` was just checked aligned for `R`, and this function's `# Safety` contract makes it writable for `R`'s size.
+        unsafe { R::store(ptr, value, kind.store_ordering()) };
+    } else {
+        // SAFETY: F10.RawMemoryAccessValid — this function's `# Safety` contract makes `ptr` writable for `R`'s size and excludes other threads on this unaligned path.
+        unsafe { ptr.cast::<R>().write_unaligned(value) };
+    }
+}
+
+/// Loads one pointer-sized word as a pointer, keeping its provenance. Aligned loads in
+/// the `multithreading` build are one atomic instruction; see [`load_scalar`].
+///
+/// # Safety
+///
+/// `slot` must be valid for a read of one initialized pointer-sized word. If it is not
+/// pointer-aligned, no other thread may write those bytes during the call.
+#[inline]
+pub unsafe fn load_pointer_word(slot: *const u8, kind: AccessKind) -> *mut u8 {
+    #[cfg(feature = "multithreading")]
+    if is_ptr_aligned_to_field(slot, align_of::<AtomicPtr<u8>>()) {
+        // SAFETY: F4.WidthAligned — `slot` was just checked pointer-aligned, and this function's `# Safety` contract makes it a readable, initialized pointer-sized word.
+        let atomic = unsafe { AtomicPtr::from_ptr(slot.cast_mut().cast::<*mut u8>()) };
+        return atomic.load(kind.load_ordering());
+    }
+    let _ = kind;
+    // SAFETY: F10.RawMemoryAccessValid — this function's `# Safety` contract makes `slot` readable for one pointer and excludes writers on this path.
+    unsafe { slot.cast::<*mut u8>().read_unaligned() }
+}
+
+/// Stores one pointer-sized word as a pointer; the counterpart of [`load_pointer_word`].
+///
+/// # Safety
+///
+/// `slot` must be valid for a write of one pointer-sized word. If it is not
+/// pointer-aligned, no other thread may access those bytes during the call.
+#[inline]
+pub unsafe fn store_pointer_word(slot: *mut u8, value: *mut u8, kind: AccessKind) {
+    #[cfg(feature = "multithreading")]
+    if is_ptr_aligned_to_field(slot, align_of::<AtomicPtr<u8>>()) {
+        // SAFETY: F4.WidthAligned — `slot` was just checked pointer-aligned, and this function's `# Safety` contract makes it a writable pointer-sized word.
+        let atomic = unsafe { AtomicPtr::from_ptr(slot.cast::<*mut u8>()) };
+        atomic.store(value, kind.store_ordering());
+        return;
+    }
+    let _ = kind;
+    // SAFETY: F10.RawMemoryAccessValid — this function's `# Safety` contract makes `slot` writable for one pointer and excludes other threads on this path.
+    unsafe { slot.cast::<*mut u8>().write_unaligned(value) };
+}
+
+/// Copies `dest.len()` bytes out of guest storage. A 1, 2, 4 or 8 byte range aligned to
+/// its own size moves as one scalar, as [`load_scalar`] does; a pointer-sized range
+/// moves as a pointer so that a reference keeps its provenance. Every other range is a
+/// plain copy.
+///
+/// # Safety
+///
+/// `src` must be valid for a read of `dest.len()` initialized bytes that do not overlap
+/// `dest`. Unless the range moves as one aligned scalar, no other thread may write it
+/// during the call.
+#[inline]
+pub unsafe fn load_bytes(src: *const u8, dest: &mut [u8], kind: AccessKind) {
+    let out = dest.as_mut_ptr();
+    match dest.len() {
+        n if n == size_of::<*mut u8>() => {
+            // SAFETY: F10.RawMemoryAccessValid — the range is one pointer-sized word, which this function's `# Safety` contract makes readable under `load_pointer_word`'s terms.
+            let word = unsafe { load_pointer_word(src, kind) };
+            // SAFETY: F10.RawMemoryAccessValid — `dest` is exactly one pointer wide (matched above); `write_unaligned` needs no alignment.
+            unsafe { out.cast::<*mut u8>().write_unaligned(word) };
+        }
+        1 => {
+            // SAFETY: F10.RawMemoryAccessValid — the range is one byte, readable per this function's `# Safety` contract.
+            let value = unsafe { load_scalar::<u8>(src, kind) };
+            // SAFETY: F10.RawMemoryAccessValid — `dest` is exactly one byte (matched above).
+            unsafe { out.write(value) };
+        }
+        2 => {
+            // SAFETY: F10.RawMemoryAccessValid — the range is two bytes, readable per this function's `# Safety` contract under `load_scalar`'s terms.
+            let value = unsafe { load_scalar::<u16>(src, kind) };
+            // SAFETY: F10.RawMemoryAccessValid — `dest` is exactly two bytes (matched above); `write_unaligned` needs no alignment.
+            unsafe { out.cast::<u16>().write_unaligned(value) };
+        }
+        4 => {
+            // SAFETY: F10.RawMemoryAccessValid — the range is four bytes, readable per this function's `# Safety` contract under `load_scalar`'s terms.
+            let value = unsafe { load_scalar::<u32>(src, kind) };
+            // SAFETY: F10.RawMemoryAccessValid — `dest` is exactly four bytes (matched above); `write_unaligned` needs no alignment.
+            unsafe { out.cast::<u32>().write_unaligned(value) };
+        }
+        8 => {
+            // SAFETY: F10.RawMemoryAccessValid — the range is eight bytes, readable per this function's `# Safety` contract under `load_scalar`'s terms.
+            let value = unsafe { load_scalar::<u64>(src, kind) };
+            // SAFETY: F10.RawMemoryAccessValid — `dest` is exactly eight bytes (matched above); `write_unaligned` needs no alignment.
+            unsafe { out.cast::<u64>().write_unaligned(value) };
+        }
+        n => {
+            // SAFETY: F10.RawMemoryAccessValid — this function's `# Safety` contract makes `src` readable for `n` bytes that do not overlap `dest` and excludes writers.
+            unsafe { ptr::copy_nonoverlapping(src, out, n) };
+        }
+    }
+}
+
+/// Copies `src` into guest storage; the counterpart of [`load_bytes`].
+///
+/// # Safety
+///
+/// `dest` must be valid for a write of `src.len()` bytes that do not overlap `src`.
+/// Unless the range moves as one aligned scalar, no other thread may access it during
+/// the call.
+#[inline]
+pub unsafe fn store_bytes(dest: *mut u8, src: &[u8], kind: AccessKind) {
+    let input = src.as_ptr();
+    match src.len() {
+        n if n == size_of::<*mut u8>() => {
+            // SAFETY: F10.RawMemoryAccessValid — `src` is exactly one pointer wide (matched above); `read_unaligned` needs no alignment.
+            let word = unsafe { input.cast::<*mut u8>().read_unaligned() };
+            // SAFETY: F10.RawMemoryAccessValid — the range is one pointer-sized word, which this function's `# Safety` contract makes writable under `store_pointer_word`'s terms.
+            unsafe { store_pointer_word(dest, word, kind) };
+        }
+        1 => {
+            // SAFETY: F10.RawMemoryAccessValid — the range is one byte, writable per this function's `# Safety` contract.
+            unsafe { store_scalar::<u8>(dest, src[0], kind) };
+        }
+        2 => {
+            // SAFETY: F10.RawMemoryAccessValid — `src` is exactly two bytes (matched above); `read_unaligned` needs no alignment.
+            let value = unsafe { input.cast::<u16>().read_unaligned() };
+            // SAFETY: F10.RawMemoryAccessValid — the range is two bytes, writable per this function's `# Safety` contract under `store_scalar`'s terms.
+            unsafe { store_scalar(dest, value, kind) };
+        }
+        4 => {
+            // SAFETY: F10.RawMemoryAccessValid — `src` is exactly four bytes (matched above); `read_unaligned` needs no alignment.
+            let value = unsafe { input.cast::<u32>().read_unaligned() };
+            // SAFETY: F10.RawMemoryAccessValid — the range is four bytes, writable per this function's `# Safety` contract under `store_scalar`'s terms.
+            unsafe { store_scalar(dest, value, kind) };
+        }
+        8 => {
+            // SAFETY: F10.RawMemoryAccessValid — `src` is exactly eight bytes (matched above); `read_unaligned` needs no alignment.
+            let value = unsafe { input.cast::<u64>().read_unaligned() };
+            // SAFETY: F10.RawMemoryAccessValid — the range is eight bytes, writable per this function's `# Safety` contract under `store_scalar`'s terms.
+            unsafe { store_scalar(dest, value, kind) };
+        }
+        n => {
+            // SAFETY: F10.RawMemoryAccessValid — this function's `# Safety` contract makes `dest` writable for `n` bytes that do not overlap `src` and excludes other threads.
+            unsafe { ptr::copy_nonoverlapping(input, dest, n) };
+        }
+    }
+}
 
 /// Unified, width-typed atomic memory operations.
 pub trait AtomicAccess {

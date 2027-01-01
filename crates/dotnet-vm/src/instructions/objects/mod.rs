@@ -12,6 +12,7 @@ const OBJECT_IO_INLINE_BUFFER_SIZE: usize = 64;
 use dotnet_macros::dotnet_instruction;
 use dotnet_runtime_resolver::MethodTokenTarget;
 use dotnet_types::{WellKnown, comparer::decompose_type_source, members::MethodDescription};
+use dotnet_utils::atomic::AccessKind;
 use dotnet_value::{
     StackValue,
     layout::HasLayout,
@@ -188,8 +189,9 @@ pub fn new_object<'gc, T: VesOps<'gc>>(ctx: &mut T, ctor: &UserMethod) -> StepRe
     }
 }
 
-#[dotnet_instruction(LoadObject { param0 })]
-pub fn ldobj<'gc, T: VesOps<'gc>>(ctx: &mut T, param0: &MethodType) -> StepResult {
+#[dotnet_instruction(LoadObject { param0, volatile })]
+pub fn ldobj<'gc, T: VesOps<'gc>>(ctx: &mut T, param0: &MethodType, volatile: bool) -> StepResult {
+    let kind = AccessKind::from_volatile_prefix(volatile);
     let addr = vm_pop!(ctx);
 
     if addr.is_null() {
@@ -213,7 +215,7 @@ pub fn ldobj<'gc, T: VesOps<'gc>>(ctx: &mut T, param0: &MethodType) -> StepResul
 
     // SAFETY: F10.RawMemoryAccessValid — `get_ptr_context` decoded the source origin and offset, while `source_bytes` is
     // exactly the resolved type layout's size; `read_bytes` performs the storage bounds check.
-    if let Err(error) = unsafe { ctx.read_bytes(origin.clone(), offset, source_bytes) } {
+    if let Err(error) = unsafe { ctx.read_bytes_as(origin.clone(), offset, source_bytes, kind) } {
         if let Some(step) = crate::instructions::stale_frame_home(&origin, &error) {
             return step;
         }
@@ -232,8 +234,9 @@ pub fn ldobj<'gc, T: VesOps<'gc>>(ctx: &mut T, param0: &MethodType) -> StepResul
     StepResult::Continue
 }
 
-#[dotnet_instruction(StoreObject { param0 })]
-pub fn stobj<'gc, T: VesOps<'gc>>(ctx: &mut T, param0: &MethodType) -> StepResult {
+#[dotnet_instruction(StoreObject { param0, volatile })]
+pub fn stobj<'gc, T: VesOps<'gc>>(ctx: &mut T, param0: &MethodType, volatile: bool) -> StepResult {
+    let kind = AccessKind::from_volatile_prefix(volatile);
     let value = vm_pop!(ctx);
     let addr = vm_pop!(ctx);
 
@@ -253,7 +256,9 @@ pub fn stobj<'gc, T: VesOps<'gc>>(ctx: &mut T, param0: &MethodType) -> StepResul
     if layout.is_or_contains_refs() {
         // SAFETY: F10.RawMemoryAccessValid — `get_ptr_context` decoded the destination origin and offset, and the resolved
         // reference-bearing layout matches `value`; the callee checks bounds and records barriers.
-        if let Err(e) = unsafe { ctx.write_unaligned(origin.clone(), offset, value, &layout) } {
+        let written =
+            unsafe { ctx.write_unaligned_as(origin.clone(), offset, value, &layout, kind) };
+        if let Err(e) = written {
             return object_write_error(ctx, &origin, &e, true);
         }
     } else {
@@ -265,7 +270,7 @@ pub fn stobj<'gc, T: VesOps<'gc>>(ctx: &mut T, param0: &MethodType) -> StepResul
 
         // SAFETY: F10.RawMemoryAccessValid — `get_ptr_context` decoded the destination origin and offset, and `bytes` is
         // exactly the resolved non-reference layout's size; the callee performs bounds checks.
-        if let Err(error) = unsafe { ctx.write_bytes(origin.clone(), offset, bytes) } {
+        if let Err(error) = unsafe { ctx.write_bytes_as(origin.clone(), offset, bytes, kind) } {
             return object_write_error(ctx, &origin, &error, false);
         }
     }
