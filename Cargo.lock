@@ -648,6 +648,7 @@ dependencies = [
  "dotnet-utils",
  "dotnet-value",
  "dotnet-vm-ops",
+ "dotnetdll",
  "gc-arena",
  "loom",
  "slab",

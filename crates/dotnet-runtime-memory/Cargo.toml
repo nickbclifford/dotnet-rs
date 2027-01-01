@@ -34,4 +34,5 @@ bench-instrumentation = ["dep:dotnet-metrics", "dotnet-metrics/bench-instrumenta
 workspace = true
 
 [dev-dependencies]
+dotnetdll = { workspace = true }
 loom = { workspace = true }

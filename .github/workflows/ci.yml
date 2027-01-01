@@ -797,6 +797,68 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
+  # Raw memory access against a concurrent native writer. The crate's build graph includes
+  # dotnet-assemblies, whose build script needs the .NET SDK.
+  miri-runtime-memory:
+    name: Miri (dotnet-runtime-memory)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      MIRIFLAGS: "-Zmiri-tree-borrows -Zmiri-disable-isolation -Zmiri-ignore-leaks"
+      CI_DIAG_TOOLCHAIN: nightly-2026-12-29
+    steps:
+      - name: Start diagnostics budget
+        run: |
+          echo "CI_DIAG_DIR=$RUNNER_TEMP/ci-diagnostics" >> "$GITHUB_ENV"
+          echo "CI_DIAG_DEADLINE=$(( $(date +%s) + 20 * 60 - 180 ))" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/ci-diagnostics"
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-12-29
+          components: miri
+      - name: Setup .NET SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - uses: Swatinem/rust-cache@v2.8.2
+        id: rust-cache
+      - name: Record cache identity
+        run: echo "CI_DIAG_CACHE=rust-cache-hit=${{ steps.rust-cache.outputs.cache-hit }}" >> "$GITHUB_ENV"
+      - name: Miri sysroot setup
+        run: python3 scripts/ci_diagnostics.py run --phase setup --subphase miri-sysroot --case miri-sysroot --timeout 600 -- cargo +nightly-2026-12-29 miri setup
+      - name: Compile Miri tests
+        run: |
+          python3 scripts/ci_diagnostics.py run --phase compile --case runtime-memory-no-features --features no-features --timeout 900 -- \
+            cargo +nightly-2026-12-29 miri test -p dotnet-runtime-memory --lib --no-default-features --no-run
+          python3 scripts/ci_diagnostics.py run --phase compile --case runtime-memory-multithreading --features multithreading --timeout 900 -- \
+            cargo +nightly-2026-12-29 miri test -p dotnet-runtime-memory --lib --no-default-features --features multithreading --no-run
+      # The two atomic tests exist only with `multithreading`.
+      - name: Miri shared access regressions (no features)
+        run: |
+          python3 scripts/ci_diagnostics.py run --phase execute --case shared-access-no-features --features no-features --timeout 600 \
+            --require 'test result: ok. 2 passed; 0 failed; 0 ignored;' -- \
+            cargo +nightly-2026-12-29 miri test -p dotnet-runtime-memory --lib --no-default-features access::tests::plan46_ -- --test-threads=1
+      - name: Miri shared access regressions (multithreading)
+        run: |
+          python3 scripts/ci_diagnostics.py run --phase execute --case shared-access-multithreading --features multithreading --timeout 600 \
+            --require 'test result: ok. 4 passed; 0 failed; 0 ignored;' -- \
+            cargo +nightly-2026-12-29 miri test -p dotnet-runtime-memory --lib --no-default-features --features multithreading access::tests::plan46_ -- --test-threads=1
+      - name: Summarize diagnostics
+        if: always()
+        run: |
+          if [ -n "${CI_DIAG_DIR:-}" ] && [ -f scripts/ci_diagnostics.py ]; then
+            python3 scripts/ci_diagnostics.py summarize --outcome '${{ job.status }}' --title 'Miri (dotnet-runtime-memory)' >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Upload diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-diagnostics-miri-runtime-memory-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ci-diagnostics
+          if-no-files-found: warn
+          retention-days: 14
+
   # Each invocation is guarded.
   #
   # Matrix: configuration x group x shard. Hosted VM processes historically took
@@ -1450,6 +1512,7 @@ jobs:
       - miri-value
       - miri-frame-blocks
       - miri-owner-retention
+      - miri-runtime-memory
     steps:
       - name: Require every needed job to succeed
         env:

@@ -1740,6 +1740,218 @@ mod tests {
         };
     }
 
+    /// Runs `f` with an eight-byte aligned object and then with a `byte[8]`, each with its
+    /// allocation pointer as a native caller or an unmanaged alias would hold it.
+    fn plan46_object(
+        f: impl for<'gc> Fn(
+            &mut super::RawMemoryAccess<'_, 'gc>,
+            dotnet_utils::gc::GCHandle<'gc>,
+            dotnet_value::object::ObjectRef<'gc>,
+            *mut u8,
+        ),
+    ) {
+        use dotnet_types::{TypeDescription, generics::GenericLookup};
+        use dotnet_utils::{gc::GCHandle, sync::Arc};
+        use dotnet_value::object::{HeapStorage, Object, ObjectRef};
+        use dotnet_value::storage::FieldStorage;
+
+        type TestRoot = Rootable![()];
+        let arena = Arena::<TestRoot>::new(|_| ());
+        let _arena_id = dotnet_utils::sync::get_current_thread_id();
+        #[cfg(feature = "multithreading")]
+        let arena_handle = Box::into_raw(Box::new(ArenaHandle::new(_arena_id)));
+        arena.mutate(|mc, _| {
+            let gc = GCHandle::new(
+                mc,
+                #[cfg(feature = "multithreading")]
+                // SAFETY: F1.GcHandleRooted — The boxed arena handle remains live until after mutate returns.
+                unsafe {
+                    (&*arena_handle).as_inner()
+                },
+                #[cfg(feature = "memory-validation")]
+                _arena_id,
+            );
+            let layout = Arc::new(FieldLayoutManager {
+                fields: Default::default(),
+                total_size: 8,
+                alignment: 8,
+                gc_desc: GcDesc::default(),
+                has_ref_fields: false,
+            });
+            let storage = FieldStorage::new_aligned(layout, vec![0; 8]);
+            let base = storage.observe_data_base_for_pointer();
+            let obj = ObjectRef::new(
+                gc,
+                HeapStorage::Obj(Box::new(Object::new(
+                    TypeDescription::NULL,
+                    GenericLookup::default(),
+                    storage,
+                ))),
+            );
+            let heap = crate::heap::HeapManager::new();
+            let mut memory = super::RawMemoryAccess::new(&heap);
+            f(&mut memory, gc, obj, base);
+            // The same for the elements of a `byte[8]`, with the address a span holds.
+            let vector = dotnet_value::object::Vector::new(
+                dotnet_types::generics::ConcreteType::new(
+                    dotnet_types::resolution::ResolutionS::NULL,
+                    dotnetdll::prelude::BaseType::UInt8,
+                ),
+                dotnet_value::layout::ArrayLayoutManager {
+                    element_layout: Arc::new(dotnet_value::layout::LayoutManager::Scalar(
+                        dotnet_value::layout::Scalar::UInt8,
+                    )),
+                    length: 8,
+                },
+                vec![0; 8],
+            );
+            // SAFETY: F10.RawMemoryAccessValid — the address is only observed here; each test states the access it performs.
+            let base = unsafe { vector.raw_data_ptr() };
+            let array = ObjectRef::new(gc, HeapStorage::Vec(Box::new(vector)));
+            f(&mut memory, gc, array, base);
+        });
+        #[cfg(feature = "multithreading")]
+        // SAFETY: F10.RawAllocationOwnership — `arena_handle` came from `Box::into_raw` above and nothing uses it after `mutate` returned.
+        unsafe {
+            drop(Box::from_raw(arena_handle))
+        };
+    }
+
+    // Regressions for plan 46: an owner access borrows only the bytes it reads, so a
+    // writer that holds the allocation pointer can use the rest of the payload, or the
+    // same word atomically, at the same time. Run under Miri with Tree Borrows.
+    #[test]
+    fn plan46_read_bytes_during_adjacent_native_write() {
+        use std::sync::atomic::{AtomicPtr, Ordering};
+        plan46_object(|memory, _gc, obj, base| {
+            let slot = AtomicPtr::new(base.wrapping_add(4));
+            std::thread::scope(|scope| {
+                // SAFETY: F10.RawMemoryAccessValid — byte 4 is inside the live eight-byte payload, and the reader below touches bytes 0 through 3 only.
+                scope.spawn(|| unsafe { slot.load(Ordering::Relaxed).write(7) });
+                let mut dest = [0u8; 4];
+                // SAFETY: F10.RawMemoryAccessValid — the owner is passed, so the range is checked against its payload.
+                unsafe {
+                    memory
+                        .read_bytes(
+                            Some(crate::MemoryOwner::Local(obj)),
+                            dotnet_utils::ByteOffset::new(0),
+                            &mut dest,
+                        )
+                        .unwrap()
+                };
+                assert_eq!(dest, [0; 4]);
+            });
+        });
+    }
+
+    #[test]
+    fn plan46_write_bytes_during_adjacent_native_write() {
+        use std::sync::atomic::{AtomicPtr, Ordering};
+        plan46_object(|memory, gc, obj, base| {
+            let slot = AtomicPtr::new(base.wrapping_add(4));
+            std::thread::scope(|scope| {
+                // SAFETY: F10.RawMemoryAccessValid — byte 4 is inside the live eight-byte payload, and the writer below touches bytes 0 through 3 only.
+                scope.spawn(|| unsafe { slot.load(Ordering::Relaxed).write(7) });
+                // SAFETY: F10.RawMemoryAccessValid — the owner is passed, so the range is checked against its payload.
+                unsafe {
+                    memory
+                        .write_bytes(
+                            gc,
+                            Some(crate::MemoryOwner::Local(obj)),
+                            dotnet_utils::ByteOffset::new(0),
+                            &[1, 2, 3, 4],
+                        )
+                        .unwrap()
+                };
+            });
+            let mut all = [0u8; 8];
+            // SAFETY: F10.RawMemoryAccessValid — the owner is passed and both writers have finished.
+            unsafe {
+                memory
+                    .read_bytes(
+                        Some(crate::MemoryOwner::Local(obj)),
+                        dotnet_utils::ByteOffset::new(0),
+                        &mut all,
+                    )
+                    .unwrap()
+            };
+            assert_eq!(all, [1, 2, 3, 4, 7, 0, 0, 0]);
+        });
+    }
+
+    // Without `multithreading` the atomic operations are plain accesses.
+    #[cfg(feature = "multithreading")]
+    #[test]
+    fn plan46_owner_atomic_load_during_atomic_store() {
+        use std::sync::atomic::{AtomicPtr, Ordering};
+        plan46_object(|memory, _gc, obj, base| {
+            // A `byte[]` buffer has no word alignment, and an unaligned atomic is rejected.
+            if !base.cast::<u32>().is_aligned() {
+                return;
+            }
+            let slot = AtomicPtr::new(base);
+            std::thread::scope(|scope| {
+                // SAFETY: F4.WidthAligned — the payload is eight bytes, aligned to eight, and live for the scope; the other thread accesses the same word atomically at the same width.
+                scope.spawn(|| unsafe {
+                    store_atomic_with_unaligned_fallback(
+                        slot.load(Ordering::Relaxed),
+                        4,
+                        7,
+                        dotnet_utils::sync::Ordering::Release,
+                    )
+                });
+                // SAFETY: F10.RawMemoryAccessValid — the owner is passed, so the range is checked against its payload.
+                let v = unsafe {
+                    memory
+                        .load_atomic(
+                            Some(crate::MemoryOwner::Local(obj)),
+                            dotnet_utils::ByteOffset::new(0),
+                            4,
+                            dotnet_utils::sync::Ordering::Acquire,
+                        )
+                        .unwrap()
+                };
+                assert!(v == 0 || v == 7);
+            });
+        });
+    }
+
+    // Without `multithreading` the atomic operations are plain accesses.
+    #[cfg(feature = "multithreading")]
+    #[test]
+    fn plan46_ptr_atomic_load_during_atomic_store() {
+        use std::sync::atomic::{AtomicPtr, Ordering};
+        plan46_object(|memory, _gc, _obj, base| {
+            // A `byte[]` buffer has no word alignment, and an unaligned atomic is rejected.
+            if !base.cast::<u32>().is_aligned() {
+                return;
+            }
+            let slot = AtomicPtr::new(base);
+            std::thread::scope(|scope| {
+                // SAFETY: F4.WidthAligned — the payload is eight bytes, aligned to eight, and live for the scope; the other thread accesses the same word atomically at the same width.
+                scope.spawn(|| unsafe {
+                    store_atomic_with_unaligned_fallback(
+                        slot.load(Ordering::Relaxed),
+                        4,
+                        7,
+                        dotnet_utils::sync::Ordering::Release,
+                    )
+                });
+                // SAFETY: F4.WidthAligned — `base` addresses the live, aligned payload, and the writer stores atomically at the same width.
+                let v = unsafe {
+                    memory
+                        .load_atomic_ptr(
+                            std::ptr::NonNull::new(base).unwrap(),
+                            4,
+                            dotnet_utils::sync::Ordering::Acquire,
+                        )
+                        .unwrap()
+                };
+                assert!(v == 0 || v == 7);
+            });
+        });
+    }
+
     /// `check_bounds` is the gate used by `compare_exchange_atomic` to detect
     /// out-of-bounds accesses.  These tests confirm it produces the correct
     /// `MemoryAccessError::BoundsCheck` payload that gets wrapped into

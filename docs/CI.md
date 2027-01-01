@@ -13,7 +13,7 @@ earlier one.
 
 | Layer | When it runs | What it covers |
 |---|---|---|
-| Fast core | Every push and PR to `main`/`master` | Source policy and doc lint, format, provenance lints, the Loom models, clippy and native tests over the shared feature matrix, the net11.0 runtime-async fixtures (`test-net11`), release-profile clippy (`clippy-release`), build-script probes, fixtures, and the library Miri jobs (`miri-value`, `miri-frame-blocks`, `miri-owner-retention`). The `fast-core` job aggregates them. |
+| Fast core | Every push and PR to `main`/`master` | Source policy and doc lint, format, provenance lints, the Loom models, clippy and native tests over the shared feature matrix, the net11.0 runtime-async fixtures (`test-net11`), release-profile clippy (`clippy-release`), build-script probes, fixtures, and the library Miri jobs (`miri-value`, `miri-frame-blocks`, `miri-owner-retention`, `miri-runtime-memory`). The `fast-core` job aggregates them. |
 | Selected deep | Push and PR, after `fast-core` succeeds, only for lanes `select-deep` chooses | VM Miri (`miri-cross-arena`, pointer controls) and `fuzz-corpus-replay`. The `deep-safety` job aggregates them. |
 | Full sweep | `ci.yml` nightly cron and `workflow_dispatch` with `full: true`; the advisory workflows on their own schedules | Every deep lane, the pointer controls as singletons, plus the advisory Miri, fuzz and Valgrind workflows. |
 
@@ -63,7 +63,7 @@ files and fails on drift.
 | `build-script-regression` | `scripts/check_build_script_regressions.sh` |
 | `build-fixtures` | `xtask fixtures` (output path and cache key) |
 | `test-net11` | `crates/dotnet-cli/tests/fixtures_net11/` and `NET11_FIXTURE_LANE` in `crates/dotnet-build-tools/src/lib.rs`; the job builds the lane with `xtask fixtures build-net11` and runs the `net11_` tests in the multithreading and no-features builds. It is the only job with the 11.x SDK; elsewhere those tests are ignored |
-| `miri-value`, `miri-frame-blocks`, `miri-owner-retention` | Selectors and `--require` counts in the job steps in `ci.yml` |
+| `miri-value`, `miri-frame-blocks`, `miri-owner-retention`, `miri-runtime-memory` | Selectors and `--require` counts in the job steps in `ci.yml` |
 | `miri-cross-arena` | The job's `include` list in `ci.yml`; `scripts/tests/test_ci_cross_arena_manifest.py` checks it |
 | `miri-pointer-batches`, `miri-pointer-controls` | `expected_controls` in `scripts/pointer_provenance.sh` (`bash scripts/pointer_provenance.sh list`) |
 | `fuzz-corpus-replay` | Tracked corpora and `scripts/replay_fuzz_corpus.py`; see [FUZZING.md](FUZZING.md#blocking-corpus-regression) |
@@ -84,6 +84,7 @@ observations, not runtime guarantees.
 | `select-deep`, `fast-core`, `deep-safety` | 5 min | Git diff and result aggregation only |
 | `loom`, `clippy`, `miri-value`, `miri-frame-blocks`, `miri-owner-retention`, `fuzz-corpus-replay` | 15 min | Small library suites or `-runs=0` replays |
 | `build-script-regression` | 20 min | Several clean builds |
+| `miri-runtime-memory` | 20 min | Small library suite whose build graph runs the `dotnet-assemblies` build script; no hosted sample yet |
 | `clippy-release` | 20 min | Release-profile workspace build per configuration |
 | `provenance-lints` | 30 min | Whole-workspace builds per configuration |
 | `test-net11` | 30 min | Two `dotnet-cli` test builds and 41 short fixtures |
