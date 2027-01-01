@@ -195,6 +195,87 @@ change smaller than a step; in 20 wall-time pairs every program but `ef_inmemory
 (−3.8%) changed by less than 0.1%. `static_fields` is a Criterion benchmark with no
 fixture process and was not measured.
 
+## Lock policy measurement
+
+Throwaway builds of `cf256b52`, not committed. Whole processes of the release CLI,
+`multithreading` build, four binaries interleaved with the order rotated each round, 20
+rounds per program. The four are the unmodified build, a second copy of it as the
+repeat baseline, policy A and policy B.
+
+- **A** takes one global `parking_lot::Mutex` around the byte transfer in the heap,
+  unmanaged, static and frame-home arms of `read_unaligned` and `write_unaligned`, in
+  `load_home`, `store_home` and the static leaf. Transient storage takes none.
+- **B** adds an `exposed` flag to each object, static block and home block, set only by
+  `conv.u`. Unexposed storage reads the flag and takes no mutex; exposed storage and
+  every `Unmanaged` address take it. B's mutex is held from before the bounds checks
+  to after the decode, longer than A's.
+
+Interlocked operations and block copies take no lock in either build.
+
+The programs are the process fixtures of `heap_access`, `memory`, `unsafe_buffer`,
+`linq_pipeline` and `ef_inmemory`, and seven written for this measurement:
+
+| Program | What it runs |
+|---|---|
+| `StaticLoop` | 1,000,000 iterations of a static `int` load and store and a `long` add. It stands in for `static_fields`, which has no fixture process |
+| `HomedRef` | 2,000,000 iterations on a local passed once by `ref`: homed, never exposed |
+| `HomedPtr` | 2,000,000 iterations reading `*p` and writing `x` after `int* p = &x`: exposed |
+| `Workers1`, `2`, `4` | That many threads, each with its own `int[64]`, 2,000,000 element reads and writes each |
+| `Workers4Exposed` | `Workers4` with one `fixed` block on each array first, so B's flag is set |
+
+Change in median wall time against the unmodified build, then the median and range of
+the change within a round. The change in CPU time is within 1.0 point of the
+wall-time change in every cell but B on `Workers4Exposed` (+97.3% CPU). The load average was 1.4 at the start and 5.5 at the end; another
+project's build was running.
+
+| Program | Base ms | Repeat | A | B |
+|---|---:|---:|---:|---:|
+| `heap_access` | 294.0 | −0.1%, −0.4% (−6.2 to +2.3) | +1.8%, +1.6% (−2.2 to +3.9) | +0.6%, +0.7% (−3.3 to +4.7) |
+| `memory` | 234.9 | −0.2%, −0.6% (−4.7 to +3.9) | +2.5%, +2.0% (−1.4 to +6.3) | +0.4%, +0.3% (−3.1 to +2.9) |
+| `unsafe_buffer` | 201.5 | −0.5%, +0.5% (−2.4 to +8.4) | +2.2%, +0.9% (−1.1 to +5.8) | +0.9%, +0.3% (−1.3 to +7.5) |
+| `linq_pipeline` | 267.8 | +0.5%, +0.1% (−3.6 to +9.9) | +2.3%, +2.3% (−1.7 to +7.2) | −1.5%, −1.9% (−5.3 to +3.6) |
+| `ef_inmemory` | 1428.8 | +1.1%, +0.5% (−7.1 to +17.5) | +5.4%, +1.6% (−1.9 to +14.4) | +0.3%, +0.6% (−10.2 to +12.0) |
+| `StaticLoop` | 1476.0 | +3.1%, +3.3% (−1.2 to +5.2) | +1.6%, +1.4% (−3.6 to +2.7) | +0.3%, +0.3% (−3.9 to +2.2) |
+| `HomedRef` | 695.5 | −0.9%, −1.0% (−7.4 to +1.6) | +2.9%, +2.7% (−3.4 to +11.0) | +0.1%, −0.0% (−6.0 to +13.1) |
+| `HomedPtr` | 732.1 | −0.3%, −0.2% (−4.1 to +10.1) | +3.2%, +3.1% (−1.1 to +8.8) | +1.7%, +2.2% (−1.4 to +7.7) |
+| `Workers1` | 1174.1 | −0.6%, −0.5% (−1.7 to +1.6) | +3.2%, +3.6% (+0.6 to +6.0) | +1.6%, +1.8% (−1.2 to +4.1) |
+| `Workers2` | 1270.7 | −0.5%, −0.5% (−4.2 to +1.4) | +4.4%, +4.7% (+3.4 to +8.3) | −0.9%, −1.3% (−4.8 to +0.2) |
+| `Workers4` | 1425.2 | −0.8%, −0.5% (−12.9 to +4.4) | +19.3%, +20.3% (+3.4 to +22.9) | +0.5%, +0.9% (−7.8 to +9.3) |
+| `Workers4Exposed` | 1392.0 | +0.4%, +0.4% (−1.8 to +3.1) | +21.0%, +20.9% (+17.3 to +23.9) | +102.2%, +102.1% (+98.6 to +107.3) |
+
+The repeat baseline of `StaticLoop` is 3% slower than the first copy of the same
+binary in this run and in an earlier one (+3.8%), so that program cannot show a change
+below about 4%.
+
+How long the mutex is held decides the contended cost. Two other builds of A, 20 and
+12 rounds:
+
+| Build of A | `Workers2` | `Workers4` |
+|---|---:|---:|
+| Lock and unlock before the access, nothing held | +6.5% | +6.3% |
+| Held around the byte transfer (the table above) | +4.4% | +19.3% |
+| Held from before the bounds checks to after the decode | +6.3%, +7.5% | +97.3%, +97.1% |
+
+B's `Workers4Exposed` figure comes from the widest hold. With the hold A uses it should
+cost what A does on that program, about 21%; that build was not made.
+
+**Result: policy B.** B is within the 20% budget on every workload the plan lists. A
+held around the byte transfer only is at the limit with four workers (+19.3% by
+medians, +20.3% by rounds), and the step from two workers to four (+4.4% to +19.3%)
+says it is over with more. Storage that is exposed and written by four threads costs
+the same under B as under A.
+
+Limits of the measurement:
+
+- B's flag is set only by `conv.u`. Pinned handles, marshalled arguments, spans and
+  CoreLib's own `fixed` blocks do not set it here, so the real policy will lock more
+  storage than this build did. How much more is not measured.
+- B looks up the frame a second time for each byref access to a frame home.
+- The five fixtures are Debug IL and the seven new programs Release IL.
+- A first build of the narrow A deadlocked: `store_home` held the mutex and called
+  `write_to_unmanaged`, which took it again. The guard in slice 2 must be acquired at
+  one level only.
+
 ## Miri stops on mixed-width atomic stores
 
 With slice 1, `safe_api_tests::owned_origin_typed_access_checks_complete_range` makes

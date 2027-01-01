@@ -1,8 +1,8 @@
 # Shared raw-memory access
 
 **Status:** In progress. Slice 1 is implemented with the gaps listed under
-[Slices](#slices). Slices 2 to 5 wait for the [lock policy](#choose-the-lock-policy)
-measurement against the 20% budget. The design was revised after two reviews.
+[Slices](#slices). The [lock policy](#choose-the-lock-policy)
+is B, chosen by measurement; slices 2 to 5 are not started. The design was revised after two reviews.
 
 **Outcome:** Within one VM, two guest threads that access the same field, array element,
 static or address-taken local, one through a managed byref and one through its address
@@ -275,6 +275,20 @@ The budget is a 20% slowdown in interleaved wall time on each of those workloads
 is, take B and add its escape audit to slice 2. If neither is,
 [ask](#ask-the-maintainer-only-if).
 
+**Measured 2027-01-01: policy B**
+([numbers](evidence/46-shared-memory-access.md#lock-policy-measurement)). B is within
+2.2% on every listed workload. A is within 5.4% on one thread and +19.3% to +20.3% with
+four workers on independent arrays when the mutex is held around the byte transfer
+only, and +97% when it is also held across the bounds checks and the decode. Two
+consequences for slice 2:
+
+- Hold the mutex for the byte transfer and nothing else. Check bounds before taking it
+  and decode after releasing it.
+- Four threads writing storage that has been exposed pay A's cost under B, about 21%
+  with the narrow hold. The flag is sticky, so the escape audit should separate
+  addresses that leave the VM's control from `fixed` blocks in CoreLib whose pointer
+  provably does not outlive the block.
+
 ### Preserve guest semantics
 
 - ECMA-335 I.12.6.6 requires atomic access to properly aligned locations up to a
@@ -333,7 +347,8 @@ is, take B and add its escape audit to slice 2. If neither is,
      so the pinned nightly moved to nightly-2026-12-29 with this slice.
      [Cost](evidence/46-shared-memory-access.md#slice-1-cost): within 1.1% on eight
      programs.
-2. **Order scalar access.** After the lock policy is chosen. Add `TransferLock`, the
+2. **Order scalar access.** Policy B: add the `exposed` flag and its escape audit.
+   Add `TransferLock`, the
    guard, the debug checks and the published views for scalar paths: plain, volatile
    and Interlocked operations on heap, static and frame-home storage, direct static
    access, and the three scalar rows of the checklist. Restructure
@@ -395,7 +410,7 @@ Slice 1 depends on none of these.
    [the lock policy](#choose-the-lock-policy). If neither policy fits, the remaining
    option is to stop after slice 1 and document guest races through raw addresses as a
    host data race.
-2. **Policy A or B** follows from the numbers and the budget.
+2. **Decided: policy B**, from the numbers and the budget.
 3. **Large copies.** Reference-free block operations release the lock between chunks.
    A traced move holds it for the whole move, as it must finish in one poll, and other
    threads' transfers wait for it.
