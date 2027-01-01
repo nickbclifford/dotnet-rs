@@ -281,7 +281,7 @@ impl<'gc> HeapStorage<'gc> {
     }
 
     /// Invokes `f` with the payload base and length, without constructing a slice over
-    /// the payload. See [`FieldStorage::with_data_block`].
+    /// the payload. See [`crate::storage::FieldStorage::with_data_block`].
     pub fn with_data_block<T>(&self, f: impl FnOnce(*const u8, usize) -> T) -> T {
         match self {
             HeapStorage::Vec(v) => f(v.storage.as_ptr(), v.storage.len()),
