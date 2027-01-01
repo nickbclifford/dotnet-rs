@@ -11,8 +11,8 @@ from `conv.u`, pass under Miri with Tree Borrows for each storage kind. The thre
 library [reproductions](evidence/46-shared-memory-access.md) report two data races
 before slice 1 and none after it.
 
-**Dependencies:** [Plan 45](45-collector-raw-tracing.md) has CI confirmation open.
-Slice 1 edits the field accessors that plan introduced, so start after it is confirmed.
+**Dependencies:** none. [Plan 45](45-collector-raw-tracing.md), whose field accessors
+slice 1 edits, is complete.
 
 ## Problem
 
