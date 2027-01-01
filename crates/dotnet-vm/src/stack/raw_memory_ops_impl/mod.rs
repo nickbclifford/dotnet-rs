@@ -38,6 +38,19 @@ fn checked_window(
     }
 }
 
+/// Check an access against an inline storage block and return the address of its first
+/// byte, derived from the block's allocation pointer. No reference to the block is formed,
+/// so bytes outside the returned range stay usable by a concurrent accessor.
+fn checked_slot(
+    base: *mut u8,
+    len: usize,
+    offset: ByteOffset,
+    size: usize,
+) -> Result<NonNull<u8>, MemoryAccessError> {
+    let range = checked_window(offset, size, len)?;
+    Ok(NonNull::new(base.wrapping_add(range.start)).expect("inline storage base is non-null"))
+}
+
 impl VesContext<'_, '_> {
     /// Native-int indirect access to a byref variable transfers the full encoding,
     /// including its origin, not merely the machine word holding its cached address.
@@ -134,61 +147,70 @@ impl<'gc> VesContext<'_, 'gc> {
 
 /// # Safety
 ///
-/// `layout` must describe `value`, and the caller must keep the inline storage's
-/// GC borrow scope active for the duration of the write.
+/// `base` and `len` must describe a live inline storage block that the caller keeps
+/// locked for writing. `layout` must describe `value`, and the caller must keep the
+/// inline storage's GC borrow scope active for the duration of the write.
 unsafe fn write_to_inline_storage<'gc>(
     memory: &mut RawMemoryAccess<'_, 'gc>,
     gc: GCHandle<'gc>,
-    data: &mut [u8],
+    (base, len): (*mut u8, usize),
     offset: ByteOffset,
     value: StackValue<'gc>,
     layout: &LayoutManager,
 ) -> Result<(), MemoryAccessError> {
-    let range = checked_window(offset, layout.size().as_usize(), data.len())?;
-    // SAFETY: F10.RawMemoryAccessValid — `offset + layout.size()` was checked against `data.len()` above, so `.add` stays in `data`.
-    let ptr = unsafe { data.as_mut_ptr().add(range.start) };
-    // SAFETY: F10.RawMemoryAccessValid — `ptr` has `layout.size()` writable bytes in `data` (checked above); this function's
-    // `# Safety` covers the layout match and the GC borrow scope.
-    unsafe { memory.write_to_unmanaged(gc, ptr, value, layout) }
+    let ptr = checked_slot(base, len, offset, layout.size().as_usize())?;
+    // SAFETY: F10.RawMemoryAccessValid — `ptr` has `layout.size()` writable bytes in the block (checked above); this function's
+    // `# Safety` covers the block, the layout match and the GC borrow scope.
+    unsafe { memory.write_to_unmanaged(gc, ptr.as_ptr(), value, layout) }
 }
 
 /// # Safety
 ///
-/// The bytes selected by `layout` must be initialized for that layout, and the
+/// `base` and `len` must describe a live inline storage block that the caller keeps
+/// locked. The bytes selected by `layout` must be initialized for that layout, and the
 /// caller must keep the inline storage's GC borrow scope active for the read.
 unsafe fn read_from_inline_storage<'gc>(
     memory: &RawMemoryAccess<'_, 'gc>,
     gc: GCHandle<'gc>,
-    data: &[u8],
+    (base, len): (*const u8, usize),
     offset: ByteOffset,
     layout: &LayoutManager,
     type_desc: Option<TypeDescription>,
 ) -> Result<StackValue<'gc>, MemoryAccessError> {
-    let range = checked_window(offset, layout.size().as_usize(), data.len())?;
-    // SAFETY: F10.RawMemoryAccessValid — `offset + layout.size()` was checked against `data.len()` above, so `.add` stays in `data`.
-    let ptr = unsafe { data.as_ptr().add(range.start) };
-    // SAFETY: F10.RawMemoryAccessValid — `ptr` has `layout.size()` readable bytes in `data` (checked above); this function's
-    // `# Safety` covers initialization and the GC borrow scope.
-    unsafe { memory.read_value_internal(gc, ptr, None, layout, type_desc) }
+    let ptr = checked_slot(base.cast_mut(), len, offset, layout.size().as_usize())?;
+    // SAFETY: F10.RawMemoryAccessValid — `ptr` has `layout.size()` readable bytes in the block (checked above); this function's
+    // `# Safety` covers the block, initialization and the GC borrow scope.
+    unsafe { memory.read_value_internal(gc, ptr.as_ptr(), None, layout, type_desc) }
 }
 
-fn bounds_checked_slice_copy(
-    dest: &mut [u8],
+/// # Safety
+///
+/// `base` and `len` must describe a live inline storage block that the caller keeps
+/// locked for writing.
+unsafe fn write_inline_bytes(
+    (base, len): (*mut u8, usize),
     src: &[u8],
     offset: ByteOffset,
 ) -> Result<(), MemoryAccessError> {
-    let range = checked_window(offset, src.len(), dest.len())?;
-    dest[range].copy_from_slice(src);
+    let dest = checked_slot(base, len, offset, src.len())?;
+    // SAFETY: F10.RawMemoryAccessValid — `checked_slot` bounds the range in the block this
+    // function's `# Safety` describes; `src` is a separate shared borrow.
+    unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), dest.as_ptr(), src.len()) };
     Ok(())
 }
 
-fn bounds_checked_slice_read(
-    src: &[u8],
+/// # Safety
+///
+/// `base` and `len` must describe a live inline storage block that the caller keeps locked.
+unsafe fn read_inline_bytes(
+    (base, len): (*const u8, usize),
     dest: &mut [u8],
     offset: ByteOffset,
 ) -> Result<(), MemoryAccessError> {
-    let range = checked_window(offset, dest.len(), src.len())?;
-    dest.copy_from_slice(&src[range]);
+    let src = checked_slot(base.cast_mut(), len, offset, dest.len())?;
+    // SAFETY: F10.RawMemoryAccessValid — `checked_slot` bounds the range in the block this
+    // function's `# Safety` describes; `dest` is a separate exclusive borrow.
+    unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), dest.as_mut_ptr(), dest.len()) };
     Ok(())
 }
 
@@ -331,12 +353,19 @@ impl<'a, 'gc> RawMemoryOps<'gc> for VesContext<'a, 'gc> {
             }
             PointerOrigin::Static(metadata) => {
                 let storage = self.static_storage_for_metadata(&metadata)?;
-                storage.storage.with_data_mut(|data| {
+                storage.storage.with_data_block_mut(|base, len| {
                     let mut memory = RawMemoryAccess::new(&self.local.heap);
                     // SAFETY: F10.RawMemoryAccessValid — the static storage stays borrowed for the closure, the helper bounds-checks
                     // `offset` against it, and this function's caller guarantees `layout` matches.
                     unsafe {
-                        write_to_inline_storage(&mut memory, self.gc, data, offset, value, layout)
+                        write_to_inline_storage(
+                            &mut memory,
+                            self.gc,
+                            (base, len),
+                            offset,
+                            value,
+                            layout,
+                        )
                     }
                 })
             }
@@ -382,12 +411,19 @@ impl<'a, 'gc> RawMemoryOps<'gc> for VesContext<'a, 'gc> {
                 }
             }
             PointerOrigin::Transient(obj) => {
-                obj.instance_storage.with_data_mut(|data: &mut [u8]| {
+                obj.instance_storage.with_data_block_mut(|base, len| {
                     let mut memory = RawMemoryAccess::new(&self.local.heap);
                     // SAFETY: F10.RawMemoryAccessValid — the Transient owner's storage stays borrowed for the closure, the helper bounds-checks
                     // `offset` against it, and this function's caller guarantees `layout` matches.
                     unsafe {
-                        write_to_inline_storage(&mut memory, self.gc, data, offset, value, layout)
+                        write_to_inline_storage(
+                            &mut memory,
+                            self.gc,
+                            (base, len),
+                            offset,
+                            value,
+                            layout,
+                        )
                     }
                 })
             }
@@ -422,12 +458,19 @@ impl<'a, 'gc> RawMemoryOps<'gc> for VesContext<'a, 'gc> {
             }
             PointerOrigin::Static(metadata) => {
                 let storage = self.static_storage_for_metadata(&metadata)?;
-                storage.storage.with_data(|data| {
+                storage.storage.with_data_block(|base, len| {
                     let memory = RawMemoryAccess::new(&self.local.heap);
                     // SAFETY: F10.RawMemoryAccessValid — the static storage stays borrowed for the closure, the helper bounds-checks
                     // `offset` against it, and this function's caller guarantees `layout` matches.
                     unsafe {
-                        read_from_inline_storage(&memory, self.gc, data, offset, layout, type_desc)
+                        read_from_inline_storage(
+                            &memory,
+                            self.gc,
+                            (base, len),
+                            offset,
+                            layout,
+                            type_desc,
+                        )
                     }
                 })
             }
@@ -469,12 +512,19 @@ impl<'a, 'gc> RawMemoryOps<'gc> for VesContext<'a, 'gc> {
                     )
                 }
             }
-            PointerOrigin::Transient(obj) => obj.instance_storage.with_data(|data: &[u8]| {
+            PointerOrigin::Transient(obj) => obj.instance_storage.with_data_block(|base, len| {
                 let memory = RawMemoryAccess::new(&self.local.heap);
                 // SAFETY: F10.RawMemoryAccessValid — the Transient owner's storage stays borrowed for the closure, the helper bounds-checks
                 // `offset` against it, and this function's caller guarantees `layout` matches.
                 unsafe {
-                    read_from_inline_storage(&memory, self.gc, data, offset, layout, type_desc)
+                    read_from_inline_storage(
+                        &memory,
+                        self.gc,
+                        (base, len),
+                        offset,
+                        layout,
+                        type_desc,
+                    )
                 }
             }),
         }
@@ -498,9 +548,10 @@ impl<'a, 'gc> RawMemoryOps<'gc> for VesContext<'a, 'gc> {
             }
             PointerOrigin::Static(metadata) => {
                 let storage = self.static_storage_for_metadata(&metadata)?;
-                storage
-                    .storage
-                    .with_data_mut(|obj_data| bounds_checked_slice_copy(obj_data, data, offset))
+                storage.storage.with_data_block_mut(|base, len| {
+                    // SAFETY: F10.BorrowedStorageStable — the storage guard is held for the closure and the block is the one it protects.
+                    unsafe { write_inline_bytes((base, len), data, offset) }
+                })
             }
             PointerOrigin::Heap(owner) => {
                 let heap = &self.local.heap;
@@ -533,9 +584,12 @@ impl<'a, 'gc> RawMemoryOps<'gc> for VesContext<'a, 'gc> {
                     )
                 }
             }
-            PointerOrigin::Transient(obj) => obj
-                .instance_storage
-                .with_data_mut(|obj_data| bounds_checked_slice_copy(obj_data, data, offset)),
+            PointerOrigin::Transient(obj) => {
+                obj.instance_storage.with_data_block_mut(|base, len| {
+                    // SAFETY: F10.BorrowedStorageStable — the storage guard is held for the closure and the block is the one it protects.
+                    unsafe { write_inline_bytes((base, len), data, offset) }
+                })
+            }
         }
     }
 
@@ -557,9 +611,10 @@ impl<'a, 'gc> RawMemoryOps<'gc> for VesContext<'a, 'gc> {
             }
             PointerOrigin::Static(metadata) => {
                 let storage = self.static_storage_for_metadata(&metadata)?;
-                storage
-                    .storage
-                    .with_data(|obj_data| bounds_checked_slice_read(obj_data, dest, offset))
+                storage.storage.with_data_block(|base, len| {
+                    // SAFETY: F10.BorrowedStorageStable — the storage guard is held for the closure and the block is the one it protects.
+                    unsafe { read_inline_bytes((base, len), dest, offset) }
+                })
             }
             PointerOrigin::Heap(owner) => {
                 let heap = &self.local.heap;
@@ -589,9 +644,10 @@ impl<'a, 'gc> RawMemoryOps<'gc> for VesContext<'a, 'gc> {
                     )
                 }
             }
-            PointerOrigin::Transient(obj) => obj
-                .instance_storage
-                .with_data(|obj_data| bounds_checked_slice_read(obj_data, dest, offset)),
+            PointerOrigin::Transient(obj) => obj.instance_storage.with_data_block(|base, len| {
+                // SAFETY: F10.BorrowedStorageStable — the storage guard is held for the closure and the block is the one it protects.
+                unsafe { read_inline_bytes((base, len), dest, offset) }
+            }),
         }
     }
 
@@ -626,13 +682,11 @@ impl<'a, 'gc> RawMemoryOps<'gc> for VesContext<'a, 'gc> {
             }
             PointerOrigin::Static(metadata) => {
                 let storage = self.static_storage_for_metadata(&metadata)?;
-                storage.storage.with_data_mut(|data| {
-                    let range = checked_window(offset, size_of::<*mut u8>(), data.len())?;
-                    let slot = NonNull::new(data.as_mut_ptr().wrapping_add(range.start))
-                        .expect("static slot is non-null");
+                storage.storage.with_data_block_mut(|base, len| {
+                    let slot = checked_slot(base, len, offset, size_of::<*mut u8>())?;
                     let mut memory = RawMemoryAccess::new(&self.local.heap);
                     // SAFETY: F10.BorrowedStorageStable — the static storage guard remains held;
-                    // `checked_window` bounds the slot and the caller supplies an initialized object slot.
+                    // `checked_slot` bounds the slot and the caller supplies an initialized object slot.
                     unsafe { memory.object_atomic_ptr(slot, op) }
                 })
             }
@@ -645,15 +699,15 @@ impl<'a, 'gc> RawMemoryOps<'gc> for VesContext<'a, 'gc> {
                 // that the accessed bytes lie inside its home block.
                 unsafe { memory.object_atomic_ptr(slot, op) }
             }
-            PointerOrigin::Transient(obj) => obj.instance_storage.with_data_mut(|data| {
-                let range = checked_window(offset, size_of::<*mut u8>(), data.len())?;
-                let slot = NonNull::new(data.as_mut_ptr().wrapping_add(range.start))
-                    .expect("transient slot is non-null");
-                let mut memory = RawMemoryAccess::new(&self.local.heap);
-                // SAFETY: F10.BorrowedStorageStable — the transient owner's exclusive guard
-                // remains held; `checked_window` bounds the caller's initialized object slot.
-                unsafe { memory.object_atomic_ptr(slot, op) }
-            }),
+            PointerOrigin::Transient(obj) => {
+                obj.instance_storage.with_data_block_mut(|base, len| {
+                    let slot = checked_slot(base, len, offset, size_of::<*mut u8>())?;
+                    let mut memory = RawMemoryAccess::new(&self.local.heap);
+                    // SAFETY: F10.BorrowedStorageStable — the transient owner's exclusive guard
+                    // remains held; `checked_slot` bounds the caller's initialized object slot.
+                    unsafe { memory.object_atomic_ptr(slot, op) }
+                })
+            }
             PointerOrigin::Unmanaged => {
                 let mut memory = RawMemoryAccess::new(&self.local.heap);
                 // SAFETY: F10.RawMemoryAccessValid — The caller guarantees a valid unmanaged slot.
@@ -696,11 +750,9 @@ impl<'a, 'gc> RawMemoryOps<'gc> for VesContext<'a, 'gc> {
                 let storage = self
                     .static_storage_for_metadata(&metadata)
                     .map_err(CompareExchangeError::Bounds)?;
-                storage.storage.with_data_mut(|data| {
-                    let range = checked_window(offset, size, data.len())
+                storage.storage.with_data_block_mut(|base, len| {
+                    let abs_ptr = checked_slot(base, len, offset, size)
                         .map_err(CompareExchangeError::Bounds)?;
-                    let abs_ptr =
-                        NonNull::new(data[range].as_mut_ptr()).expect("static slot is non-null");
                     let mut memory = RawMemoryAccess::new(&self.local.heap);
                     // SAFETY: F10.BorrowedStorageStable — the write guard synchronizes
                     // the checked slot with field and byref accesses to this storage.
@@ -722,21 +774,19 @@ impl<'a, 'gc> RawMemoryOps<'gc> for VesContext<'a, 'gc> {
                     memory.compare_exchange_atomic_ptr(ptr, expected, new, size, success, failure)
                 }
             }
-            PointerOrigin::Transient(obj) => obj.instance_storage.with_data(|data| {
-                let base_ptr = data.as_ptr();
-                // SAFETY: F10.RawMemoryAccessValid — this function's caller guarantees `offset` (and width) lie within the
-                // Transient owner's storage; no bounds check is done here.
-                let abs_ptr = unsafe { base_ptr.add(offset.as_usize()) };
-                let abs_ptr = NonNull::new(abs_ptr.cast_mut())
-                    .expect("transient storage pointer must be non-null");
-                let mut memory = RawMemoryAccess::new(&self.local.heap);
-                // SAFETY: F10.RawMemoryAccessValid — `abs_ptr` lies within the Transient owner's storage, which stays borrowed for
-                // the closure (caller contract for range).
-                unsafe {
-                    memory
-                        .compare_exchange_atomic_ptr(abs_ptr, expected, new, size, success, failure)
-                }
-            }),
+            PointerOrigin::Transient(obj) => {
+                obj.instance_storage.with_data_block_mut(|base, len| {
+                    let abs_ptr = checked_slot(base, len, offset, size)
+                        .map_err(CompareExchangeError::Bounds)?;
+                    let mut memory = RawMemoryAccess::new(&self.local.heap);
+                    // SAFETY: F10.BorrowedStorageStable — the write guard is held for the closure and `checked_slot` bounds the slot in the Transient owner's storage.
+                    unsafe {
+                        memory.compare_exchange_atomic_ptr(
+                            abs_ptr, expected, new, size, success, failure,
+                        )
+                    }
+                })
+            }
             PointerOrigin::Unmanaged => {
                 let heap = &self.local.heap;
                 let mut memory = RawMemoryAccess::new(heap);
@@ -799,10 +849,8 @@ impl<'a, 'gc> RawMemoryOps<'gc> for VesContext<'a, 'gc> {
             }
             PointerOrigin::Static(metadata) => {
                 let storage = self.static_storage_for_metadata(&metadata)?;
-                storage.storage.with_data_mut(|data| {
-                    let range = checked_window(offset, size, data.len())?;
-                    let abs_ptr =
-                        NonNull::new(data[range].as_mut_ptr()).expect("static slot is non-null");
+                storage.storage.with_data_block_mut(|base, len| {
+                    let abs_ptr = checked_slot(base, len, offset, size)?;
                     let mut memory = RawMemoryAccess::new(&self.local.heap);
                     // SAFETY: F10.BorrowedStorageStable — the write guard synchronizes
                     // the checked slot with field and byref accesses to this storage.
@@ -817,18 +865,14 @@ impl<'a, 'gc> RawMemoryOps<'gc> for VesContext<'a, 'gc> {
                 // that the accessed bytes lie inside its home block.
                 unsafe { memory.exchange_atomic_ptr(ptr, value, size, ordering) }
             }
-            PointerOrigin::Transient(obj) => obj.instance_storage.with_data(|data| {
-                let base_ptr = data.as_ptr();
-                // SAFETY: F10.RawMemoryAccessValid — this function's caller guarantees `offset` (and width) lie within the
-                // Transient owner's storage; no bounds check is done here.
-                let abs_ptr = unsafe { base_ptr.add(offset.as_usize()) };
-                let abs_ptr = NonNull::new(abs_ptr.cast_mut())
-                    .expect("transient storage pointer must be non-null");
-                let mut memory = RawMemoryAccess::new(&self.local.heap);
-                // SAFETY: F10.RawMemoryAccessValid — `abs_ptr` lies within the Transient owner's storage, which stays borrowed for
-                // the closure (caller contract for range).
-                unsafe { memory.exchange_atomic_ptr(abs_ptr, value, size, ordering) }
-            }),
+            PointerOrigin::Transient(obj) => {
+                obj.instance_storage.with_data_block_mut(|base, len| {
+                    let abs_ptr = checked_slot(base, len, offset, size)?;
+                    let mut memory = RawMemoryAccess::new(&self.local.heap);
+                    // SAFETY: F10.BorrowedStorageStable — the write guard is held for the closure and `checked_slot` bounds the slot in the Transient owner's storage.
+                    unsafe { memory.exchange_atomic_ptr(abs_ptr, value, size, ordering) }
+                })
+            }
             PointerOrigin::Unmanaged => {
                 let heap = &self.local.heap;
                 let mut memory = RawMemoryAccess::new(heap);
@@ -885,10 +929,8 @@ impl<'a, 'gc> RawMemoryOps<'gc> for VesContext<'a, 'gc> {
             }
             PointerOrigin::Static(metadata) => {
                 let storage = self.static_storage_for_metadata(&metadata)?;
-                storage.storage.with_data_mut(|data| {
-                    let range = checked_window(offset, size, data.len())?;
-                    let abs_ptr =
-                        NonNull::new(data[range].as_mut_ptr()).expect("static slot is non-null");
+                storage.storage.with_data_block_mut(|base, len| {
+                    let abs_ptr = checked_slot(base, len, offset, size)?;
                     let mut memory = RawMemoryAccess::new(&self.local.heap);
                     // SAFETY: F10.BorrowedStorageStable — the write guard synchronizes
                     // the checked slot with field and byref accesses to this storage.
@@ -903,18 +945,14 @@ impl<'a, 'gc> RawMemoryOps<'gc> for VesContext<'a, 'gc> {
                 // that the accessed bytes lie inside its home block.
                 unsafe { memory.exchange_add_atomic_ptr(ptr, value, size, ordering) }
             }
-            PointerOrigin::Transient(obj) => obj.instance_storage.with_data(|data| {
-                let base_ptr = data.as_ptr();
-                // SAFETY: F10.RawMemoryAccessValid — this function's caller guarantees `offset` (and width) lie within the
-                // Transient owner's storage; no bounds check is done here.
-                let abs_ptr = unsafe { base_ptr.add(offset.as_usize()) };
-                let abs_ptr = NonNull::new(abs_ptr.cast_mut())
-                    .expect("transient storage pointer must be non-null");
-                let mut memory = RawMemoryAccess::new(&self.local.heap);
-                // SAFETY: F10.RawMemoryAccessValid — `abs_ptr` lies within the Transient owner's storage, which stays borrowed for
-                // the closure (caller contract for range).
-                unsafe { memory.exchange_add_atomic_ptr(abs_ptr, value, size, ordering) }
-            }),
+            PointerOrigin::Transient(obj) => {
+                obj.instance_storage.with_data_block_mut(|base, len| {
+                    let abs_ptr = checked_slot(base, len, offset, size)?;
+                    let mut memory = RawMemoryAccess::new(&self.local.heap);
+                    // SAFETY: F10.BorrowedStorageStable — the write guard is held for the closure and `checked_slot` bounds the slot in the Transient owner's storage.
+                    unsafe { memory.exchange_add_atomic_ptr(abs_ptr, value, size, ordering) }
+                })
+            }
             PointerOrigin::Unmanaged => {
                 let heap = &self.local.heap;
                 let mut memory = RawMemoryAccess::new(heap);
@@ -963,13 +1001,10 @@ impl<'a, 'gc> RawMemoryOps<'gc> for VesContext<'a, 'gc> {
             }
             PointerOrigin::Static(metadata) => {
                 let storage = self.static_storage_for_metadata(&metadata)?;
-                storage.storage.with_data(|data| {
-                    // SAFETY: F10.RawMemoryAccessValid — Static-field metadata keeps `offset` within this live storage.
-                    let abs_ptr = unsafe { data.as_ptr().add(offset.as_usize()) };
-                    let abs_ptr = NonNull::new(abs_ptr.cast_mut())
-                        .expect("static storage pointer must be non-null");
+                storage.storage.with_data_block(|base, len| {
+                    let abs_ptr = checked_slot(base.cast_mut(), len, offset, size)?;
                     let memory = RawMemoryAccess::new(&self.local.heap);
-                    // SAFETY: F10.BorrowedStorageStable — The read guard stabilizes storage, and the offset and width come from the by-ref operation.
+                    // SAFETY: F10.BorrowedStorageStable — The read guard stabilizes storage and `checked_slot` bounds the slot.
                     unsafe { memory.load_atomic_ptr(abs_ptr, size, ordering) }
                 })
             }
@@ -981,16 +1016,10 @@ impl<'a, 'gc> RawMemoryOps<'gc> for VesContext<'a, 'gc> {
                 // that the accessed bytes lie inside its home block.
                 unsafe { memory.load_atomic_ptr(ptr, size, ordering) }
             }
-            PointerOrigin::Transient(obj) => obj.instance_storage.with_data(|data| {
-                let base_ptr = data.as_ptr();
-                // SAFETY: F10.RawMemoryAccessValid — this function's caller guarantees `offset` (and width) lie within the
-                // Transient owner's storage; no bounds check is done here.
-                let abs_ptr = unsafe { base_ptr.add(offset.as_usize()) };
-                let abs_ptr = NonNull::new(abs_ptr.cast_mut())
-                    .expect("transient storage pointer must be non-null");
+            PointerOrigin::Transient(obj) => obj.instance_storage.with_data_block(|base, len| {
+                let abs_ptr = checked_slot(base.cast_mut(), len, offset, size)?;
                 let memory = RawMemoryAccess::new(&self.local.heap);
-                // SAFETY: F10.RawMemoryAccessValid — `abs_ptr` lies within the Transient owner's storage, which stays borrowed for
-                // the closure (caller contract for range).
+                // SAFETY: F10.BorrowedStorageStable — the read guard is held for the closure and `checked_slot` bounds the slot in the Transient owner's storage.
                 unsafe { memory.load_atomic_ptr(abs_ptr, size, ordering) }
             }),
             PointerOrigin::Unmanaged => {
@@ -1047,13 +1076,10 @@ impl<'a, 'gc> RawMemoryOps<'gc> for VesContext<'a, 'gc> {
             }
             PointerOrigin::Static(metadata) => {
                 let storage = self.static_storage_for_metadata(&metadata)?;
-                storage.storage.with_data_mut(|data| {
-                    // SAFETY: F10.RawMemoryAccessValid — Static-field metadata keeps `offset` within this live storage.
-                    let abs_ptr = unsafe { data.as_mut_ptr().add(offset.as_usize()) };
-                    let abs_ptr =
-                        NonNull::new(abs_ptr).expect("static storage pointer must be non-null");
+                storage.storage.with_data_block_mut(|base, len| {
+                    let abs_ptr = checked_slot(base, len, offset, size)?;
                     let mut memory = RawMemoryAccess::new(&self.local.heap);
-                    // SAFETY: F10.BorrowedStorageStable — The write guard stabilizes storage, and the offset and width come from the by-ref operation.
+                    // SAFETY: F10.BorrowedStorageStable — The write guard stabilizes storage and `checked_slot` bounds the slot.
                     unsafe { memory.store_atomic_ptr(abs_ptr, value, size, ordering) }
                 })
             }
@@ -1065,16 +1091,14 @@ impl<'a, 'gc> RawMemoryOps<'gc> for VesContext<'a, 'gc> {
                 // that the accessed bytes lie inside its home block.
                 unsafe { memory.store_atomic_ptr(ptr, value, size, ordering) }
             }
-            PointerOrigin::Transient(obj) => obj.instance_storage.with_data_mut(|data| {
-                let base_ptr = data.as_mut_ptr();
-                // SAFETY: F10.BorrowedStorageStable — Transient-field metadata keeps `offset` within this write-guarded storage.
-                let abs_ptr = unsafe { base_ptr.add(offset.as_usize()) };
-                let abs_ptr =
-                    NonNull::new(abs_ptr).expect("transient storage pointer must be non-null");
-                let mut memory = RawMemoryAccess::new(&self.local.heap);
-                // SAFETY: F10.BorrowedStorageStable — The write guard provides synchronized access for the by-ref width.
-                unsafe { memory.store_atomic_ptr(abs_ptr, value, size, ordering) }
-            }),
+            PointerOrigin::Transient(obj) => {
+                obj.instance_storage.with_data_block_mut(|base, len| {
+                    let abs_ptr = checked_slot(base, len, offset, size)?;
+                    let mut memory = RawMemoryAccess::new(&self.local.heap);
+                    // SAFETY: F10.BorrowedStorageStable — The write guard is held for the closure and `checked_slot` bounds the slot.
+                    unsafe { memory.store_atomic_ptr(abs_ptr, value, size, ordering) }
+                })
+            }
             PointerOrigin::Unmanaged => {
                 let heap = &self.local.heap;
                 let mut memory = RawMemoryAccess::new(heap);
@@ -1396,6 +1420,88 @@ mod safe_api_tests {
                     );
                 }
             }
+            // Integer atomics on inline storage check the slot before touching it.
+            // An in-range exchange on shared transient storage goes through the
+            // allocation pointer under the write guard.
+            let relaxed = dotnet_utils::sync::Ordering::Relaxed;
+            // Atomics need an aligned word, which plain `Vec<u8>` storage does not promise.
+            let transient_word = PointerOrigin::Transient(Arc::new(Object::new(
+                td,
+                GenericLookup::default(),
+                FieldStorage::new_aligned(fields.clone(), vec![0; 8]),
+            )));
+            // SAFETY: F10.RawMemoryAccessValid — offset four selects the final aligned word of this live eight-byte transient storage.
+            let previous = unsafe {
+                ctx.exchange_atomic(transient_word.clone(), 4usize.into(), 9, 4, relaxed)
+            }
+            .unwrap();
+            assert_eq!(previous, 0);
+            // SAFETY: F10.RawMemoryAccessValid — the same word, initialized by the exchange above.
+            let previous = unsafe {
+                ctx.exchange_add_atomic(transient_word.clone(), 4usize.into(), 1, 4, relaxed)
+            }
+            .unwrap();
+            assert_eq!(previous, 9);
+            // SAFETY: F10.RawMemoryAccessValid — the same word, still live.
+            let previous = unsafe {
+                ctx.compare_exchange_atomic(
+                    transient_word.clone(),
+                    4usize.into(),
+                    10,
+                    0,
+                    4,
+                    relaxed,
+                    relaxed,
+                )
+            };
+            assert_eq!(previous, Ok(10));
+            // SAFETY: F10.RawMemoryAccessValid — the same word, restored to zero above.
+            let loaded =
+                unsafe { ctx.load_atomic(transient_word, 4usize.into(), 4, relaxed) }.unwrap();
+            assert_eq!(loaded, 0);
+            for (origin, len) in [
+                (PointerOrigin::Transient(transient.clone()), 8),
+                (PointerOrigin::Static(metadata.clone()), static_len),
+            ] {
+                for offset in [len - 3, len, usize::MAX] {
+                    let expected = MemoryAccessError::BoundsCheck {
+                        offset,
+                        size: 4,
+                        len,
+                    };
+                    // SAFETY: F10.RawMemoryAccessValid — the owned origin must reject the range before forming an address in it.
+                    let load =
+                        unsafe { ctx.load_atomic(origin.clone(), offset.into(), 4, relaxed) };
+                    assert_eq!(load, Err(expected.clone()));
+                    // SAFETY: F10.RawMemoryAccessValid — the owned origin must reject the range before forming an address in it.
+                    let store =
+                        unsafe { ctx.store_atomic(origin.clone(), offset.into(), 1, 4, relaxed) };
+                    assert_eq!(store, Err(expected.clone()));
+                    // SAFETY: F10.RawMemoryAccessValid — the owned origin must reject the range before forming an address in it.
+                    let exchange = unsafe {
+                        ctx.exchange_atomic(origin.clone(), offset.into(), 1, 4, relaxed)
+                    };
+                    assert_eq!(exchange, Err(expected.clone()));
+                    // SAFETY: F10.RawMemoryAccessValid — the owned origin must reject the range before forming an address in it.
+                    let add = unsafe {
+                        ctx.exchange_add_atomic(origin.clone(), offset.into(), 1, 4, relaxed)
+                    };
+                    assert_eq!(add, Err(expected.clone()));
+                    // SAFETY: F10.RawMemoryAccessValid — the owned origin must reject the range before forming an address in it.
+                    let compare = unsafe {
+                        ctx.compare_exchange_atomic(
+                            origin.clone(),
+                            offset.into(),
+                            0,
+                            1,
+                            4,
+                            relaxed,
+                            relaxed,
+                        )
+                    };
+                    assert_eq!(compare, Err(CompareExchangeError::Bounds(expected)));
+                }
+            }
             let layout = LayoutManager::Scalar(Scalar::Int32);
             for (origin, len) in [
                 (PointerOrigin::Heap(heap), 8),
@@ -1585,7 +1691,7 @@ mod safe_api_tests {
             for offset in [5, 8, usize::MAX - 1, usize::MAX] {
                 // SAFETY: F10.RawMemoryAccessValid — data is live initialized integer storage; the helper must reject the range before forming a pointer, and this mutation scope retains the GC context.
                 let read = unsafe {
-                    read_from_inline_storage(&memory, gc, &data, offset.into(), &layout, None)
+                    read_from_inline_storage(&memory, gc, (data.as_ptr(), data.len()), offset.into(), &layout, None)
                 };
                 assert!(matches!(read, Err(MemoryAccessError::BoundsCheck { offset: actual, size: 4, len: 8 }) if actual == offset));
                 // SAFETY: F10.RawMemoryAccessValid — the exclusive slice and integer layout match; invalid ranges are checked by the helper before writing.
@@ -1593,7 +1699,7 @@ mod safe_api_tests {
                     write_to_inline_storage(
                         &mut memory,
                         gc,
-                        &mut data,
+                        (data.as_mut_ptr(), data.len()),
                         offset.into(),
                         StackValue::Int32(42),
                         &layout,
@@ -1607,7 +1713,7 @@ mod safe_api_tests {
                 write_to_inline_storage(
                     &mut memory,
                     gc,
-                    &mut data,
+                    (data.as_mut_ptr(), data.len()),
                     4usize.into(),
                     StackValue::Int32(42),
                     &layout,
@@ -1616,7 +1722,7 @@ mod safe_api_tests {
             .unwrap();
             // SAFETY: F10.RawMemoryAccessValid — the same in-bounds integer slot was initialized above and stays borrowed in this GC scope.
             let read = unsafe {
-                read_from_inline_storage(&memory, gc, &data, 4usize.into(), &layout, None)
+                read_from_inline_storage(&memory, gc, (data.as_ptr(), data.len()), 4usize.into(), &layout, None)
             }
             .unwrap();
             assert!(matches!(read, StackValue::Int32(42)));
