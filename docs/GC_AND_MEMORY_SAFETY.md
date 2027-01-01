@@ -155,8 +155,9 @@ the variable is reassigned.
   reflection return processing. `jmp` transfers completion to its target; exceptional completion
   discards the pending result. Temporary blocks are traced alongside variable homes.
 - **Access.** Every access goes through a raw pointer derived from the block base. The collector
-  borrows only the bytes of each reference slot. Span intrinsics can also borrow read-only views
-  through `ManagedPtr::with_frame_home_data`. Loads and stores encode values as
+  borrows only the bytes of each reference slot. Span intrinsics copy the bytes out through
+  `RawMemoryOps::read_bytes`; `ManagedPtr::try_with_data` lends nothing for a frame-home,
+  static or unmanaged pointer. Loads and stores encode values as
   value-type fields do: scalars in their CTS width, object references and managed pointers in
   their serialized forms. Native-int indirect reads and writes targeting a byref variable select
   the full managed-pointer layout before `frame_home_window` validates the access, preserving

@@ -411,157 +411,167 @@ fn dispatch_constrained_virtual<'gc, T: VesOps<'gc>>(
 
     // Determine dispatch strategy based on constraint type. Each branch yields the
     // resolved method plus the generic lookup the callee frame must run under.
-    let (method, dispatch_lookup) = if dotnet_vm_ops::vm_try!(
-        ctx.resolver().is_value_type(constraint_type)
-    ) {
-        // Value type: check for direct override first. A support stub declares only part of
-        // its type, so an override it lacks may still exist on the CoreLib definition it
-        // replaces (`Span<T>.GetHashCode`, which throws; boxing a span instead is invalid).
-        let find_override = |declaring: TypeDescription| {
-            ctx.loader().find_method_in_type_internal(
-                declaring,
-                &base_method.method().name,
-                base_signature,
-                base_method.resolution(),
-                Some(&lookup),
-                Some(&constraint_lookup),
-                false,
-            )
-        };
-        let mut overriding_method = dotnet_vm_ops::vm_try!(find_override(constraint_type));
-        if overriding_method.is_none()
-            && let Some(original) = ctx.loader().stubbed_corelib_type(constraint_type)
-        {
-            overriding_method = dotnet_vm_ops::vm_try!(find_override(original));
-        }
-        if let Some(overriding_method) = overriding_method {
-            // Value type has its own implementation: run it under the constraint
-            // type's instantiation.
-            (Ok(overriding_method), constraint_lookup)
-        } else {
-            // No override: box the value and use base implementation
-            let m = dotnet_vm_ops::vm_try!(args[0].try_as_managed_ptr());
-            if m.is_null() {
-                return ctx
-                    .throw_by_name_with_message("System.NullReferenceException", NULL_REF_MSG);
-            }
-
-            let layout = dotnet_vm_ops::vm_try!(type_layout(
-                constraint_type_source.clone(),
-                &ctx.current_context()
-            ));
-
-            // SAFETY: F10.RawMemoryAccessValid — `m` is a non-null managed pointer, and its origin/offset identify storage
-            // for the resolved constrained type layout; `read_unaligned` verifies that range.
-            let value = match unsafe {
-                ctx.read_unaligned(
-                    m.origin().clone(),
-                    dotnet_vm_ops::vm_try!(m.byte_offset()),
-                    &layout,
-                    Some(constraint_type),
+    let (method, dispatch_lookup) =
+        if dotnet_vm_ops::vm_try!(ctx.resolver().is_value_type(constraint_type)) {
+            // Value type: check for direct override first. A support stub declares only part of
+            // its type, so an override it lacks may still exist on the CoreLib definition it
+            // replaces (`Span<T>.GetHashCode`, which throws; boxing a span instead is invalid).
+            let find_override = |declaring: TypeDescription| {
+                ctx.loader().find_method_in_type_internal(
+                    declaring,
+                    &base_method.method().name,
+                    base_signature,
+                    base_method.resolution(),
+                    Some(&lookup),
+                    Some(&constraint_lookup),
+                    false,
                 )
-            } {
-                Ok(v) => v,
-                Err(error) => {
-                    if let Some(step) = super::stale_frame_home(m.origin(), &error) {
-                        return step;
-                    }
-                    return ctx.throw_by_name_with_message(
-                        "System.AccessViolationException",
-                        ACCESS_VIOLATION_MSG,
-                    );
-                }
             };
-
-            let boxed = dotnet_vm_ops::vm_try!(ctx.box_value(&constraint_type_source, value));
-            args[0] = StackValue::ObjectRef(boxed);
-            let this_type = dotnet_vm_ops::vm_try!(ctx.get_heap_description(boxed));
-            let dispatch_lookup = merge_receiver_type_generics_into_lookup(&lookup, boxed);
-            let resolved =
-                ctx.resolver()
-                    .resolve_virtual_method(base_method, this_type, &dispatch_lookup);
-            (resolved, dispatch_lookup)
-        }
-    } else {
-        // Reference type: the 'this' may already be an ObjectRef (common case),
-        // or a ManagedPtr to an ObjectRef in some generic/constrained contexts.
-        let obj_ref = match &args[0] {
-            StackValue::ObjectRef(o) => *o,
-            StackValue::ManagedPtr(m) => {
+            let mut overriding_method = dotnet_vm_ops::vm_try!(find_override(constraint_type));
+            if overriding_method.is_none()
+                && let Some(original) = ctx.loader().stubbed_corelib_type(constraint_type)
+            {
+                overriding_method = dotnet_vm_ops::vm_try!(find_override(original));
+            }
+            if let Some(overriding_method) = overriding_method {
+                // Value type has its own implementation: run it under the constraint
+                // type's instantiation.
+                (Ok(overriding_method), constraint_lookup)
+            } else {
+                // No override: box the value and use base implementation
+                let m = dotnet_vm_ops::vm_try!(args[0].try_as_managed_ptr());
                 if m.is_null() {
                     return ctx
                         .throw_by_name_with_message("System.NullReferenceException", NULL_REF_MSG);
                 }
-                // If the managed pointer originates from the evaluation stack (ldarga/ldloca),
-                // and targets a reference type with zero offset, the pointed memory holds a
-                // StackValue::ObjectRef, not a serialized ObjectRef. Read it via the slot.
-                match (m.origin(), dotnet_vm_ops::vm_try!(m.byte_offset())) {
-                    (PointerOrigin::FrameHome(_), offset) => {
-                        let layout = dotnet_value::layout::LayoutManager::Scalar(
-                            dotnet_value::layout::Scalar::ObjectRef,
+
+                let layout = dotnet_vm_ops::vm_try!(type_layout(
+                    constraint_type_source.clone(),
+                    &ctx.current_context()
+                ));
+
+                // SAFETY: F10.RawMemoryAccessValid — `m` is a non-null managed pointer, and its origin/offset identify storage
+                // for the resolved constrained type layout; `read_unaligned` verifies that range.
+                let value = match unsafe {
+                    ctx.read_unaligned(
+                        m.origin().clone(),
+                        dotnet_vm_ops::vm_try!(m.byte_offset()),
+                        &layout,
+                        Some(constraint_type),
+                    )
+                } {
+                    Ok(v) => v,
+                    Err(error) => {
+                        if let Some(step) = super::stale_frame_home(m.origin(), &error) {
+                            return step;
+                        }
+                        return ctx.throw_by_name_with_message(
+                            "System.AccessViolationException",
+                            ACCESS_VIOLATION_MSG,
                         );
-                        // SAFETY: F10.FrameHomeChecked — `read_unaligned` resolves the frame-home
-                        // origin through its live frame and checks the object-reference range.
-                        match unsafe {
-                            ctx.read_unaligned(m.origin().clone(), offset, &layout, None)
-                        } {
-                            Ok(StackValue::ObjectRef(o)) => o,
-                            Ok(rest) => {
-                                return StepResult::type_error("ObjectRef", format!("{:?}", rest));
-                            }
-                            Err(error) => {
-                                if let Some(step) = super::stale_frame_home(m.origin(), &error) {
-                                    return step;
+                    }
+                };
+
+                let boxed = dotnet_vm_ops::vm_try!(ctx.box_value(&constraint_type_source, value));
+                args[0] = StackValue::ObjectRef(boxed);
+                let this_type = dotnet_vm_ops::vm_try!(ctx.get_heap_description(boxed));
+                let dispatch_lookup = merge_receiver_type_generics_into_lookup(&lookup, boxed);
+                let resolved =
+                    ctx.resolver()
+                        .resolve_virtual_method(base_method, this_type, &dispatch_lookup);
+                (resolved, dispatch_lookup)
+            }
+        } else {
+            // Reference type: the 'this' may already be an ObjectRef (common case),
+            // or a ManagedPtr to an ObjectRef in some generic/constrained contexts.
+            let obj_ref = match &args[0] {
+                StackValue::ObjectRef(o) => *o,
+                StackValue::ManagedPtr(m) => {
+                    if m.is_null() {
+                        return ctx.throw_by_name_with_message(
+                            "System.NullReferenceException",
+                            NULL_REF_MSG,
+                        );
+                    }
+                    // If the managed pointer originates from the evaluation stack (ldarga/ldloca),
+                    // and targets a reference type with zero offset, the pointed memory holds a
+                    // StackValue::ObjectRef, not a serialized ObjectRef. Read it via the slot.
+                    match (m.origin(), dotnet_vm_ops::vm_try!(m.byte_offset())) {
+                        (PointerOrigin::FrameHome(_), offset) => {
+                            let layout = dotnet_value::layout::LayoutManager::Scalar(
+                                dotnet_value::layout::Scalar::ObjectRef,
+                            );
+                            // SAFETY: F10.FrameHomeChecked — `read_unaligned` resolves the frame-home
+                            // origin through its live frame and checks the object-reference range.
+                            match unsafe {
+                                ctx.read_unaligned(m.origin().clone(), offset, &layout, None)
+                            } {
+                                Ok(StackValue::ObjectRef(o)) => o,
+                                Ok(rest) => {
+                                    return StepResult::type_error(
+                                        "ObjectRef",
+                                        format!("{:?}", rest),
+                                    );
                                 }
-                                return ctx.throw_by_name_with_message(
-                                    "System.AccessViolationException",
-                                    ACCESS_VIOLATION_MSG,
-                                );
+                                Err(error) => {
+                                    if let Some(step) = super::stale_frame_home(m.origin(), &error)
+                                    {
+                                        return step;
+                                    }
+                                    return ctx.throw_by_name_with_message(
+                                        "System.AccessViolationException",
+                                        ACCESS_VIOLATION_MSG,
+                                    );
+                                }
                             }
                         }
-                    }
 
-                    _ => {
-                        #[expect(
-                            clippy::multiple_unsafe_ops_per_block,
-                            reason = "reading a serialized ObjectRef and branding it share one managed-pointer validity proof"
-                        )]
-                        // SAFETY: F1.GcHandleRooted — Heap/static/transient targets store a serialized ObjectRef, and
-                        // `m` supplies the validated managed range used to brand that reference.
-                        unsafe {
-                            // Heap/static/transient: the target stores a serialized ObjectRef
-                            m.with_data(ObjectRef::SIZE, |data| {
+                        (_, offset) => {
+                            // Heap/static/transient: the target stores a serialized ObjectRef.
+                            // It is copied out under the storage's own ordering, then decoded.
+                            let mut word = [0u8; ObjectRef::SIZE];
+                            // SAFETY: F10.RawMemoryAccessValid — the callee resolves the origin
+                            // and checks the word's range against its storage.
+                            let read =
+                                unsafe { ctx.read_bytes(m.origin().clone(), offset, &mut word) };
+                            dotnet_vm_ops::vm_try!(read);
+                            // SAFETY: F1.GcHandleRooted — the slot holds a reference the owner
+                            // traces, copied whole; the branded result is used in this step.
+                            unsafe {
                                 ObjectRef::read_branded(
-                                    data,
+                                    &word,
                                     &ctx.gc_with_token(&ctx.no_active_borrows_token()),
                                 )
-                            })
+                            }
                         }
                     }
                 }
+                rest => {
+                    return StepResult::type_error(
+                        "ObjectRef or ManagedPtr",
+                        format!("{:?}", rest),
+                    );
+                }
+            };
+
+            if obj_ref.0.is_none() {
+                return ctx
+                    .throw_by_name_with_message("System.NullReferenceException", NULL_REF_MSG);
             }
-            rest => {
-                return StepResult::type_error("ObjectRef or ManagedPtr", format!("{:?}", rest));
-            }
+
+            args[0] = StackValue::ObjectRef(obj_ref);
+
+            // ECMA-335 III.2.1: for a reference-type constraint the pointer is dereferenced and the
+            // call is an ordinary `callvirt` on the object, so the target is chosen by the object's
+            // runtime type. The constraint type only names the static type: `T = object` still
+            // dispatches `ToString` to the receiver's override.
+            let this_type = dotnet_vm_ops::vm_try!(ctx.get_heap_description(obj_ref));
+            let dispatch_lookup = merge_receiver_type_generics_into_lookup(&lookup, obj_ref);
+            let resolved =
+                ctx.resolver()
+                    .resolve_virtual_method(base_method, this_type, &dispatch_lookup);
+            (resolved, dispatch_lookup)
         };
-
-        if obj_ref.0.is_none() {
-            return ctx.throw_by_name_with_message("System.NullReferenceException", NULL_REF_MSG);
-        }
-
-        args[0] = StackValue::ObjectRef(obj_ref);
-
-        // ECMA-335 III.2.1: for a reference-type constraint the pointer is dereferenced and the
-        // call is an ordinary `callvirt` on the object, so the target is chosen by the object's
-        // runtime type. The constraint type only names the static type: `T = object` still
-        // dispatches `ToString` to the receiver's override.
-        let this_type = dotnet_vm_ops::vm_try!(ctx.get_heap_description(obj_ref));
-        let dispatch_lookup = merge_receiver_type_generics_into_lookup(&lookup, obj_ref);
-        let resolved =
-            ctx.resolver()
-                .resolve_virtual_method(base_method, this_type, &dispatch_lookup);
-        (resolved, dispatch_lookup)
-    };
 
     let method = dotnet_vm_ops::vm_try!(method);
     // Virtual resolution may select an inherited implementation whose declaring type has a

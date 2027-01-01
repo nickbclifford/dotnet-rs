@@ -1,4 +1,7 @@
-use crate::StepResult;
+use crate::{
+    StepResult,
+    stack::ops::{EvalStackOps, RawMemoryOps},
+};
 use dotnet_macros::dotnet_instruction;
 use dotnetdll::prelude::*;
 
@@ -39,7 +42,16 @@ binary_op_sgn!(
     shr,
     shr
 );
-binary_op!(#[dotnet_instruction(Subtract)] subtract, -);
+#[dotnet_instruction(Subtract)]
+pub fn subtract<'gc, T: EvalStackOps<'gc> + RawMemoryOps<'gc>>(ctx: &mut T) -> StepResult {
+    let v2 = vm_pop!(ctx).coerce_enum_to_underlying();
+    let v1 = vm_pop!(ctx).coerce_enum_to_underlying();
+    // A difference of pointers into different storage is computed from their addresses.
+    dotnet_vm_ops::vm_try!(ctx.expose_difference_operands(&v1, &v2));
+    let result = dotnet_vm_ops::vm_try!(v1 - v2);
+    ctx.push(result);
+    StepResult::Continue
+}
 binary_op_result!(
     #[dotnet_instruction(SubtractOverflow(sgn))]
     subtract_ovf,

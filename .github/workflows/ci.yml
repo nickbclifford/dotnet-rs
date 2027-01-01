@@ -842,7 +842,7 @@ jobs:
       - name: Miri shared access regressions (multithreading)
         run: |
           python3 scripts/ci_diagnostics.py run --phase execute --case shared-access-multithreading --features multithreading --timeout 600 \
-            --require 'test result: ok. 4 passed; 0 failed; 0 ignored;' -- \
+            --require 'test result: ok. 5 passed; 0 failed; 0 ignored;' -- \
             cargo +nightly-2026-12-29 miri test -p dotnet-runtime-memory --lib --no-default-features --features multithreading access::tests::plan46_ -- --test-threads=1
       - name: Summarize diagnostics
         if: always()
@@ -1043,6 +1043,12 @@ jobs:
           - { configuration: multithreading, group: vm-native, shard: async-chain, job_timeout: 45, invocation_timeout: 1800, selector: stack::runtime_async::tests::suspended_chain_survives_collection }
           - { configuration: multithreading, group: vm-native, shard: async-chain-deferred, job_timeout: 45, invocation_timeout: 1800, selector: stack::runtime_async::tests::deferred_chain_survives_collection }
           - { configuration: multithreading, group: vm-native, shard: finalizer-thread, job_timeout: 45, invocation_timeout: 1800, selector: executor::native_tests::condition_wait_tests::dedicated_finalizer_thread_claims_runs_and_completes_collected_finalizer }
+          - { configuration: multithreading, group: vm-transfer, shard: instance_field, job_timeout: 45, invocation_timeout: 1800, selector: unused }
+          - { configuration: multithreading, group: vm-transfer, shard: array_element, job_timeout: 45, invocation_timeout: 1800, selector: unused }
+          - { configuration: multithreading, group: vm-transfer, shard: static_field, job_timeout: 45, invocation_timeout: 1800, selector: unused }
+          - { configuration: multithreading, group: vm-transfer, shard: homed_local, job_timeout: 45, invocation_timeout: 1800, selector: unused }
+          - { configuration: multithreading, group: vm-transfer, shard: stack_block, job_timeout: 45, invocation_timeout: 1800, selector: unused }
+          - { configuration: multithreading, group: vm-transfer, shard: another_arena, job_timeout: 45, invocation_timeout: 1800, selector: unused }
           - { configuration: no-features, group: vm-collection, shard: main, job_timeout: 45, invocation_timeout: 1800, selector: unused }
           - { configuration: multithreading, group: vm-collection, shard: main, job_timeout: 45, invocation_timeout: 1800, selector: unused }
           - { configuration: no-features, group: vm-stress, shard: main, job_timeout: 45, invocation_timeout: 1800, selector: unused }
@@ -1157,6 +1163,17 @@ jobs:
                 singleton collection-stale-mark dotnet-vm executor::executor_collection_tests::arena_lifetime_mark_command_rejects_stale_registration
               else
                 singleton collection-control dotnet-vm executor::executor_collection_tests::arena_lifetime_vm_collection
+              fi
+              ;;
+            vm-transfer)
+              # Two threads on one storage kind, one through a byref and one through an
+              # address issued as an integer.
+              if [ '${{ matrix.shard }}' = another_arena ]; then
+                singleton transfer-another-arena dotnet-vm executor::shared_transfer_tests::pointer_from_another_arena
+              else
+                for variant in same_width wider_alias misaligned_alias; do
+                  singleton "transfer-${{ matrix.shard }}-$variant" dotnet-vm "executor::shared_transfer_tests::${{ matrix.shard }}::$variant"
+                done
               fi
               ;;
             vm-stress)

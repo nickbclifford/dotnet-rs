@@ -557,11 +557,22 @@ synchronous access or closure. A resumable copy roots its operands across yields
 poll it resolves both ranges again, keeps the `RetainedPtr` leases through the copy and
 drops them before yielding. See [arena liveness and leases](GC_AND_MEMORY_SAFETY.md#arena-liveness-and-leases).
 
-Direct static loads and stores request acquire and release ordering respectively, or
-sequential consistency with `volatile.`. The [instance field handlers](../crates/dotnet-vm/src/instructions/objects/fields.rs)
-compute an ordering for `volatile.` but do not pass it to the memory operation. A raw
-address from `conv.u` can bypass a field's lock. Overlapping raw, locked and atomic
-accesses still need a [shared protocol](plans/README.md#memory-safety-and-soundness).
+Field, element, static and indirect loads and stores pass an `AccessKind` to the byte
+transfer: plain, or volatile when the instruction carries `volatile.`. A volatile read
+acquires and a volatile write releases (ECMA-335 I.12.6.7); statics no longer use
+sequential consistency. Aligned transfers of 1, 2, 4 or 8 bytes are one atomic instruction.
+
+A raw address from `conv.u` carries none of its storage's locks. Each object, static block
+and frame home block has a sticky `exposed` flag, set under the owner's write guard when the
+VM issues an address for it as an integer or to native code. A scalar transfer on exposed
+storage, and every transfer through an unmanaged address, holds the VM's `TransferLock` for
+the byte transfer, so an owner-path access and an access through the address are ordered.
+Unexposed storage takes no lock beyond its owner's guards. The types are in
+[`dotnet_utils::sync::transfer`](../crates/dotnet-utils/src/sync/transfer.rs).
+
+Block operations (`cpblk`, `initblk`, `Buffer` and span copies and fills), the P/Invoke
+copy-back, and the string and span helpers that borrow payload bytes do not take the lock
+yet; [plan 46](plans/46-shared-memory-access.md) slices 3 and 4 cover them.
 
 ## Monitor Synchronization (`sync/`)
 
@@ -698,6 +709,7 @@ an unqualified acquisition merely because another guard happens to be in scope.
 | Wait-object registry | `WaitObjects::objects` is a leaf lock (convention outside the typed DAG) | `WaitObjects::{create,get}`; released before any `WaitObject::state` is taken |
 | Wait-object state | `WaitObject::state` nests only under other `WaitObject::state` locks, in ascending object address order (convention outside the typed DAG) | one lock for `WaitObject::{begin,signal}`, `Registration::poll` and registration drop; several at once only in the wait-all probe of `ObjectWait::poll` |
 | Per-monitor ownership | `SyncBlock::state` is a leaf lock | `SyncBlock::{try_enter,enter,enter_with_timeout,exit}` and the wait methods |
+| Byte transfers on exposed storage | object, static or descriptor guard (outside the typed DAG) → `TransferLock::mutex`, a leaf lock | `TransferPermit::acquire` in the `RawMemoryAccess` and `FieldStorage` leaves, for the byte transfer only |
 
 ### Forbidden Inversions
 
@@ -711,6 +723,9 @@ an unqualified acquisition merely because another guard happens to be in scope.
 - `StaticStorageManager::wait_graph` must never be held while acquiring `StaticStorage::init_mutex` (keep `wait_graph` updates short and non-blocking).
 - A `StaticWaitRegistration` must retire its own wait-graph edge before a terminal return or a GC-stop retry; unrelated registrations on the same thread remain intact.
 - `SyncBlockManager::next_index` must never be acquired before `SyncBlockManager::blocks`.
+- Nothing is acquired and no safe point is polled while a `TransferGuard` is held. Debug builds
+  check this with `assert_not_transferring` in `OrderedMutex`, `OrderedRwLock`, `ThreadSafeLock`,
+  lease acquisition and `check_gc_safe_point`.
 - `SyncBlock::state` must be dropped before any safe-point check (`is_gc_stop_requested` / `check_gc_safe_point`) to avoid blocking STW progress while waiting on monitor ownership.
 
 The trait-level inversion rules above are guarded by negative compile-time `AcquireAfter`

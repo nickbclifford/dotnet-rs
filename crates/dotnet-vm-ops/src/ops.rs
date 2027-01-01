@@ -330,6 +330,48 @@ pub trait ExceptionOps<'gc> {
 }
 
 pub trait RawMemoryOps<'gc>: BorrowScopeOps {
+    /// Records that an address into the storage `origin` names is about to leave
+    /// managed-pointer form, as an integer the guest can keep or as a pointer handed to
+    /// native code. From then on every transfer on that storage takes the transfer lock,
+    /// because a later access through the issued address holds no owner guard.
+    ///
+    /// Call it before forming the address. Unmanaged origins always take the lock and
+    /// transient storage has no address to issue, so both are left alone.
+    fn expose_origin(&self, origin: &PointerOrigin<'gc>) -> Result<(), MemoryAccessError>;
+
+    /// Exposes the storage behind `value` when it is a managed pointer about to be
+    /// stored or converted as an integer.
+    fn expose_value(&self, value: &StackValue<'gc>) -> Result<(), MemoryAccessError> {
+        match value {
+            StackValue::ManagedPtr(pointer) => self.expose_origin(pointer.origin()),
+            _ => Ok(()),
+        }
+    }
+
+    /// Exposes the managed operands of `lhs - rhs` when the subtraction reads their
+    /// addresses (see [`StackValue::pointer_difference_observes_address`]).
+    fn expose_difference_operands(
+        &self,
+        lhs: &StackValue<'gc>,
+        rhs: &StackValue<'gc>,
+    ) -> Result<(), MemoryAccessError> {
+        if lhs.pointer_difference_observes_address(rhs) {
+            self.expose_value(lhs)?;
+            self.expose_value(rhs)?;
+        }
+        Ok(())
+    }
+
+    /// Exposes `pointer`'s storage and returns its address as an integer, zero for null.
+    /// A transient pointer has no address that can outlive its value.
+    fn issue_address(&self, pointer: &ManagedPtr<'gc>) -> Result<usize, MemoryAccessError> {
+        self.expose_origin(pointer.origin())?;
+        let address = pointer
+            .try_observe_address()
+            .map_err(|_| MemoryAccessError::InvalidOrigin)?;
+        Ok(address.map_or(0, |address| address.as_ptr().expose_provenance()))
+    }
+
     /// Resolves and bounds-checks a retained operand's complete range before raw block access
     /// (see [`RetainedPtr::checked_range`]). The default resolver rejects static and frame-home
     /// ranges; the VM's implementation resolves them.

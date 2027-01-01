@@ -418,6 +418,9 @@ pub struct SharedGlobalState {
     pub(crate) entry_thread: crate::threading::workers::EntryThread,
     pub(crate) pool: crate::threading::pool::ThreadPool,
     pub(crate) wait_objects: crate::threading::wait_objects::WaitObjects,
+    /// Orders byte transfers on storage whose address has been issued, and every
+    /// transfer through an unmanaged address.
+    pub(crate) transfer_lock: dotnet_utils::sync::TransferLock,
     pub(crate) process: crate::process::Process,
     #[cfg(feature = "multithreading")]
     fatal_exception: Mutex<Option<dotnet_vm_data::ManagedException>>,
@@ -551,6 +554,12 @@ fn register_profiler_counters(metrics: &Arc<RuntimeMetrics>) {
 }
 
 impl SharedGlobalState {
+    /// The right to take the transfer lock for one byte transfer on this runtime's storage.
+    #[inline(always)]
+    pub fn transfer_permit(&self) -> dotnet_utils::sync::TransferPermit<'_> {
+        self.transfer_lock.permit()
+    }
+
     pub fn new(loader: Arc<AssemblyLoader>) -> Self {
         // The first runtime in the process starts the profiler capture, if one is configured,
         // before any executor registers its thread.
@@ -602,6 +611,7 @@ impl SharedGlobalState {
             entry_thread: Default::default(),
             pool: crate::threading::pool::ThreadPool::default(),
             wait_objects: crate::threading::wait_objects::WaitObjects::default(),
+            transfer_lock: dotnet_utils::sync::TransferLock::new(),
             process: crate::process::Process::from_host(),
             #[cfg(feature = "multithreading")]
             fatal_exception: Mutex::new(None),

@@ -639,7 +639,7 @@ fn cold_static_field_operation(
                     } else {
                         vec![if failure.is_some() { 0 } else { 42 }]
                     };
-                    assert_eq!(storage.storage.get_field_atomic(subject, "Value", std::sync::atomic::Ordering::Acquire), expected);
+                    assert_eq!(storage.storage.get_field_atomic(subject, "Value", std::sync::atomic::Ordering::Acquire, ctx.transfer_permit(), storage.exposed()), expected);
                 }
                 StaticFieldKind::Address => {
                     let StackValue::ManagedPtr(pointer) = ctx.pop() else {
@@ -651,7 +651,7 @@ fn cold_static_field_operation(
                     // designates the live, initialized byte field in this arena.
                     unsafe { ctx.write_bytes(pointer.origin().clone(), offset, &[42]) }.unwrap();
                     let storage = ctx.shared.statics.get(subject, &GenericLookup::default());
-                    assert_eq!(storage.storage.get_field_atomic(subject, "Value", std::sync::atomic::Ordering::Acquire), vec![42]);
+                    assert_eq!(storage.storage.get_field_atomic(subject, "Value", std::sync::atomic::Ordering::Acquire, ctx.transfer_permit(), storage.exposed()), vec![42]);
                 }
             }
             assert!(ctx.evaluation_stack.stack.is_empty());

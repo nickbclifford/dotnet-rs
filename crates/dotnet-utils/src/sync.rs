@@ -464,6 +464,11 @@ pub mod compat {
 #[path = "sync/lock_order.rs"]
 pub mod lock_order;
 
+pub mod transfer;
+pub use transfer::{
+    Exposure, ExposureFlag, TransferGuard, TransferLock, TransferPermit, assert_not_transferring,
+};
+
 pub use lock_order::{
     AcquireAfter, HeldLockLevel, LockLevel, OrderedMutex, OrderedMutexGuard, OrderedRwLock,
     OrderedRwLockReadGuard, OrderedRwLockWriteGuard, levels, unlocked,

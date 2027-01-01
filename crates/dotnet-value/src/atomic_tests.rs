@@ -1,7 +1,7 @@
 #[cfg(test)]
 mod tests {
     use crate::{LoadType, StackValue, StoreType};
-    use dotnet_utils::sync::Ordering as AtomicOrdering;
+    use dotnet_utils::sync::{Ordering as AtomicOrdering, TransferGuard};
     #[repr(align(8))]
     struct Aligned8([u8; 8]);
     /// Runs `f` against a fresh, 8-byte-aligned slot that is only ever accessed through the
@@ -25,62 +25,126 @@ mod tests {
         // SAFETY: F4.WidthAligned — Every slot is a live, owned, 8-byte-aligned buffer accessed
         // only through `ptr` for the duration of each closure.
         with_atomic_slot(|ptr| unsafe {
-            StackValue::Int32(42).store_atomic(ptr, StoreType::Int8, AtomicOrdering::SeqCst);
-            let val = StackValue::load_atomic(ptr, LoadType::Int8, AtomicOrdering::SeqCst);
+            StackValue::Int32(42).store_atomic(
+                TransferGuard::private,
+                ptr,
+                StoreType::Int8,
+                AtomicOrdering::SeqCst,
+            );
+            let val = StackValue::load_atomic(
+                TransferGuard::private,
+                ptr,
+                LoadType::Int8,
+                AtomicOrdering::SeqCst,
+            );
             assert_eq!(val, StackValue::Int32(42));
             assert_eq!(ptr.read(), 42);
-            StackValue::Int32(-1).store_atomic(ptr, StoreType::Int8, AtomicOrdering::SeqCst);
-            let val = StackValue::load_atomic(ptr, LoadType::Int8, AtomicOrdering::SeqCst);
+            StackValue::Int32(-1).store_atomic(
+                TransferGuard::private,
+                ptr,
+                StoreType::Int8,
+                AtomicOrdering::SeqCst,
+            );
+            let val = StackValue::load_atomic(
+                TransferGuard::private,
+                ptr,
+                LoadType::Int8,
+                AtomicOrdering::SeqCst,
+            );
             assert_eq!(val, StackValue::Int32(-1));
             assert_eq!(ptr.read(), 255);
-            StackValue::Int32(200).store_atomic(ptr, StoreType::Int8, AtomicOrdering::SeqCst);
-            let val = StackValue::load_atomic(ptr, LoadType::UInt8, AtomicOrdering::SeqCst);
+            StackValue::Int32(200).store_atomic(
+                TransferGuard::private,
+                ptr,
+                StoreType::Int8,
+                AtomicOrdering::SeqCst,
+            );
+            let val = StackValue::load_atomic(
+                TransferGuard::private,
+                ptr,
+                LoadType::UInt8,
+                AtomicOrdering::SeqCst,
+            );
             assert_eq!(val, StackValue::Int32(200));
         });
         // SAFETY: F4.WidthAligned — a fresh owned, 8-byte-aligned slot, accessed only through `ptr`.
         with_atomic_slot(|ptr| unsafe {
-            StackValue::Int32(12345).store_atomic(ptr, StoreType::Int16, AtomicOrdering::SeqCst);
-            let val = StackValue::load_atomic(ptr, LoadType::Int16, AtomicOrdering::SeqCst);
+            StackValue::Int32(12345).store_atomic(
+                TransferGuard::private,
+                ptr,
+                StoreType::Int16,
+                AtomicOrdering::SeqCst,
+            );
+            let val = StackValue::load_atomic(
+                TransferGuard::private,
+                ptr,
+                LoadType::Int16,
+                AtomicOrdering::SeqCst,
+            );
             assert_eq!(val, StackValue::Int32(12345));
         });
         // SAFETY: F4.WidthAligned — a fresh owned, 8-byte-aligned slot, accessed only through `ptr`.
         with_atomic_slot(|ptr| unsafe {
             StackValue::Int32(0x12345678).store_atomic(
+                TransferGuard::private,
                 ptr,
                 StoreType::Int32,
                 AtomicOrdering::SeqCst,
             );
-            let val = StackValue::load_atomic(ptr, LoadType::Int32, AtomicOrdering::SeqCst);
+            let val = StackValue::load_atomic(
+                TransferGuard::private,
+                ptr,
+                LoadType::Int32,
+                AtomicOrdering::SeqCst,
+            );
             assert_eq!(val, StackValue::Int32(0x12345678));
         });
         // SAFETY: F4.WidthAligned — a fresh owned, 8-byte-aligned slot, accessed only through `ptr`.
         with_atomic_slot(|ptr| unsafe {
             StackValue::Int64(0x123456789ABCDEF0).store_atomic(
+                TransferGuard::private,
                 ptr,
                 StoreType::Int64,
                 AtomicOrdering::SeqCst,
             );
-            let val = StackValue::load_atomic(ptr, LoadType::Int64, AtomicOrdering::SeqCst);
+            let val = StackValue::load_atomic(
+                TransferGuard::private,
+                ptr,
+                LoadType::Int64,
+                AtomicOrdering::SeqCst,
+            );
             assert_eq!(val, StackValue::Int64(0x123456789ABCDEF0));
         });
         // SAFETY: F4.WidthAligned — a fresh owned, 8-byte-aligned slot, accessed only through `ptr`.
         with_atomic_slot(|ptr| unsafe {
             StackValue::NativeFloat(1.25).store_atomic(
+                TransferGuard::private,
                 ptr,
                 StoreType::Float32,
                 AtomicOrdering::SeqCst,
             );
-            let val = StackValue::load_atomic(ptr, LoadType::Float32, AtomicOrdering::SeqCst);
+            let val = StackValue::load_atomic(
+                TransferGuard::private,
+                ptr,
+                LoadType::Float32,
+                AtomicOrdering::SeqCst,
+            );
             assert_eq!(val, StackValue::NativeFloat(1.25));
         });
         // SAFETY: F4.WidthAligned — a fresh owned, 8-byte-aligned slot, accessed only through `ptr`.
         with_atomic_slot(|ptr| unsafe {
             StackValue::NativeFloat(1.23456789).store_atomic(
+                TransferGuard::private,
                 ptr,
                 StoreType::Float64,
                 AtomicOrdering::SeqCst,
             );
-            let val = StackValue::load_atomic(ptr, LoadType::Float64, AtomicOrdering::SeqCst);
+            let val = StackValue::load_atomic(
+                TransferGuard::private,
+                ptr,
+                LoadType::Float64,
+                AtomicOrdering::SeqCst,
+            );
             assert_eq!(val, StackValue::NativeFloat(1.23456789));
         });
     }
@@ -105,6 +169,7 @@ mod tests {
             // SAFETY: F4.WidthAligned — `ptr` is the address of the local `stored_object_ptr`, an initialized, aligned pointer slot only this test accesses, and `obj` stays live for the closure.
             unsafe {
                 StackValue::ObjectRef(obj).store_atomic(
+                    TransferGuard::private,
                     ptr,
                     StoreType::Object,
                     AtomicOrdering::SeqCst,
@@ -113,13 +178,19 @@ mod tests {
                     dotnet_utils::sync::AtomicPtr::<u8>::from_ptr(ptr.cast::<*mut u8>())
                         .load(dotnet_utils::sync::Ordering::SeqCst);
                 assert_eq!(encoded_ptr, obj.to_storage_ptr());
-                let val = StackValue::load_atomic(ptr, LoadType::Object, AtomicOrdering::SeqCst);
+                let val = StackValue::load_atomic(
+                    TransferGuard::private,
+                    ptr,
+                    LoadType::Object,
+                    AtomicOrdering::SeqCst,
+                );
                 if let StackValue::ObjectRef(read_obj) = val {
                     assert_eq!(read_obj, obj);
                 } else {
                     panic!("Expected ObjectRef");
                 }
                 StackValue::ObjectRef(ObjectRef(None)).store_atomic(
+                    TransferGuard::private,
                     ptr,
                     StoreType::Object,
                     AtomicOrdering::SeqCst,
@@ -129,7 +200,12 @@ mod tests {
                         .load(dotnet_utils::sync::Ordering::SeqCst)
                         .is_null()
                 );
-                let val = StackValue::load_atomic(ptr, LoadType::Object, AtomicOrdering::SeqCst);
+                let val = StackValue::load_atomic(
+                    TransferGuard::private,
+                    ptr,
+                    LoadType::Object,
+                    AtomicOrdering::SeqCst,
+                );
                 if let StackValue::ObjectRef(read_obj) = val {
                     assert!(read_obj.0.is_none());
                 } else {
@@ -148,7 +224,12 @@ mod tests {
         // SAFETY: F4.WidthAligned — `ptr` points into the live test allocation; the checked operation is
         // expected to reject its deliberately invalid alignment.
         unsafe {
-            StackValue::load_atomic(ptr, LoadType::Int32, AtomicOrdering::Relaxed);
+            StackValue::load_atomic(
+                TransferGuard::private,
+                ptr,
+                LoadType::Int32,
+                AtomicOrdering::Relaxed,
+            );
         }
     }
 
@@ -162,7 +243,12 @@ mod tests {
         // SAFETY: F4.WidthAligned — `ptr` points into the live test allocation; the checked operation is
         // expected to reject its deliberately invalid alignment.
         unsafe {
-            StackValue::Int32(42).store_atomic(ptr, StoreType::Int32, AtomicOrdering::Relaxed);
+            StackValue::Int32(42).store_atomic(
+                TransferGuard::private,
+                ptr,
+                StoreType::Int32,
+                AtomicOrdering::Relaxed,
+            );
         }
     }
 
@@ -173,6 +259,7 @@ mod tests {
     mod concurrent {
         use crate::{LoadType, StackValue, StoreType};
         use dotnet_utils::sync::Ordering as AtomicOrdering;
+        use dotnet_utils::sync::TransferGuard;
         use std::cell::UnsafeCell;
 
         #[test]
@@ -194,6 +281,7 @@ mod tests {
                     // buffer, and every concurrent access to it is atomic.
                     unsafe {
                         StackValue::Int64(i).store_atomic(
+                            TransferGuard::private,
                             ptr,
                             StoreType::Int64,
                             AtomicOrdering::Release,
@@ -210,7 +298,12 @@ mod tests {
                     let done = stop.load(Ordering::Acquire);
                     // SAFETY: F4.WidthAligned — as for the writer; this access is an atomic load.
                     let val = unsafe {
-                        StackValue::load_atomic(ptr, LoadType::Int64, AtomicOrdering::Acquire)
+                        StackValue::load_atomic(
+                            TransferGuard::private,
+                            ptr,
+                            LoadType::Int64,
+                            AtomicOrdering::Acquire,
+                        )
                     };
                     let StackValue::Int64(v) = val else {
                         panic!("Expected Int64");

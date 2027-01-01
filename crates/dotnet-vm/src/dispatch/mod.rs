@@ -124,6 +124,7 @@ impl<'gc> CallStack<'gc> {
     #[inline]
     #[must_use]
     pub fn check_gc_safe_point(&self) -> bool {
+        dotnet_utils::sync::assert_not_transferring();
         let thread_manager = &self.shared.thread_manager;
         thread_manager.is_gc_stop_requested()
     }

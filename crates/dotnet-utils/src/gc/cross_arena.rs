@@ -555,6 +555,7 @@ pub fn try_acquire_lease_for_token(token: RegistrationToken) -> Option<ArenaLeas
 
 // Caller holds the registry read lock until after the lease count increment.
 fn lease_under_lock(target_id: ArenaId, state: Arc<ArenaState>) -> ArenaLease {
+    crate::sync::assert_not_transferring();
     let generation = state.generation;
     state.active_leases.fetch_add(1, Ordering::Acquire);
     ArenaLease {

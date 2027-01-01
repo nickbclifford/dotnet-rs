@@ -997,6 +997,16 @@ impl<'gc> ManagedPtrResolver<'gc> for FrameHomeResolver {
     }
 }
 
+/// Reads the byte at a pointer that has no owner to lend a slice from, through the
+/// address the pointer carries.
+///
+/// # Safety
+/// The pointer addresses a live byte that nothing else is writing.
+unsafe fn addressed_byte(pointer: &ManagedPtr<'_>) -> u8 {
+    // SAFETY: F10.RawMemoryAccessValid — this function's contract.
+    unsafe { pointer.observe_address().unwrap().as_ptr().read() }
+}
+
 #[test]
 fn ptr_arith_live_offset_preserves_provenance_strict_core() {
     let mut storage = [0x10, 0x11, 0xA5, 0x33];
@@ -1014,7 +1024,7 @@ fn ptr_arith_live_offset_preserves_provenance_strict_core() {
     let unmanaged_offset = unsafe { unmanaged.offset(2) };
     assert_eq!(
         // SAFETY: F10.RawMemoryAccessValid — the returned pointer has a live in-bounds byte.
-        unsafe { unmanaged_offset.with_data(1, |bytes| bytes[0]) },
+        unsafe { addressed_byte(&unmanaged_offset) },
         0xA5
     );
 
@@ -1054,7 +1064,7 @@ fn ptr_arith_live_offset_preserves_provenance_strict_core() {
     let static_offset = unsafe { static_ptr.offset(2) };
     assert_eq!(
         // SAFETY: F10.RawMemoryAccessValid — the returned static pointer has a live in-bounds byte.
-        unsafe { static_offset.with_data(1, |bytes| bytes[0]) },
+        unsafe { addressed_byte(&static_offset) },
         0xA5
     );
 }
@@ -1712,7 +1722,7 @@ fn ptr_arith_managed_ptr_checked_offset_reports_errors() {
         .checked_offset(isize::MIN)
         .unwrap();
     // SAFETY: F10.RawMemoryAccessValid — The full-width round trip returns to live byte 3.
-    assert_eq!(unsafe { round_trip.with_data(1, |bytes| bytes[0]) }, 0x5A);
+    assert_eq!(unsafe { addressed_byte(&round_trip) }, 0x5A);
     let zero_delta = (address.as_ptr().addr() as isize).wrapping_neg();
     let null = unmanaged.checked_offset(zero_delta).unwrap();
     assert!(null.is_null());
@@ -1725,7 +1735,7 @@ fn ptr_arith_managed_ptr_checked_offset_reports_errors() {
     assert!(!restored.is_null());
     assert_eq!(restored.observe_address().unwrap().as_ptr().addr(), exposed);
     // SAFETY: F10.RawMemoryAccessValid — the exposed address is byte 3 of live storage.
-    assert_eq!(unsafe { restored.with_data(1, |bytes| bytes[0]) }, 0x5A);
+    assert_eq!(unsafe { addressed_byte(&restored) }, 0x5A);
     let stack_null = crate::StackValue::ManagedPtr(null.clone().into());
     let stack_restored = (stack_null + crate::StackValue::NativeInt(exposed as isize)).unwrap();
     assert!(!stack_restored.is_null());
@@ -2090,7 +2100,7 @@ fn ptr_arith_pointer_comparisons_are_value_bearing() {
     }
     // SAFETY: F10.RawMemoryAccessValid — the unmanaged-origin managed pointer
     // observes the initialized byte in the live Box allocation.
-    let managed_byte = unsafe { managed.with_data(1, |bytes| bytes[0]) };
+    let managed_byte = unsafe { addressed_byte(&managed) };
     assert_eq!(managed_byte, 0xA5);
     ptr_arith_assert_unmanaged_byte(&base, 0xA5);
     ptr_arith_assert_unmanaged_byte(&base_integer, 0xA5);
@@ -2248,7 +2258,7 @@ fn ptr_arith_managed_ptr_arithmetic_boundaries_report_explicit_errors() {
             };
             // SAFETY: F1.GcHandleRooted — the owner remains live, and subtraction
             // returns the pointer to the initialized one-byte payload.
-            assert_eq!(unsafe { restored.with_data(1, |bytes| bytes[0]) }, 0xA5);
+            assert_eq!(unsafe { addressed_byte(&restored) }, 0xA5);
         }
 
         let displaced = (value + crate::StackValue::Int32(4096)).unwrap();
@@ -2259,7 +2269,7 @@ fn ptr_arith_managed_ptr_arithmetic_boundaries_report_explicit_errors() {
         };
         // SAFETY: F1.GcHandleRooted — `near` and the restored pointer retain the same
         // live one-byte vector owner, and the round trip returns to its valid payload.
-        let actual = unsafe { restored.with_data(1, |bytes| bytes[0]) };
+        let actual = unsafe { addressed_byte(&restored) };
         assert_eq!(actual, 0xA5);
     });
 }

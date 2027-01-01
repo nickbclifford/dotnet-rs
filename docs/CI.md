@@ -200,8 +200,10 @@ cargo +"$NIGHTLY" miri test -p dotnet-vm --lib bulk_reference_copy_publishes_to_
 
 The `miri-cross-arena` matrix runs exact singletons, one configuration per `include` row in `ci.yml`.
 Rows of the `native-bridge` (`dotnet-vm-ops`), `vm-native` and `vm-teardown` (`dotnet-vm`) groups carry
-their selector; the `library`, `vm-collection` and `vm-stress` selectors are listed in the job's
-"Execute guarded singletons" step.
+their selector; the `library`, `vm-collection`, `vm-stress` and `vm-transfer` selectors are listed
+in the job's "Execute guarded singletons" step. Each `vm-transfer` row runs the
+`executor::shared_transfer_tests` singletons of one storage kind: two threads on the same bytes,
+one through a byref and one through an integer address.
 
 Reproduce one cross-arena row with its selector from the `miri-cross-arena` `include` list:
 

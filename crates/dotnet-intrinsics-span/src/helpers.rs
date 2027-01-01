@@ -171,19 +171,30 @@ fn memory_bounds_error(offset: usize, size: usize, len: usize) -> IntrinsicError
     IntrinsicError::Memory(MemoryAccessError::BoundsCheck { offset, size, len })
 }
 
-pub fn with_span_data<
-    'gc,
-    'span,
-    R,
-    T: RawMemoryOps<'gc> + ManagedPtrResolver<'span> + LoaderOps,
->(
+/// Copies `size` bytes at a pointer for which [`ManagedPtr::is_read_by_copy`] holds.
+/// The VM resolves the storage, checks the range where the storage has one and orders
+/// the copy against other transfers.
+pub fn copy_addressed_bytes<'gc, T: RawMemoryOps<'gc> + ?Sized>(
     ctx: &T,
-    span: Object<'span>,
+    pointer: &ManagedPtr<'gc>,
+    size: usize,
+) -> Result<Vec<u8>, MemoryAccessError> {
+    let mut bytes = vec![0; size];
+    // SAFETY: F10.RawMemoryAccessValid — frame-home and static ranges are checked by the
+    // callee; for an unmanaged address the span or chunk the caller describes is the
+    // guest's claim about native memory, as for any unmanaged read.
+    unsafe { ctx.read_bytes(pointer.origin().clone(), pointer.byte_offset()?, &mut bytes) }?;
+    Ok(bytes)
+}
+
+pub fn with_span_data<'gc, R, T: RawMemoryOps<'gc> + ManagedPtrResolver<'gc> + LoaderOps>(
+    ctx: &T,
+    span: Object<'gc>,
     element_type: TypeDescription,
     element_size: usize,
     f: impl FnOnce(&[u8]) -> R,
 ) -> Result<R, IntrinsicError> {
-    let _gc_scope = GcScopeGuard::enter(
+    let gc_scope = GcScopeGuard::enter(
         ctx.as_borrow_scope(),
         ctx.as_borrow_scope().gc_ready_token(),
     );
@@ -195,7 +206,9 @@ pub fn with_span_data<
     }
 
     let m_ptr = ManagedPtr::from_info_full(info, element_type, false);
-    if let PointerOrigin::FrameHome(_) = m_ptr.origin() {
+    if m_ptr.is_read_by_copy() {
+        // The VM's read enters its own scope, and `f` sees a private copy.
+        drop(gc_scope);
         let offset = m_ptr
             .byte_offset()
             .map_err(IntrinsicError::Memory)?
@@ -203,10 +216,9 @@ pub fn with_span_data<
         let total_size = len
             .checked_mul(element_size)
             .ok_or_else(|| memory_bounds_error(offset, usize::MAX, 0))?;
-        // SAFETY: F10.FrameHomeChecked — `with_frame_home_data` checks the frame and range;
-        // span-data callbacks read or copy the elements and do not write to the frame's homes.
-        return unsafe { m_ptr.with_frame_home_data(ctx, total_size, f) }
-            .map_err(IntrinsicError::Memory);
+        let bytes =
+            copy_addressed_bytes(ctx, &m_ptr, total_size).map_err(IntrinsicError::Memory)?;
+        return Ok(f(&bytes));
     }
     if matches!(m_ptr.origin(), PointerOrigin::Heap(owner) if owner.0.is_none()) {
         return Err(IntrinsicError::Static(
@@ -247,9 +259,8 @@ pub fn with_span_data<
             }
         })
     } else {
-        // SAFETY: F10.RawMemoryAccessValid — non-heap origins use the unchecked cached-address
-        // path: for Stack, Static and Unmanaged the caller supplies range and lifetime; a
-        // Transient pointer retains its shared owner.
+        // SAFETY: F10.RawMemoryAccessValid — only a Transient origin remains, and it retains
+        // its shared owner; the range was checked against that owner above.
         Ok(unsafe { m_ptr.with_data(total_size, f) })
     }
 }

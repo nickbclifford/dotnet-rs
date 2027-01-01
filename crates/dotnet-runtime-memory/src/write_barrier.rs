@@ -1,5 +1,5 @@
 use dotnet_types::error::MemoryAccessError;
-use dotnet_utils::{ArenaId, gc::GCHandle};
+use dotnet_utils::{ArenaId, gc::GCHandle, sync::Exposure};
 use dotnet_value::object::{HeapStorage, ObjectRef};
 use std::{cell::RefCell, marker::PhantomData};
 
@@ -235,7 +235,7 @@ impl<'gc> MemoryOwner<'gc> {
     /// the payload. A cross-arena lease covers `f`; the closure must not park at a safepoint.
     pub fn with_data_block<T>(
         &self,
-        f: impl FnOnce(*const u8, usize) -> T,
+        f: impl FnOnce(*const u8, usize, Exposure) -> T,
     ) -> Result<T, MemoryAccessError> {
         match self {
             Self::Local(r) => Ok(r.with_data_block(f)),
@@ -254,7 +254,7 @@ impl<'gc> MemoryOwner<'gc> {
     pub fn with_data_block_mut<T>(
         &self,
         gc: GCHandle<'gc>,
-        f: impl FnOnce(*mut u8, usize) -> T,
+        f: impl FnOnce(*mut u8, usize, Exposure) -> T,
     ) -> Result<T, MemoryAccessError> {
         match self {
             Self::Local(r) => Ok(r.with_data_block_mut(gc, f)),
@@ -267,6 +267,22 @@ impl<'gc> MemoryOwner<'gc> {
                 Ok(p.with_data_block_mut(gc, f))
             }
         }
+    }
+
+    /// Records that an address for the owner's payload is about to be issued, so that
+    /// later transfers on it take the transfer lock.
+    pub fn expose(&self, gc: GCHandle<'gc>) -> Result<(), MemoryAccessError> {
+        match self {
+            Self::Local(r) => r.expose(gc),
+            #[cfg(feature = "multithreading")]
+            Self::CrossArena(origin, _) => {
+                let _lease = dotnet_utils::gc::try_acquire_lease_for_identity(origin.identity())
+                    .ok_or(MemoryAccessError::CrossArenaViolation)?;
+                // SAFETY: F1.ArenaGenerationMatch; F1.GcHandleRooted — `_lease` is held for the origin's exact identity across the call; rooting rests on the `CrossArenaOrigin::new` contract, as in `with_data`.
+                unsafe { origin.object_ptr() }.expose(gc);
+            }
+        }
+        Ok(())
     }
 
     /// A cross-arena lease covers `f`; the closure must not park at a safepoint.

@@ -276,6 +276,45 @@ Limits of the measurement:
   `write_to_unmanaged`, which took it again. The guard in slice 2 must be acquired at
   one level only.
 
+## Slice 2 cost
+
+The slice 2 working tree against `cf256b52`, measured the same way as the
+[lock policy measurement](#lock-policy-measurement): the same twelve programs, three
+binaries (the baseline, a second copy of it, slice 2), 20 rounds. The load average was
+5.7 at the start and 4.2 at the end, after a test run that had just finished.
+
+Change in median wall time, then the median and range of the change within a round,
+then the change in median CPU time.
+
+| Program | Base ms | Repeat | Slice 2 | Slice 2, CPU |
+|---|---:|---:|---:|---:|
+| `heap_access` | 297.4 | +1.8%, +0.5% (−1.9 to +7.1) | +2.5%, +1.9% (−2.6 to +10.6) | +2.3% |
+| `memory` | 238.6 | +0.2%, −0.1% (−6.2 to +5.2) | +2.4%, +1.9% (−6.0 to +9.6) | +2.1% |
+| `unsafe_buffer` | 209.7 | +0.0%, −0.1% (−5.4 to +21.3) | +2.8%, +2.4% (−2.4 to +6.8) | +2.4% |
+| `linq_pipeline` | 268.2 | −0.8%, −0.2% (−5.2 to +5.1) | −0.3%, −0.6% (−4.2 to +3.6) | −0.7% |
+| `ef_inmemory` | 1383.7 | −1.1%, −1.1% (−4.0 to +3.2) | −0.9%, −0.5% (−7.1 to +10.7) | −1.0% |
+| `StaticLoop` | 1412.3 | −0.0%, −0.1% (−1.2 to +2.3) | +3.0%, +2.7% (+1.5 to +6.6) | +3.0% |
+| `HomedRef` | 652.2 | −0.3%, −0.5% (−9.9 to +10.4) | +1.2%, +0.7% (−9.1 to +3.0) | +1.4% |
+| `HomedPtr` | 688.8 | −0.9%, −1.1% (−3.6 to +2.2) | +4.9%, +4.8% (+2.5 to +13.5) | +4.9% |
+| `Workers1` | 1107.0 | −0.0%, −0.1% (−2.5 to +2.9) | +1.6%, +1.4% (−0.3 to +3.0) | +1.6% |
+| `Workers2` | 1222.8 | +0.2%, +0.2% (−1.9 to +7.5) | +1.5%, +1.4% (−0.7 to +4.0) | +1.5% |
+| `Workers4` | 1392.0 | +0.6%, +1.1% (−3.1 to +3.4) | −0.5%, −1.0% (−3.7 to +3.7) | −0.4% |
+| `Workers4Exposed` | 1396.0 | +0.8%, +0.8% (−3.3 to +4.5) | +11.6%, +11.2% (+6.6 to +15.0) | +12.0% |
+
+Every program is within the 20% budget. `Workers4Exposed`, four threads on exposed
+arrays, costs +11.6% wall and +12.0% CPU; the throwaway build that held the mutex
+across the bounds checks and the decode cost +102.2%. Slice 2 acquires the guard in the
+leaf, around the byte transfer only.
+
+`StaticLoop`, `HomedPtr` and `Workers4Exposed` are the three programs whose range
+within a round excludes zero. `StaticLoop` and the unexposed worker programs take no
+mutex, so their change should be the flag read and the permit passed down to the leaf;
+no profile was taken to confirm it.
+`HomedPtr` takes the uncontended mutex on each access.
+
+The limits listed for the policy measurement still hold, except that the flag is now
+set at every site in the plan's escape rule and not only by `conv.u`.
+
 ## Miri stops on mixed-width atomic stores
 
 With slice 1, `safe_api_tests::owned_origin_typed_access_checks_complete_range` makes

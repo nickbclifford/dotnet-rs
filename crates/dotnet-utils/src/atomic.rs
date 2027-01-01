@@ -1,3 +1,4 @@
+use crate::sync::TransferGuard;
 use crate::{
     is_ptr_aligned_to_field,
     sync::{AtomicPtr, Ordering},
@@ -321,7 +322,11 @@ pub type NativeWord = u32;
 /// `ptr` must be valid for a read of `size_of::<R>()` initialized bytes. If it is not
 /// aligned for `R`, no other thread may write those bytes during the call.
 #[inline]
-pub unsafe fn load_scalar<R: AtomicRepr>(ptr: *const u8, kind: AccessKind) -> R {
+pub unsafe fn load_scalar<R: AtomicRepr>(
+    _guard: &TransferGuard<'_>,
+    ptr: *const u8,
+    kind: AccessKind,
+) -> R {
     if is_ptr_aligned_to_field(ptr, size_of::<R>()) {
         // SAFETY: F4.WidthAligned — `ptr` was just checked aligned for `R`, and this function's `# Safety` contract makes it readable for `R`'s size.
         unsafe { R::load(ptr, kind.load_ordering()) }
@@ -338,7 +343,12 @@ pub unsafe fn load_scalar<R: AtomicRepr>(ptr: *const u8, kind: AccessKind) -> R 
 /// `ptr` must be valid for a write of `size_of::<R>()` bytes. If it is not aligned for
 /// `R`, no other thread may access those bytes during the call.
 #[inline]
-pub unsafe fn store_scalar<R: AtomicRepr>(ptr: *mut u8, value: R, kind: AccessKind) {
+pub unsafe fn store_scalar<R: AtomicRepr>(
+    _guard: &TransferGuard<'_>,
+    ptr: *mut u8,
+    value: R,
+    kind: AccessKind,
+) {
     if is_ptr_aligned_to_field(ptr, size_of::<R>()) {
         // SAFETY: F4.WidthAligned — `ptr` was just checked aligned for `R`, and this function's `# Safety` contract makes it writable for `R`'s size.
         unsafe { R::store(ptr, value, kind.store_ordering()) };
@@ -356,7 +366,11 @@ pub unsafe fn store_scalar<R: AtomicRepr>(ptr: *mut u8, value: R, kind: AccessKi
 /// `slot` must be valid for a read of one initialized pointer-sized word. If it is not
 /// pointer-aligned, no other thread may write those bytes during the call.
 #[inline]
-pub unsafe fn load_pointer_word(slot: *const u8, kind: AccessKind) -> *mut u8 {
+pub unsafe fn load_pointer_word(
+    _guard: &TransferGuard<'_>,
+    slot: *const u8,
+    kind: AccessKind,
+) -> *mut u8 {
     #[cfg(feature = "multithreading")]
     if is_ptr_aligned_to_field(slot, align_of::<AtomicPtr<u8>>()) {
         // SAFETY: F4.WidthAligned — `slot` was just checked pointer-aligned, and this function's `# Safety` contract makes it a readable, initialized pointer-sized word.
@@ -375,7 +389,12 @@ pub unsafe fn load_pointer_word(slot: *const u8, kind: AccessKind) -> *mut u8 {
 /// `slot` must be valid for a write of one pointer-sized word. If it is not
 /// pointer-aligned, no other thread may access those bytes during the call.
 #[inline]
-pub unsafe fn store_pointer_word(slot: *mut u8, value: *mut u8, kind: AccessKind) {
+pub unsafe fn store_pointer_word(
+    _guard: &TransferGuard<'_>,
+    slot: *mut u8,
+    value: *mut u8,
+    kind: AccessKind,
+) {
     #[cfg(feature = "multithreading")]
     if is_ptr_aligned_to_field(slot, align_of::<AtomicPtr<u8>>()) {
         // SAFETY: F4.WidthAligned — `slot` was just checked pointer-aligned, and this function's `# Safety` contract makes it a writable pointer-sized word.
@@ -399,36 +418,41 @@ pub unsafe fn store_pointer_word(slot: *mut u8, value: *mut u8, kind: AccessKind
 /// `dest`. Unless the range moves as one aligned scalar, no other thread may write it
 /// during the call.
 #[inline]
-pub unsafe fn load_bytes(src: *const u8, dest: &mut [u8], kind: AccessKind) {
+pub unsafe fn load_bytes(
+    guard: &TransferGuard<'_>,
+    src: *const u8,
+    dest: &mut [u8],
+    kind: AccessKind,
+) {
     let out = dest.as_mut_ptr();
     match dest.len() {
         n if n == size_of::<*mut u8>() => {
             // SAFETY: F10.RawMemoryAccessValid — the range is one pointer-sized word, which this function's `# Safety` contract makes readable under `load_pointer_word`'s terms.
-            let word = unsafe { load_pointer_word(src, kind) };
+            let word = unsafe { load_pointer_word(guard, src, kind) };
             // SAFETY: F10.RawMemoryAccessValid — `dest` is exactly one pointer wide (matched above); `write_unaligned` needs no alignment.
             unsafe { out.cast::<*mut u8>().write_unaligned(word) };
         }
         1 => {
             // SAFETY: F10.RawMemoryAccessValid — the range is one byte, readable per this function's `# Safety` contract.
-            let value = unsafe { load_scalar::<u8>(src, kind) };
+            let value = unsafe { load_scalar::<u8>(guard, src, kind) };
             // SAFETY: F10.RawMemoryAccessValid — `dest` is exactly one byte (matched above).
             unsafe { out.write(value) };
         }
         2 => {
             // SAFETY: F10.RawMemoryAccessValid — the range is two bytes, readable per this function's `# Safety` contract under `load_scalar`'s terms.
-            let value = unsafe { load_scalar::<u16>(src, kind) };
+            let value = unsafe { load_scalar::<u16>(guard, src, kind) };
             // SAFETY: F10.RawMemoryAccessValid — `dest` is exactly two bytes (matched above); `write_unaligned` needs no alignment.
             unsafe { out.cast::<u16>().write_unaligned(value) };
         }
         4 => {
             // SAFETY: F10.RawMemoryAccessValid — the range is four bytes, readable per this function's `# Safety` contract under `load_scalar`'s terms.
-            let value = unsafe { load_scalar::<u32>(src, kind) };
+            let value = unsafe { load_scalar::<u32>(guard, src, kind) };
             // SAFETY: F10.RawMemoryAccessValid — `dest` is exactly four bytes (matched above); `write_unaligned` needs no alignment.
             unsafe { out.cast::<u32>().write_unaligned(value) };
         }
         8 => {
             // SAFETY: F10.RawMemoryAccessValid — the range is eight bytes, readable per this function's `# Safety` contract under `load_scalar`'s terms.
-            let value = unsafe { load_scalar::<u64>(src, kind) };
+            let value = unsafe { load_scalar::<u64>(guard, src, kind) };
             // SAFETY: F10.RawMemoryAccessValid — `dest` is exactly eight bytes (matched above); `write_unaligned` needs no alignment.
             unsafe { out.cast::<u64>().write_unaligned(value) };
         }
@@ -447,36 +471,36 @@ pub unsafe fn load_bytes(src: *const u8, dest: &mut [u8], kind: AccessKind) {
 /// Unless the range moves as one aligned scalar, no other thread may access it during
 /// the call.
 #[inline]
-pub unsafe fn store_bytes(dest: *mut u8, src: &[u8], kind: AccessKind) {
+pub unsafe fn store_bytes(guard: &TransferGuard<'_>, dest: *mut u8, src: &[u8], kind: AccessKind) {
     let input = src.as_ptr();
     match src.len() {
         n if n == size_of::<*mut u8>() => {
             // SAFETY: F10.RawMemoryAccessValid — `src` is exactly one pointer wide (matched above); `read_unaligned` needs no alignment.
             let word = unsafe { input.cast::<*mut u8>().read_unaligned() };
             // SAFETY: F10.RawMemoryAccessValid — the range is one pointer-sized word, which this function's `# Safety` contract makes writable under `store_pointer_word`'s terms.
-            unsafe { store_pointer_word(dest, word, kind) };
+            unsafe { store_pointer_word(guard, dest, word, kind) };
         }
         1 => {
             // SAFETY: F10.RawMemoryAccessValid — the range is one byte, writable per this function's `# Safety` contract.
-            unsafe { store_scalar::<u8>(dest, src[0], kind) };
+            unsafe { store_scalar::<u8>(guard, dest, src[0], kind) };
         }
         2 => {
             // SAFETY: F10.RawMemoryAccessValid — `src` is exactly two bytes (matched above); `read_unaligned` needs no alignment.
             let value = unsafe { input.cast::<u16>().read_unaligned() };
             // SAFETY: F10.RawMemoryAccessValid — the range is two bytes, writable per this function's `# Safety` contract under `store_scalar`'s terms.
-            unsafe { store_scalar(dest, value, kind) };
+            unsafe { store_scalar(guard, dest, value, kind) };
         }
         4 => {
             // SAFETY: F10.RawMemoryAccessValid — `src` is exactly four bytes (matched above); `read_unaligned` needs no alignment.
             let value = unsafe { input.cast::<u32>().read_unaligned() };
             // SAFETY: F10.RawMemoryAccessValid — the range is four bytes, writable per this function's `# Safety` contract under `store_scalar`'s terms.
-            unsafe { store_scalar(dest, value, kind) };
+            unsafe { store_scalar(guard, dest, value, kind) };
         }
         8 => {
             // SAFETY: F10.RawMemoryAccessValid — `src` is exactly eight bytes (matched above); `read_unaligned` needs no alignment.
             let value = unsafe { input.cast::<u64>().read_unaligned() };
             // SAFETY: F10.RawMemoryAccessValid — the range is eight bytes, writable per this function's `# Safety` contract under `store_scalar`'s terms.
-            unsafe { store_scalar(dest, value, kind) };
+            unsafe { store_scalar(guard, dest, value, kind) };
         }
         n => {
             // SAFETY: F10.RawMemoryAccessValid — this function's `# Safety` contract makes `dest` writable for `n` bytes that do not overlap `src` and excludes other threads.
@@ -543,7 +567,11 @@ impl PointerAtomicOp {
     /// # Safety
     /// `slot` must be valid for a pointer-sized access, initialized as a
     /// pointer slot, and synchronized against conflicting non-atomic accesses.
-    pub unsafe fn execute(self, slot: *mut u8) -> Option<(*mut u8, bool)> {
+    pub unsafe fn execute(
+        self,
+        _guard: &TransferGuard<'_>,
+        slot: *mut u8,
+    ) -> Option<(*mut u8, bool)> {
         let aligned = is_ptr_aligned_to_field(slot, align_of::<AtomicPtr<u8>>());
         if !aligned {
             validate_atomic_access(slot, false);
@@ -582,7 +610,7 @@ impl PointerAtomicOp {
 
 #[cfg(test)]
 mod pointer_atomic_tests {
-    use super::{Ordering, PointerAtomicOp};
+    use super::{Ordering, PointerAtomicOp, TransferGuard};
     use std::ptr;
 
     #[test]
@@ -600,31 +628,31 @@ mod pointer_atomic_tests {
         // SAFETY: F4.WidthAligned — `ptr` is a live, aligned, initialized pointer slot; the boxes remain live.
         unsafe {
             PointerAtomicOp::Store(a, Ordering::Release)
-                .execute(ptr)
+                .execute(&TransferGuard::private(), ptr)
                 .unwrap();
             let (loaded, _) = PointerAtomicOp::Load(Ordering::Acquire)
-                .execute(ptr)
+                .execute(&TransferGuard::private(), ptr)
                 .unwrap();
             assert_eq!(*loaded.cast::<u32>(), 11);
             let (previous, changed) =
                 PointerAtomicOp::CompareExchange(b, b, Ordering::SeqCst, Ordering::SeqCst)
-                    .execute(ptr)
+                    .execute(&TransferGuard::private(), ptr)
                     .unwrap();
             assert!(!changed);
             assert_eq!(*previous.cast::<u32>(), 11);
             let (previous, changed) =
                 PointerAtomicOp::CompareExchange(a, b, Ordering::SeqCst, Ordering::SeqCst)
-                    .execute(ptr)
+                    .execute(&TransferGuard::private(), ptr)
                     .unwrap();
             assert!(changed);
             assert_eq!(*previous.cast::<u32>(), 11);
             let (previous, _) = PointerAtomicOp::Exchange(ptr::null_mut(), Ordering::SeqCst)
-                .execute(ptr)
+                .execute(&TransferGuard::private(), ptr)
                 .unwrap();
             assert_eq!(*previous.cast::<u32>(), 22);
             assert!(
                 PointerAtomicOp::Load(Ordering::Relaxed)
-                    .execute(ptr)
+                    .execute(&TransferGuard::private(), ptr)
                     .unwrap()
                     .0
                     .is_null()
@@ -647,15 +675,15 @@ mod pointer_atomic_tests {
         // SAFETY: F10.RawMemoryAccessValid — `slot` is in bounds and externally synchronized for the test.
         unsafe {
             PointerAtomicOp::Store(raw, Ordering::Release)
-                .execute(slot)
+                .execute(&TransferGuard::private(), slot)
                 .unwrap();
             let (loaded, _) = PointerAtomicOp::Load(Ordering::Acquire)
-                .execute(slot)
+                .execute(&TransferGuard::private(), slot)
                 .unwrap();
             assert_eq!(*loaded.cast::<u32>(), 42);
             assert!(
                 PointerAtomicOp::Exchange(raw, Ordering::SeqCst)
-                    .execute(slot)
+                    .execute(&TransferGuard::private(), slot)
                     .is_none()
             );
         }
@@ -885,7 +913,12 @@ impl StandardAtomicAccess {
     ///
     /// # Safety
     /// `ptr` must be valid, readable, and aligned for the supported `size`.
-    pub unsafe fn load_atomic_sized(ptr: *const u8, size: usize, ordering: Ordering) -> u64 {
+    pub unsafe fn load_atomic_sized(
+        _guard: &TransferGuard<'_>,
+        ptr: *const u8,
+        size: usize,
+        ordering: Ordering,
+    ) -> u64 {
         // SAFETY: F4.WidthAligned — this function's contract (readable and aligned for `size`) is `dispatch_atomic_width`'s; a load only reads through the `*mut` cast.
         unsafe { dispatch_atomic_width(ptr.cast_mut(), size, LoadOperation { ordering }) }
     }
@@ -893,6 +926,7 @@ impl StandardAtomicAccess {
     /// # Safety
     /// `ptr` must be valid, readable, and aligned for the supported `size`.
     pub unsafe fn load_atomic_sized_bytes(
+        _guard: &TransferGuard<'_>,
         ptr: *const u8,
         size: usize,
         ordering: Ordering,
@@ -903,14 +937,25 @@ impl StandardAtomicAccess {
 
     /// # Safety
     /// `ptr` must be valid, writable, and aligned for the supported `size`.
-    pub unsafe fn store_atomic_sized(ptr: *mut u8, size: usize, value: u64, ordering: Ordering) {
+    pub unsafe fn store_atomic_sized(
+        _guard: &TransferGuard<'_>,
+        ptr: *mut u8,
+        size: usize,
+        value: u64,
+        ordering: Ordering,
+    ) {
         // SAFETY: F4.WidthAligned — this function's contract (writable and aligned for `size`) is `dispatch_atomic_width`'s.
         unsafe { dispatch_atomic_width(ptr, size, StoreOperation { value, ordering }) }
     }
 
     /// # Safety
     /// `ptr` must be valid, writable, and aligned for the supported `value.len()`.
-    pub unsafe fn store_atomic_sized_bytes(ptr: *mut u8, value: &[u8], ordering: Ordering) {
+    pub unsafe fn store_atomic_sized_bytes(
+        _guard: &TransferGuard<'_>,
+        ptr: *mut u8,
+        value: &[u8],
+        ordering: Ordering,
+    ) {
         // SAFETY: F4.WidthAligned — this function's contract (writable and aligned for `value.len()`) is `dispatch_atomic_width`'s with `size = value.len()`.
         unsafe { dispatch_atomic_width(ptr, value.len(), StoreBytesOperation { value, ordering }) }
     }
@@ -918,6 +963,7 @@ impl StandardAtomicAccess {
     /// # Safety
     /// `ptr` must be valid, readable, writable, and aligned for the supported `size`.
     pub unsafe fn compare_exchange_atomic_sized(
+        _guard: &TransferGuard<'_>,
         ptr: *mut u8,
         size: usize,
         expected: u64,
@@ -943,6 +989,7 @@ impl StandardAtomicAccess {
     /// # Safety
     /// `ptr` must be valid, readable, writable, and aligned for the supported `size`.
     pub unsafe fn exchange_atomic_sized(
+        _guard: &TransferGuard<'_>,
         ptr: *mut u8,
         size: usize,
         new: u64,
@@ -955,6 +1002,7 @@ impl StandardAtomicAccess {
     /// # Safety
     /// `ptr` must be valid, readable, writable, and aligned for the supported `size`.
     pub unsafe fn exchange_add_atomic_sized(
+        _guard: &TransferGuard<'_>,
         ptr: *mut u8,
         size: usize,
         value: u64,
@@ -977,10 +1025,15 @@ impl Atomic {
     /// Caller must ensure `ptr` is valid for `size` bytes.
     /// For sizes > 8 or misaligned pointers, the caller must hold an external lock;
     /// this falls back to a non-atomic memcpy guarded by that lock.
-    pub unsafe fn load_field(ptr: *const u8, size: usize, ordering: Ordering) -> Vec<u8> {
+    pub unsafe fn load_field(
+        guard: &TransferGuard<'_>,
+        ptr: *const u8,
+        size: usize,
+        ordering: Ordering,
+    ) -> Vec<u8> {
         if Self::is_atomic_field_access_supported(ptr, size) {
             // SAFETY: F4.WidthAligned — `is_atomic_field_access_supported` checked that `size` is 1, 2, 4 or 8 and `ptr` is aligned to it; `ptr` is readable for `size` bytes per this function's `# Safety` contract.
-            unsafe { StandardAtomicAccess::load_atomic_sized_bytes(ptr, size, ordering) }
+            unsafe { StandardAtomicAccess::load_atomic_sized_bytes(guard, ptr, size, ordering) }
         } else {
             validate_atomic_access(ptr, false);
             let mut buf = vec![0u8; size];
@@ -994,11 +1047,16 @@ impl Atomic {
     /// Caller must ensure `ptr` is valid for `value.len()` bytes.
     /// For sizes > 8 or misaligned pointers, the caller must hold an external lock;
     /// this falls back to a non-atomic memcpy guarded by that lock.
-    pub unsafe fn store_field(ptr: *mut u8, value: &[u8], ordering: Ordering) {
+    pub unsafe fn store_field(
+        guard: &TransferGuard<'_>,
+        ptr: *mut u8,
+        value: &[u8],
+        ordering: Ordering,
+    ) {
         let size = value.len();
         if Self::is_atomic_field_access_supported(ptr as *const u8, size) {
             // SAFETY: F4.WidthAligned — `is_atomic_field_access_supported` checked that `value.len()` is 1, 2, 4 or 8 and `ptr` is aligned to it; `ptr` is writable for that many bytes per this function's `# Safety` contract.
-            unsafe { StandardAtomicAccess::store_atomic_sized_bytes(ptr, value, ordering) };
+            unsafe { StandardAtomicAccess::store_atomic_sized_bytes(guard, ptr, value, ordering) };
         } else {
             validate_atomic_access(ptr as *const u8, false);
             // SAFETY: F10.RawMemoryAccessValid — `ptr` is writable for `size` bytes per this function's `# Safety` contract, which also requires the external lock for this non-atomic path; `value` is a shared borrow, so it cannot overlap the destination.
@@ -1021,18 +1079,48 @@ mod tests {
         let ptr = data.as_mut_ptr() as *mut u8;
 
         // SAFETY: F10.RawMemoryAccessValid — `ptr` points into the test's live two-word backing allocation.
-        unsafe { StandardAtomicAccess::store_atomic_sized(ptr, 1, 0xAA, Ordering::SeqCst) };
+        unsafe {
+            StandardAtomicAccess::store_atomic_sized(
+                &TransferGuard::private(),
+                ptr,
+                1,
+                0xAA,
+                Ordering::SeqCst,
+            )
+        };
         // SAFETY: F10.RawMemoryAccessValid — `ptr` points into the test's live two-word backing allocation.
-        let first = unsafe { StandardAtomicAccess::load_atomic_sized(ptr, 1, Ordering::SeqCst) };
+        let first = unsafe {
+            StandardAtomicAccess::load_atomic_sized(
+                &TransferGuard::private(),
+                ptr,
+                1,
+                Ordering::SeqCst,
+            )
+        };
         assert_eq!(first, 0xAA);
         assert_eq!(data[0] as u8, 0xAA);
 
         // SAFETY: F10.RawMemoryAccessValid — Offset two is within the test's live two-word backing allocation.
         let ptr2 = unsafe { ptr.add(2) };
         // SAFETY: F10.RawMemoryAccessValid — `ptr2` points into the test's live two-word backing allocation.
-        unsafe { StandardAtomicAccess::store_atomic_sized(ptr2, 2, 0xBBCC, Ordering::SeqCst) };
+        unsafe {
+            StandardAtomicAccess::store_atomic_sized(
+                &TransferGuard::private(),
+                ptr2,
+                2,
+                0xBBCC,
+                Ordering::SeqCst,
+            )
+        };
         // SAFETY: F10.RawMemoryAccessValid — `ptr2` points into the test's live two-word backing allocation.
-        let second = unsafe { StandardAtomicAccess::load_atomic_sized(ptr2, 2, Ordering::SeqCst) };
+        let second = unsafe {
+            StandardAtomicAccess::load_atomic_sized(
+                &TransferGuard::private(),
+                ptr2,
+                2,
+                Ordering::SeqCst,
+            )
+        };
         assert_eq!(second, 0xBBCC);
         let first_word = data[0].to_ne_bytes();
         assert_eq!(&first_word[2..4], &0xBBCCu16.to_ne_bytes());
@@ -1040,9 +1128,24 @@ mod tests {
         // SAFETY: F10.RawMemoryAccessValid — Offset four is within the test's live two-word backing allocation.
         let ptr4 = unsafe { ptr.add(4) };
         // SAFETY: F10.RawMemoryAccessValid — `ptr4` points into the test's live two-word backing allocation.
-        unsafe { StandardAtomicAccess::store_atomic_sized(ptr4, 4, 0xDEADBEEF, Ordering::SeqCst) };
+        unsafe {
+            StandardAtomicAccess::store_atomic_sized(
+                &TransferGuard::private(),
+                ptr4,
+                4,
+                0xDEADBEEF,
+                Ordering::SeqCst,
+            )
+        };
         // SAFETY: F10.RawMemoryAccessValid — `ptr4` points into the test's live two-word backing allocation.
-        let fourth = unsafe { StandardAtomicAccess::load_atomic_sized(ptr4, 4, Ordering::SeqCst) };
+        let fourth = unsafe {
+            StandardAtomicAccess::load_atomic_sized(
+                &TransferGuard::private(),
+                ptr4,
+                4,
+                Ordering::SeqCst,
+            )
+        };
         assert_eq!(fourth, 0xDEADBEEF);
         let first_word = data[0].to_ne_bytes();
         assert_eq!(&first_word[4..8], &0xDEADBEEFu32.to_ne_bytes());
@@ -1051,10 +1154,23 @@ mod tests {
         let ptr8 = unsafe { ptr.add(8) };
         // SAFETY: F10.RawMemoryAccessValid — `ptr8` points into the test's live two-word backing allocation.
         unsafe {
-            StandardAtomicAccess::store_atomic_sized(ptr8, 8, 0x0123456789ABCDEF, Ordering::SeqCst)
+            StandardAtomicAccess::store_atomic_sized(
+                &TransferGuard::private(),
+                ptr8,
+                8,
+                0x0123456789ABCDEF,
+                Ordering::SeqCst,
+            )
         };
         // SAFETY: F10.RawMemoryAccessValid — `ptr8` points into the test's live two-word backing allocation.
-        let eighth = unsafe { StandardAtomicAccess::load_atomic_sized(ptr8, 8, Ordering::SeqCst) };
+        let eighth = unsafe {
+            StandardAtomicAccess::load_atomic_sized(
+                &TransferGuard::private(),
+                ptr8,
+                8,
+                Ordering::SeqCst,
+            )
+        };
         assert_eq!(eighth, 0x0123456789ABCDEF);
         assert_eq!(data[1], 0x0123456789ABCDEF);
     }
@@ -1146,13 +1262,17 @@ mod tests {
         // Valid load orderings.
         for ord in [Ordering::Relaxed, Ordering::Acquire, Ordering::SeqCst] {
             // SAFETY: F4.WidthAligned — `ptr` points to the live local `u64` used by this test.
-            unsafe { StandardAtomicAccess::load_atomic_sized(ptr, 8, ord) };
+            unsafe {
+                StandardAtomicAccess::load_atomic_sized(&TransferGuard::private(), ptr, 8, ord)
+            };
         }
 
         // Valid store orderings.
         for ord in [Ordering::Relaxed, Ordering::Release, Ordering::SeqCst] {
             // SAFETY: F4.WidthAligned — `ptr` points to the live local `u64` used by this test.
-            unsafe { StandardAtomicAccess::store_atomic_sized(ptr, 8, 42, ord) };
+            unsafe {
+                StandardAtomicAccess::store_atomic_sized(&TransferGuard::private(), ptr, 8, 42, ord)
+            };
         }
     }
 
@@ -1164,7 +1284,12 @@ mod tests {
         let ptr = std::ptr::from_ref(&val).cast::<u8>();
         // SAFETY: F4.WidthAligned — `ptr` points to the live local `u64` used by this test.
         unsafe {
-            StandardAtomicAccess::load_atomic_sized(ptr, 8, Ordering::Release);
+            StandardAtomicAccess::load_atomic_sized(
+                &TransferGuard::private(),
+                ptr,
+                8,
+                Ordering::Release,
+            );
         }
     }
 
@@ -1176,7 +1301,13 @@ mod tests {
         let ptr = ptr::from_mut(&mut val).cast::<u8>();
         // SAFETY: F4.WidthAligned — `ptr` points to the live local `u64` used by this test.
         unsafe {
-            StandardAtomicAccess::store_atomic_sized(ptr, 8, 42, Ordering::Acquire);
+            StandardAtomicAccess::store_atomic_sized(
+                &TransferGuard::private(),
+                ptr,
+                8,
+                42,
+                Ordering::Acquire,
+            );
         }
     }
 
@@ -1190,7 +1321,13 @@ mod tests {
         NON_ATOMIC_LOCATIONS.with(|locations| locations.borrow_mut().remove(&tracked_ptr));
         // SAFETY: F4.WidthAligned — `ptr` points to the live local `u64` used by this test.
         unsafe {
-            StandardAtomicAccess::store_atomic_sized(ptr, 8, 42, Ordering::SeqCst);
+            StandardAtomicAccess::store_atomic_sized(
+                &TransferGuard::private(),
+                ptr,
+                8,
+                42,
+                Ordering::SeqCst,
+            );
             validate_atomic_access(tracked_ptr, false);
         }
         assert!(ATOMIC_LOCATIONS.with(|locations| locations.borrow().contains(&tracked_ptr)));
@@ -1220,7 +1357,14 @@ mod tests {
         // SAFETY: F10.RawMemoryAccessValid — offset 1 is within the 16-byte `data` array.
         let misaligned_ptr = unsafe { ptr.add(1) };
         // SAFETY: F10.RawMemoryAccessValid — bytes 1..9 lie within `data`, and this thread is its only user.
-        let loaded = unsafe { Atomic::load_field(misaligned_ptr, 8, Ordering::SeqCst) };
+        let loaded = unsafe {
+            Atomic::load_field(
+                &TransferGuard::private(),
+                misaligned_ptr,
+                8,
+                Ordering::SeqCst,
+            )
+        };
         assert_eq!(loaded, 0x0102030405060708u64.to_ne_bytes());
     }
 
@@ -1232,7 +1376,12 @@ mod tests {
         let mut data = [0u8; 8];
         // SAFETY: F10.RawMemoryAccessValid — `data` has 8 writable bytes, more than the 3 stored, and this thread is its only user.
         unsafe {
-            Atomic::store_field(data.as_mut_ptr(), &[1, 2, 3], Ordering::SeqCst);
+            Atomic::store_field(
+                &TransferGuard::private(),
+                data.as_mut_ptr(),
+                &[1, 2, 3],
+                Ordering::SeqCst,
+            );
         }
         assert_eq!(&data[..3], &[1, 2, 3]);
     }
@@ -1246,7 +1395,14 @@ mod tests {
         // SAFETY: F10.RawMemoryAccessValid — offset 1 is within the 8-byte `data` array.
         let misaligned_ptr = unsafe { ptr.add(1) };
         // SAFETY: F10.RawMemoryAccessValid — bytes 1..5 lie within `data`, and this thread is its only user.
-        let loaded = unsafe { Atomic::load_field(misaligned_ptr, 4, Ordering::SeqCst) };
+        let loaded = unsafe {
+            Atomic::load_field(
+                &TransferGuard::private(),
+                misaligned_ptr,
+                4,
+                Ordering::SeqCst,
+            )
+        };
         assert_eq!(loaded, vec![0x11, 0x22, 0x33, 0x44]);
     }
 
@@ -1256,7 +1412,12 @@ mod tests {
         let mut data = [0u8; 8];
         // SAFETY: F10.RawMemoryAccessValid — `data` has 8 writable bytes, more than the 3 stored, and this thread is its only user.
         unsafe {
-            Atomic::store_field(data.as_mut_ptr(), &[0xAA, 0xBB, 0xCC], Ordering::SeqCst);
+            Atomic::store_field(
+                &TransferGuard::private(),
+                data.as_mut_ptr(),
+                &[0xAA, 0xBB, 0xCC],
+                Ordering::SeqCst,
+            );
         }
         assert_eq!(&data[..3], &[0xAA, 0xBB, 0xCC]);
     }

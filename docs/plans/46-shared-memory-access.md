@@ -189,14 +189,22 @@ write through it directly.
 A `TransferGuard<'_>` stands for "this thread may transfer bytes of published storage
 now", as `GcReadyToken` and `GcScopeGuard` stand for their conditions. Define it and
 `TransferLock` in `dotnet_utils::sync`, the lowest crate that `dotnet-value` and
-`dotnet-runtime-memory` share. Every transfer operation takes `&TransferGuard`. Only
-`VesContext` constructs one, next to `gc_ready_token`, and the operation traits in
-`dotnet-vm-ops` expose it to the intrinsic crates. The guard is neither `Send` nor
-`Clone`. In the single-threaded build it is zero-sized.
+`dotnet-runtime-memory` share. Every transfer operation takes `&TransferGuard`. The
+guard is neither `Send` nor `Clone`. In the single-threaded build it is zero-sized.
+
+As built in slice 2, `VesContext` does not construct the guard. It hands a
+`TransferPermit`, a `Copy` reference to the VM's lock, to `RawMemoryAccess` and the
+field accessors, and the function that moves the bytes acquires the guard as a
+temporary of that one statement (`permit.acquire(exposure)`). The first design had the
+context acquire the guard and pass it down, which held the mutex across the bounds
+checks and the decode; the [measurement](#choose-the-lock-policy) showed that costs
++97% with four workers. `StackValue::load` and `store` take the acquisition as a
+closure for the same reason. `TransferGuard::private()` is the guard for storage no
+other thread can reach: an evaluation-stack value, a value under construction, a copy.
 
 The type proves that some guard was taken, not that it belongs to this VM or covers
-this storage. In debug builds the guard records its lock's address and the transfer
-operations compare it with the VM's.
+this storage; that stays the caller's obligation. A process has one VM and one lock, so
+slice 2 adds no check of the lock's identity.
 
 What acquiring the guard does is the [lock policy](#choose-the-lock-policy). Under
 either policy:
@@ -211,7 +219,10 @@ either policy:
   levels. Enforce the leaf property with a debug-build thread-local flag, set while a
   transfer guard is held and asserted clear in `OrderedMutex::lock`, `OrderedRwLock`,
   `ThreadSafeLock::borrow` and `borrow_mut`, lease acquisition and
-  `check_gc_safe_point`. The same flag reports a second acquisition.
+  `check_gc_safe_point`. The same flag reports a second acquisition. It found one
+  ordering bug during slice 2: a scalar store decoded its operand after taking the
+  guard, and the error for a mismatched operand formats the value, which reads the
+  object it points to.
 - **Nothing else runs under it.** Transfer operations take no closure and call nothing
   outside `dotnet-utils`, so no lookup, lease, VM callback, tracing, allocation,
   safepoint or native call can occur while the guard is held.
@@ -289,6 +300,30 @@ consequences for slice 2:
   addresses that leave the VM's control from `fixed` blocks in CoreLib whose pointer
   provably does not outlive the block.
 
+**Escape rule, as audited in slice 2.** An address is issued when the VM turns a
+managed pointer into an integer or hands it to native code. `RawMemoryOps::expose_origin`
+sets the flag of the pointer's storage, and these sites call it:
+
+- `conv.*` on a managed pointer, and `Unsafe.AsPointer` and the other intrinsics that
+  return a pointer as an integer (`issue_address`);
+- a store of a managed pointer into an integer or pointer-typed location: a static
+  `T*`, a homed local, a field or element;
+- `sub` and `Unsafe.ByteOffset` on pointers into different storage, whose result is a
+  difference of two addresses. Two pointers into one block subtract offsets and expose
+  nothing;
+- P/Invoke arguments passed as a managed pointer or an object reference. No
+  `AddrOfPinnedObject` intrinsic exists; CoreLib's pinning paths reach the address
+  through `conv` on a byref.
+
+A comparison reads an address and issues none, so it does not expose: a program that
+guesses an integer and casts it has no address the VM issued. Arithmetic on an object
+reference is left as it is. A frame home's flag is set and read only by the thread that
+owns the frame, because no other thread can resolve its serial. Three sites were not
+settled and stay open: the byref to `RawArrayData.Length`, whose offset is relative to
+the payload; the non-pointer arm of `offset_ptr` in `dotnet-intrinsics-unsafe`, which
+verifiable IL should not reach; and pointers built with an `Unmanaged` origin, which
+always lock and so need no flag but were not re-read.
+
 ### Preserve guest semantics
 
 - ECMA-335 I.12.6.6 requires atomic access to properly aligned locations up to a
@@ -339,27 +374,51 @@ consequences for slice 2:
      transfers in slice 3. Open: a pointer-sized `ldobj` or `stobj` of a struct with
      two 4-byte fields is one 8-byte atomic access, which can overlap a 4-byte atomic
      `stfld` from another thread through an unowned pointer. Rust leaves racing
-     atomic accesses of different sizes undefined, so slice 2's guard has to order
-     them or the byte transfer has to move such a struct field by field.
+     atomic accesses of different sizes undefined. Closed by slice 2: an unowned
+     pointer exists only for exposed storage, whose transfers all take the mutex, and
+     the `wider_alias` tests run a 4-byte store against an 8-byte one.
    - The Miri from nightly-2026-05-27 panics on stores of different widths to the
      same bytes once both are atomic
      ([evidence](evidence/46-shared-memory-access.md#miri-stops-on-mixed-width-atomic-stores)),
      so the pinned nightly moved to nightly-2026-12-29 with this slice.
      [Cost](evidence/46-shared-memory-access.md#slice-1-cost): within 1.1% on eight
      programs.
-2. **Order scalar access.** Policy B: add the `exposed` flag and its escape audit.
-   Add `TransferLock`, the
-   guard, the debug checks and the published views for scalar paths: plain, volatile
-   and Interlocked operations on heap, static and frame-home storage, direct static
-   access, and the three scalar rows of the checklist. Restructure
-   `write_heap_value_with_barrier` and the managed-pointer encoding to work from
-   captured values. Add one VM-level two-thread test per storage kind (instance field,
-   array element, static, homed local, `localloc` block), one thread through a byref
-   and one through `conv.u`, and run them under Miri in a blocking job; a library test
-   cannot catch a VM path that omits the guard. Also test mixed widths, cross-arena
-   access, successful and failed reference exchange, and misalignment. Extend
-   `volatile_sharing_42` to instance and indirect cases. Rerun the policy measurement
-   on the committed code.
+2. **Order scalar access.** Done, policy B.
+   - `TransferLock`, `TransferPermit` and `TransferGuard` are in
+     `dotnet_utils::sync::transfer`, with the `MemoryTransfer` level and the debug leaf
+     check. Objects, static blocks and frame home blocks carry the `exposed` flag, set
+     at the sites of the [escape rule](#choose-the-lock-policy).
+   - Plain, volatile and Interlocked scalar operations on heap, static, frame-home and
+     unmanaged storage, direct static access, `load_home` and `store_home`, and the
+     constructor's copy into its receiver home acquire the guard for the byte transfer.
+     `write_heap_value_with_barrier` and the managed-pointer encoding work from
+     captured values: the operand is decoded and encoded before the guard, and the
+     barrier records what was written after it.
+   - `ManagedPtr::with_data`, `with_data_up_to` and `try_with_data` no longer build a
+     slice from a cached address. For a frame-home, static or unmanaged pointer
+     `try_with_data` returns `None` and the caller copies through
+     `RawMemoryOps::read_bytes`.
+   - `shared_transfer_tests` in `dotnet-vm` runs two threads on each storage kind
+     (instance field, array element, static, homed local, `localloc` block), one through
+     a byref and one through the `conv.u` address, with an alias of the same width, a
+     wider one and a misaligned one, and once with the byref in another arena. The
+     `vm-transfer` rows of `miri-cross-arena` run the sixteen tests. Miri's detection
+     depends on the schedule: with the mutex disabled it reported a race in four of
+     seven runs. Each test therefore also asserts, from a debug-build count, that every
+     access in both loops acquired a guard for exposed storage, and the `exposure`
+     tests assert that owner access takes no lock until an address is issued and takes
+     it after each kind of escape.
+   - `plan46_reference_exchange_during_addressed_load` covers successful and failed
+     reference exchange against a load through the address.
+     `volatile_sharing_42` covers instance fields and `Volatile.Write` through a byref
+     to a field and to an array element.
+   - Not done: the strings, block operations and span helpers of slices 3 and 4 still
+     lend bytes. The exposure tests cover `conv.u`, `conv.i`, a store to a static and a
+     cross-object `sub`; no test drives the P/Invoke sites or `Unsafe.ByteOffset`.
+   - Cost: within the budget on all twelve programs of the
+     [rerun](evidence/46-shared-memory-access.md#slice-2-cost). The largest is four
+     threads on exposed arrays, +11.6% wall and +12.0% CPU; the other eleven are
+     within 4.9%.
 3. **Order block operations.** Move `cpblk`, `initblk`, `Buffer` and span copies and
    fills and the P/Invoke copy-back onto guarded operations, change
    `copy_retained_block` as described, and bind `volatile.` in `cpblk` and `initblk`.

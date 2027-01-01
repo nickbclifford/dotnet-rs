@@ -1,6 +1,6 @@
 use crate::{
     StepResult,
-    stack::ops::{EvalStackOps, ExceptionOps},
+    stack::ops::{EvalStackOps, ExceptionOps, RawMemoryOps},
 };
 
 const INVALID_PROGRAM_MSG: &str = "Common Language Runtime detected an invalid program.";
@@ -10,7 +10,7 @@ use dotnet_value::{StackValue, pointer::UnmanagedPtr};
 use dotnetdll::prelude::*;
 
 #[dotnet_instruction(Convert(t))]
-pub fn conv<'gc, T: EvalStackOps<'gc> + ExceptionOps<'gc>>(
+pub fn conv<'gc, T: EvalStackOps<'gc> + ExceptionOps<'gc> + RawMemoryOps<'gc>>(
     ctx: &mut T,
     t: ConversionType,
 ) -> StepResult {
@@ -18,8 +18,10 @@ pub fn conv<'gc, T: EvalStackOps<'gc> + ExceptionOps<'gc>>(
 
     macro_rules! managed_address {
         ($m:expr) => {
-            match $m.try_observe_address() {
-                Ok(address) => address.map_or(0, |address| address.as_ptr().expose_provenance()),
+            // The integer outlives the byref's owner guard, so the storage is marked
+            // exposed before its address is formed.
+            match ctx.issue_address(&$m) {
+                Ok(address) => address,
                 Err(_) => {
                     return StepResult::not_implemented(
                         "Cannot convert a Transient managed pointer to an integer",

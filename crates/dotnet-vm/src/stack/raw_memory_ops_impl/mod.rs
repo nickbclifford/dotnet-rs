@@ -9,7 +9,12 @@ use crate::{
 };
 use dotnet_runtime_memory::{HeapWriteTarget, MemoryOwner, RawMemoryAccess};
 use dotnet_types::TypeDescription;
-use dotnet_utils::{BorrowScopeOps, GcScopeGuard, atomic::AccessKind, gc::GCHandle};
+use dotnet_utils::{
+    BorrowScopeOps, GcScopeGuard,
+    atomic::AccessKind,
+    gc::GCHandle,
+    sync::{Exposure, TransferPermit},
+};
 use dotnet_value::{
     StackValue,
     layout::{HasLayout, LayoutManager, LayoutRef, Scalar},
@@ -162,7 +167,7 @@ impl<'gc> VesContext<'_, 'gc> {
             }
             PointerOrigin::Unmanaged => return use_storage(None),
         };
-        let memory = RawMemoryAccess::new(&self.local.heap);
+        let memory = RawMemoryAccess::new(&self.local.heap, self.transfer_permit());
         let layout = memory.get_layout_from_owner(owner)?;
         use_storage(Some(BulkStorage {
             owner: Some(owner),
@@ -219,6 +224,7 @@ unsafe fn read_from_inline_storage<'gc>(
 /// `base` and `len` must describe a live inline storage block that the caller keeps
 /// locked for writing.
 unsafe fn write_inline_bytes(
+    (permit, exposure): (TransferPermit<'_>, Exposure),
     (base, len): (*mut u8, usize),
     src: &[u8],
     offset: ByteOffset,
@@ -227,7 +233,9 @@ unsafe fn write_inline_bytes(
     let dest = checked_slot(base, len, offset, src.len())?;
     // SAFETY: F10.RawMemoryAccessValid — `checked_slot` bounds the range in the block this
     // function's `# Safety` describes; `src` is a separate shared borrow.
-    unsafe { dotnet_utils::atomic::store_bytes(dest.as_ptr(), src, kind) };
+    unsafe {
+        dotnet_utils::atomic::store_bytes(&permit.acquire(exposure), dest.as_ptr(), src, kind)
+    };
     Ok(())
 }
 
@@ -235,6 +243,7 @@ unsafe fn write_inline_bytes(
 ///
 /// `base` and `len` must describe a live inline storage block that the caller keeps locked.
 unsafe fn read_inline_bytes(
+    (permit, exposure): (TransferPermit<'_>, Exposure),
     (base, len): (*const u8, usize),
     dest: &mut [u8],
     offset: ByteOffset,
@@ -243,7 +252,9 @@ unsafe fn read_inline_bytes(
     let src = checked_slot(base.cast_mut(), len, offset, dest.len())?;
     // SAFETY: F10.RawMemoryAccessValid — `checked_slot` bounds the range in the block this
     // function's `# Safety` describes; `dest` is a separate exclusive borrow.
-    unsafe { dotnet_utils::atomic::load_bytes(src.as_ptr(), dest, kind) };
+    unsafe {
+        dotnet_utils::atomic::load_bytes(&permit.acquire(exposure), src.as_ptr(), dest, kind)
+    };
     Ok(())
 }
 
@@ -268,6 +279,31 @@ impl<'a, 'gc> BorrowScopeOps for VesContext<'a, 'gc> {
 }
 
 impl<'a, 'gc> RawMemoryOps<'gc> for VesContext<'a, 'gc> {
+    fn expose_origin(&self, origin: &PointerOrigin<'gc>) -> Result<(), MemoryAccessError> {
+        match origin {
+            PointerOrigin::Heap(owner) => owner.expose(self.gc),
+            #[cfg(feature = "multithreading")]
+            PointerOrigin::CrossArenaObjectRef(origin) => {
+                MemoryOwner::cross_arena(self.gc, *origin).expose(self.gc)?;
+            }
+            PointerOrigin::Static(metadata) => {
+                self.static_storage_for_metadata(metadata)?.expose();
+            }
+            PointerOrigin::FrameHome(serial) => {
+                // Only the thread that owns a frame resolves its serial, and only that
+                // thread can hold a byref into it. A serial that resolves nowhere names
+                // a block that is gone, so no address into it can be issued.
+                if !self.frame_stack.expose_home_block(*serial)
+                    && let Some(caller) = self.parked_finalizer_caller.as_ref()
+                {
+                    caller.frame_stack.expose_home_block(*serial);
+                }
+            }
+            PointerOrigin::Unmanaged | PointerOrigin::Transient(_) => {}
+        }
+        Ok(())
+    }
+
     fn retained_range(
         &self,
         pointer: &RetainedPtr<'gc>,
@@ -316,7 +352,7 @@ impl<'a, 'gc> RawMemoryOps<'gc> for VesContext<'a, 'gc> {
                 // caller guarantees synchronization. `copy` preserves pointer provenance.
                 unsafe { std::ptr::copy(src, dst, total) };
                 if let Some(owner) = storage.owner {
-                    let memory = RawMemoryAccess::new(&self.local.heap);
+                    let memory = RawMemoryAccess::new(&self.local.heap, self.transfer_permit());
                     // SAFETY: F10.RawMemoryAccessValid — the reference validation above required
                     // complete slots and the caller guarantees valid encodings and synchronization.
                     unsafe {
@@ -382,7 +418,9 @@ impl<'a, 'gc> RawMemoryOps<'gc> for VesContext<'a, 'gc> {
                 let layout = self.frame_home_access_layout(serial, offset, layout);
                 let ptr =
                     frame_home_window(self, serial, offset.as_usize(), layout.size().as_usize())?;
-                let mut memory = RawMemoryAccess::with_kind(&self.local.heap, kind);
+                let mut memory =
+                    RawMemoryAccess::with_kind(&self.local.heap, kind, self.transfer_permit())
+                        .with_exposure(self.frame_home_exposure(serial));
                 // SAFETY: F10.FrameHomeChecked — `frame_home_window` found the live frame and checked
                 // that the accessed bytes lie inside its home block.
                 unsafe { memory.write_to_unmanaged(self.gc, ptr.as_ptr(), value, layout) }
@@ -390,7 +428,9 @@ impl<'a, 'gc> RawMemoryOps<'gc> for VesContext<'a, 'gc> {
             PointerOrigin::Static(metadata) => {
                 let storage = self.static_storage_for_metadata(&metadata)?;
                 storage.storage.with_data_block_mut(|base, len| {
-                    let mut memory = RawMemoryAccess::with_kind(&self.local.heap, kind);
+                    let mut memory =
+                        RawMemoryAccess::with_kind(&self.local.heap, kind, self.transfer_permit())
+                            .with_exposure(storage.exposed().get());
                     // SAFETY: F10.RawMemoryAccessValid — the static storage stays borrowed for the closure, the helper bounds-checks
                     // `offset` against it, and this function's caller guarantees `layout` matches.
                     unsafe {
@@ -407,7 +447,7 @@ impl<'a, 'gc> RawMemoryOps<'gc> for VesContext<'a, 'gc> {
             }
             PointerOrigin::Heap(owner) => {
                 let heap = &self.local.heap;
-                let mut memory = RawMemoryAccess::with_kind(heap, kind);
+                let mut memory = RawMemoryAccess::with_kind(heap, kind, self.transfer_permit());
                 // SAFETY: F10.RawMemoryAccessValid — The heap owner is passed as the object containing the location, as `RawMemoryAccess`
                 // requires; the memory layer checks the complete access range.
                 unsafe {
@@ -422,7 +462,7 @@ impl<'a, 'gc> RawMemoryOps<'gc> for VesContext<'a, 'gc> {
             }
             PointerOrigin::Unmanaged => {
                 let heap = &self.local.heap;
-                let mut memory = RawMemoryAccess::with_kind(heap, kind);
+                let mut memory = RawMemoryAccess::with_kind(heap, kind, self.transfer_permit());
                 // SAFETY: F10.RawMemoryAccessValid — This is the explicit Unmanaged-origin branch; the raw
                 // memory operation's caller owns the address validity contract.
                 let ptr = unsafe { unmanaged_ptr_from_addr(offset.as_usize()) };
@@ -433,7 +473,7 @@ impl<'a, 'gc> RawMemoryOps<'gc> for VesContext<'a, 'gc> {
             #[cfg(feature = "multithreading")]
             PointerOrigin::CrossArenaObjectRef(origin) => {
                 let heap = &self.local.heap;
-                let mut memory = RawMemoryAccess::with_kind(heap, kind);
+                let mut memory = RawMemoryAccess::with_kind(heap, kind, self.transfer_permit());
                 // SAFETY: F10.RawMemoryAccessValid — The cross-arena owner is passed as the object containing the location, as `RawMemoryAccess`
                 // requires; the memory layer checks the complete access range.
                 unsafe {
@@ -448,7 +488,9 @@ impl<'a, 'gc> RawMemoryOps<'gc> for VesContext<'a, 'gc> {
             }
             PointerOrigin::Transient(obj) => {
                 obj.instance_storage.with_data_block_mut(|base, len| {
-                    let mut memory = RawMemoryAccess::with_kind(&self.local.heap, kind);
+                    let mut memory =
+                        RawMemoryAccess::with_kind(&self.local.heap, kind, self.transfer_permit())
+                            .with_exposure(Exposure::Unexposed);
                     // SAFETY: F10.RawMemoryAccessValid — the Transient owner's storage stays borrowed for the closure, the helper bounds-checks
                     // `offset` against it, and this function's caller guarantees `layout` matches.
                     unsafe {
@@ -488,7 +530,9 @@ impl<'a, 'gc> RawMemoryOps<'gc> for VesContext<'a, 'gc> {
                 let layout = self.frame_home_access_layout(serial, offset, layout);
                 let ptr =
                     frame_home_window(self, serial, offset.as_usize(), layout.size().as_usize())?;
-                let memory = RawMemoryAccess::with_kind(&self.local.heap, kind);
+                let memory =
+                    RawMemoryAccess::with_kind(&self.local.heap, kind, self.transfer_permit())
+                        .with_exposure(self.frame_home_exposure(serial));
                 // SAFETY: F10.FrameHomeChecked — `frame_home_window` found the live frame and checked
                 // that the accessed bytes lie inside its home block.
                 unsafe {
@@ -498,7 +542,9 @@ impl<'a, 'gc> RawMemoryOps<'gc> for VesContext<'a, 'gc> {
             PointerOrigin::Static(metadata) => {
                 let storage = self.static_storage_for_metadata(&metadata)?;
                 storage.storage.with_data_block(|base, len| {
-                    let memory = RawMemoryAccess::with_kind(&self.local.heap, kind);
+                    let memory =
+                        RawMemoryAccess::with_kind(&self.local.heap, kind, self.transfer_permit())
+                            .with_exposure(storage.exposed().get());
                     // SAFETY: F10.RawMemoryAccessValid — the static storage stays borrowed for the closure, the helper bounds-checks
                     // `offset` against it, and this function's caller guarantees `layout` matches.
                     unsafe {
@@ -515,7 +561,7 @@ impl<'a, 'gc> RawMemoryOps<'gc> for VesContext<'a, 'gc> {
             }
             PointerOrigin::Heap(owner) => {
                 let heap = &self.local.heap;
-                let memory = RawMemoryAccess::with_kind(heap, kind);
+                let memory = RawMemoryAccess::with_kind(heap, kind, self.transfer_permit());
                 // SAFETY: F10.RawMemoryAccessValid — The heap owner is passed as the object containing the location, as `RawMemoryAccess`
                 // requires; the memory layer checks the complete access range.
                 unsafe {
@@ -530,7 +576,7 @@ impl<'a, 'gc> RawMemoryOps<'gc> for VesContext<'a, 'gc> {
             }
             PointerOrigin::Unmanaged => {
                 let heap = &self.local.heap;
-                let memory = RawMemoryAccess::with_kind(heap, kind);
+                let memory = RawMemoryAccess::with_kind(heap, kind, self.transfer_permit());
                 // SAFETY: F10.RawMemoryAccessValid — Unmanaged origin: `offset` is an absolute address and this function's caller
                 // guarantees it is valid for the access.
                 unsafe { memory.read_unaligned(self.gc, None, offset, layout, type_desc) }
@@ -538,7 +584,7 @@ impl<'a, 'gc> RawMemoryOps<'gc> for VesContext<'a, 'gc> {
             #[cfg(feature = "multithreading")]
             PointerOrigin::CrossArenaObjectRef(origin) => {
                 let heap = &self.local.heap;
-                let memory = RawMemoryAccess::with_kind(heap, kind);
+                let memory = RawMemoryAccess::with_kind(heap, kind, self.transfer_permit());
                 // SAFETY: F10.RawMemoryAccessValid — The cross-arena owner is passed as the object containing the location, as `RawMemoryAccess`
                 // requires; the memory layer checks the complete access range.
                 unsafe {
@@ -552,7 +598,9 @@ impl<'a, 'gc> RawMemoryOps<'gc> for VesContext<'a, 'gc> {
                 }
             }
             PointerOrigin::Transient(obj) => obj.instance_storage.with_data_block(|base, len| {
-                let memory = RawMemoryAccess::with_kind(&self.local.heap, kind);
+                let memory =
+                    RawMemoryAccess::with_kind(&self.local.heap, kind, self.transfer_permit())
+                        .with_exposure(Exposure::Unexposed);
                 // SAFETY: F10.RawMemoryAccessValid — the Transient owner's storage stays borrowed for the closure, the helper bounds-checks
                 // `offset` against it, and this function's caller guarantees `layout` matches.
                 unsafe {
@@ -583,7 +631,9 @@ impl<'a, 'gc> RawMemoryOps<'gc> for VesContext<'a, 'gc> {
         match origin {
             PointerOrigin::FrameHome(serial) => {
                 let ptr = frame_home_window(self, serial, offset.as_usize(), data.len())?;
-                let mut memory = RawMemoryAccess::with_kind(&self.local.heap, kind);
+                let mut memory =
+                    RawMemoryAccess::with_kind(&self.local.heap, kind, self.transfer_permit())
+                        .with_exposure(self.frame_home_exposure(serial));
                 // SAFETY: F10.FrameHomeChecked — `frame_home_window` found the live frame and checked
                 // that the accessed bytes lie inside its home block.
                 unsafe { memory.write_bytes_ptr(ptr, data) }
@@ -592,12 +642,20 @@ impl<'a, 'gc> RawMemoryOps<'gc> for VesContext<'a, 'gc> {
                 let storage = self.static_storage_for_metadata(&metadata)?;
                 storage.storage.with_data_block_mut(|base, len| {
                     // SAFETY: F10.BorrowedStorageStable — the storage guard is held for the closure and the block is the one it protects.
-                    unsafe { write_inline_bytes((base, len), data, offset, kind) }
+                    unsafe {
+                        write_inline_bytes(
+                            (self.transfer_permit(), storage.exposed().get()),
+                            (base, len),
+                            data,
+                            offset,
+                            kind,
+                        )
+                    }
                 })
             }
             PointerOrigin::Heap(owner) => {
                 let heap = &self.local.heap;
-                let mut memory = RawMemoryAccess::with_kind(heap, kind);
+                let mut memory = RawMemoryAccess::with_kind(heap, kind, self.transfer_permit());
                 // SAFETY: F10.RawMemoryAccessValid — The heap owner is passed as the object containing the location, as `RawMemoryAccess`
                 // requires; the memory layer checks the complete access range.
                 unsafe {
@@ -606,7 +664,7 @@ impl<'a, 'gc> RawMemoryOps<'gc> for VesContext<'a, 'gc> {
             }
             PointerOrigin::Unmanaged => {
                 let heap = &self.local.heap;
-                let mut memory = RawMemoryAccess::with_kind(heap, kind);
+                let mut memory = RawMemoryAccess::with_kind(heap, kind, self.transfer_permit());
                 // SAFETY: F10.RawMemoryAccessValid — Unmanaged origin: `offset` is an absolute address and this function's caller
                 // guarantees it is valid for the access.
                 unsafe { memory.write_bytes(self.gc, None, offset, data) }
@@ -614,7 +672,7 @@ impl<'a, 'gc> RawMemoryOps<'gc> for VesContext<'a, 'gc> {
             #[cfg(feature = "multithreading")]
             PointerOrigin::CrossArenaObjectRef(origin) => {
                 let heap = &self.local.heap;
-                let mut memory = RawMemoryAccess::with_kind(heap, kind);
+                let mut memory = RawMemoryAccess::with_kind(heap, kind, self.transfer_permit());
                 // SAFETY: F10.RawMemoryAccessValid — The cross-arena owner is passed as the object containing the location, as `RawMemoryAccess`
                 // requires; the memory layer checks the complete access range.
                 unsafe {
@@ -629,7 +687,15 @@ impl<'a, 'gc> RawMemoryOps<'gc> for VesContext<'a, 'gc> {
             PointerOrigin::Transient(obj) => {
                 obj.instance_storage.with_data_block_mut(|base, len| {
                     // SAFETY: F10.BorrowedStorageStable — the storage guard is held for the closure and the block is the one it protects.
-                    unsafe { write_inline_bytes((base, len), data, offset, kind) }
+                    unsafe {
+                        write_inline_bytes(
+                            (self.transfer_permit(), Exposure::Unexposed),
+                            (base, len),
+                            data,
+                            offset,
+                            kind,
+                        )
+                    }
                 })
             }
         }
@@ -649,7 +715,9 @@ impl<'a, 'gc> RawMemoryOps<'gc> for VesContext<'a, 'gc> {
         match origin {
             PointerOrigin::FrameHome(serial) => {
                 let ptr = frame_home_window(self, serial, offset.as_usize(), dest.len())?;
-                let memory = RawMemoryAccess::with_kind(&self.local.heap, kind);
+                let memory =
+                    RawMemoryAccess::with_kind(&self.local.heap, kind, self.transfer_permit())
+                        .with_exposure(self.frame_home_exposure(serial));
                 // SAFETY: F10.FrameHomeChecked — `frame_home_window` found the live frame and checked
                 // that the accessed bytes lie inside its home block.
                 unsafe { memory.read_bytes_ptr(ptr, dest) }
@@ -658,19 +726,27 @@ impl<'a, 'gc> RawMemoryOps<'gc> for VesContext<'a, 'gc> {
                 let storage = self.static_storage_for_metadata(&metadata)?;
                 storage.storage.with_data_block(|base, len| {
                     // SAFETY: F10.BorrowedStorageStable — the storage guard is held for the closure and the block is the one it protects.
-                    unsafe { read_inline_bytes((base, len), dest, offset, kind) }
+                    unsafe {
+                        read_inline_bytes(
+                            (self.transfer_permit(), storage.exposed().get()),
+                            (base, len),
+                            dest,
+                            offset,
+                            kind,
+                        )
+                    }
                 })
             }
             PointerOrigin::Heap(owner) => {
                 let heap = &self.local.heap;
-                let memory = RawMemoryAccess::with_kind(heap, kind);
+                let memory = RawMemoryAccess::with_kind(heap, kind, self.transfer_permit());
                 // SAFETY: F10.RawMemoryAccessValid — The heap owner is passed as the object containing the location, as `RawMemoryAccess`
                 // requires; the memory layer checks the complete access range.
                 unsafe { memory.read_bytes(Some(MemoryOwner::Local(owner)), offset, dest) }
             }
             PointerOrigin::Unmanaged => {
                 let heap = &self.local.heap;
-                let memory = RawMemoryAccess::with_kind(heap, kind);
+                let memory = RawMemoryAccess::with_kind(heap, kind, self.transfer_permit());
                 // SAFETY: F10.RawMemoryAccessValid — Unmanaged origin: `offset` is an absolute address and this function's caller
                 // guarantees it is valid for the access.
                 unsafe { memory.read_bytes(None, offset, dest) }
@@ -678,7 +754,7 @@ impl<'a, 'gc> RawMemoryOps<'gc> for VesContext<'a, 'gc> {
             #[cfg(feature = "multithreading")]
             PointerOrigin::CrossArenaObjectRef(origin) => {
                 let heap = &self.local.heap;
-                let memory = RawMemoryAccess::with_kind(heap, kind);
+                let memory = RawMemoryAccess::with_kind(heap, kind, self.transfer_permit());
                 // SAFETY: F10.RawMemoryAccessValid — The cross-arena owner is passed as the object containing the location, as `RawMemoryAccess`
                 // requires; the memory layer checks the complete access range.
                 unsafe {
@@ -691,7 +767,15 @@ impl<'a, 'gc> RawMemoryOps<'gc> for VesContext<'a, 'gc> {
             }
             PointerOrigin::Transient(obj) => obj.instance_storage.with_data_block(|base, len| {
                 // SAFETY: F10.BorrowedStorageStable — the storage guard is held for the closure and the block is the one it protects.
-                unsafe { read_inline_bytes((base, len), dest, offset, kind) }
+                unsafe {
+                    read_inline_bytes(
+                        (self.transfer_permit(), Exposure::Unexposed),
+                        (base, len),
+                        dest,
+                        offset,
+                        kind,
+                    )
+                }
             }),
         }
     }
@@ -706,7 +790,7 @@ impl<'a, 'gc> RawMemoryOps<'gc> for VesContext<'a, 'gc> {
         let _gc_scope = GcScopeGuard::enter(self, self.gc_ready_token());
         match origin {
             PointerOrigin::Heap(owner) => {
-                let mut memory = RawMemoryAccess::new(&self.local.heap);
+                let mut memory = RawMemoryAccess::new(&self.local.heap, self.transfer_permit());
                 // SAFETY: F10.RawMemoryAccessValid — The caller identifies a live object slot; memory checks its bounds.
                 unsafe {
                     memory.object_atomic(self.gc, Some(MemoryOwner::Local(owner)), offset, op)
@@ -714,7 +798,7 @@ impl<'a, 'gc> RawMemoryOps<'gc> for VesContext<'a, 'gc> {
             }
             #[cfg(feature = "multithreading")]
             PointerOrigin::CrossArenaObjectRef(origin) => {
-                let mut memory = RawMemoryAccess::new(&self.local.heap);
+                let mut memory = RawMemoryAccess::new(&self.local.heap, self.transfer_permit());
                 // SAFETY: F10.RawMemoryAccessValid — The cross-arena owner supplies the guarded storage.
                 unsafe {
                     memory.object_atomic(
@@ -729,7 +813,8 @@ impl<'a, 'gc> RawMemoryOps<'gc> for VesContext<'a, 'gc> {
                 let storage = self.static_storage_for_metadata(&metadata)?;
                 storage.storage.with_data_block_mut(|base, len| {
                     let slot = checked_slot(base, len, offset, size_of::<*mut u8>())?;
-                    let mut memory = RawMemoryAccess::new(&self.local.heap);
+                    let mut memory = RawMemoryAccess::new(&self.local.heap, self.transfer_permit())
+                        .with_exposure(storage.exposed().get());
                     // SAFETY: F10.BorrowedStorageStable — the static storage guard remains held;
                     // `checked_slot` bounds the slot and the caller supplies an initialized object slot.
                     unsafe { memory.object_atomic_ptr(slot, op) }
@@ -739,7 +824,8 @@ impl<'a, 'gc> RawMemoryOps<'gc> for VesContext<'a, 'gc> {
             PointerOrigin::FrameHome(serial) => {
                 let slot =
                     frame_home_window(self, serial, offset.as_usize(), size_of::<*mut u8>())?;
-                let mut memory = RawMemoryAccess::new(&self.local.heap);
+                let mut memory = RawMemoryAccess::new(&self.local.heap, self.transfer_permit())
+                    .with_exposure(self.frame_home_exposure(serial));
                 // SAFETY: F10.FrameHomeChecked — `frame_home_window` found the live frame and checked
                 // that the accessed bytes lie inside its home block.
                 unsafe { memory.object_atomic_ptr(slot, op) }
@@ -747,14 +833,15 @@ impl<'a, 'gc> RawMemoryOps<'gc> for VesContext<'a, 'gc> {
             PointerOrigin::Transient(obj) => {
                 obj.instance_storage.with_data_block_mut(|base, len| {
                     let slot = checked_slot(base, len, offset, size_of::<*mut u8>())?;
-                    let mut memory = RawMemoryAccess::new(&self.local.heap);
+                    let mut memory = RawMemoryAccess::new(&self.local.heap, self.transfer_permit())
+                        .with_exposure(Exposure::Unexposed);
                     // SAFETY: F10.BorrowedStorageStable — the transient owner's exclusive guard
                     // remains held; `checked_slot` bounds the caller's initialized object slot.
                     unsafe { memory.object_atomic_ptr(slot, op) }
                 })
             }
             PointerOrigin::Unmanaged => {
-                let mut memory = RawMemoryAccess::new(&self.local.heap);
+                let mut memory = RawMemoryAccess::new(&self.local.heap, self.transfer_permit());
                 // SAFETY: F10.RawMemoryAccessValid — The caller guarantees a valid unmanaged slot.
                 unsafe { memory.object_atomic(self.gc, None, offset, op) }
             }
@@ -775,7 +862,7 @@ impl<'a, 'gc> RawMemoryOps<'gc> for VesContext<'a, 'gc> {
         match origin {
             PointerOrigin::Heap(owner) => {
                 let heap = &self.local.heap;
-                let mut memory = RawMemoryAccess::new(heap);
+                let mut memory = RawMemoryAccess::new(heap, self.transfer_permit());
                 // SAFETY: F10.RawMemoryAccessValid — The heap owner is passed as the object containing the location, as `RawMemoryAccess`
                 // requires; the memory layer checks the complete access range.
                 unsafe {
@@ -798,7 +885,8 @@ impl<'a, 'gc> RawMemoryOps<'gc> for VesContext<'a, 'gc> {
                 storage.storage.with_data_block_mut(|base, len| {
                     let abs_ptr = checked_slot(base, len, offset, size)
                         .map_err(CompareExchangeError::Bounds)?;
-                    let mut memory = RawMemoryAccess::new(&self.local.heap);
+                    let mut memory = RawMemoryAccess::new(&self.local.heap, self.transfer_permit())
+                        .with_exposure(storage.exposed().get());
                     // SAFETY: F10.BorrowedStorageStable — the write guard synchronizes
                     // the checked slot with field and byref accesses to this storage.
                     unsafe {
@@ -812,7 +900,8 @@ impl<'a, 'gc> RawMemoryOps<'gc> for VesContext<'a, 'gc> {
             PointerOrigin::FrameHome(serial) => {
                 let ptr = frame_home_window(self, serial, offset.as_usize(), size)
                     .map_err(CompareExchangeError::Bounds)?;
-                let mut memory = RawMemoryAccess::new(&self.local.heap);
+                let mut memory = RawMemoryAccess::new(&self.local.heap, self.transfer_permit())
+                    .with_exposure(self.frame_home_exposure(serial));
                 // SAFETY: F10.FrameHomeChecked — `frame_home_window` found the live frame and checked
                 // that the accessed bytes lie inside its home block.
                 unsafe {
@@ -823,7 +912,8 @@ impl<'a, 'gc> RawMemoryOps<'gc> for VesContext<'a, 'gc> {
                 obj.instance_storage.with_data_block_mut(|base, len| {
                     let abs_ptr = checked_slot(base, len, offset, size)
                         .map_err(CompareExchangeError::Bounds)?;
-                    let mut memory = RawMemoryAccess::new(&self.local.heap);
+                    let mut memory = RawMemoryAccess::new(&self.local.heap, self.transfer_permit())
+                        .with_exposure(Exposure::Unexposed);
                     // SAFETY: F10.BorrowedStorageStable — the write guard is held for the closure and `checked_slot` bounds the slot in the Transient owner's storage.
                     unsafe {
                         memory.compare_exchange_atomic_ptr(
@@ -834,7 +924,7 @@ impl<'a, 'gc> RawMemoryOps<'gc> for VesContext<'a, 'gc> {
             }
             PointerOrigin::Unmanaged => {
                 let heap = &self.local.heap;
-                let mut memory = RawMemoryAccess::new(heap);
+                let mut memory = RawMemoryAccess::new(heap, self.transfer_permit());
                 // SAFETY: F10.RawMemoryAccessValid — Unmanaged origin: `offset` is an absolute address and this function's caller
                 // guarantees it is valid for the access.
                 unsafe {
@@ -846,7 +936,7 @@ impl<'a, 'gc> RawMemoryOps<'gc> for VesContext<'a, 'gc> {
             #[cfg(feature = "multithreading")]
             PointerOrigin::CrossArenaObjectRef(origin) => {
                 let heap = &self.local.heap;
-                let mut memory = RawMemoryAccess::new(heap);
+                let mut memory = RawMemoryAccess::new(heap, self.transfer_permit());
                 // SAFETY: F10.RawMemoryAccessValid — The cross-arena owner is passed as the object containing the location, as `RawMemoryAccess`
                 // requires; the memory layer checks the complete access range.
                 unsafe {
@@ -878,7 +968,7 @@ impl<'a, 'gc> RawMemoryOps<'gc> for VesContext<'a, 'gc> {
         match origin {
             PointerOrigin::Heap(owner) => {
                 let heap = &self.local.heap;
-                let mut memory = RawMemoryAccess::new(heap);
+                let mut memory = RawMemoryAccess::new(heap, self.transfer_permit());
                 // SAFETY: F10.RawMemoryAccessValid — The heap owner is passed as the object containing the location, as `RawMemoryAccess`
                 // requires; the memory layer checks the complete access range.
                 unsafe {
@@ -896,7 +986,8 @@ impl<'a, 'gc> RawMemoryOps<'gc> for VesContext<'a, 'gc> {
                 let storage = self.static_storage_for_metadata(&metadata)?;
                 storage.storage.with_data_block_mut(|base, len| {
                     let abs_ptr = checked_slot(base, len, offset, size)?;
-                    let mut memory = RawMemoryAccess::new(&self.local.heap);
+                    let mut memory = RawMemoryAccess::new(&self.local.heap, self.transfer_permit())
+                        .with_exposure(storage.exposed().get());
                     // SAFETY: F10.BorrowedStorageStable — the write guard synchronizes
                     // the checked slot with field and byref accesses to this storage.
                     unsafe { memory.exchange_atomic_ptr(abs_ptr, value, size, ordering) }
@@ -905,7 +996,8 @@ impl<'a, 'gc> RawMemoryOps<'gc> for VesContext<'a, 'gc> {
 
             PointerOrigin::FrameHome(serial) => {
                 let ptr = frame_home_window(self, serial, offset.as_usize(), size)?;
-                let mut memory = RawMemoryAccess::new(&self.local.heap);
+                let mut memory = RawMemoryAccess::new(&self.local.heap, self.transfer_permit())
+                    .with_exposure(self.frame_home_exposure(serial));
                 // SAFETY: F10.FrameHomeChecked — `frame_home_window` found the live frame and checked
                 // that the accessed bytes lie inside its home block.
                 unsafe { memory.exchange_atomic_ptr(ptr, value, size, ordering) }
@@ -913,14 +1005,15 @@ impl<'a, 'gc> RawMemoryOps<'gc> for VesContext<'a, 'gc> {
             PointerOrigin::Transient(obj) => {
                 obj.instance_storage.with_data_block_mut(|base, len| {
                     let abs_ptr = checked_slot(base, len, offset, size)?;
-                    let mut memory = RawMemoryAccess::new(&self.local.heap);
+                    let mut memory = RawMemoryAccess::new(&self.local.heap, self.transfer_permit())
+                        .with_exposure(Exposure::Unexposed);
                     // SAFETY: F10.BorrowedStorageStable — the write guard is held for the closure and `checked_slot` bounds the slot in the Transient owner's storage.
                     unsafe { memory.exchange_atomic_ptr(abs_ptr, value, size, ordering) }
                 })
             }
             PointerOrigin::Unmanaged => {
                 let heap = &self.local.heap;
-                let mut memory = RawMemoryAccess::new(heap);
+                let mut memory = RawMemoryAccess::new(heap, self.transfer_permit());
                 // SAFETY: F10.RawMemoryAccessValid — Unmanaged origin: `offset` is an absolute address and this function's caller
                 // guarantees it is valid for the access.
                 unsafe { memory.exchange_atomic(self.gc, None, offset, value, size, ordering) }
@@ -928,7 +1021,7 @@ impl<'a, 'gc> RawMemoryOps<'gc> for VesContext<'a, 'gc> {
             #[cfg(feature = "multithreading")]
             PointerOrigin::CrossArenaObjectRef(origin) => {
                 let heap = &self.local.heap;
-                let mut memory = RawMemoryAccess::new(heap);
+                let mut memory = RawMemoryAccess::new(heap, self.transfer_permit());
                 // SAFETY: F10.RawMemoryAccessValid — The cross-arena owner is passed as the object containing the location, as `RawMemoryAccess`
                 // requires; the memory layer checks the complete access range.
                 unsafe {
@@ -958,7 +1051,7 @@ impl<'a, 'gc> RawMemoryOps<'gc> for VesContext<'a, 'gc> {
         match origin {
             PointerOrigin::Heap(owner) => {
                 let heap = &self.local.heap;
-                let mut memory = RawMemoryAccess::new(heap);
+                let mut memory = RawMemoryAccess::new(heap, self.transfer_permit());
                 // SAFETY: F10.RawMemoryAccessValid — The heap owner is passed as the object containing the location, as `RawMemoryAccess`
                 // requires; the memory layer checks the complete access range.
                 unsafe {
@@ -976,7 +1069,8 @@ impl<'a, 'gc> RawMemoryOps<'gc> for VesContext<'a, 'gc> {
                 let storage = self.static_storage_for_metadata(&metadata)?;
                 storage.storage.with_data_block_mut(|base, len| {
                     let abs_ptr = checked_slot(base, len, offset, size)?;
-                    let mut memory = RawMemoryAccess::new(&self.local.heap);
+                    let mut memory = RawMemoryAccess::new(&self.local.heap, self.transfer_permit())
+                        .with_exposure(storage.exposed().get());
                     // SAFETY: F10.BorrowedStorageStable — the write guard synchronizes
                     // the checked slot with field and byref accesses to this storage.
                     unsafe { memory.exchange_add_atomic_ptr(abs_ptr, value, size, ordering) }
@@ -985,7 +1079,8 @@ impl<'a, 'gc> RawMemoryOps<'gc> for VesContext<'a, 'gc> {
 
             PointerOrigin::FrameHome(serial) => {
                 let ptr = frame_home_window(self, serial, offset.as_usize(), size)?;
-                let mut memory = RawMemoryAccess::new(&self.local.heap);
+                let mut memory = RawMemoryAccess::new(&self.local.heap, self.transfer_permit())
+                    .with_exposure(self.frame_home_exposure(serial));
                 // SAFETY: F10.FrameHomeChecked — `frame_home_window` found the live frame and checked
                 // that the accessed bytes lie inside its home block.
                 unsafe { memory.exchange_add_atomic_ptr(ptr, value, size, ordering) }
@@ -993,14 +1088,15 @@ impl<'a, 'gc> RawMemoryOps<'gc> for VesContext<'a, 'gc> {
             PointerOrigin::Transient(obj) => {
                 obj.instance_storage.with_data_block_mut(|base, len| {
                     let abs_ptr = checked_slot(base, len, offset, size)?;
-                    let mut memory = RawMemoryAccess::new(&self.local.heap);
+                    let mut memory = RawMemoryAccess::new(&self.local.heap, self.transfer_permit())
+                        .with_exposure(Exposure::Unexposed);
                     // SAFETY: F10.BorrowedStorageStable — the write guard is held for the closure and `checked_slot` bounds the slot in the Transient owner's storage.
                     unsafe { memory.exchange_add_atomic_ptr(abs_ptr, value, size, ordering) }
                 })
             }
             PointerOrigin::Unmanaged => {
                 let heap = &self.local.heap;
-                let mut memory = RawMemoryAccess::new(heap);
+                let mut memory = RawMemoryAccess::new(heap, self.transfer_permit());
                 // SAFETY: F10.RawMemoryAccessValid — Unmanaged origin: `offset` is an absolute address and this function's caller
                 // guarantees it is valid for the access.
                 unsafe { memory.exchange_add_atomic(self.gc, None, offset, value, size, ordering) }
@@ -1008,7 +1104,7 @@ impl<'a, 'gc> RawMemoryOps<'gc> for VesContext<'a, 'gc> {
             #[cfg(feature = "multithreading")]
             PointerOrigin::CrossArenaObjectRef(origin) => {
                 let heap = &self.local.heap;
-                let mut memory = RawMemoryAccess::new(heap);
+                let mut memory = RawMemoryAccess::new(heap, self.transfer_permit());
                 // SAFETY: F10.RawMemoryAccessValid — The cross-arena owner is passed as the object containing the location, as `RawMemoryAccess`
                 // requires; the memory layer checks the complete access range.
                 unsafe {
@@ -1037,7 +1133,7 @@ impl<'a, 'gc> RawMemoryOps<'gc> for VesContext<'a, 'gc> {
         match origin {
             PointerOrigin::Heap(owner) => {
                 let heap = &self.local.heap;
-                let memory = RawMemoryAccess::new(heap);
+                let memory = RawMemoryAccess::new(heap, self.transfer_permit());
                 // SAFETY: F10.RawMemoryAccessValid — The heap owner is passed as the object containing the location, as `RawMemoryAccess`
                 // requires; the memory layer checks the complete access range.
                 unsafe {
@@ -1048,7 +1144,8 @@ impl<'a, 'gc> RawMemoryOps<'gc> for VesContext<'a, 'gc> {
                 let storage = self.static_storage_for_metadata(&metadata)?;
                 storage.storage.with_data_block(|base, len| {
                     let abs_ptr = checked_slot(base.cast_mut(), len, offset, size)?;
-                    let memory = RawMemoryAccess::new(&self.local.heap);
+                    let memory = RawMemoryAccess::new(&self.local.heap, self.transfer_permit())
+                        .with_exposure(storage.exposed().get());
                     // SAFETY: F10.BorrowedStorageStable — The read guard stabilizes storage and `checked_slot` bounds the slot.
                     unsafe { memory.load_atomic_ptr(abs_ptr, size, ordering) }
                 })
@@ -1056,20 +1153,22 @@ impl<'a, 'gc> RawMemoryOps<'gc> for VesContext<'a, 'gc> {
 
             PointerOrigin::FrameHome(serial) => {
                 let ptr = frame_home_window(self, serial, offset.as_usize(), size)?;
-                let memory = RawMemoryAccess::new(&self.local.heap);
+                let memory = RawMemoryAccess::new(&self.local.heap, self.transfer_permit())
+                    .with_exposure(self.frame_home_exposure(serial));
                 // SAFETY: F10.FrameHomeChecked — `frame_home_window` found the live frame and checked
                 // that the accessed bytes lie inside its home block.
                 unsafe { memory.load_atomic_ptr(ptr, size, ordering) }
             }
             PointerOrigin::Transient(obj) => obj.instance_storage.with_data_block(|base, len| {
                 let abs_ptr = checked_slot(base.cast_mut(), len, offset, size)?;
-                let memory = RawMemoryAccess::new(&self.local.heap);
+                let memory = RawMemoryAccess::new(&self.local.heap, self.transfer_permit())
+                    .with_exposure(Exposure::Unexposed);
                 // SAFETY: F10.BorrowedStorageStable — the read guard is held for the closure and `checked_slot` bounds the slot in the Transient owner's storage.
                 unsafe { memory.load_atomic_ptr(abs_ptr, size, ordering) }
             }),
             PointerOrigin::Unmanaged => {
                 let heap = &self.local.heap;
-                let memory = RawMemoryAccess::new(heap);
+                let memory = RawMemoryAccess::new(heap, self.transfer_permit());
                 // SAFETY: F10.RawMemoryAccessValid — Unmanaged origin: `offset` is an absolute address and this function's caller
                 // guarantees it is valid for the access.
                 unsafe { memory.load_atomic(None, offset, size, ordering) }
@@ -1077,7 +1176,7 @@ impl<'a, 'gc> RawMemoryOps<'gc> for VesContext<'a, 'gc> {
             #[cfg(feature = "multithreading")]
             PointerOrigin::CrossArenaObjectRef(origin) => {
                 let heap = &self.local.heap;
-                let memory = RawMemoryAccess::new(heap);
+                let memory = RawMemoryAccess::new(heap, self.transfer_permit());
                 // SAFETY: F10.RawMemoryAccessValid — The cross-arena owner is passed as the object containing the location, as `RawMemoryAccess`
                 // requires; the memory layer checks the complete access range.
                 unsafe {
@@ -1105,7 +1204,7 @@ impl<'a, 'gc> RawMemoryOps<'gc> for VesContext<'a, 'gc> {
         match origin {
             PointerOrigin::Heap(owner) => {
                 let heap = &self.local.heap;
-                let mut memory = RawMemoryAccess::new(heap);
+                let mut memory = RawMemoryAccess::new(heap, self.transfer_permit());
                 // SAFETY: F10.RawMemoryAccessValid — The heap owner is passed as the object containing the location, as `RawMemoryAccess`
                 // requires; the memory layer checks the complete access range.
                 unsafe {
@@ -1123,7 +1222,8 @@ impl<'a, 'gc> RawMemoryOps<'gc> for VesContext<'a, 'gc> {
                 let storage = self.static_storage_for_metadata(&metadata)?;
                 storage.storage.with_data_block_mut(|base, len| {
                     let abs_ptr = checked_slot(base, len, offset, size)?;
-                    let mut memory = RawMemoryAccess::new(&self.local.heap);
+                    let mut memory = RawMemoryAccess::new(&self.local.heap, self.transfer_permit())
+                        .with_exposure(storage.exposed().get());
                     // SAFETY: F10.BorrowedStorageStable — The write guard stabilizes storage and `checked_slot` bounds the slot.
                     unsafe { memory.store_atomic_ptr(abs_ptr, value, size, ordering) }
                 })
@@ -1131,7 +1231,8 @@ impl<'a, 'gc> RawMemoryOps<'gc> for VesContext<'a, 'gc> {
 
             PointerOrigin::FrameHome(serial) => {
                 let ptr = frame_home_window(self, serial, offset.as_usize(), size)?;
-                let mut memory = RawMemoryAccess::new(&self.local.heap);
+                let mut memory = RawMemoryAccess::new(&self.local.heap, self.transfer_permit())
+                    .with_exposure(self.frame_home_exposure(serial));
                 // SAFETY: F10.FrameHomeChecked — `frame_home_window` found the live frame and checked
                 // that the accessed bytes lie inside its home block.
                 unsafe { memory.store_atomic_ptr(ptr, value, size, ordering) }
@@ -1139,14 +1240,15 @@ impl<'a, 'gc> RawMemoryOps<'gc> for VesContext<'a, 'gc> {
             PointerOrigin::Transient(obj) => {
                 obj.instance_storage.with_data_block_mut(|base, len| {
                     let abs_ptr = checked_slot(base, len, offset, size)?;
-                    let mut memory = RawMemoryAccess::new(&self.local.heap);
+                    let mut memory = RawMemoryAccess::new(&self.local.heap, self.transfer_permit())
+                        .with_exposure(Exposure::Unexposed);
                     // SAFETY: F10.BorrowedStorageStable — The write guard is held for the closure and `checked_slot` bounds the slot.
                     unsafe { memory.store_atomic_ptr(abs_ptr, value, size, ordering) }
                 })
             }
             PointerOrigin::Unmanaged => {
                 let heap = &self.local.heap;
-                let mut memory = RawMemoryAccess::new(heap);
+                let mut memory = RawMemoryAccess::new(heap, self.transfer_permit());
                 // SAFETY: F10.RawMemoryAccessValid — Unmanaged origin: `offset` is an absolute address and this function's caller
                 // guarantees it is valid for the access.
                 unsafe { memory.store_atomic(self.gc, None, offset, value, size, ordering) }
@@ -1154,7 +1256,7 @@ impl<'a, 'gc> RawMemoryOps<'gc> for VesContext<'a, 'gc> {
             #[cfg(feature = "multithreading")]
             PointerOrigin::CrossArenaObjectRef(origin) => {
                 let heap = &self.local.heap;
-                let mut memory = RawMemoryAccess::new(heap);
+                let mut memory = RawMemoryAccess::new(heap, self.transfer_permit());
                 // SAFETY: F10.RawMemoryAccessValid — The cross-arena owner is passed as the object containing the location, as `RawMemoryAccess`
                 // requires; the memory layer checks the complete access range.
                 unsafe {
@@ -1173,6 +1275,7 @@ impl<'a, 'gc> RawMemoryOps<'gc> for VesContext<'a, 'gc> {
 
     #[inline]
     fn check_gc_safe_point(&self) -> bool {
+        dotnet_utils::sync::assert_not_transferring();
         if self.local.active_borrows.get() > 0 {
             // Cannot reach safe point while holding borrows!
             return false;
@@ -1730,7 +1833,8 @@ mod safe_api_tests {
                 dotnet_utils::ArenaId::new(5050),
             );
             let heap = HeapManager::new();
-            let mut memory = RawMemoryAccess::new(&heap);
+            let lock = dotnet_utils::sync::TransferLock::new();
+            let mut memory = RawMemoryAccess::new(&heap, lock.permit());
             let layout = LayoutManager::Scalar(Scalar::Int32);
             let mut data = [0u8; 8];
             for offset in [5, 8, usize::MAX - 1, usize::MAX] {

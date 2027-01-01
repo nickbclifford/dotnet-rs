@@ -5,7 +5,7 @@ use dotnet_types::{
     generics::GenericLookup,
     resolution::ResolutionS,
 };
-use dotnet_utils::{ByteOffset, StackSlotIndex};
+use dotnet_utils::{ByteOffset, StackSlotIndex, sync::Exposure};
 use dotnet_value::pointer::FrameHomeSerial;
 use dotnet_value::{
     StackValue,
@@ -789,6 +789,25 @@ impl<'gc> FrameStack<'gc> {
             .rev()
             .chain(self.suspended_frames().rev())
             .find_map(|frame| frame.homes.block_for(serial))
+    }
+
+    /// Whether an address into the live home block with `serial` has been issued.
+    pub fn home_block_exposure(&self, serial: FrameHomeSerial) -> Option<Exposure> {
+        self.frames
+            .iter()
+            .rev()
+            .chain(self.suspended_frames().rev())
+            .find_map(|frame| frame.homes.block_exposure(serial))
+    }
+
+    /// Records that an address into the live home block with `serial` is about to be
+    /// issued. Returns whether a live frame of this stack owns the block.
+    pub fn expose_home_block(&self, serial: FrameHomeSerial) -> bool {
+        self.frames
+            .iter()
+            .rev()
+            .chain(self.suspended_frames().rev())
+            .any(|frame| frame.homes.expose_block(serial))
     }
 
     /// The storage layout of a home block in an active or suspended frame.

@@ -12,7 +12,7 @@ use dotnet_types::{
 };
 use dotnet_utils::{
     DebugStr,
-    sync::{Arc, AtomicU64, Mutex, OrderedMutex, Ordering, RwLock, levels},
+    sync::{Arc, AtomicU64, ExposureFlag, Mutex, OrderedMutex, Ordering, RwLock, levels},
 };
 use dotnet_value::{
     layout::{FieldKey, FieldLayout, FieldLayoutManager, GcDesc, HasLayout, LayoutManager, Scalar},
@@ -174,9 +174,24 @@ pub struct StaticStorage {
     pub storage: FieldStorage,
     /// Traced exception retained when initialization fails.
     failure: RwLock<Option<FieldStorage>>,
+    /// Set once an address into `storage` has been issued as an integer or to native
+    /// code. Read and set under `storage`'s lock.
+    exposed: ExposureFlag,
 }
 
 impl StaticStorage {
+    /// The flag that decides whether a transfer on `storage` takes the transfer lock.
+    /// Read it only while holding `storage`'s lock, and keep the lock for the transfer.
+    pub fn exposed(&self) -> &ExposureFlag {
+        &self.exposed
+    }
+
+    /// Records that an address into `storage` is about to be issued.
+    pub fn expose(&self) {
+        self.storage
+            .with_data_block_mut(|_, _| self.exposed.expose());
+    }
+
     pub fn init_state(&self) -> InitState {
         self.initialization.state()
     }
@@ -759,6 +774,7 @@ impl StaticStorageManager {
                         vec![0; layout.size().as_usize()],
                     ),
                     failure: RwLock::new(None),
+                    exposed: ExposureFlag::new(),
                 })
             })
             .clone())
@@ -963,6 +979,7 @@ impl StaticStorageManager {
                     }),
                     storage: FieldStorage::new_aligned(layout, data),
                     failure: RwLock::new(None),
+                    exposed: ExposureFlag::new(),
                 });
                 storage
             });

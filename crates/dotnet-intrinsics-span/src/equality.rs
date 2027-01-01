@@ -11,9 +11,10 @@ use dotnet_value::{
     StackValue,
     layout::{HasLayout, LayoutManager, Scalar},
     object::Object,
-    pointer::{ManagedPtr, ManagedPtrResolver, PointerOrigin},
+    pointer::ManagedPtr,
 };
 use dotnet_vm_data::StepResult;
+use dotnet_vm_ops::ops::RawMemoryOps;
 use dotnetdll::prelude::MethodMemberIndex;
 
 const CHUNK_SIZE: usize = 1024 * 1024; // 1MB chunks
@@ -55,20 +56,18 @@ fn heap_read_error(pointer: &ManagedPtr<'_>, size: usize) -> StepResult {
     )
 }
 
-/// Runs the read-only `f` over `size` bytes at `pointer`. A frame-home pointer is read only after
-/// `resolver` finds its live frame and checks the range against the frame's home block; other
-/// origins use the exact heap read.
-pub(crate) fn with_chunk_data<'gc, R: ManagedPtrResolver<'gc> + ?Sized, T>(
-    resolver: &R,
+/// Runs the read-only `f` over `size` bytes at `pointer`. Frame-home, static and unmanaged
+/// bytes are copied out through the VM first; other origins use the exact heap read.
+pub(crate) fn with_chunk_data<'gc, R: RawMemoryOps<'gc> + ?Sized, T>(
+    ctx: &R,
     pointer: &ManagedPtr<'gc>,
     size: usize,
     f: impl FnOnce(&[u8]) -> Result<T, StepResult>,
 ) -> Result<T, StepResult> {
-    if let PointerOrigin::FrameHome(_) = pointer.origin() {
-        // SAFETY: F10.FrameHomeChecked — `with_frame_home_data` checks the frame and range;
-        // the comparison closures only read.
-        return unsafe { pointer.with_frame_home_data(resolver, size, f) }
+    if pointer.is_read_by_copy() {
+        let bytes = copy_addressed_bytes(ctx, pointer, size)
             .map_err(|error| StepResult::Error(error.into()))?;
+        return f(&bytes);
     }
     // SAFETY: F10.RawMemoryAccessValid — the exact read validates the complete requested
     // heap window before exposing bytes to the read-only comparison.

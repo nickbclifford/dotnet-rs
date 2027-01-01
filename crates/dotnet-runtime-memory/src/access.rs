@@ -13,6 +13,7 @@ use dotnet_utils::{
         validate_atomic_access,
     },
     gc::GCHandle,
+    sync::{Exposure, TransferGuard, TransferPermit},
 };
 use dotnet_value::{
     StackValue,
@@ -75,6 +76,7 @@ fn checked_struct_bytes(bytes: &[u8], size: usize) -> Result<&[u8], MemoryAccess
 /// `ptr` must be valid for reads of `size` initialized bytes. If it is not aligned for
 /// `size`, no other thread may access those bytes during the call.
 unsafe fn load_atomic_with_unaligned_fallback(
+    guard: &TransferGuard<'_>,
     ptr: *const u8,
     size: usize,
     ordering: dotnet_utils::sync::Ordering,
@@ -85,13 +87,13 @@ unsafe fn load_atomic_with_unaligned_fallback(
 
     if dotnet_utils::is_ptr_aligned_to_field(ptr, size) {
         // SAFETY: F4.WidthAligned — `size` is 1, 2, 4 or 8 (checked above) and `is_ptr_aligned_to_field` just proved `ptr` aligned for it; this function's `# Safety` contract makes it readable for `size` bytes.
-        return unsafe { StandardAtomicAccess::load_atomic_sized(ptr, size, ordering) };
+        return unsafe { StandardAtomicAccess::load_atomic_sized(guard, ptr, size, ordering) };
     }
 
     validate_atomic_access(ptr, false);
     let mut buf = [0u8; 8];
     // SAFETY: F10.RawMemoryAccessValid — `ptr` is readable for `size` ≤ 8 bytes per this function's `# Safety` contract, which also excludes racing access on this unaligned path; `buf` is a distinct 8-byte local.
-    unsafe { ptr::copy_nonoverlapping(ptr, buf.as_mut_ptr(), size) };
+    unsafe { load_bytes(guard, ptr, &mut buf[..size], AccessKind::Plain) };
     match size {
         1 => buf[0] as u64,
         2 => u16::from_ne_bytes(buf[..2].try_into().expect("buffer prefix is two bytes")) as u64,
@@ -108,6 +110,7 @@ unsafe fn load_atomic_with_unaligned_fallback(
 /// `ptr` must be valid for writes of `size` bytes. If it is not aligned for `size`, no
 /// other thread may access those bytes during the call.
 unsafe fn store_atomic_with_unaligned_fallback(
+    guard: &TransferGuard<'_>,
     ptr: *mut u8,
     size: usize,
     value: u64,
@@ -119,26 +122,26 @@ unsafe fn store_atomic_with_unaligned_fallback(
 
     if dotnet_utils::is_ptr_aligned_to_field(ptr, size) {
         // SAFETY: F4.WidthAligned — `size` is 1, 2, 4 or 8 (checked above) and `is_ptr_aligned_to_field` just proved `ptr` aligned for it; this function's `# Safety` contract makes it writable for `size` bytes.
-        unsafe { StandardAtomicAccess::store_atomic_sized(ptr, size, value, ordering) };
+        unsafe { StandardAtomicAccess::store_atomic_sized(guard, ptr, size, value, ordering) };
         return;
     }
 
     match size {
         1 => {
             // SAFETY: F10.RawMemoryAccessValid — this arm writes 1 byte, `size`, which this function's `# Safety` contract makes writable and race-free.
-            unsafe { Atomic::store_field(ptr, &(value as u8).to_ne_bytes(), ordering) };
+            unsafe { Atomic::store_field(guard, ptr, &(value as u8).to_ne_bytes(), ordering) };
         }
         2 => {
             // SAFETY: F10.RawMemoryAccessValid — this arm writes 2 bytes, `size`, which this function's `# Safety` contract makes writable and race-free.
-            unsafe { Atomic::store_field(ptr, &(value as u16).to_ne_bytes(), ordering) };
+            unsafe { Atomic::store_field(guard, ptr, &(value as u16).to_ne_bytes(), ordering) };
         }
         4 => {
             // SAFETY: F10.RawMemoryAccessValid — this arm writes 4 bytes, `size`, which this function's `# Safety` contract makes writable and race-free.
-            unsafe { Atomic::store_field(ptr, &(value as u32).to_ne_bytes(), ordering) };
+            unsafe { Atomic::store_field(guard, ptr, &(value as u32).to_ne_bytes(), ordering) };
         }
         8 => {
             // SAFETY: F10.RawMemoryAccessValid — this arm writes 8 bytes, `size`, which this function's `# Safety` contract makes writable and race-free.
-            unsafe { Atomic::store_field(ptr, &value.to_ne_bytes(), ordering) };
+            unsafe { Atomic::store_field(guard, ptr, &value.to_ne_bytes(), ordering) };
         }
         _ => unreachable!(),
     }
@@ -156,16 +159,52 @@ pub struct RawMemoryAccess<'a, 'gc> {
     /// The kind of the guest access this value performs. It selects the ordering of
     /// every scalar the typed and byte transfers move.
     kind: AccessKind,
+    /// Grants the transfer guard each byte transfer takes.
+    permit: TransferPermit<'a>,
+    /// Whether an address has been issued for the storage that the transfers addressed
+    /// by pointer touch. A transfer through an owner uses the owner's flag instead,
+    /// read under the owner's lock.
+    exposure: Exposure,
 }
 
 impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
     /// An accessor for plain (non-`volatile.`) accesses.
-    pub fn new(heap: &'a HeapManager<'gc>) -> Self {
-        Self::with_kind(heap, AccessKind::Plain)
+    pub fn new(heap: &'a HeapManager<'gc>, permit: TransferPermit<'a>) -> Self {
+        Self::with_kind(heap, AccessKind::Plain, permit)
     }
 
-    pub fn with_kind(heap: &'a HeapManager<'gc>, kind: AccessKind) -> Self {
-        Self { _heap: heap, kind }
+    /// Transfers addressed by pointer take the transfer lock unless
+    /// [`Self::with_exposure`] says the storage has no issued address.
+    pub fn with_kind(
+        heap: &'a HeapManager<'gc>,
+        kind: AccessKind,
+        permit: TransferPermit<'a>,
+    ) -> Self {
+        Self {
+            _heap: heap,
+            kind,
+            permit,
+            exposure: Exposure::Exposed,
+        }
+    }
+
+    /// States the exposure of the storage that pointer-addressed transfers touch.
+    /// `Unexposed` is correct only while the caller holds the lock that every other
+    /// path to that storage takes, or the storage is private to this thread.
+    pub fn with_exposure(&self, exposure: Exposure) -> Self {
+        Self {
+            _heap: self._heap,
+            kind: self.kind,
+            permit: self.permit,
+            exposure,
+        }
+    }
+
+    /// The guard for one byte transfer. Take it as a temporary in the transfer's own
+    /// statement: bounds checks come before it, decoding and barrier recording after.
+    #[inline(always)]
+    fn guard(&self) -> TransferGuard<'a> {
+        self.permit.acquire(self.exposure)
     }
 
     /// Performs a pointer-valued atomic operation on a GC reference slot.
@@ -184,11 +223,12 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
         op: PointerAtomicOp,
     ) -> Result<*mut u8, MemoryAccessError> {
         if let Some(owner) = owner {
-            let (previous, written) = owner.with_data_block_mut(gc, |base, len| {
+            let (previous, written) = owner.with_data_block_mut(gc, |base, len, exposure| {
                 let ptr = base.wrapping_add(offset.as_usize());
                 check_bounds(ptr, base, len, size_of::<*mut u8>())?;
                 // SAFETY: F10.RawMemoryAccessValid — `check_bounds` proved a pointer-sized slot inside the payload, `with_data_block_mut` holds the owner's write guard, and this function's `# Safety` contract says the slot holds an initialized object reference.
-                unsafe { op.execute(ptr) }.ok_or(MemoryAccessError::UnalignedAccess(ptr.addr()))
+                unsafe { op.execute(&self.permit.acquire(exposure), ptr) }
+                    .ok_or(MemoryAccessError::UnalignedAccess(ptr.addr()))
             })??;
             if written {
                 Self::backward_barrier_for_heap_write(gc, Some(owner));
@@ -220,7 +260,7 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
                 ));
             }
             // SAFETY: F10.RawMemoryAccessValid — `ptr` is non-null (checked above) and names the initialized, synchronized slot this function's `# Safety` contract requires.
-            unsafe { op.execute(ptr) }
+            unsafe { op.execute(&self.guard(), ptr) }
                 .map(|(previous, _)| previous)
                 .ok_or(MemoryAccessError::UnalignedAccess(ptr.addr()))
         }
@@ -237,7 +277,7 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
         op: PointerAtomicOp,
     ) -> Result<*mut u8, MemoryAccessError> {
         // SAFETY: F10.RawMemoryAccessValid — `slot` is the valid, synchronized, initialized pointer slot this function's `# Safety` contract requires.
-        unsafe { op.execute(slot.as_ptr()) }
+        unsafe { op.execute(&self.guard(), slot.as_ptr()) }
             .map(|(previous, _)| previous)
             .ok_or(MemoryAccessError::UnalignedAccess(slot.as_ptr().addr()))
     }
@@ -297,7 +337,7 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
             let src_layout = self.get_layout_from_owner(owner)?;
 
             // The read guard keeps the payload stable for the closure; no slice of it is formed.
-            owner.with_data_block(|base, len| {
+            owner.with_data_block(|base, len, exposure| {
                 let ptr = base.wrapping_add(offset.as_usize());
                 validate_atomic_access(ptr, false);
 
@@ -314,7 +354,15 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
                 // 3. Perform Read
                 // SAFETY: F10.RawMemoryAccessValid — The closure keeps `owner`'s storage stable; the preceding bounds and
                 // layout checks prove this derived pointer is valid for the requested read.
-                unsafe { self.read_value_internal(gc, ptr, Some(owner), layout, type_desc) }
+                unsafe {
+                    self.with_exposure(exposure).read_value_internal(
+                        gc,
+                        ptr,
+                        Some(owner),
+                        layout,
+                        type_desc,
+                    )
+                }
             })?
         } else {
             // SAFETY: F10.RawMemoryAccessValid — with no owner, this function's `# Safety` contract makes `offset` an address valid for the read; null is rejected below.
@@ -356,7 +404,7 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
                 let mut b = buf.borrow_mut();
                 let mut _recorder = WriteBarrierRecorder::new(owner.owner_id(), &mut b);
 
-                owner.with_data_block_mut(gc, |base, len| {
+                owner.with_data_block_mut(gc, |base, len, exposure| {
                     let ptr = base.wrapping_add(offset.as_usize());
                     validate_atomic_access(ptr as *const u8, false);
 
@@ -367,22 +415,24 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
                     // SAFETY: F10.RawMemoryAccessValid — `ptr` points into the owner's payload at an offset that was
                     // just bounds-checked, under the owner's write guard. `data` (the caller's source slice) is
                     // a separate allocation, so there is no aliasing.
-                    unsafe { store_bytes(ptr, data, self.kind) };
+                    unsafe { store_bytes(&self.permit.acquire(exposure), ptr, data, self.kind) };
 
                     #[cfg(feature = "multithreading")]
                     {
                         if let Some(layout) = layout {
                             #[cfg(feature = "bench-instrumentation")]
                             let layout_scan_start = Instant::now();
-                            // SAFETY: F10.RawMemoryAccessValid — `base` is the start of the owner's payload and `[offset, offset + data.len())` was bounds-checked above; the `with_data_block_mut` guard excludes concurrent writers for the scan.
+                            // SAFETY: F10.RawMemoryAccessValid — `base` is the start of the owner's payload and `[offset, offset + data.len())` was bounds-checked above; the `with_data_block_mut` guard excludes other owner paths for the scan.
                             unsafe {
-                                self.record_owner_refs_in_range_with_recorder(
-                                    gc,
-                                    base,
-                                    layout.as_layout_ref(),
-                                    offset.as_usize()..offset.as_usize() + data.len(),
-                                    &mut _recorder,
-                                );
+                                self.with_exposure(exposure)
+                                    .record_owner_refs_in_range_with_recorder(
+                                        gc,
+                                        base,
+                                        Some(data),
+                                        layout.as_layout_ref(),
+                                        offset.as_usize()..offset.as_usize() + data.len(),
+                                        &mut _recorder,
+                                    );
                             }
                             #[cfg(feature = "bench-instrumentation")]
                             dotnet_metrics::record_active_layout_scan_timing(
@@ -404,7 +454,7 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
             }
             validate_atomic_access(ptr as *const u8, false);
             // SAFETY: F10.RawMemoryAccessValid — `ptr` is non-null (checked above) and writable for `data.len()` bytes by this function's `# Safety` contract, which rules out overlap with the shared `data` borrow.
-            unsafe { store_bytes(ptr, data, self.kind) };
+            unsafe { store_bytes(&self.guard(), ptr, data, self.kind) };
             Ok(())
         }
     }
@@ -437,6 +487,7 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
                     self.record_owner_refs_in_range_with_recorder(
                         gc,
                         _base,
+                        None,
                         _layout,
                         _range,
                         &mut recorder,
@@ -462,7 +513,7 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
         validate_atomic_access(ptr as *const u8, false);
         // SAFETY: F10.RawMemoryAccessValid — The caller guarantees that `ptr` is valid and writable for `data.len()`
         // bytes. `data` is the caller's separate source slice, so the regions do not alias.
-        unsafe { store_bytes(ptr, data, self.kind) };
+        unsafe { store_bytes(&self.guard(), ptr, data, self.kind) };
         Ok(())
     }
 
@@ -480,7 +531,7 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
         dest: &mut [u8],
     ) -> Result<(), MemoryAccessError> {
         if let Some(owner) = owner {
-            owner.with_data_block(|base, len| {
+            owner.with_data_block(|base, len, exposure| {
                 let start = offset.as_usize();
                 if start.checked_add(dest.len()).is_none_or(|end| end > len) {
                     return Err(MemoryAccessError::BoundsCheck {
@@ -492,7 +543,14 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
                 // SAFETY: F10.RawMemoryAccessValid — the checked range lies in the owner's
                 // payload, which the read guard keeps stable. `dest` is a separate
                 // exclusive borrow. Only the requested bytes are read.
-                unsafe { load_bytes(base.wrapping_add(start), dest, self.kind) };
+                unsafe {
+                    load_bytes(
+                        &self.permit.acquire(exposure),
+                        base.wrapping_add(start),
+                        dest,
+                        self.kind,
+                    )
+                };
                 Ok(())
             })?
         } else {
@@ -505,7 +563,7 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
             }
             validate_atomic_access(ptr, false);
             // SAFETY: F10.RawMemoryAccessValid — `ptr` is non-null (checked above) and readable for `dest.len()` bytes by this function's `# Safety` contract; `dest` is an exclusive borrow, so it cannot overlap the source.
-            unsafe { load_bytes(ptr, dest, self.kind) };
+            unsafe { load_bytes(&self.guard(), ptr, dest, self.kind) };
             Ok(())
         }
     }
@@ -525,7 +583,7 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
         validate_atomic_access(ptr, false);
         // SAFETY: F10.RawMemoryAccessValid — The caller guarantees that `ptr` is valid and readable for `dest.len()`
         // bytes. `dest` is the caller's separate destination slice, so the regions do not alias.
-        unsafe { load_bytes(ptr, dest, self.kind) };
+        unsafe { load_bytes(&self.guard(), ptr, dest, self.kind) };
         Ok(())
     }
 
@@ -550,7 +608,7 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
     ) -> Result<u64, CompareExchangeError> {
         if let Some(owner) = owner {
             let result = owner
-                .with_data_block_mut(gc, |base, len| {
+                .with_data_block_mut(gc, |base, len, exposure| {
                     // Wrapping arithmetic: `offset` is unchecked here, and `check_bounds`
                     // rejects any result outside `base..base + len` before it is used.
                     let ptr = base.wrapping_add(offset.as_usize());
@@ -566,7 +624,13 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
                     // SAFETY: F4.WidthAligned — `check_bounds` and `is_ptr_aligned_to_field` above proved `ptr` lies within the payload and is aligned for `size`; `with_data_block_mut` holds the owner's write guard.
                     unsafe {
                         StandardAtomicAccess::compare_exchange_atomic_sized(
-                            ptr, size, expected, new, success, failure,
+                            &self.permit.acquire(exposure),
+                            ptr,
+                            size,
+                            expected,
+                            new,
+                            success,
+                            failure,
                         )
                     }
                     .map_err(CompareExchangeError::Mismatch)
@@ -591,7 +655,13 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
             // SAFETY: F4.WidthAligned — alignment for `size` was checked above, and with no owner this function's `# Safety` contract makes `ptr` valid and synchronized for a `size`-byte read and write.
             unsafe {
                 StandardAtomicAccess::compare_exchange_atomic_sized(
-                    ptr, size, expected, new, success, failure,
+                    &self.guard(),
+                    ptr,
+                    size,
+                    expected,
+                    new,
+                    success,
+                    failure,
                 )
             }
             .map_err(CompareExchangeError::Mismatch)
@@ -626,7 +696,13 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
         // proves that `ptr` is aligned for `size`.
         unsafe {
             StandardAtomicAccess::compare_exchange_atomic_sized(
-                ptr, size, expected, new, success, failure,
+                &self.guard(),
+                ptr,
+                size,
+                expected,
+                new,
+                success,
+                failure,
             )
         }
         .map_err(CompareExchangeError::Mismatch)
@@ -649,7 +725,7 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
         ordering: dotnet_utils::sync::Ordering,
     ) -> Result<u64, MemoryAccessError> {
         if let Some(owner) = owner {
-            let result = owner.with_data_block_mut(gc, |base, len| {
+            let result = owner.with_data_block_mut(gc, |base, len, exposure| {
                 // Wrapping arithmetic: `offset` is unchecked here, and `check_bounds`
                 // rejects any result outside `base..base + len` before it is used.
                 let ptr = base.wrapping_add(offset.as_usize());
@@ -662,7 +738,13 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
 
                 // SAFETY: F4.WidthAligned — `check_bounds` and `is_ptr_aligned_to_field` above proved `ptr` lies within the payload and is aligned for `size`; `with_data_block_mut` holds the owner's write guard.
                 Ok(unsafe {
-                    StandardAtomicAccess::exchange_atomic_sized(ptr, size, value, ordering)
+                    StandardAtomicAccess::exchange_atomic_sized(
+                        &self.permit.acquire(exposure),
+                        ptr,
+                        size,
+                        value,
+                        ordering,
+                    )
                 })
             })?;
 
@@ -683,7 +765,15 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
                 return Err(MemoryAccessError::UnalignedAccess(ptr.addr()));
             }
             // SAFETY: F4.WidthAligned — non-null and alignment for `size` were checked above, and with no owner this function's `# Safety` contract makes `ptr` valid and synchronized for a `size`-byte read and write.
-            Ok(unsafe { StandardAtomicAccess::exchange_atomic_sized(ptr, size, value, ordering) })
+            Ok(unsafe {
+                StandardAtomicAccess::exchange_atomic_sized(
+                    &self.guard(),
+                    ptr,
+                    size,
+                    value,
+                    ordering,
+                )
+            })
         }
     }
 
@@ -708,7 +798,9 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
         }
         // SAFETY: F10.RawMemoryAccessValid — The caller guarantees valid synchronized storage, and the preceding check
         // proves that `ptr` is aligned for `size`.
-        Ok(unsafe { StandardAtomicAccess::exchange_atomic_sized(ptr, size, value, ordering) })
+        Ok(unsafe {
+            StandardAtomicAccess::exchange_atomic_sized(&self.guard(), ptr, size, value, ordering)
+        })
     }
 
     /// Atomically adds a value to a memory location.
@@ -728,7 +820,7 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
         ordering: dotnet_utils::sync::Ordering,
     ) -> Result<u64, MemoryAccessError> {
         if let Some(owner) = owner {
-            owner.with_data_block_mut(gc, |base, len| {
+            owner.with_data_block_mut(gc, |base, len, exposure| {
                 // Wrapping arithmetic: `offset` is unchecked here, and `check_bounds`
                 // rejects any result outside `base..base + len` before it is used.
                 let ptr = base.wrapping_add(offset.as_usize());
@@ -742,7 +834,13 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
                 Ok(
                     // SAFETY: F4.WidthAligned — `check_bounds` and `is_ptr_aligned_to_field` above proved `ptr` lies within the payload and is aligned for `size`; `with_data_block_mut` holds the owner's write guard.
                     unsafe {
-                        StandardAtomicAccess::exchange_add_atomic_sized(ptr, size, value, ordering)
+                        StandardAtomicAccess::exchange_add_atomic_sized(
+                            &self.permit.acquire(exposure),
+                            ptr,
+                            size,
+                            value,
+                            ordering,
+                        )
                     },
                 )
             })?
@@ -759,7 +857,13 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
             }
             // SAFETY: F4.WidthAligned — non-null and alignment for `size` were checked above, and with no owner this function's `# Safety` contract makes `ptr` valid and synchronized for a `size`-byte read and write.
             Ok(unsafe {
-                StandardAtomicAccess::exchange_add_atomic_sized(ptr, size, value, ordering)
+                StandardAtomicAccess::exchange_add_atomic_sized(
+                    &self.guard(),
+                    ptr,
+                    size,
+                    value,
+                    ordering,
+                )
             })
         }
     }
@@ -785,7 +889,15 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
         }
         // SAFETY: F10.RawMemoryAccessValid — The caller guarantees valid synchronized storage, and the preceding check
         // proves that `ptr` is aligned for `size`.
-        Ok(unsafe { StandardAtomicAccess::exchange_add_atomic_sized(ptr, size, value, ordering) })
+        Ok(unsafe {
+            StandardAtomicAccess::exchange_add_atomic_sized(
+                &self.guard(),
+                ptr,
+                size,
+                value,
+                ordering,
+            )
+        })
     }
 
     /// Loads a value atomically when aligned, with synchronized memcpy for misaligned storage.
@@ -803,13 +915,20 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
         ordering: dotnet_utils::sync::Ordering,
     ) -> Result<u64, MemoryAccessError> {
         if let Some(owner) = owner {
-            owner.with_data_block(|base, len| {
+            owner.with_data_block(|base, len, exposure| {
                 // Wrapping arithmetic: `offset` is unchecked here, and `check_bounds`
                 // rejects any result outside `base..base + len` before it is used.
                 let ptr = base.wrapping_add(offset.as_usize());
                 check_bounds(ptr, base, len, size)?;
                 // SAFETY: F10.RawMemoryAccessValid — Bounds and the storage guard provide valid synchronized access.
-                Ok(unsafe { load_atomic_with_unaligned_fallback(ptr, size, ordering) })
+                Ok(unsafe {
+                    load_atomic_with_unaligned_fallback(
+                        &self.permit.acquire(exposure),
+                        ptr,
+                        size,
+                        ordering,
+                    )
+                })
             })?
         } else {
             // SAFETY: F10.RawMemoryAccessValid — with no owner, this function's `# Safety` contract makes `offset` a valid, synchronized address for the `size`-byte load; null is rejected below.
@@ -820,7 +939,7 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
                 ));
             }
             // SAFETY: F10.RawMemoryAccessValid — `ptr` is non-null (checked above), and with no owner this function's `# Safety` contract makes it readable for `size` bytes and race-free if unaligned.
-            Ok(unsafe { load_atomic_with_unaligned_fallback(ptr, size, ordering) })
+            Ok(unsafe { load_atomic_with_unaligned_fallback(&self.guard(), ptr, size, ordering) })
         }
     }
 
@@ -840,7 +959,7 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
         let ptr = ptr.as_ptr();
         // SAFETY: F10.RawMemoryAccessValid — The caller guarantees valid synchronized storage; the helper retains the
         // aligned atomic operation and unaligned fallback used by `load_atomic`.
-        Ok(unsafe { load_atomic_with_unaligned_fallback(ptr, size, ordering) })
+        Ok(unsafe { load_atomic_with_unaligned_fallback(&self.guard(), ptr, size, ordering) })
     }
 
     /// Stores a value atomically when aligned, with synchronized memcpy for misaligned storage.
@@ -860,13 +979,21 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
         ordering: dotnet_utils::sync::Ordering,
     ) -> Result<(), MemoryAccessError> {
         if let Some(owner) = owner {
-            let result = owner.with_data_block_mut(gc, |base, len| {
+            let result = owner.with_data_block_mut(gc, |base, len, exposure| {
                 // Wrapping arithmetic: `offset` is unchecked here, and `check_bounds`
                 // rejects any result outside `base..base + len` before it is used.
                 let ptr = base.wrapping_add(offset.as_usize());
                 check_bounds(ptr, base, len, size)?;
                 // SAFETY: F10.RawMemoryAccessValid — Bounds and the storage guard provide valid synchronized access.
-                unsafe { store_atomic_with_unaligned_fallback(ptr, size, value, ordering) };
+                unsafe {
+                    store_atomic_with_unaligned_fallback(
+                        &self.permit.acquire(exposure),
+                        ptr,
+                        size,
+                        value,
+                        ordering,
+                    )
+                };
                 Ok(())
             })?;
 
@@ -884,7 +1011,9 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
                 ));
             }
             // SAFETY: F10.RawMemoryAccessValid — `ptr` is non-null (checked above), and with no owner this function's `# Safety` contract makes it writable for `size` bytes and race-free if unaligned.
-            unsafe { store_atomic_with_unaligned_fallback(ptr, size, value, ordering) };
+            unsafe {
+                store_atomic_with_unaligned_fallback(&self.guard(), ptr, size, value, ordering)
+            };
             Ok(())
         }
     }
@@ -907,7 +1036,7 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
         let ptr = ptr.as_ptr();
         // SAFETY: F10.RawMemoryAccessValid — The caller guarantees valid synchronized storage; the helper retains the
         // aligned atomic operation and unaligned fallback used by `store_atomic`.
-        unsafe { store_atomic_with_unaligned_fallback(ptr, size, value, ordering) };
+        unsafe { store_atomic_with_unaligned_fallback(&self.guard(), ptr, size, value, ordering) };
         Ok(())
     }
 
@@ -958,7 +1087,7 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
         WB_LOCAL_BUF.with(|buf| {
             let mut b = buf.borrow_mut();
             let mut recorder = WriteBarrierRecorder::new(owner.owner_id(), &mut b);
-            owner.with_data_block_mut(gc, |base, len| {
+            owner.with_data_block_mut(gc, |base, len, exposure| {
                 let ptr = base.wrapping_add(offset.as_usize());
                 validate_atomic_access(ptr as *const u8, false);
 
@@ -970,14 +1099,15 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
                 // SAFETY: F10.RawMemoryAccessValid — bounds/integrity are validated above; owner/data originate from
                 // a live heap object and with_data_block_mut holds the owner's write guard.
                 unsafe {
-                    self.write_value_internal_with_recorder(
-                        gc,
-                        ptr,
-                        Some(owner),
-                        value,
-                        layout,
-                        &mut recorder,
-                    )
+                    self.with_exposure(exposure)
+                        .write_value_internal_with_recorder(
+                            gc,
+                            ptr,
+                            Some(owner),
+                            value,
+                            layout,
+                            &mut recorder,
+                        )
                 }
             })?
         })
@@ -1172,33 +1302,46 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
 
             match layout {
                 LayoutManager::Scalar(s) => match s {
+                    // Each arm decodes the operand before it takes the guard: a mismatch
+                    // formats the value, which reads the object it refers to.
                     Scalar::Int8 | Scalar::UInt8 => {
-                        store_scalar(ptr, extract_int(value)? as u8, kind);
+                        let value = extract_int(value)? as u8;
+                        store_scalar(&self.guard(), ptr, value, kind);
                     }
                     Scalar::Int16 | Scalar::UInt16 => {
-                        store_scalar(ptr, extract_int(value)? as u16, kind);
+                        let value = extract_int(value)? as u16;
+                        store_scalar(&self.guard(), ptr, value, kind);
                     }
                     Scalar::Int32 => {
-                        store_scalar(ptr, extract_int(value)? as u32, kind);
+                        let value = extract_int(value)? as u32;
+                        store_scalar(&self.guard(), ptr, value, kind);
                     }
                     Scalar::Int64 => {
-                        store_scalar(ptr, extract_long(value)? as u64, kind);
+                        let value = extract_long(value)? as u64;
+                        store_scalar(&self.guard(), ptr, value, kind);
                     }
                     Scalar::NativeInt => {
-                        store_scalar(ptr, extract_native_int(value)? as NativeWord, kind);
+                        let value = extract_native_int(value)? as NativeWord;
+                        store_scalar(&self.guard(), ptr, value, kind);
                     }
                     Scalar::Float32 => {
-                        store_scalar(ptr, (extract_float(value)? as f32).to_bits(), kind);
+                        let value = (extract_float(value)? as f32).to_bits();
+                        store_scalar(&self.guard(), ptr, value, kind);
                     }
                     Scalar::Float64 => {
-                        store_scalar(ptr, extract_float(value)?.to_bits(), kind);
+                        let value = extract_float(value)?.to_bits();
+                        store_scalar(&self.guard(), ptr, value, kind);
                     }
                     Scalar::ManagedPtr => {
                         if let StackValue::ManagedPtr(m) = value {
                             if matches!(m.origin(), PointerOrigin::Transient(_)) {
                                 return Err(MemoryAccessError::InvalidOrigin);
                             }
-                            m.write(std::slice::from_raw_parts_mut(ptr, ManagedPtr::SIZE));
+                            // Encoding registers static origins under a lock, so it runs
+                            // on private bytes and the transfer moves the finished words.
+                            let mut encoded = [0u8; ManagedPtr::SIZE];
+                            m.write(&mut encoded);
+                            store_bytes(&self.guard(), ptr, &encoded, kind);
 
                             #[cfg(feature = "multithreading")]
                             if let Some(owner) = owner {
@@ -1217,8 +1360,10 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
                     Scalar::ObjectRef => {
                         if let StackValue::ObjectRef(r) = value {
                             // The storage pointer carries the cross-arena tag and the
-                            // reference's provenance, so it moves as a pointer.
-                            store_pointer_word(ptr, r.to_storage_ptr(), kind);
+                            // reference's provenance, so it moves as a pointer. Encoding
+                            // it takes an arena lease, so it is done before the guard.
+                            let word = r.to_storage_ptr();
+                            store_pointer_word(&self.guard(), ptr, word, kind);
 
                             #[cfg(feature = "multithreading")]
                             if let Some(owner) = owner {
@@ -1240,21 +1385,28 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
                         let size = flm.size().as_usize();
                         src_obj.instance_storage.with_data(|bytes| {
                             let source = checked_struct_bytes(bytes, size)?;
-                            store_bytes(ptr, source, kind);
+                            store_bytes(&self.guard(), ptr, source, kind);
+
+                            // The barrier records the references in the value that was
+                            // written, not whatever the destination holds afterwards.
+                            #[cfg(feature = "multithreading")]
+                            if owner.is_some() {
+                                #[cfg(feature = "bench-instrumentation")]
+                                let layout_scan_start = Instant::now();
+                                self.record_refs_recursive_with_recorder(
+                                    gc,
+                                    source.as_ptr(),
+                                    layout,
+                                    _recorder,
+                                );
+                                #[cfg(feature = "bench-instrumentation")]
+                                dotnet_metrics::record_active_layout_scan_timing(
+                                    "record_refs_recursive_with_recorder",
+                                    layout_scan_start.elapsed(),
+                                );
+                            }
                             Ok::<_, MemoryAccessError>(())
                         })?;
-
-                        #[cfg(feature = "multithreading")]
-                        if owner.is_some() {
-                            #[cfg(feature = "bench-instrumentation")]
-                            let layout_scan_start = Instant::now();
-                            self.record_refs_recursive_with_recorder(gc, ptr, layout, _recorder);
-                            #[cfg(feature = "bench-instrumentation")]
-                            dotnet_metrics::record_active_layout_scan_timing(
-                                "record_refs_recursive_with_recorder",
-                                layout_scan_start.elapsed(),
-                            );
-                        }
                     } else {
                         return Err(MemoryAccessError::TypeMismatch(
                             "Expected ValueType for Struct write".into(),
@@ -1404,17 +1556,21 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
         }
     }
 
-    /// Record each reference slot touched by a byte write.
+    /// Record each reference slot touched by a byte write to `range`.
+    ///
+    /// `written`, when given, holds the bytes that were written to `range`. A slot that
+    /// lies wholly inside them is recorded from those bytes. Any other slot is copied
+    /// out of the storage under a transfer guard first.
     ///
     /// # Safety
-    /// `ptr` must be the base of live storage matching `layout`. All affected
-    /// slots must hold valid, initialized references and remain free of writes
-    /// during the scan.
+    /// `ptr` must be the base of live storage matching `layout`, stable for the call.
+    /// Every affected slot must hold a valid, initialized reference.
     #[cfg(feature = "multithreading")]
     unsafe fn record_owner_refs_in_range_with_recorder(
         &self,
         gc: GCHandle<'gc>,
         ptr: *const u8,
+        written: Option<&[u8]>,
         layout: LayoutRef<'_>,
         range: std::ops::Range<usize>,
         recorder: &mut WriteBarrierRecorder<'_, 'gc>,
@@ -1423,10 +1579,29 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
         if owner == ArenaId::INVALID {
             return;
         }
+        let written_start = range.start;
         let Ok(()) = layout.try_for_each_reference(range, |offset, kind| {
-            // SAFETY: F10.RawMemoryAccessValid — the layout supplies a complete slot
-            // of this kind within the live, synchronized storage.
-            let slot = unsafe { ptr.add(offset) };
+            let width = kind.size_const();
+            let mut captured = [0u8; ManagedPtr::SIZE];
+            let from_written = written.and_then(|bytes| {
+                let start = offset.checked_sub(written_start)?;
+                bytes.get(start..start.checked_add(width)?)
+            });
+            match from_written {
+                Some(bytes) => captured[..width].copy_from_slice(bytes),
+                // SAFETY: F10.RawMemoryAccessValid — the layout supplies a complete slot
+                // of this kind within the live storage, and the guard orders the copy
+                // with other transfers on it.
+                None => unsafe {
+                    load_bytes(
+                        &self.guard(),
+                        ptr.wrapping_add(offset),
+                        &mut captured[..width],
+                        AccessKind::Plain,
+                    )
+                },
+            }
+            let slot = captured.as_ptr();
             match kind {
                 // SAFETY: F10.RawMemoryAccessValid — the visitor selected an initialized ObjectRef.
                 Scalar::ObjectRef => unsafe {
@@ -1471,29 +1646,51 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
 
             Ok(match layout {
                 LayoutManager::Scalar(s) => match s {
-                    Scalar::Int8 => StackValue::Int32(load_scalar::<u8>(ptr, kind) as i8 as i32),
-                    Scalar::UInt8 => StackValue::Int32(load_scalar::<u8>(ptr, kind) as i32),
-                    Scalar::Int16 => StackValue::Int32(load_scalar::<u16>(ptr, kind) as i16 as i32),
-                    Scalar::UInt16 => StackValue::Int32(load_scalar::<u16>(ptr, kind) as i32),
-                    Scalar::Int32 => StackValue::Int32(load_scalar::<u32>(ptr, kind) as i32),
-                    Scalar::Int64 => StackValue::Int64(load_scalar::<u64>(ptr, kind) as i64),
+                    Scalar::Int8 => {
+                        StackValue::Int32(load_scalar::<u8>(&self.guard(), ptr, kind) as i8 as i32)
+                    }
+                    Scalar::UInt8 => {
+                        StackValue::Int32(load_scalar::<u8>(&self.guard(), ptr, kind) as i32)
+                    }
+                    Scalar::Int16 => {
+                        StackValue::Int32(load_scalar::<u16>(&self.guard(), ptr, kind) as i16 as i32)
+                    }
+                    Scalar::UInt16 => {
+                        StackValue::Int32(load_scalar::<u16>(&self.guard(), ptr, kind) as i32)
+                    }
+                    Scalar::Int32 => {
+                        StackValue::Int32(load_scalar::<u32>(&self.guard(), ptr, kind) as i32)
+                    }
+                    Scalar::Int64 => {
+                        StackValue::Int64(load_scalar::<u64>(&self.guard(), ptr, kind) as i64)
+                    }
                     Scalar::NativeInt => {
-                        StackValue::NativeInt(load_scalar::<NativeWord>(ptr, kind) as isize)
+                        StackValue::NativeInt(
+                            load_scalar::<NativeWord>(&self.guard(), ptr, kind) as isize
+                        )
                     }
-                    Scalar::Float32 => {
-                        StackValue::NativeFloat(f32::from_bits(load_scalar::<u32>(ptr, kind)) as f64)
-                    }
-                    Scalar::Float64 => {
-                        StackValue::NativeFloat(f64::from_bits(load_scalar::<u64>(ptr, kind)))
-                    }
+                    Scalar::Float32 => StackValue::NativeFloat(f32::from_bits(load_scalar::<u32>(
+                        &self.guard(),
+                        ptr,
+                        kind,
+                    )) as f64),
+                    Scalar::Float64 => StackValue::NativeFloat(f64::from_bits(load_scalar::<u64>(
+                        &self.guard(),
+                        ptr,
+                        kind,
+                    ))),
                     Scalar::ObjectRef => {
                         // The slot holds a storage pointer; loading it as a pointer keeps
                         // the reference's provenance. `gc` brands the result.
-                        let word = load_pointer_word(ptr, kind);
+                        let word = load_pointer_word(&self.guard(), ptr, kind);
                         StackValue::ObjectRef(ObjectRef::from_storage_ptr(word))
                     }
                     Scalar::ManagedPtr => {
-                        let bytes = std::slice::from_raw_parts(ptr, ManagedPtr::SIZE);
+                        // Decoding looks static origins up under a lock, so it runs on a
+                        // private copy.
+                        let mut encoded = [0u8; ManagedPtr::SIZE];
+                        load_bytes(&self.guard(), ptr, &mut encoded, kind);
+                        let bytes = &encoded[..];
                         // Heap and unmanaged pointers can be resolved here. Stack, static and
                         // frame-home pointers require VM-owned live bases, so retain their
                         // stable origin metadata for the VM to resolve when they are
@@ -1527,7 +1724,7 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
                     if let Some(desc) = type_desc {
                         let size = flm.size();
                         let mut data = vec![0u8; size.as_usize()];
-                        load_bytes(ptr, &mut data, kind);
+                        load_bytes(&self.guard(), ptr, &mut data, kind);
 
                         let storage = FieldStorage::new(Arc::new(flm.clone()), data);
                         let obj = ObjectInstance::new(desc, GenericLookup::default(), storage);
@@ -1547,6 +1744,14 @@ impl<'a, 'gc> RawMemoryAccess<'a, 'gc> {
             })
         }
     }
+}
+
+/// A permit on one process-wide lock, for tests that build a `RawMemoryAccess` without a VM.
+#[cfg(test)]
+pub(crate) fn test_permit() -> TransferPermit<'static> {
+    static LOCK: std::sync::LazyLock<dotnet_utils::sync::TransferLock> =
+        std::sync::LazyLock::new(dotnet_utils::sync::TransferLock::new);
+    LOCK.permit()
 }
 
 #[cfg(test)]
@@ -1623,7 +1828,7 @@ mod tests {
                 ByteOffset::new(0),
             );
             let heap = crate::heap::HeapManager::new();
-            let mut memory = super::RawMemoryAccess::new(&heap);
+            let mut memory = super::RawMemoryAccess::new(&heap, crate::access::test_permit());
             let mut dest = [0xA5u8; ManagedPtr::SIZE];
             // SAFETY: F10.RawMemoryAccessValid — `dest` is live, exclusively owned writable storage of the layout size.
             let result = unsafe {
@@ -1696,7 +1901,7 @@ mod tests {
                 ))),
             );
             let heap = crate::heap::HeapManager::new();
-            let memory = super::RawMemoryAccess::new(&heap);
+            let memory = super::RawMemoryAccess::new(&heap, crate::access::test_permit());
             for offset in [8usize, 4096, usize::MAX / 2] {
                 // SAFETY: F10.RawMemoryAccessValid — with an owner, an out-of-range offset is
                 // rejected before any access, which is what this test checks.
@@ -1770,7 +1975,7 @@ mod tests {
                 ))),
             );
             let heap = crate::heap::HeapManager::new();
-            let mut memory = super::RawMemoryAccess::new(&heap);
+            let mut memory = super::RawMemoryAccess::new(&heap, crate::access::test_permit());
             f(&mut memory, gc, obj, base);
             // The same for the elements of a `byte[8]`, with the address a span holds.
             let vector = dotnet_value::object::Vector::new(
@@ -1875,6 +2080,7 @@ mod tests {
                 // SAFETY: F4.WidthAligned — the payload is eight bytes, aligned to eight, and live for the scope; the other thread accesses the same word atomically at the same width.
                 scope.spawn(|| unsafe {
                     store_atomic_with_unaligned_fallback(
+                        &dotnet_utils::sync::TransferGuard::private(),
                         slot.load(Ordering::Relaxed),
                         4,
                         7,
@@ -1912,6 +2118,7 @@ mod tests {
                 // SAFETY: F4.WidthAligned — the payload is eight bytes, aligned to eight, and live for the scope; the other thread accesses the same word atomically at the same width.
                 scope.spawn(|| unsafe {
                     store_atomic_with_unaligned_fallback(
+                        &dotnet_utils::sync::TransferGuard::private(),
                         slot.load(Ordering::Relaxed),
                         4,
                         7,
@@ -1933,6 +2140,52 @@ mod tests {
         });
     }
 
+    // A reference exchange on exposed storage, against a reader that holds the slot's
+    // address and the transfer lock. The failed exchanges leave the slot as it was and
+    // return what it holds; the successful one returns the old reference.
+    #[cfg(feature = "multithreading")]
+    #[test]
+    fn plan46_reference_exchange_during_addressed_load() {
+        use dotnet_utils::{atomic::PointerAtomicOp, sync::Exposure};
+        use std::sync::atomic::{AtomicPtr, Ordering};
+        const SEQ_CST: dotnet_utils::sync::Ordering = dotnet_utils::sync::Ordering::SeqCst;
+        plan46_object(|memory, gc, obj, base| {
+            // A `byte[]` buffer has no word alignment, and an unaligned exchange is rejected.
+            if !base.cast::<*mut u8>().is_aligned() {
+                return;
+            }
+            obj.expose(gc);
+            let owner = Some(crate::MemoryOwner::Local(obj));
+            let reference = obj.to_storage_ptr();
+            let null = std::ptr::null_mut::<u8>();
+            let mut exchange = |expected, new| {
+                let op = PointerAtomicOp::CompareExchange(expected, new, SEQ_CST, SEQ_CST);
+                // SAFETY: F10.RawMemoryAccessValid — the owner is passed, so the slot is checked against its payload; the payload starts as a null reference and `new` is null or this live object.
+                unsafe { memory.object_atomic(gc, owner, dotnet_utils::ByteOffset::ZERO, op) }
+                    .unwrap()
+            };
+            let slot = AtomicPtr::new(base);
+            let written = reference.addr();
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    let guard = crate::access::test_permit().acquire(Exposure::Exposed);
+                    // SAFETY: F4.WidthAligned — the payload is one aligned pointer slot, live for the scope, and the guard holds the lock the exchanges take for exposed storage.
+                    let (seen, _) = unsafe {
+                        PointerAtomicOp::Load(SEQ_CST).execute(&guard, slot.load(Ordering::Relaxed))
+                    }
+                    .unwrap();
+                    assert!(seen.is_null() || seen.addr() == written);
+                });
+                assert_eq!(exchange(reference, reference), null);
+                assert_eq!(exchange(null, null), null);
+                assert_eq!(exchange(null, reference), null);
+                assert_eq!(exchange(null, null), reference);
+                assert_eq!(exchange(reference, null), reference);
+                assert_eq!(exchange(reference, reference), null);
+            });
+        });
+    }
+
     /// `check_bounds` is the gate used by `compare_exchange_atomic` to detect
     /// out-of-bounds accesses.  These tests confirm it produces the correct
     /// `MemoryAccessError::BoundsCheck` payload that gets wrapped into
@@ -1948,7 +2201,7 @@ mod tests {
     #[test]
     fn bytes_ptr_access_preserves_live_pointer_provenance() {
         let heap = crate::heap::HeapManager::new();
-        let mut memory = super::RawMemoryAccess::new(&heap);
+        let mut memory = super::RawMemoryAccess::new(&heap, crate::access::test_permit());
         let mut backing = [0u8; 4];
         let ptr = std::ptr::NonNull::new(backing.as_mut_ptr().wrapping_add(1))
             .expect("array-derived pointer is non-null");
@@ -1976,7 +2229,7 @@ mod tests {
     #[test]
     fn atomic_ptr_access_preserves_live_pointer_provenance_and_contracts() {
         let heap = crate::heap::HeapManager::new();
-        let mut memory = super::RawMemoryAccess::new(&heap);
+        let mut memory = super::RawMemoryAccess::new(&heap, crate::access::test_permit());
         let mut backing = [0u64; 2];
         let ptr = std::ptr::NonNull::new(backing.as_mut_ptr().cast::<u8>())
             .expect("array-derived pointer is non-null");
@@ -2135,6 +2388,7 @@ mod tests {
         // SAFETY: F10.RawMemoryAccessValid — `ptr` has four live bytes and this test provides exclusive access.
         unsafe {
             store_atomic_with_unaligned_fallback(
+                &dotnet_utils::sync::TransferGuard::private(),
                 ptr,
                 4,
                 0xDEAD_BEEF,
@@ -2143,7 +2397,12 @@ mod tests {
         }
         // SAFETY: F10.RawMemoryAccessValid — `ptr` has four initialized live bytes and this test provides exclusive access.
         let loaded = unsafe {
-            load_atomic_with_unaligned_fallback(ptr, 4, dotnet_utils::sync::Ordering::SeqCst)
+            load_atomic_with_unaligned_fallback(
+                &dotnet_utils::sync::TransferGuard::private(),
+                ptr,
+                4,
+                dotnet_utils::sync::Ordering::SeqCst,
+            )
         };
         assert_eq!(loaded, 0xDEAD_BEEF);
     }
@@ -2215,7 +2474,7 @@ mod tests {
             let before = owner.with_data(|bytes| bytes.to_vec()).unwrap();
             let current = u64::from(before[0]);
             let heap = crate::heap::HeapManager::new();
-            let mut memory = super::RawMemoryAccess::new(&heap);
+            let mut memory = super::RawMemoryAccess::new(&heap, crate::access::test_permit());
 
             // SAFETY: F10.RawMemoryAccessValid — the owner retains the live string storage, and a one-byte atomic access is valid at offset zero.
             let mismatch = unsafe {
@@ -2454,7 +2713,7 @@ mod tests {
                 Err(MemoryAccessError::CrossArenaViolation)
             ));
             let heap = crate::heap::HeapManager::new();
-            let mut memory = super::RawMemoryAccess::new(&heap);
+            let mut memory = super::RawMemoryAccess::new(&heap, crate::access::test_permit());
             let mut dest = [0x5a];
             // SAFETY: F1.ArenaGenerationMatch — no lease can be acquired for the unavailable owner, so it is rejected before the raw read.
             let read = unsafe {

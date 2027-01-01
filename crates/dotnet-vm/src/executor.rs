@@ -1909,6 +1909,10 @@ mod native_call_tests;
 #[path = "canonical_homing_tests.rs"]
 mod canonical_homing_tests;
 
+#[cfg(all(test, feature = "multithreading"))]
+#[path = "shared_transfer_tests.rs"]
+mod shared_transfer_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;

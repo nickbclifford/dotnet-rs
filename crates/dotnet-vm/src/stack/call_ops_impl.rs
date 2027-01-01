@@ -227,10 +227,20 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
                     format!("constructor receiver allocation failed: {error:?}").into(),
                 )
             })?;
+        // The block's serial was issued above and no pointer to it exists yet, so it is
+        // unexposed and the copy needs no ordering against other threads.
+        let permit = self.transfer_permit();
         instance.instance_storage.with_data(|bytes| {
             // SAFETY: F10.RawMemoryAccessValid — the new home has precisely this instance's
             // layout and size and does not overlap the source instance storage.
-            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), address.as_ptr(), bytes.len()) };
+            unsafe {
+                dotnet_utils::atomic::store_bytes(
+                    &permit.acquire(dotnet_utils::sync::Exposure::Unexposed),
+                    address.as_ptr(),
+                    bytes,
+                    dotnet_utils::atomic::AccessKind::Plain,
+                )
+            };
         });
         let pointer = ManagedPtr::new_frame_home(
             address,
@@ -268,7 +278,18 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
         let mut bytes = vec![0; result.fields.total_size];
         // SAFETY: F10.FrameHomeChecked — frame_home_window checked this complete range;
         // the fresh destination does not overlap the receiver and copying cannot safepoint.
-        unsafe { std::ptr::copy_nonoverlapping(address.as_ptr(), bytes.as_mut_ptr(), bytes.len()) };
+        // The constructor may have issued the receiver's address, so the copy out is
+        // ordered by the home block's exposure.
+        unsafe {
+            dotnet_utils::atomic::load_bytes(
+                &self
+                    .transfer_permit()
+                    .acquire(self.frame_home_exposure(result.serial)),
+                address.as_ptr(),
+                &mut bytes,
+                dotnet_utils::atomic::AccessKind::Plain,
+            )
+        };
         let instance = ObjectInstance::new(
             result.description,
             result.generics,

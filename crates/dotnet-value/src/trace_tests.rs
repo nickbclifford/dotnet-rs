@@ -8,7 +8,7 @@ use crate::{
     storage::FieldStorage,
 };
 use dotnet_types::{TypeDescription, generics::ConcreteType, resolution::ResolutionS};
-use dotnet_utils::sync::Arc;
+use dotnet_utils::sync::{Arc, ExposureFlag, TransferLock};
 use dotnetdll::prelude::BaseType;
 use gc_arena::{Arena, Collect, Gc, GcWeak, Rootable, collect::Trace};
 use std::sync::atomic::{AtomicPtr, Ordering};
@@ -204,9 +204,24 @@ fn field_access_during_native_write() {
             .copy_from_slice(&2_i32.to_ne_bytes());
         assert_eq!(&*storage.get_field_local(owner, name), &2_i32.to_ne_bytes());
         // SAFETY: F2.DescriptorMatchesEcmaLayout — the destination is an i32.
-        unsafe { storage.set_field_atomic(owner, name, &3_i32.to_ne_bytes(), Ordering::Release) };
+        unsafe {
+            storage.set_field_atomic(
+                owner,
+                name,
+                &3_i32.to_ne_bytes(),
+                Ordering::Release,
+                TransferLock::new().permit(),
+                &ExposureFlag::new(),
+            )
+        };
         assert_eq!(
-            storage.get_field_atomic(owner, name, Ordering::Acquire),
+            storage.get_field_atomic(
+                owner,
+                name,
+                Ordering::Acquire,
+                TransferLock::new().permit(),
+                &ExposureFlag::new()
+            ),
             3_i32.to_ne_bytes()
         );
     });
@@ -242,17 +257,39 @@ fn atomic_reference_round_trip_and_trace() {
             target.write(&mut encoded);
             // SAFETY: F1.GcHandleRooted — this local storage and its target both live
             // inside this mutation. No heap owner needs a barrier.
-            unsafe { storage.set_field_atomic(owner, "first", &encoded, Ordering::Release) };
+            unsafe {
+                storage.set_field_atomic(
+                    owner,
+                    "first",
+                    &encoded,
+                    Ordering::Release,
+                    TransferLock::new().permit(),
+                    &ExposureFlag::new(),
+                )
+            };
             let mut trace = CountTrace::default();
             storage.trace(&mut trace);
             assert_eq!(trace.0, 1);
-            let loaded = storage.get_field_atomic(owner, "first", Ordering::Acquire);
+            let loaded = storage.get_field_atomic(
+                owner,
+                "first",
+                Ordering::Acquire,
+                TransferLock::new().permit(),
+                &ExposureFlag::new(),
+            );
             // SAFETY: F1.GcHandleRooted — the slot holds the live target of this mutation.
             let value = unsafe { ObjectRef::read_unchecked(&loaded) };
             assert_eq!(value, target);
             // SAFETY: F2.DescriptorMatchesEcmaLayout — a zero word encodes a null reference.
             unsafe {
-                storage.set_field_atomic(owner, "first", &[0; ObjectRef::SIZE], Ordering::SeqCst)
+                storage.set_field_atomic(
+                    owner,
+                    "first",
+                    &[0; ObjectRef::SIZE],
+                    Ordering::SeqCst,
+                    TransferLock::new().permit(),
+                    &ExposureFlag::new(),
+                )
             };
             let mut cleared = CountTrace::default();
             storage.trace(&mut cleared);

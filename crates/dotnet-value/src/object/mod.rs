@@ -5,7 +5,7 @@ use crate::{ArenaId, ptr_common::PointerLike};
 use dotnet_types::error::ExecutionError;
 use dotnet_utils::{
     gc::{GCHandle, ThreadSafeLock},
-    sync::get_current_thread_id,
+    sync::{Exposure, ExposureFlag, get_current_thread_id},
 };
 use gc_arena::{Collect, Gc, Mutation, collect::Trace};
 use std::{
@@ -97,6 +97,10 @@ pub struct ObjectInner<'gc> {
     ///
     /// Invariant: immutable after construction and safe for lock-free reads.
     owner_id: ArenaId,
+    /// Set once an address for this object's payload has been issued. Read and set
+    /// under this object's lock.
+    #[collect(require_static)]
+    exposed: ExposureFlag,
 }
 
 impl<'gc> ObjectInner<'gc> {
@@ -108,7 +112,21 @@ impl<'gc> ObjectInner<'gc> {
             storage,
             sync_block_index: 0,
             owner_id,
+            exposed: ExposureFlag::new(),
         }
+    }
+
+    /// Whether an address for this object's payload has been issued. The caller holds
+    /// this object's lock, and keeps it for the transfer the answer decides.
+    #[inline(always)]
+    pub fn exposure(&self) -> Exposure {
+        self.exposed.get()
+    }
+
+    /// Records that an address for this object's payload is about to be issued.
+    #[inline]
+    pub fn expose(&mut self) {
+        self.exposed.expose();
     }
 
     #[inline(always)]
@@ -286,11 +304,23 @@ impl ObjectPtr {
 
     /// Invokes `f` with the payload base and length under the object's read lock,
     /// without constructing a slice over the payload.
-    pub fn with_data_block<T>(&self, f: impl FnOnce(*const u8, usize) -> T) -> T {
+    pub fn with_data_block<T>(&self, f: impl FnOnce(*const u8, usize, Exposure) -> T) -> T {
         // SAFETY: F10.BorrowedStorageStable — as in `with_data`: the pointer is non-null and
         // aligned, the arena keeps the lock alive, and `borrow()` excludes writers.
         let inner = unsafe { self.0.as_ref().borrow() };
-        inner.storage.with_data_block(f)
+        let exposure = inner.exposure();
+        inner
+            .storage
+            .with_data_block(|base, len| f(base, len, exposure))
+    }
+
+    /// Records that an address for this object's payload is about to be issued.
+    pub fn expose(&self, gc: GCHandle<'_>) {
+        // SAFETY: F1.GcHandleRooted — as in `with_data_mut`: the caller keeps the pointee
+        // live and rooted for this access.
+        let lock = unsafe { self.0.as_ref() };
+        // SAFETY: F1.GcHandleRooted — the flag is not traced, so no barrier is owed.
+        unsafe { lock.borrow_mut_unbarriered(gc.mutation()) }.expose();
     }
 
     /// Like [`Self::with_data_block`], under the write lock and with a writable base.
@@ -298,7 +328,7 @@ impl ObjectPtr {
     pub fn with_data_block_mut<T>(
         &self,
         gc: GCHandle<'_>,
-        f: impl FnOnce(*mut u8, usize) -> T,
+        f: impl FnOnce(*mut u8, usize, Exposure) -> T,
     ) -> T {
         // SAFETY: F1.GcHandleRooted — as in `with_data_mut`: the caller keeps the pointee
         // live and rooted for this access.
@@ -306,7 +336,10 @@ impl ObjectPtr {
         // SAFETY: F1.GcHandleRooted — the unbarriered borrow is used for the reason given in
         // `with_data_mut`, under the same caller premise about recorded stores.
         let mut inner = unsafe { lock.borrow_mut_unbarriered(gc.mutation()) };
-        inner.storage.with_data_block_mut(f)
+        let exposure = inner.exposure();
+        inner
+            .storage
+            .with_data_block_mut(|base, len| f(base, len, exposure))
     }
 
     pub fn with_data_mut<T>(&self, _gc: GCHandle<'_>, f: impl FnOnce(&mut [u8]) -> T) -> T {
@@ -1019,7 +1052,7 @@ impl<'gc> ObjectRef<'gc> {
     /// Invokes `f` with the payload base and length under the object's read lock,
     /// without constructing a slice over the payload. Bytes the caller does not touch
     /// can be accessed concurrently by native code or through an unmanaged alias.
-    pub fn with_data_block<T>(&self, f: impl FnOnce(*const u8, usize) -> T) -> T {
+    pub fn with_data_block<T>(&self, f: impl FnOnce(*const u8, usize, Exposure) -> T) -> T {
         let ObjectRef(Some(o)) = &self else {
             panic!(
                 "NullReferenceException: called ObjectRef::with_data_block on NULL object reference"
@@ -1027,14 +1060,26 @@ impl<'gc> ObjectRef<'gc> {
         };
         let inner = o.borrow();
         inner.validate_magic();
-        inner.storage.with_data_block(f)
+        let exposure = inner.exposure();
+        inner
+            .storage
+            .with_data_block(|base, len| f(base, len, exposure))
+    }
+
+    /// Records that an address for this object's payload is about to be issued.
+    /// A null reference has no payload and is left alone.
+    pub fn expose(&self, gc: GCHandle<'gc>) {
+        if let ObjectRef(Some(o)) = self {
+            // SAFETY: F1.GcHandleRooted — the flag is not traced, so no barrier is owed.
+            unsafe { o.borrow_mut_unbarriered(&gc) }.expose();
+        }
     }
 
     /// Like [`Self::with_data_block`], under the write lock and with a writable base.
     pub fn with_data_block_mut<T>(
         &self,
         gc: GCHandle<'gc>,
-        f: impl FnOnce(*mut u8, usize) -> T,
+        f: impl FnOnce(*mut u8, usize, Exposure) -> T,
     ) -> T {
         let ObjectRef(Some(o)) = &self else {
             panic!(
@@ -1043,13 +1088,14 @@ impl<'gc> ObjectRef<'gc> {
         };
         let mut inner = ThreadSafeLock::borrow_mut(*o, &gc);
         inner.validate_magic();
+        let exposure = inner.exposure();
         match &mut inner.storage {
             // Strings are writable through a byref here, as in `with_data_mut`.
             HeapStorage::Str(s) => {
                 let len = s.len() * 2;
-                f(s.as_mut_slice().as_mut_ptr().cast(), len)
+                f(s.as_mut_slice().as_mut_ptr().cast(), len, exposure)
             }
-            storage => storage.with_data_block_mut(f),
+            storage => storage.with_data_block_mut(|base, len| f(base, len, exposure)),
         }
     }
 

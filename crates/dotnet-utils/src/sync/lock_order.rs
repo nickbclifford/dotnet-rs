@@ -72,7 +72,8 @@ define_lock_order_dag! {
         StaticWaitGraph => "StaticStorageManager::wait_graph",
         SyncBlocks => "SyncBlockManager::blocks",
         SyncNextIndex => "SyncBlockManager::next_index",
-        SyncState => "SyncBlock::state"
+        SyncState => "SyncBlock::state",
+        MemoryTransfer => "TransferLock::mutex"
     }
     // Only these levels implement `AcquireAfter<Unlocked>`, enabling the unqualified
     // `lock`/`read`/`write` entry points. `Unlocked` is a sentinel; `SyncNextIndex` is
@@ -88,6 +89,7 @@ define_lock_order_dag! {
         StaticWaitGraph,
         SyncBlocks,
         SyncState,
+        MemoryTransfer,
     }
     edges {
         GcCoordination after CollectionLock,
@@ -103,6 +105,12 @@ define_lock_order_dag! {
         // - SyncBlockManager acquires `SyncBlocks`/`SyncNextIndex` only while allocating/looking up
         //   Arc<SyncBlock>, and those guards are dropped before any SyncBlock method can run.
         // Therefore `SyncState` is explicitly root-acquirable and intentionally has no in-edge.
+        //
+        // `MemoryTransfer` has no edges either. It is taken under object and descriptor
+        // guards, which are not DAG levels, and nothing is taken under it. The missing
+        // out-edges do not stop an unqualified `.lock()` on another level, so the leaf
+        // property is checked at run time by `assert_not_transferring` in every ordered
+        // acquisition below.
     }
 }
 
@@ -154,6 +162,7 @@ impl<L: LockLevel, T> OrderedMutex<L, T> {
     where
         L: AcquireAfter<Prev>,
     {
+        super::assert_not_transferring();
         OrderedMutexGuard {
             guard: self.inner.lock(),
             _level: PhantomData,
@@ -174,6 +183,7 @@ impl<L: LockLevel, T> OrderedMutex<L, T> {
     where
         L: AcquireAfter<Prev>,
     {
+        super::assert_not_transferring();
         self.inner.try_lock().map(|guard| OrderedMutexGuard {
             guard,
             _level: PhantomData,
@@ -254,6 +264,7 @@ impl<L: LockLevel, T> OrderedRwLock<L, T> {
     where
         L: AcquireAfter<Prev>,
     {
+        super::assert_not_transferring();
         OrderedRwLockReadGuard {
             guard: self.inner.read(),
             _level: PhantomData,
@@ -274,6 +285,7 @@ impl<L: LockLevel, T> OrderedRwLock<L, T> {
     where
         L: AcquireAfter<Prev>,
     {
+        super::assert_not_transferring();
         self.inner.try_read().map(|guard| OrderedRwLockReadGuard {
             guard,
             _level: PhantomData,
@@ -294,6 +306,7 @@ impl<L: LockLevel, T> OrderedRwLock<L, T> {
     where
         L: AcquireAfter<Prev>,
     {
+        super::assert_not_transferring();
         OrderedRwLockWriteGuard {
             guard: self.inner.write(),
             _level: PhantomData,
@@ -314,6 +327,7 @@ impl<L: LockLevel, T> OrderedRwLock<L, T> {
     where
         L: AcquireAfter<Prev>,
     {
+        super::assert_not_transferring();
         self.inner.try_write().map(|guard| OrderedRwLockWriteGuard {
             guard,
             _level: PhantomData,
@@ -448,6 +462,7 @@ mod tests {
                 levels::SyncBlocks::NAME,
                 levels::SyncNextIndex::NAME,
                 levels::SyncState::NAME,
+                levels::MemoryTransfer::NAME,
             ],
             [
                 "Unlocked",
@@ -462,6 +477,7 @@ mod tests {
                 "SyncBlockManager::blocks",
                 "SyncBlockManager::next_index",
                 "SyncBlock::state",
+                "TransferLock::mutex",
             ],
         );
     }

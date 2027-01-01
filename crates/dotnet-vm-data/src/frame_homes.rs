@@ -14,6 +14,7 @@
 //! once the frame has released its block.
 
 use crate::frame_alloc::{FrameAllocationError, FrameAllocations, FrameBudget};
+use dotnet_utils::sync::{Exposure, ExposureFlag};
 use std::{
     ptr::NonNull,
     rc::{Rc, Weak},
@@ -127,6 +128,8 @@ pub struct HomeSlot<'a> {
     pub address: NonNull<u8>,
     /// Serial of the frame that owns the block.
     pub serial: FrameHomeSerial,
+    /// Whether an address into the block had been issued when the slot was resolved.
+    pub exposure: Exposure,
     pub home: &'a VariableHome,
 }
 
@@ -136,6 +139,9 @@ struct HomeBlock {
     layout: Arc<FrameHomeLayout>,
     serial: FrameHomeSerial,
     lease: Option<Weak<()>>,
+    /// Set once an address into the block has been issued as an integer or to native
+    /// code. Only the owning thread resolves the serial, so it alone reads and sets this.
+    exposed: ExposureFlag,
 }
 
 /// The primary and runtime temporary home blocks of one frame, released with the frame.
@@ -159,6 +165,7 @@ impl FrameHomes {
                 layout,
                 serial,
                 lease: None,
+                exposed: ExposureFlag::new(),
             }),
             temporaries: Vec::new(),
         })
@@ -189,6 +196,7 @@ impl FrameHomes {
                 .ptr_at(home.offset)
                 .expect("a variable home offset lies within its block"),
             serial: homes.serial,
+            exposure: homes.exposed.get(),
             home,
         }
     }
@@ -234,6 +242,7 @@ impl FrameHomes {
             layout,
             serial,
             lease: None,
+            exposed: ExposureFlag::new(),
         });
         Ok(base)
     }
@@ -279,6 +288,25 @@ impl FrameHomes {
     pub fn block_for(&self, serial: FrameHomeSerial) -> Option<(NonNull<u8>, usize)> {
         let homes = self.blocks().find(|homes| homes.serial == serial)?;
         Some((homes.block.base(), homes.block.payload_len()))
+    }
+
+    /// Whether an address into the live block with `serial` has been issued.
+    #[inline]
+    pub fn block_exposure(&self, serial: FrameHomeSerial) -> Option<Exposure> {
+        let homes = self.blocks().find(|homes| homes.serial == serial)?;
+        Some(homes.exposed.get())
+    }
+
+    /// Records that an address into the live block with `serial` is about to be issued.
+    /// Returns whether this frame owns the block.
+    pub fn expose_block(&self, serial: FrameHomeSerial) -> bool {
+        match self.blocks().find(|homes| homes.serial == serial) {
+            Some(homes) => {
+                homes.exposed.expose();
+                true
+            }
+            None => false,
+        }
     }
 
     /// The field layout used to trace the live block with `serial`.

@@ -406,6 +406,9 @@ fn native_address<'gc>(
     pointer: &ManagedPtr<'gc>,
 ) -> Result<*mut u8, StepResult> {
     let offset = pointer.byte_offset().map_err(fail)?;
+    // Native code accesses the storage with no owner guard, during the call and for as
+    // long as it keeps the address.
+    ctx.expose_origin(pointer.origin()).map_err(fail)?;
     match pointer.origin() {
         PointerOrigin::FrameHome(_) => live_frame_home_address(ctx, pointer),
         // Without an object the offset is an address. Native code is responsible for its use.
@@ -778,6 +781,8 @@ fn marshal_argument<'gc>(
         StackValue::ObjectRef(ObjectRef(None)) => arguments.push_ptr(null_mut()),
         StackValue::ObjectRef(object @ ObjectRef(Some(handle))) => {
             arguments.pin(ctx, *object);
+            ctx.expose_origin(&PointerOrigin::Heap(*object))
+                .map_err(fail)?;
             // SAFETY: F11.NativeCallOperandsRetained — the object is pinned until the call is
             // finished, and its data does not move. The read lock ends with this statement.
             let ptr = unsafe { handle.borrow().storage.raw_data_ptr() };

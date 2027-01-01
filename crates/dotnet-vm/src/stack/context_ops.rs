@@ -232,6 +232,12 @@ impl<'a, 'gc> dotnet_vm_ops::MemoryOps<'gc> for VesContext<'a, 'gc> {
         t: &ConcreteType,
         data: StackValue<'gc>,
     ) -> Result<dotnet_value::object::CTSValue<'gc>, TypeResolutionError> {
+        // No CTS type keeps a managed pointer as one: converting it stores its address.
+        self.expose_value(&data).map_err(|error| {
+            TypeResolutionError::InvalidLayout(
+                format!("pointer address cannot escape its owner: {error}").into(),
+            )
+        })?;
         self.resolver()
             .new_cts_value(t, data, &self.current_context())
     }
@@ -1073,7 +1079,8 @@ impl<'a, 'gc> dotnet_intrinsics_unsafe::UnsafeIntrinsicHost<'gc> for VesContext<
         ptr: *mut u8,
         origin: &dotnet_value::pointer::PointerOrigin<'gc>,
     ) -> (Option<dotnet_value::layout::OwnerLayout>, Option<usize>) {
-        let memory = dotnet_runtime_memory::RawMemoryAccess::new(&self.local.heap);
+        let memory =
+            dotnet_runtime_memory::RawMemoryAccess::new(&self.local.heap, self.transfer_permit());
         let owner = match origin {
             dotnet_value::pointer::PointerOrigin::Heap(o) => Some(*o),
             _ => self.local.heap.find_object(ptr.addr()),

@@ -86,6 +86,7 @@ impl<T: ?Sized> ThreadSafeLock<T> {
     where
         T: 'gc,
     {
+        crate::sync::assert_not_transferring();
         let lock: &'gc Self = Gc::write(mc, this);
         // SAFETY: F1.GcHandleRooted — `Gc::write` just triggered the backward barrier on the
         // lock's owning `Gc` in this callback, so storing new `Gc` children is allowed.
@@ -101,6 +102,7 @@ impl<T: ?Sized> ThreadSafeLock<T> {
     where
         T: 'gc,
     {
+        crate::sync::assert_not_transferring();
         let lock: &'gc Self = Gc::write(mc, this);
         // SAFETY: F1.GcHandleRooted — barrier triggered on the owning `Gc` just above.
         unsafe { lock.try_borrow_mut_unbarriered(mc) }
@@ -111,6 +113,7 @@ impl<T: ?Sized> ThreadSafeLock<T> {
 impl<T: ?Sized> ThreadSafeLock<T> {
     /// Borrow the contents immutably.
     pub fn borrow(&self) -> ThreadSafeReadGuard<'_, T> {
+        crate::sync::assert_not_transferring();
         ThreadSafeReadGuard {
             guard: RwLockReadGuard::map(self.inner.read(), |x| x),
         }
@@ -141,6 +144,7 @@ impl<T: ?Sized> ThreadSafeLock<T> {
     ///
     /// Returns `None` if a write lock is currently held.
     pub fn try_borrow(&self) -> Option<ThreadSafeReadGuard<'_, T>> {
+        crate::sync::assert_not_transferring();
         self.inner.try_read().map(|guard| ThreadSafeReadGuard {
             guard: RwLockReadGuard::map(guard, |x| x),
         })
@@ -179,6 +183,7 @@ impl<T: ?Sized> ThreadSafeLock<T> {
 impl<T: ?Sized> ThreadSafeLock<T> {
     /// Borrow the contents immutably.
     pub fn borrow(&self) -> ThreadSafeReadGuard<'_, T> {
+        crate::sync::assert_not_transferring();
         ThreadSafeReadGuard {
             guard: self.inner.borrow(),
         }
@@ -213,6 +218,7 @@ impl<T: ?Sized> ThreadSafeLock<T> {
     ///
     /// Returns `None` if a write lock is currently held.
     pub fn try_borrow(&self) -> Option<ThreadSafeReadGuard<'_, T>> {
+        crate::sync::assert_not_transferring();
         self.inner
             .try_borrow()
             .ok()

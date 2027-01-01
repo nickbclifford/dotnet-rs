@@ -9,7 +9,7 @@ use crate::{
     },
 };
 use dotnet_runtime_memory::RawMemoryAccess;
-use dotnet_utils::ByteOffset;
+use dotnet_utils::{ByteOffset, atomic::AccessKind, sync::Exposure};
 use dotnet_value::{
     CLRString, StackValue,
     layout::{HasLayout, LayoutManager, Scalar},
@@ -320,7 +320,7 @@ impl<'a, 'gc> LocalOps<'gc> for VesContext<'a, 'gc> {
     fn get_local(&self, index: crate::LocalIndex) -> StackValue<'gc> {
         let frame = self.frame_stack.current_frame();
         if let Some(slot) = frame.homes.local(index.as_usize()) {
-            return self.load_home(slot.address, slot.home);
+            return self.load_home(slot.address, slot.exposure, slot.home);
         }
         self.evaluation_stack.get_slot(frame.base.locals + index)
     }
@@ -333,7 +333,7 @@ impl<'a, 'gc> LocalOps<'gc> for VesContext<'a, 'gc> {
     ) -> Result<(), crate::error::VmError> {
         let frame = self.frame_stack.current_frame();
         if let Some(slot) = frame.homes.local(index.as_usize()) {
-            return self.store_home(slot.address, slot.home, value);
+            return self.store_home(slot.address, slot.exposure, slot.home, value);
         }
         self.account_value_type_write(&value);
         let bp = self.frame_stack.current_frame().base;
@@ -390,15 +390,17 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
                 .homes
                 .argument(index)
                 .expect("a homed argument has a home in its frame's block");
-            let address = slot.address;
+            let (address, exposure) = (slot.address, slot.exposure);
             let value = self
                 .evaluation_stack
                 .get_slot(arguments + crate::ArgumentIndex::new(index));
-            self.store_home(address, home, value).map_err(|error| {
-                crate::error::TypeResolutionError::InvalidLayout(
-                    format!("argument {index} does not match its parameter type: {error}").into(),
-                )
-            })?;
+            self.store_home(address, exposure, home, value)
+                .map_err(|error| {
+                    crate::error::TypeResolutionError::InvalidLayout(
+                        format!("argument {index} does not match its parameter type: {error}")
+                            .into(),
+                    )
+                })?;
         }
         Ok(())
     }
@@ -414,9 +416,10 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
         } else {
             match &slot.home.value_type {
                 Some(value_type) => value_type.description,
-                None => {
-                    ResolutionOps::stack_value_type(self, &self.load_home(slot.address, slot.home))?
-                }
+                None => ResolutionOps::stack_value_type(
+                    self,
+                    &self.load_home(slot.address, slot.exposure, slot.home),
+                )?,
             }
         };
         Ok(StackValue::ManagedPtr(
@@ -432,20 +435,33 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
     }
 
     /// Decodes the value of a homed variable from its home bytes.
-    fn load_home(&self, address: NonNull<u8>, home: &VariableHome) -> StackValue<'gc> {
+    fn load_home(
+        &self,
+        address: NonNull<u8>,
+        exposure: Exposure,
+        home: &VariableHome,
+    ) -> StackValue<'gc> {
         if let Some(value_type) = &home.value_type {
             let size = value_type.fields.total_size;
             let mut data = vec![0u8; size];
             // SAFETY: F10.RawMemoryAccessValid — `address` starts this local's `size`-byte home in
             // the current frame's live block, which `data` does not overlap.
-            unsafe { std::ptr::copy_nonoverlapping(address.as_ptr(), data.as_mut_ptr(), size) };
+            unsafe {
+                dotnet_utils::atomic::load_bytes(
+                    &self.transfer_permit().acquire(exposure),
+                    address.as_ptr(),
+                    &mut data,
+                    AccessKind::Plain,
+                )
+            };
             return StackValue::ValueType(Box::new(ObjectInstance::new(
                 value_type.description,
                 value_type.generics.clone(),
                 FieldStorage::new(value_type.fields.clone(), data),
             )));
         }
-        let memory = RawMemoryAccess::new(&self.local.heap);
+        let memory =
+            RawMemoryAccess::new(&self.local.heap, self.transfer_permit()).with_exposure(exposure);
         // SAFETY: F10.RawMemoryAccessValid — `address` starts this local's home in the current
         // frame's live block; the home is `home.layout` bytes long, aligned for it, and holds
         // that layout's encoding (zeroed at allocation, written only by `store_home` and by
@@ -459,6 +475,7 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
     fn store_home(
         &self,
         address: NonNull<u8>,
+        exposure: Exposure,
         home: &VariableHome,
         value: StackValue<'gc>,
     ) -> Result<(), crate::error::VmError> {
@@ -474,7 +491,9 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
                 )
                 .into());
             }
-            let memory = RawMemoryAccess::new(&self.local.heap);
+            // The source is the value's own private buffer.
+            let memory = RawMemoryAccess::new(&self.local.heap, self.transfer_permit())
+                .with_exposure(Exposure::Unexposed);
             object.with_data(|data| {
                 if data.len() != layout.size().as_usize() {
                     return Err(MemoryAccessError::TypeMismatch(
@@ -494,12 +513,9 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
                 StackValue::NativeInt(value as isize)
             }
             (LayoutManager::Scalar(Scalar::NativeInt), StackValue::ManagedPtr(pointer)) => {
-                let address = pointer
-                    .try_observe_address()
-                    .map_err(|_| MemoryAccessError::InvalidOrigin)?;
-                StackValue::NativeInt(
-                    address.map_or(0, |address| address.as_ptr().expose_provenance()) as isize,
-                )
+                StackValue::NativeInt(dotnet_vm_ops::ops::RawMemoryOps::issue_address(
+                    self, &pointer,
+                )? as isize)
             }
             (
                 LayoutManager::Scalar(
@@ -517,7 +533,8 @@ impl<'a, 'gc> VesContext<'a, 'gc> {
             }
             (_, value) => value,
         };
-        let mut memory = RawMemoryAccess::new(&self.local.heap);
+        let mut memory =
+            RawMemoryAccess::new(&self.local.heap, self.transfer_permit()).with_exposure(exposure);
         // SAFETY: F10.RawMemoryAccessValid — `address` starts this local's home in the current
         // frame's live block, which is `layout` bytes long and aligned for it; the write encodes
         // a value of that layout (value-type sizes are checked above).
@@ -531,7 +548,7 @@ impl<'a, 'gc> ArgumentOps<'gc> for VesContext<'a, 'gc> {
     fn get_argument(&self, index: crate::ArgumentIndex) -> StackValue<'gc> {
         let frame = self.frame_stack.current_frame();
         if let Some(slot) = frame.homes.argument(index.as_usize()) {
-            return self.load_home(slot.address, slot.home);
+            return self.load_home(slot.address, slot.exposure, slot.home);
         }
         self.evaluation_stack.get_slot(frame.base.arguments + index)
     }
@@ -544,7 +561,7 @@ impl<'a, 'gc> ArgumentOps<'gc> for VesContext<'a, 'gc> {
     ) -> Result<(), crate::error::VmError> {
         let frame = self.frame_stack.current_frame();
         if let Some(slot) = frame.homes.argument(index.as_usize()) {
-            return self.store_home(slot.address, slot.home, value);
+            return self.store_home(slot.address, slot.exposure, slot.home, value);
         }
         self.account_value_type_write(&value);
         let bp = self.frame_stack.current_frame().base;
@@ -670,6 +687,7 @@ mod scalar_home_audit_tests {
                 assert!(
                     ctx.store_home(
                         NonNull::from(&mut destination).cast(),
+                        Exposure::Unexposed,
                         &home,
                         StackValue::ValueType(Box::new(value))
                     )
@@ -719,6 +737,7 @@ mod scalar_home_audit_tests {
                 assert!(
                     ctx.store_home(
                         NonNull::from(&mut destination).cast(),
+                        Exposure::Unexposed,
                         &home,
                         StackValue::ValueType(Box::new(value)),
                     )

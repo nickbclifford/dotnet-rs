@@ -161,7 +161,7 @@ fn corlib_resolution(module: &'static str, assembly: &'static str) -> Resolution
 }
 
 #[allow(clippy::arc_with_non_send_sync)]
-fn get_mock_loader() -> Arc<AssemblyLoader> {
+pub(crate) fn get_mock_loader() -> Arc<AssemblyLoader> {
     thread_local! {
         static MOCK_LOADER: Arc<AssemblyLoader> = {
             let loader = AssemblyLoader::new_bare("mock_root_provenance_probe".to_string())

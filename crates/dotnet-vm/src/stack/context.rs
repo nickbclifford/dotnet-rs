@@ -643,7 +643,7 @@ impl<'a, 'gc, 'resolver> ManagedPtrResolver<'resolver> for VesManagedPtrResolver
     }
 }
 
-impl<'gc> VesContext<'_, 'gc> {
+impl<'a, 'gc> VesContext<'a, 'gc> {
     /// Reads one complete serialized pointer using the CallStack's traced cache.
     ///
     /// Uses the active arena's mutation token to brand decoded Heap handles. The
@@ -697,6 +697,32 @@ impl<'gc> VesContext<'_, 'gc> {
             .borrow_mut()
             .push(storage.clone());
         Ok(storage)
+    }
+
+    /// The right to take the transfer lock for one byte transfer.
+    #[inline(always)]
+    pub(crate) fn transfer_permit(&self) -> dotnet_utils::sync::TransferPermit<'a> {
+        let shared: &'a SharedGlobalState = self.shared;
+        shared.transfer_lock.permit()
+    }
+
+    /// Whether an address into the live home block with `serial` has been issued. Only
+    /// this thread reaches the block through its serial, so an unexposed block needs no
+    /// lock. A serial this thread cannot resolve is treated as exposed.
+    #[inline]
+    pub(crate) fn frame_home_exposure(
+        &self,
+        serial: dotnet_value::pointer::FrameHomeSerial,
+    ) -> dotnet_utils::sync::Exposure {
+        self.frame_stack
+            .home_block_exposure(serial)
+            .or_else(|| {
+                self.parked_finalizer_caller
+                    .as_ref()?
+                    .frame_stack
+                    .home_block_exposure(serial)
+            })
+            .unwrap_or(dotnet_utils::sync::Exposure::Exposed)
     }
 
     pub(crate) fn is_byref_home(

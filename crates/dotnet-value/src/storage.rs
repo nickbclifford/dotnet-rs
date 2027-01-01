@@ -12,7 +12,7 @@ use dotnet_utils::sync::{
 use dotnet_utils::{
     atomic::{Atomic, PointerAtomicOp, remove_atomic_locations_in_range},
     is_ptr_aligned_to_field,
-    sync::{Arc, Ordering},
+    sync::{Arc, ExposureFlag, Ordering, TransferPermit},
 };
 use gc_arena::{Collect, collect::Trace};
 use std::{
@@ -499,7 +499,14 @@ impl FieldStorage {
     ///
     /// # Memory Ordering
     /// Callers derive `ord` from `AccessKind`: acquire for a volatile load, relaxed otherwise.
-    pub fn get_field_atomic(&self, owner: TypeDescription, name: &str, ord: Ordering) -> Vec<u8> {
+    pub fn get_field_atomic(
+        &self,
+        owner: TypeDescription,
+        name: &str,
+        ord: Ordering,
+        permit: TransferPermit<'_>,
+        exposed: &ExposureFlag,
+    ) -> Vec<u8> {
         // Resolve the layout before taking the data lock to avoid borrow re-entry.
         let field = self.layout.get_field(owner, name).expect("Field not found");
         let alignment = field.declared_layout().alignment();
@@ -521,8 +528,11 @@ impl FieldStorage {
         if guard.len() == size_of::<*mut u8>() && field.declared_layout().is_or_contains_refs() {
             // SAFETY: F10.RawMemoryAccessValid — the layout selects a single pointer word.
             // The read guard excludes writers even when an unaligned load is needed.
-            let (ptr, _) = unsafe { PointerAtomicOp::Load(ord).execute(field_ptr.cast_mut()) }
-                .expect("pointer loads support unaligned slots");
+            let loaded = unsafe {
+                PointerAtomicOp::Load(ord)
+                    .execute(&permit.acquire(exposed.get()), field_ptr.cast_mut())
+            };
+            let (ptr, _) = loaded.expect("pointer loads support unaligned slots");
             let mut bytes = vec![0u8; guard.len()];
             // SAFETY: F10.RawMemoryAccessValid — the new buffer has exactly one word.
             unsafe { bytes.as_mut_ptr().cast::<*mut u8>().write_unaligned(ptr) };
@@ -530,7 +540,7 @@ impl FieldStorage {
         }
         // SAFETY: F10.RawMemoryAccessValid — the guard covers this entire field.
         // Wider aggregates use the lock-protected byte copy.
-        unsafe { Atomic::load_field(field_ptr, guard.len(), ord) }
+        unsafe { Atomic::load_field(&permit.acquire(exposed.get()), field_ptr, guard.len(), ord) }
     }
 
     /// Sets the field's data using atomic operations for supported sizes.
@@ -551,6 +561,8 @@ impl FieldStorage {
         name: &str,
         value: &[u8],
         ord: Ordering,
+        permit: TransferPermit<'_>,
+        exposed: &ExposureFlag,
     ) {
         // Resolve the layout before taking the data lock to avoid borrow re-entry.
         let field = self.layout.get_field(owner, name).expect("Field not found");
@@ -577,12 +589,14 @@ impl FieldStorage {
             let ptr = unsafe { value.as_ptr().cast::<*mut u8>().read_unaligned() };
             // SAFETY: F10.RawMemoryAccessValid — the write guard protects this complete
             // pointer slot, including the fallback for an unaligned field.
-            unsafe { PointerAtomicOp::Store(ptr, ord).execute(field_ptr) }
-                .expect("pointer stores support unaligned slots");
+            let stored = unsafe {
+                PointerAtomicOp::Store(ptr, ord).execute(&permit.acquire(exposed.get()), field_ptr)
+            };
+            stored.expect("pointer stores support unaligned slots");
         } else {
             // SAFETY: F10.RawMemoryAccessValid — the write guard covers value.len()
             // bytes. Wider aggregates use the lock-protected byte copy.
-            unsafe { Atomic::store_field(field_ptr, value, ord) }
+            unsafe { Atomic::store_field(&permit.acquire(exposed.get()), field_ptr, value, ord) }
         }
     }
 
@@ -740,7 +754,13 @@ mod alignment_tests {
         );
         assert_eq!(storage.with_data(|data| data.to_vec()), bytes);
         assert_eq!(
-            storage.get_field_atomic(owner, "word", Ordering::Acquire),
+            storage.get_field_atomic(
+                owner,
+                "word",
+                Ordering::Acquire,
+                dotnet_utils::sync::TransferLock::new().permit(),
+                &ExposureFlag::new()
+            ),
             bytes[8..16]
         );
 
@@ -806,6 +826,8 @@ mod alignment_tests {
                 FIELD_NAME,
                 &[0; 8],
                 Ordering::Release,
+                dotnet_utils::sync::TransferLock::new().permit(),
+                &ExposureFlag::new(),
             )
         };
     }
@@ -828,7 +850,13 @@ mod alignment_tests {
     #[should_panic(expected = "Alignment violation: FieldStorage::get_field_atomic")]
     fn get_field_atomic_rejects_misaligned_storage() {
         let storage = misaligned_int32_storage();
-        let _ = storage.get_field_atomic(TypeDescription::NULL, FIELD_NAME, Ordering::Acquire);
+        let _ = storage.get_field_atomic(
+            TypeDescription::NULL,
+            FIELD_NAME,
+            Ordering::Acquire,
+            dotnet_utils::sync::TransferLock::new().permit(),
+            &ExposureFlag::new(),
+        );
     }
 
     #[test]
@@ -842,6 +870,8 @@ mod alignment_tests {
                 FIELD_NAME,
                 &[0; size_of::<i32>()],
                 Ordering::Release,
+                dotnet_utils::sync::TransferLock::new().permit(),
+                &ExposureFlag::new(),
             );
         }
     }

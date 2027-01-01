@@ -266,6 +266,8 @@ pub fn stobj<'gc, T: VesOps<'gc>>(ctx: &mut T, param0: &MethodType, volatile: bo
         let mut heap_buffer = Vec::new();
         let size = layout.size().as_usize();
         let bytes = object_io_bytes_mut(&mut inline_buffer, &mut heap_buffer, size);
+        // A managed pointer stored through a reference-free type is stored as its address.
+        dotnet_vm_ops::vm_try!(ctx.expose_value(&value));
         dotnet_vm_ops::vm_try!(res_ctx.new_cts_value(&concrete_t, value)).write(bytes);
 
         // SAFETY: F10.RawMemoryAccessValid — `get_ptr_context` decoded the destination origin and offset, and `bytes` is

@@ -764,12 +764,11 @@ impl<'gc> ManagedPtr<'gc> {
     /// against the actual payload length before any byte slice is formed; an
     /// invalid or overflowing window or unavailable cross-arena owner returns `None`
     /// without invoking `f`. The closure must not park at a safepoint.
-    /// Other origins use the unchecked `with_data` path and return
-    /// `Some` unless that behavior panics.
+    /// A transient origin reads its private owner. Frame-home, static and unmanaged
+    /// origins return `None`: see [`Self::is_read_by_copy`].
     ///
     /// # Safety
-    /// If there is no heap owner, this method inherits `with_data`'s requirement
-    /// that the cached pointer be valid for the requested range.
+    /// The caller keeps a heap owner rooted for the access.
     pub unsafe fn try_with_data<T>(&self, size: usize, f: impl FnOnce(&[u8]) -> T) -> Option<T> {
         self.validate_magic();
         self.checked_byte_offset().ok()?;
@@ -777,10 +776,12 @@ impl<'gc> ManagedPtr<'gc> {
             PointerOrigin::Heap(_) => self.try_with_heap_data(size, false, f),
             #[cfg(feature = "multithreading")]
             PointerOrigin::CrossArenaObjectRef(_) => self.try_with_heap_data(size, false, f),
-            // Frame-home ranges are checked only through a resolver; see `with_frame_home_data`.
-            PointerOrigin::FrameHome(_) => None,
-            _ => {
-                // SAFETY: F10.RawMemoryAccessValid — the origin is not heap-backed, so this function's `# Safety` contract supplies `with_data`'s: the cached pointer is valid for `size` bytes.
+            PointerOrigin::FrameHome(_) | PointerOrigin::Static(_) | PointerOrigin::Unmanaged => {
+                None
+            }
+            PointerOrigin::Transient(_) => {
+                // SAFETY: F10.RawMemoryAccessValid — a transient origin reads its own
+                // retained storage, which `with_data` bounds.
                 Some(unsafe { self.with_data(size, f) })
             }
         }
@@ -790,12 +791,11 @@ impl<'gc> ManagedPtr<'gc> {
     ///
     /// Heap reads explicitly clamp to the bytes remaining after the logical
     /// offset, for callers such as P/Invoke that preserve a zero-filled buffer
-    /// tail. An offset beyond the payload is rejected. Other origins retain
-    /// their previous behavior.
+    /// tail. An offset beyond the payload is rejected. Other origins behave as in
+    /// [`Self::with_data`].
     ///
     /// # Safety
-    /// If there is no heap owner, this method inherits `with_data`'s requirement
-    /// that the cached pointer be valid for the requested range.
+    /// The caller keeps a heap owner rooted for the access.
     pub unsafe fn with_data_up_to<T>(&self, max_size: usize, f: impl FnOnce(&[u8]) -> T) -> T {
         self.validate_magic();
         match &self.origin {
@@ -817,11 +817,9 @@ impl<'gc> ManagedPtr<'gc> {
                         self.byte_offset().map_or(0, |offset| offset.as_usize())
                     )
                 }),
-            PointerOrigin::FrameHome(_) => {
-                panic!("ManagedPtr::with_data_up_to: frame-home access requires a resolver")
-            }
             _ => {
-                // SAFETY: F10.RawMemoryAccessValid — the origin is not heap-backed, so this function's `# Safety` contract supplies `with_data`'s: the cached pointer is valid for `max_size` bytes.
+                // SAFETY: F10.RawMemoryAccessValid — the origin is not heap-backed, so
+                // `with_data` reads transient storage or rejects the origin.
                 unsafe { self.with_data(max_size, f) }
             }
         }
@@ -832,11 +830,14 @@ impl<'gc> ManagedPtr<'gc> {
     /// Heap and cross-arena heap reads are exact: the complete requested range
     /// must fit within the actual payload extent, not allocation-pressure
     /// `size_bytes()`. Invalid offsets, size overflow, or short heap ranges panic
-    /// rather than returning a truncated success. Other origins read through the
-    /// cached address without a bounds check.
+    /// rather than returning a truncated success. A transient origin reads its own
+    /// private storage.
     ///
     /// # Safety
-    /// If there is no owner, this method assumes the cached pointer is valid for at least `size` bytes.
+    /// The caller keeps a heap owner rooted for the access.
+    ///
+    /// # Panics
+    /// If [`Self::is_read_by_copy`]: no slice is built from a cached address.
     pub unsafe fn with_data<T>(&self, size: usize, f: impl FnOnce(&[u8]) -> T) -> T {
         self.validate_magic();
         self.checked_byte_offset()
@@ -861,36 +862,41 @@ impl<'gc> ManagedPtr<'gc> {
                         size
                     )
                 }),
-            PointerOrigin::FrameHome(_) => {
-                panic!("ManagedPtr::with_data: frame-home access requires a resolver")
+            PointerOrigin::FrameHome(_) | PointerOrigin::Static(_) | PointerOrigin::Unmanaged => {
+                panic!(
+                    "ManagedPtr::with_data: frame-home, static and unmanaged bytes are copied out by the VM's transfer path"
+                )
             }
             // Transient access uses its shared owner, outside the heap payload contract.
             PointerOrigin::Transient(obj) => obj.with_data(|data| {
                 let (offset, to_access) = self.access_window(data.len(), size);
                 f(&data[offset..offset + to_access])
             }),
-            _ => {
-                // Static and Unmanaged origins: no owner to check against, so the
-                // cached address is used directly.
-                let ptr = self._value.expect("ManagedPtr::with_data: null pointer");
-                // SAFETY: F10.RawMemoryAccessValid — the origin has no owner to check, so
-                // this relies on the `# Safety` contract: the caller guarantees `ptr` is
-                // valid for `size` bytes for the duration of `f`.
-                let slice = unsafe { NonNull::slice_from_raw_parts(ptr, size).as_ref() };
-                f(slice)
-            }
         }
     }
 
+    /// Whether this pointer's bytes can only be read by copying them out through the
+    /// VM's transfer path (`RawMemoryOps::read_bytes`). A frame home, a static block and
+    /// an unmanaged address have no owner guard this type can hold while lending a
+    /// slice, and another thread can write them through an issued address.
+    pub fn is_read_by_copy(&self) -> bool {
+        matches!(
+            self.origin,
+            PointerOrigin::FrameHome(_) | PointerOrigin::Static(_) | PointerOrigin::Unmanaged
+        )
+    }
+
     /// Reads `size` bytes at this frame-home pointer once `resolver` confirms that its frame
-    /// is live and the range lies inside the frame's home block.
+    /// is live and the range lies inside the frame's home block. Tests use it to check
+    /// the range rules; the VM copies home bytes out through its transfer path.
     ///
     /// # Safety
-    /// `f` must not write to the frame's home block while it holds the slice.
+    /// Nothing else accesses the frame's home block while `f` holds the slice.
     ///
     /// # Panics
     /// If the origin is not [`PointerOrigin::FrameHome`].
-    pub unsafe fn with_frame_home_data<'r, T, R: ManagedPtrResolver<'r> + ?Sized>(
+    #[cfg(test)]
+    pub(crate) unsafe fn with_frame_home_data<'r, T, R: ManagedPtrResolver<'r> + ?Sized>(
         &self,
         resolver: &R,
         size: usize,

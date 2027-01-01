@@ -10,7 +10,7 @@ use dotnet_utils::{
     atomic::{StandardAtomicAccess, validate_atomic_access},
     gc::GCHandle,
     is_ptr_aligned_to_field,
-    sync::Ordering as AtomicOrdering,
+    sync::{Ordering as AtomicOrdering, TransferGuard},
 };
 use dotnetdll::prelude::*;
 use gc_arena::{Collect, Gc, collect::Trace};
@@ -258,13 +258,23 @@ fn pointer_address(value: &StackValue<'_>) -> Option<usize> {
     }
 }
 
+/// The owner-relative offsets of two managed pointers into the same storage. Their
+/// difference needs no address.
 #[inline]
-fn pointer_difference<'gc>(lhs: &StackValue<'gc>, rhs: &StackValue<'gc>) -> isize {
+fn same_owner_offsets<'gc>(lhs: &StackValue<'gc>, rhs: &StackValue<'gc>) -> Option<(i32, i32)> {
     if let (StackValue::ManagedPtr(lhs), StackValue::ManagedPtr(rhs)) = (lhs, rhs)
         && lhs.origin() == rhs.origin()
         && let (PointerOffset::Managed(lhs), PointerOffset::Managed(rhs)) =
             (lhs.pointer_offset(), rhs.pointer_offset())
     {
+        return Some((lhs, rhs));
+    }
+    None
+}
+
+#[inline]
+fn pointer_difference<'gc>(lhs: &StackValue<'gc>, rhs: &StackValue<'gc>) -> isize {
+    if let Some((lhs, rhs)) = same_owner_offsets(lhs, rhs) {
         return (lhs as isize).wrapping_sub(rhs as isize);
     }
     let lhs = pointer_address(lhs).expect("left pointer value has an observable address");
@@ -529,6 +539,18 @@ impl<'gc> StackValue<'gc> {
         Self::ObjectRef(ObjectRef::new(gc, HeapStorage::Str(s)))
     }
 
+    /// Whether subtracting `other` from `self` computes an integer from a managed
+    /// pointer's address. The difference against a pointer at a known address reveals
+    /// the address, so the caller exposes the managed operands' storage first.
+    pub fn pointer_difference_observes_address(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::ManagedPtr(_), Self::ManagedPtr(_)) => same_owner_offsets(self, other).is_none(),
+            (Self::ManagedPtr(_), Self::UnmanagedPtr(_))
+            | (Self::UnmanagedPtr(_), Self::ManagedPtr(_)) => true,
+            _ => false,
+        }
+    }
+
     /// Returns the signed byte distance between pointer values without granting access.
     pub fn pointer_byte_offset(&self, origin: &Self) -> isize {
         pointer_difference(self, origin)
@@ -757,9 +779,13 @@ impl<'gc> StackValue<'gc> {
     /// `ptr` must be a valid, aligned pointer to a value of the type specified by `t`.
     /// When `t` is `LoadType::Object`, the atomic object-storage precondition
     /// documented by [`Self::load_atomic`] also applies.
-    pub unsafe fn load(ptr: *const u8, t: LoadType) -> Self {
+    pub unsafe fn load<'g>(
+        guard: impl FnOnce() -> TransferGuard<'g>,
+        ptr: *const u8,
+        t: LoadType,
+    ) -> Self {
         // SAFETY: F4.WidthAligned — this function's `# Safety` contract (valid and aligned for `t`, plus the object-storage rule) is `load_atomic`'s.
-        unsafe { Self::load_atomic(ptr, t, AtomicOrdering::Relaxed) }
+        unsafe { Self::load_atomic(guard, ptr, t, AtomicOrdering::Relaxed) }
     }
 
     /// # Safety
@@ -776,7 +802,15 @@ impl<'gc> StackValue<'gc> {
     /// Loads a value from a raw pointer using atomic operations.
     /// Note: This uses `AtomicT::from_ptr` which is supported in recent Rust versions.
     /// Also, it does not ensure that the appropriate locks are held for the memory being accessed.
-    pub unsafe fn load_atomic(ptr: *const u8, t: LoadType, ordering: AtomicOrdering) -> Self {
+    ///
+    /// `guard` is called for the transfer alone: an object reference is decoded, which
+    /// can take an arena lease, after the guard is dropped.
+    pub unsafe fn load_atomic<'g>(
+        guard: impl FnOnce() -> TransferGuard<'g>,
+        ptr: *const u8,
+        t: LoadType,
+        ordering: AtomicOrdering,
+    ) -> Self {
         debug_assert!(!ptr.is_null(), "Attempted to load from a null pointer");
         debug_assert!(
             is_ptr_aligned_to_field(ptr, load_type_alignment(t)),
@@ -792,6 +826,7 @@ impl<'gc> StackValue<'gc> {
             validate_atomic_access(ptr, true);
             // SAFETY: F4.WidthAligned — `t` is `Object`, so this function's `# Safety` contract makes `ptr` an initialized pointer slot aligned for `AtomicPtr`; the debug assertion above checks the alignment.
             let stored_ptr = unsafe {
+                let _guard = guard();
                 dotnet_utils::sync::AtomicPtr::<u8>::from_ptr(ptr.cast_mut().cast::<*mut u8>())
                     .load(ordering)
             };
@@ -810,7 +845,7 @@ impl<'gc> StackValue<'gc> {
         };
 
         // SAFETY: F4.WidthAligned — `size` is the width of `t`, and this function's `# Safety` contract makes `ptr` valid and aligned for it.
-        let val = unsafe { StandardAtomicAccess::load_atomic_sized(ptr, size, ordering) };
+        let val = unsafe { StandardAtomicAccess::load_atomic_sized(&guard(), ptr, size, ordering) };
 
         // SAFETY: F11.CliLoadKindMatchesStorage — `t` is not `Object` (handled above), and `val` was loaded at `t`'s width, so it is decoded with the matching kind.
         unsafe { CtsToCli::widen_load_atomic_raw(t, val) }
@@ -821,10 +856,15 @@ impl<'gc> StackValue<'gc> {
     /// When `t` is `StoreType::Object`, the stored object reference must be
     /// live for the destination VM storage's lifetime; the caller must ensure
     /// the synchronization and GC rooting required by that storage.
-    pub unsafe fn store(self, ptr: *mut u8, t: StoreType) {
+    pub unsafe fn store<'g>(
+        self,
+        guard: impl FnOnce() -> TransferGuard<'g>,
+        ptr: *mut u8,
+        t: StoreType,
+    ) {
         // SAFETY: F4.WidthAligned — this function's `# Safety` contract (valid and aligned for `t`, plus the object-storage rule) is `store_atomic`'s.
         unsafe {
-            self.store_atomic(ptr, t, AtomicOrdering::Relaxed);
+            self.store_atomic(guard, ptr, t, AtomicOrdering::Relaxed);
         }
     }
 
@@ -839,7 +879,16 @@ impl<'gc> StackValue<'gc> {
     /// Stores a value to a raw pointer using atomic operations.
     /// Note: This uses `AtomicT::from_ptr` which is supported in recent Rust versions.
     /// Also, it does not ensure that the appropriate locks are held for the memory being accessed.
-    pub unsafe fn store_atomic(self, ptr: *mut u8, t: StoreType, ordering: AtomicOrdering) {
+    ///
+    /// `guard` is called for the transfer alone: an object reference is encoded, which
+    /// can take an arena lease, before the guard exists.
+    pub unsafe fn store_atomic<'g>(
+        self,
+        guard: impl FnOnce() -> TransferGuard<'g>,
+        ptr: *mut u8,
+        t: StoreType,
+        ordering: AtomicOrdering,
+    ) {
         debug_assert!(!ptr.is_null(), "Attempted to store to a null pointer");
         debug_assert!(
             is_ptr_aligned_to_field(ptr, store_type_alignment(t)),
@@ -853,6 +902,7 @@ impl<'gc> StackValue<'gc> {
             validate_atomic_access(ptr.cast_const(), true);
             // SAFETY: F4.WidthAligned — `t` is `Object`, so this function's `# Safety` contract makes `ptr` a valid pointer slot aligned for `AtomicPtr`; the debug assertion above checks the alignment.
             unsafe {
+                let _guard = guard();
                 dotnet_utils::sync::AtomicPtr::<u8>::from_ptr(ptr.cast::<*mut u8>())
                     .store(object_ptr, ordering);
             }
@@ -872,7 +922,7 @@ impl<'gc> StackValue<'gc> {
 
         // SAFETY: F4.WidthAligned — `size` is the width of `t`, and this function's `# Safety` contract makes `ptr` valid and aligned for it.
         unsafe {
-            StandardAtomicAccess::store_atomic_sized(ptr, size, val, ordering);
+            StandardAtomicAccess::store_atomic_sized(&guard(), ptr, size, val, ordering);
         }
     }
 }

@@ -686,6 +686,8 @@ fn finalizer_thread_observes_abort() {
             program,
             "Started",
             dotnet_utils::sync::Ordering::Acquire,
+            shared.transfer_permit(),
+            storage.exposed(),
         );
         assert_eq!(
             i32::from_ne_bytes(bytes.try_into().unwrap()),
@@ -724,6 +726,8 @@ fn harness_timeout_aborts_and_reaps_finalizer_thread() {
                     program,
                     "Started",
                     dotnet_utils::sync::Ordering::Acquire,
+                    shared.transfer_permit(),
+                    storage.exposed(),
                 );
                 observed.set(
                     i32::from_ne_bytes(started.try_into().unwrap()) == 1
@@ -772,10 +776,13 @@ fn shutdown_interrupts_active_finalizer() {
     let storage = shared
         .statics
         .get(program, &dotnet_vm::GenericLookup::default());
-    let started =
-        storage
-            .storage
-            .get_field_atomic(program, "Started", dotnet_utils::sync::Ordering::Acquire);
+    let started = storage.storage.get_field_atomic(
+        program,
+        "Started",
+        dotnet_utils::sync::Ordering::Acquire,
+        shared.transfer_permit(),
+        storage.exposed(),
+    );
 
     let (entered_tx, entered_rx) = mpsc::channel();
     let (done_tx, done_rx) = mpsc::channel();
@@ -816,6 +823,8 @@ fn finalizer_thread_keeps_entry_arena_until_completion() {
             program,
             "Done",
             dotnet_utils::sync::Ordering::Acquire,
+            shared.transfer_permit(),
+            storage.exposed(),
         );
         assert_eq!(
             i32::from_ne_bytes(bytes.try_into().unwrap()),

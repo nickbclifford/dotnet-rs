@@ -407,9 +407,13 @@ pub(crate) fn static_field_leaf<'gc>(
             // Thread-safe path: use GlobalState.
             let (storage, _) = static_field_try!(static_field_storage(ctx, &field, &generics));
             let t = static_field_try!(res_ctx.make_concrete(&field.field().return_type));
-            let val_bytes = storage
-                .storage
-                .get_field_atomic(field.parent, name, ordering);
+            let val_bytes = storage.storage.get_field_atomic(
+                field.parent,
+                name,
+                ordering,
+                ctx.transfer_permit(),
+                storage.exposed(),
+            );
 
             // Unmanaged pointer fields occupy one native word in storage and live on the
             // evaluation stack as a native int, exactly as `ldfld` reads them. Routing them
@@ -460,6 +464,7 @@ pub(crate) fn static_field_leaf<'gc>(
                 if matches!(t.get(), BaseType::ValuePointer(..)) {
                     // Pointer statics hold a single native word, not a serialized ManagedPtr.
                     let address = value.ok().flatten().and_then(|value| {
+                        ctx.expose_value(&value).ok()?;
                         dotnet_value::cts_cli_conversion::CliToCts::pointer_slot_address(value).ok()
                     });
                     let (Some(address), true) = (address, val_bytes.len() == size_of::<usize>())
@@ -483,9 +488,14 @@ pub(crate) fn static_field_leaf<'gc>(
             // this field's type, or the buffer contains its zero default. The static
             // manager traces the slot as a root at every collection.
             unsafe {
-                storage
-                    .storage
-                    .set_field_atomic(field.parent, name, &val_bytes, ordering);
+                storage.storage.set_field_atomic(
+                    field.parent,
+                    name,
+                    &val_bytes,
+                    ordering,
+                    ctx.transfer_permit(),
+                    storage.exposed(),
+                );
             }
             Ok(StaticFieldLeafResult::Store)
         }

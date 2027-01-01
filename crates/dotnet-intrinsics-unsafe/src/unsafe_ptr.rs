@@ -29,7 +29,7 @@ pub(crate) fn managed_ptr_address(m: &ManagedPtr<'_>) -> *mut u8 {
 #[allow(unused_variables)]
 pub fn intrinsic_unsafe_as_pointer<
     'gc,
-    T: EvalStackOps<'gc> + TypedStackOps<'gc> + ExceptionOps<'gc>,
+    T: EvalStackOps<'gc> + TypedStackOps<'gc> + ExceptionOps<'gc> + RawMemoryOps<'gc>,
 >(
     ctx: &mut T,
     method: MethodDescription,
@@ -38,6 +38,8 @@ pub fn intrinsic_unsafe_as_pointer<
     let val = ctx.pop();
     let ptr = match val {
         StackValue::ManagedPtr(m) => {
+            // The returned integer outlives the byref's owner guard.
+            dotnet_vm_ops::vm_try!(ctx.expose_origin(m.origin()));
             let observed = match m.try_observe_address() {
                 Ok(address) => address,
                 Err(_) => {
@@ -680,13 +682,17 @@ pub fn intrinsic_unsafe_size_of<'gc, T: UnsafeIntrinsicHost<'gc>>(
 
 // System.Runtime.CompilerServices.Unsafe::ByteOffset<T>(ref T origin, ref T target)
 #[dotnet_intrinsic("static IntPtr System.Runtime.CompilerServices.Unsafe::ByteOffset<T>(T&, T&)")]
-pub fn intrinsic_unsafe_byte_offset<'gc, T: EvalStackOps<'gc> + TypedStackOps<'gc>>(
+pub fn intrinsic_unsafe_byte_offset<
+    'gc,
+    T: EvalStackOps<'gc> + TypedStackOps<'gc> + RawMemoryOps<'gc>,
+>(
     ctx: &mut T,
     _method: MethodDescription,
     _generics: &GenericLookup,
 ) -> StepResult {
     let target = ctx.pop();
     let origin = ctx.pop();
+    dotnet_vm_ops::vm_try!(ctx.expose_difference_operands(&target, &origin));
     let offset = target.pointer_byte_offset(&origin);
     ctx.push_isize(offset);
     StepResult::Continue

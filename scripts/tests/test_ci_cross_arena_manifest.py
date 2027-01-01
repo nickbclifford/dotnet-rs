@@ -149,6 +149,12 @@ COLLECTION_MT = {'executor::executor_collection_tests::' + name for name in (
     'arena_lifetime_vm_collection_unrooted_negative_control',
     'arena_lifetime_mark_command_rejects_stale_registration')}
 
+TRANSFER_KINDS = ('instance_field', 'array_element', 'static_field', 'homed_local', 'stack_block')
+TRANSFER_MT = {'executor::shared_transfer_tests::%s::%s' % (kind, variant)
+               for kind in TRANSFER_KINDS
+               for variant in ('same_width', 'wider_alias', 'misaligned_alias')}
+TRANSFER_MT.add('executor::shared_transfer_tests::pointer_from_another_arena')
+
 
 def matrix_rows():
     rows = re.findall(r'^          - \{ ([^\n]+) \}$', JOB, re.M)
@@ -233,6 +239,9 @@ class CrossArenaManifestTests(unittest.TestCase):
                     expected_count = len(LIBRARY_MT if row['configuration'] == 'multithreading' else LIBRARY_ST)
                 elif row['group'] == 'vm-collection' and row['configuration'] == 'multithreading':
                     expected_count = len(COLLECTION_MT)
+                elif row['group'] == 'vm-transfer':
+                    self.assertEqual(row['configuration'], 'multithreading')
+                    expected_count = 1 if row['shard'] == 'another_arena' else 3
                 else:
                     expected_count = 1
                 self.assertEqual(len(calls), expected_count)
@@ -271,7 +280,7 @@ class CrossArenaManifestTests(unittest.TestCase):
                 if library:
                     actual = {(c[c.index('-p') + 1], c[-4]) for c in calls}
                     self.assertEqual(actual, LIBRARY_MT if row['configuration'] == 'multithreading' else LIBRARY_ST)
-                if row['group'] not in ('vm-teardown', 'native-bridge', 'vm-native'):
+                if row['group'] not in ('vm-teardown', 'native-bridge', 'vm-native', 'vm-transfer'):
                     groups.add((row['configuration'], row['group']))
         self.assertEqual(groups, {(config, group) for config in ('no-features', 'multithreading')
                                   for group in ('library', 'vm-collection', 'vm-stress')})
@@ -291,6 +300,9 @@ class CrossArenaManifestTests(unittest.TestCase):
             abandoned = {selector for crate, selector in seen[config]
                          if crate == 'dotnet-vm' and selector.startswith('executor::abandoned_thread_tests::')}
             self.assertEqual(abandoned, ABANDONED_MT if config == 'multithreading' else set())
+            transfer = {selector for crate, selector in seen[config]
+                        if crate == 'dotnet-vm' and selector.startswith('executor::shared_transfer_tests::')}
+            self.assertEqual(transfer, TRANSFER_MT if config == 'multithreading' else set())
             suspended = {selector for crate, selector in seen[config]
                          if crate == 'dotnet-vm' and selector.startswith('stack::runtime_async::')}
             self.assertEqual(suspended, ASYNC)
