@@ -143,7 +143,7 @@ class CorpusTests(unittest.TestCase):
             self.assertTrue((output / "target.manifest.json").exists())
         self.assertIn("replay child exited 7", (output / "target.log").read_text())
         self.assertEqual((self.root / "argv").read_text().splitlines(),
-                         ["+nightly-2026-05-27", "fuzz", "run", "target", "corpus/target", "--", "-runs=0"])
+                         ["+nightly-2026-12-29", "fuzz", "run", "target", "corpus/target", "--", "-runs=0"])
         fake_log.write_text(good_log(1, 2).replace("Done 2 runs in 0 second(s)\n", ""))
         env["FAKE_STATUS"] = "0"
         result = subprocess.run([sys.executable, "-c", shim, str(SCRIPT), str(self.root), str(output)],

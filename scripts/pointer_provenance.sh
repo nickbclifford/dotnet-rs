@@ -425,7 +425,7 @@ failures=0; passes=0
 summaries=()
 for name in "${selected[@]}"; do
     if [[ $command == controls || $command == batch || $lane == permissive-tb ]]; then
-        cmd=(env "MIRIFLAGS=$flags" cargo +nightly-2026-05-27 miri test -p dotnet-vm --lib "${features[@]}" -- --exact "$name" --test-threads=1)
+        cmd=(env "MIRIFLAGS=$flags" cargo +nightly-2026-12-29 miri test -p dotnet-vm --lib "${features[@]}" -- --exact "$name" --test-threads=1)
     else
         cmd=(cargo test -p dotnet-vm --lib "${features[@]}" -- --exact "$name" --test-threads=1)
     fi

@@ -187,7 +187,7 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: nightly-2026-05-27
+          toolchain: nightly-2026-12-29
 
       - name: Rust Cache
         uses: Swatinem/rust-cache@v2.8.2
@@ -581,7 +581,7 @@ jobs:
     timeout-minutes: 15
     env:
       MIRIFLAGS: "-Zmiri-tree-borrows -Zmiri-disable-isolation -Zmiri-ignore-leaks"
-      CI_DIAG_TOOLCHAIN: nightly-2026-05-27
+      CI_DIAG_TOOLCHAIN: nightly-2026-12-29
     steps:
       - name: Start diagnostics budget
         run: |
@@ -591,34 +591,34 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: nightly-2026-05-27
+          toolchain: nightly-2026-12-29
           components: miri
       - uses: Swatinem/rust-cache@v2.8.2
         id: rust-cache
       - name: Record cache identity
         run: echo "CI_DIAG_CACHE=rust-cache-hit=${{ steps.rust-cache.outputs.cache-hit }}" >> "$GITHUB_ENV"
       - name: Miri sysroot setup
-        run: python3 scripts/ci_diagnostics.py run --phase setup --subphase miri-sysroot --case miri-sysroot --timeout 600 -- cargo +nightly-2026-05-27 miri setup
+        run: python3 scripts/ci_diagnostics.py run --phase setup --subphase miri-sysroot --case miri-sysroot --timeout 600 -- cargo +nightly-2026-12-29 miri setup
       - name: Compile Miri tests
         run: |
           python3 scripts/ci_diagnostics.py run --phase compile --case value-default --features default --timeout 900 -- \
-            cargo +nightly-2026-05-27 miri test -p dotnet-value --no-run
+            cargo +nightly-2026-12-29 miri test -p dotnet-value --no-run
           python3 scripts/ci_diagnostics.py run --phase compile --case value-lib-no-features --features no-features --timeout 900 -- \
-            cargo +nightly-2026-05-27 miri test -p dotnet-value --lib --no-default-features --no-run
+            cargo +nightly-2026-12-29 miri test -p dotnet-value --lib --no-default-features --no-run
       - name: Miri dotnet-value (default features)
         run: |
           python3 scripts/ci_diagnostics.py run --phase execute --case value-default --features default --timeout 900 -- \
-            cargo +nightly-2026-05-27 miri test -p dotnet-value -- --test-threads=1
+            cargo +nightly-2026-12-29 miri test -p dotnet-value -- --test-threads=1
       - name: Miri tracing and field access (no features)
         run: |
           python3 scripts/ci_diagnostics.py run --phase execute --case value-trace-no-features --features no-features --timeout 900 \
             --require 'test result: ok. 7 passed; 0 failed; 0 ignored;' -- \
-            cargo +nightly-2026-05-27 miri test -p dotnet-value --lib --no-default-features trace_tests:: -- --test-threads=1
+            cargo +nightly-2026-12-29 miri test -p dotnet-value --lib --no-default-features trace_tests:: -- --test-threads=1
       - name: Miri heap regressions (no features)
         run: |
           python3 scripts/ci_diagnostics.py run --phase execute --case value-m1a-no-features --features no-features --timeout 900 \
             --require 'test result: ok. 3 passed; 0 failed; 0 ignored;' -- \
-            cargo +nightly-2026-05-27 miri test -p dotnet-value --lib --no-default-features pointer::tests::heap_access_ -- --test-threads=1
+            cargo +nightly-2026-12-29 miri test -p dotnet-value --lib --no-default-features pointer::tests::heap_access_ -- --test-threads=1
       - name: Miri pointer semantics regressions (no features)
         run: |
           tests=(
@@ -639,18 +639,18 @@ jobs:
           done
           python3 scripts/ci_diagnostics.py run --phase execute --case value-m1b-no-features --features no-features --timeout 900 \
             "${required[@]}" -- \
-            cargo +nightly-2026-05-27 miri test -p dotnet-value --lib --no-default-features pointer::tests::ptr_arith_ -- --test-threads=1
+            cargo +nightly-2026-12-29 miri test -p dotnet-value --lib --no-default-features pointer::tests::ptr_arith_ -- --test-threads=1
       - name: Miri atomic access regressions (no features)
         run: |
           python3 scripts/ci_diagnostics.py run --phase execute --case value-atomic-no-features --features no-features --timeout 900 \
             --require 'test result: ok. 4 passed; 0 failed; 0 ignored;' -- \
-            cargo +nightly-2026-05-27 miri test -p dotnet-value --lib --no-default-features atomic_tests:: -- --test-threads=1
+            cargo +nightly-2026-12-29 miri test -p dotnet-value --lib --no-default-features atomic_tests:: -- --test-threads=1
       # Non-ignored multithreading-only cross-arena regressions run in the full default-feature step above.
       - name: Miri owner-retention regressions (no features)
         run: |
           python3 scripts/ci_diagnostics.py run --phase execute --case value-m1d-no-features --features no-features --timeout 900 \
             --require 'test result: ok. 11 passed; 0 failed; 0 ignored;' -- \
-            cargo +nightly-2026-05-27 miri test -p dotnet-value --lib --no-default-features pointer::tests::owner_retention_ -- --test-threads=1
+            cargo +nightly-2026-12-29 miri test -p dotnet-value --lib --no-default-features pointer::tests::owner_retention_ -- --test-threads=1
       - name: Summarize diagnostics
         if: always()
         run: |
@@ -672,7 +672,7 @@ jobs:
     timeout-minutes: 15
     env:
       MIRIFLAGS: "-Zmiri-tree-borrows -Zmiri-disable-isolation -Zmiri-ignore-leaks"
-      CI_DIAG_TOOLCHAIN: nightly-2026-05-27
+      CI_DIAG_TOOLCHAIN: nightly-2026-12-29
     steps:
       - name: Start diagnostics budget
         run: |
@@ -682,42 +682,42 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: nightly-2026-05-27
+          toolchain: nightly-2026-12-29
           components: miri
       - uses: Swatinem/rust-cache@v2.8.2
         id: rust-cache
       - name: Record cache identity
         run: echo "CI_DIAG_CACHE=rust-cache-hit=${{ steps.rust-cache.outputs.cache-hit }}" >> "$GITHUB_ENV"
       - name: Miri sysroot setup
-        run: python3 scripts/ci_diagnostics.py run --phase setup --subphase miri-sysroot --case miri-sysroot --timeout 600 -- cargo +nightly-2026-05-27 miri setup
+        run: python3 scripts/ci_diagnostics.py run --phase setup --subphase miri-sysroot --case miri-sysroot --timeout 600 -- cargo +nightly-2026-12-29 miri setup
       - name: Compile Miri tests
         run: |
           for crate in dotnet-utils dotnet-vm-data; do
             python3 scripts/ci_diagnostics.py run --phase compile --case "$crate-no-features" --features no-features --timeout 900 -- \
-              cargo +nightly-2026-05-27 miri test -p "$crate" --lib --no-default-features --no-run
+              cargo +nightly-2026-12-29 miri test -p "$crate" --lib --no-default-features --no-run
             python3 scripts/ci_diagnostics.py run --phase compile --case "$crate-multithreading" --features multithreading --timeout 900 -- \
-              cargo +nightly-2026-05-27 miri test -p "$crate" --lib --no-default-features --features multithreading --no-run
+              cargo +nightly-2026-12-29 miri test -p "$crate" --lib --no-default-features --features multithreading --no-run
           done
       - name: Miri raw blocks (no features)
         run: |
           python3 scripts/ci_diagnostics.py run --phase execute --case raw-block-no-features --features no-features --timeout 900 \
             --require 'test result: ok. 7 passed; 0 failed; 0 ignored;' -- \
-            cargo +nightly-2026-05-27 miri test -p dotnet-utils --lib --no-default-features raw_block:: -- --test-threads=1
+            cargo +nightly-2026-12-29 miri test -p dotnet-utils --lib --no-default-features raw_block:: -- --test-threads=1
       - name: Miri raw blocks (multithreading)
         run: |
           python3 scripts/ci_diagnostics.py run --phase execute --case raw-block-multithreading --features multithreading --timeout 900 \
             --require 'test result: ok. 7 passed; 0 failed; 0 ignored;' -- \
-            cargo +nightly-2026-05-27 miri test -p dotnet-utils --lib --no-default-features --features multithreading raw_block:: -- --test-threads=1
+            cargo +nightly-2026-12-29 miri test -p dotnet-utils --lib --no-default-features --features multithreading raw_block:: -- --test-threads=1
       - name: Miri frame allocations (no features)
         run: |
           python3 scripts/ci_diagnostics.py run --phase execute --case frame-alloc-no-features --features no-features --timeout 900 \
             --require 'test result: ok. 9 passed; 0 failed; 0 ignored;' -- \
-            cargo +nightly-2026-05-27 miri test -p dotnet-vm-data --lib --no-default-features frame_alloc:: -- --test-threads=1
+            cargo +nightly-2026-12-29 miri test -p dotnet-vm-data --lib --no-default-features frame_alloc:: -- --test-threads=1
       - name: Miri frame allocations (multithreading)
         run: |
           python3 scripts/ci_diagnostics.py run --phase execute --case frame-alloc-multithreading --features multithreading --timeout 900 \
             --require 'test result: ok. 9 passed; 0 failed; 0 ignored;' -- \
-            cargo +nightly-2026-05-27 miri test -p dotnet-vm-data --lib --no-default-features --features multithreading frame_alloc:: -- --test-threads=1
+            cargo +nightly-2026-12-29 miri test -p dotnet-vm-data --lib --no-default-features --features multithreading frame_alloc:: -- --test-threads=1
       - name: Miri temporary homes
         run: |
           for configuration in no-features multithreading; do
@@ -725,7 +725,7 @@ jobs:
             if [ "$configuration" = multithreading ]; then features=(--features multithreading); fi
             python3 scripts/ci_diagnostics.py run --phase execute --case "frame-homes-$configuration" --features "$configuration" --timeout 900 \
               --require 'test result: ok. 3 passed; 0 failed; 0 ignored;' -- \
-              cargo +nightly-2026-05-27 miri test -p dotnet-vm-data --lib --no-default-features "${features[@]}" frame_homes:: -- --test-threads=1
+              cargo +nightly-2026-12-29 miri test -p dotnet-vm-data --lib --no-default-features "${features[@]}" frame_homes:: -- --test-threads=1
           done
       - name: Summarize diagnostics
         if: always()
@@ -748,7 +748,7 @@ jobs:
     timeout-minutes: 15
     env:
       MIRIFLAGS: "-Zmiri-tree-borrows -Zmiri-disable-isolation -Zmiri-ignore-leaks"
-      CI_DIAG_TOOLCHAIN: nightly-2026-05-27
+      CI_DIAG_TOOLCHAIN: nightly-2026-12-29
     steps:
       - name: Start diagnostics budget
         run: |
@@ -758,30 +758,30 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: nightly-2026-05-27
+          toolchain: nightly-2026-12-29
           components: miri
       - uses: Swatinem/rust-cache@v2.8.2
         id: rust-cache
       - name: Record cache identity
         run: echo "CI_DIAG_CACHE=rust-cache-hit=${{ steps.rust-cache.outputs.cache-hit }}" >> "$GITHUB_ENV"
       - name: Miri sysroot setup
-        run: python3 scripts/ci_diagnostics.py run --phase setup --subphase miri-sysroot --case miri-sysroot --timeout 600 -- cargo +nightly-2026-05-27 miri setup
+        run: python3 scripts/ci_diagnostics.py run --phase setup --subphase miri-sysroot --case miri-sysroot --timeout 600 -- cargo +nightly-2026-12-29 miri setup
       - name: Compile Miri tests
         run: |
           python3 scripts/ci_diagnostics.py run --phase compile --case vm-data-no-features --features no-features --timeout 900 -- \
-            cargo +nightly-2026-05-27 miri test -p dotnet-vm-data --lib --no-default-features --no-run
+            cargo +nightly-2026-12-29 miri test -p dotnet-vm-data --lib --no-default-features --no-run
           python3 scripts/ci_diagnostics.py run --phase compile --case vm-data-multithreading --features multithreading --timeout 900 -- \
-            cargo +nightly-2026-05-27 miri test -p dotnet-vm-data --lib --no-default-features --features multithreading --no-run
+            cargo +nightly-2026-12-29 miri test -p dotnet-vm-data --lib --no-default-features --features multithreading --no-run
       - name: Miri stack owner retention (no features)
         run: |
           python3 scripts/ci_diagnostics.py run --phase execute --case owner-retention-no-features --features no-features --timeout 900 \
             --require 'test result: ok. 8 passed; 0 failed; 0 ignored;' -- \
-            cargo +nightly-2026-05-27 miri test -p dotnet-vm-data --lib --no-default-features stack::tests::owner_retention_ -- --test-threads=1
+            cargo +nightly-2026-12-29 miri test -p dotnet-vm-data --lib --no-default-features stack::tests::owner_retention_ -- --test-threads=1
       - name: Miri stack owner retention (multithreading)
         run: |
           python3 scripts/ci_diagnostics.py run --phase execute --case owner-retention-multithreading --features multithreading --timeout 900 \
             --require 'test result: ok. 8 passed; 0 failed; 0 ignored;' -- \
-            cargo +nightly-2026-05-27 miri test -p dotnet-vm-data --lib --no-default-features --features multithreading stack::tests::owner_retention_ -- --test-threads=1
+            cargo +nightly-2026-12-29 miri test -p dotnet-vm-data --lib --no-default-features --features multithreading stack::tests::owner_retention_ -- --test-threads=1
       - name: Summarize diagnostics
         if: always()
         run: |
@@ -987,7 +987,7 @@ jobs:
           - { configuration: multithreading, group: vm-stress, shard: main, job_timeout: 45, invocation_timeout: 1800, selector: unused }
     env:
       MIRIFLAGS: "-Zmiri-tree-borrows -Zmiri-disable-isolation -Zmiri-ignore-leaks"
-      CI_DIAG_TOOLCHAIN: nightly-2026-05-27
+      CI_DIAG_TOOLCHAIN: nightly-2026-12-29
       CI_DIAG_FEATURES: ${{ matrix.configuration }}
     steps:
       - name: Start diagnostics budget
@@ -1004,14 +1004,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         if: runner.environment == 'github-hosted'
         with:
-          toolchain: nightly-2026-05-27
+          toolchain: nightly-2026-12-29
           components: miri
       - uses: Swatinem/rust-cache@v2.8.2
         if: runner.environment == 'github-hosted'
         id: rust-cache
         with:
           # Shards build the same VM crate set but must not race to save one cache key.
-          key: miri-cross-arena-nightly-2026-05-27-${{ matrix.configuration }}-${{ matrix.group }}-${{ matrix.shard }}
+          key: miri-cross-arena-nightly-2026-12-29-${{ matrix.configuration }}-${{ matrix.group }}-${{ matrix.shard }}
       - name: Record cache identity
         run: echo "CI_DIAG_CACHE=rust-cache-hit=${{ steps.rust-cache.outputs.cache-hit }},runner-env=${{ runner.environment }},runner=${{ runner.name }}" >> "$GITHUB_ENV"
       - uses: actions/setup-dotnet@v4
@@ -1024,7 +1024,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libffi-dev
       - name: Miri sysroot setup
-        run: python3 scripts/ci_diagnostics.py run --phase setup --subphase miri-sysroot --case miri-sysroot --timeout 600 -- cargo +nightly-2026-05-27 miri setup
+        run: python3 scripts/ci_diagnostics.py run --phase setup --subphase miri-sysroot --case miri-sysroot --timeout 600 -- cargo +nightly-2026-12-29 miri setup
       - name: Compile singleton crates
         run: |
           features=(--no-default-features)
@@ -1039,7 +1039,7 @@ jobs:
           fi
           for crate in "${crates[@]}"; do
             python3 scripts/ci_diagnostics.py run --phase compile --case "$crate" --features '${{ matrix.configuration }}' --timeout 900 -- \
-              cargo +nightly-2026-05-27 miri test -p "$crate" --lib "${features[@]}" --no-run
+              cargo +nightly-2026-12-29 miri test -p "$crate" --lib "${features[@]}" --no-run
           done
       - name: Verify no-features registry absence
         if: ${{ matrix.configuration == 'no-features' && matrix.group == 'library' }}
@@ -1057,7 +1057,7 @@ jobs:
             local case_id="$1" crate="$2" selector="$3"
             python3 scripts/ci_diagnostics.py run --phase execute --case "$case_id" --features '${{ matrix.configuration }}' --timeout ${{ matrix.invocation_timeout }} \
               --require 'test result: ok. 1 passed; 0 failed; 0 ignored;' -- \
-              cargo +nightly-2026-05-27 miri test -p "$crate" --lib "${features[@]}" "$selector" -- --exact --test-threads=1
+              cargo +nightly-2026-12-29 miri test -p "$crate" --lib "${features[@]}" "$selector" -- --exact --test-threads=1
           }
           case '${{ matrix.group }}' in
             library)
@@ -1112,10 +1112,10 @@ jobs:
         run: |
           python3 scripts/ci_diagnostics.py run --phase execute --case transport-strict-core --features multithreading --timeout 900 \
             --require 'test result: ok. 1 passed; 0 failed; 0 ignored;' -- \
-            cargo +nightly-2026-05-27 miri test -p dotnet-value --lib --no-default-features --features multithreading pointer::tests::arena_lifetime_transport_strict_core -- --exact --test-threads=1
+            cargo +nightly-2026-12-29 miri test -p dotnet-value --lib --no-default-features --features multithreading pointer::tests::arena_lifetime_transport_strict_core -- --exact --test-threads=1
           python3 scripts/ci_diagnostics.py run --phase execute --case offset-strict-core --features multithreading --timeout 900 \
             --require 'test result: ok. 1 passed; 0 failed; 0 ignored;' -- \
-            cargo +nightly-2026-05-27 miri test -p dotnet-value --lib --no-default-features --features multithreading pointer::tests::ptr_arith_live_offset_preserves_provenance_strict_core -- --exact --test-threads=1
+            cargo +nightly-2026-12-29 miri test -p dotnet-value --lib --no-default-features --features multithreading pointer::tests::ptr_arith_live_offset_preserves_provenance_strict_core -- --exact --test-threads=1
       - name: Summarize diagnostics
         if: always()
         run: |
@@ -1149,7 +1149,7 @@ jobs:
     timeout-minutes: 60
     env:
       MIRIFLAGS: "-Zmiri-tree-borrows -Zmiri-disable-isolation -Zmiri-ignore-leaks"
-      CI_DIAG_TOOLCHAIN: nightly-2026-05-27
+      CI_DIAG_TOOLCHAIN: nightly-2026-12-29
       CI_DIAG_FEATURES: ${{ matrix.configuration }}
     strategy:
       fail-fast: false
@@ -1173,7 +1173,7 @@ jobs:
         if: runner.environment == 'github-hosted'
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: nightly-2026-05-27
+          toolchain: nightly-2026-12-29
           components: miri
       - name: Setup cargo-nextest
         if: runner.environment == 'github-hosted'
@@ -1183,7 +1183,7 @@ jobs:
         id: rust-cache
         uses: Swatinem/rust-cache@v2.8.2
         with:
-          key: miri-pointer-batch-v1-nightly-2026-05-27-${{ matrix.configuration }}
+          key: miri-pointer-batch-v1-nightly-2026-12-29-${{ matrix.configuration }}
       - name: Record cache identity
         run: echo "CI_DIAG_CACHE=rust-cache-hit=${{ steps.rust-cache.outputs.cache-hit }},runner-env=${{ runner.environment }},runner=${{ runner.name }}" >> "$GITHUB_ENV"
       - name: Setup .NET SDK
@@ -1197,7 +1197,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libffi-dev
       - name: Miri sysroot setup
-        run: python3 scripts/ci_diagnostics.py run --phase setup --subphase miri-sysroot --case miri-sysroot --timeout 600 -- cargo +nightly-2026-05-27 miri setup
+        run: python3 scripts/ci_diagnostics.py run --phase setup --subphase miri-sysroot --case miri-sysroot --timeout 600 -- cargo +nightly-2026-12-29 miri setup
       - name: Verify control discovery
         run: |
           python3 scripts/ci_diagnostics.py run --phase compile --subphase native-discovery --case control-discovery --timeout 1200 -- \
@@ -1207,7 +1207,7 @@ jobs:
           features=(--no-default-features)
           if [ '${{ matrix.configuration }}' = multithreading ]; then features+=(--features multithreading); fi
           python3 scripts/ci_diagnostics.py run --phase compile --subphase miri-build --case miri-controls --timeout 1200 -- \
-            cargo +nightly-2026-05-27 miri test -p dotnet-vm --lib "${features[@]}" --no-run
+            cargo +nightly-2026-12-29 miri test -p dotnet-vm --lib "${features[@]}" --no-run
       - name: Run control batch
         run: |
           POINTER_PROVENANCE_LOG_DIR="$CI_DIAG_DIR/pointer-logs" \
@@ -1250,7 +1250,7 @@ jobs:
     timeout-minutes: 45
     env:
       MIRIFLAGS: "-Zmiri-tree-borrows -Zmiri-disable-isolation -Zmiri-ignore-leaks"
-      CI_DIAG_TOOLCHAIN: nightly-2026-05-27
+      CI_DIAG_TOOLCHAIN: nightly-2026-12-29
       CI_DIAG_FEATURES: ${{ matrix.configuration }}
     strategy:
       fail-fast: false
@@ -1274,7 +1274,7 @@ jobs:
         if: runner.environment == 'github-hosted'
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: nightly-2026-05-27
+          toolchain: nightly-2026-12-29
           components: miri
       - name: Setup cargo-nextest
         if: runner.environment == 'github-hosted'
@@ -1284,7 +1284,7 @@ jobs:
         id: rust-cache
         uses: Swatinem/rust-cache@v2.8.2
         with:
-          key: miri-pointer-v2-nightly-2026-05-27-${{ matrix.configuration }}-${{ matrix.shard }}
+          key: miri-pointer-v2-nightly-2026-12-29-${{ matrix.configuration }}-${{ matrix.shard }}
       - name: Record cache identity
         run: echo "CI_DIAG_CACHE=rust-cache-hit=${{ steps.rust-cache.outputs.cache-hit }},runner-env=${{ runner.environment }},runner=${{ runner.name }}" >> "$GITHUB_ENV"
       - name: Setup .NET SDK
@@ -1298,7 +1298,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libffi-dev
       - name: Miri sysroot setup
-        run: python3 scripts/ci_diagnostics.py run --phase setup --subphase miri-sysroot --case miri-sysroot --timeout 600 -- cargo +nightly-2026-05-27 miri setup
+        run: python3 scripts/ci_diagnostics.py run --phase setup --subphase miri-sysroot --case miri-sysroot --timeout 600 -- cargo +nightly-2026-12-29 miri setup
       - name: Verify control discovery
         run: |
           python3 scripts/ci_diagnostics.py run --phase compile --subphase native-discovery --case control-discovery --timeout 1200 -- \
@@ -1308,7 +1308,7 @@ jobs:
           features=(--no-default-features)
           if [ '${{ matrix.configuration }}' = multithreading ]; then features+=(--features multithreading); fi
           python3 scripts/ci_diagnostics.py run --phase compile --subphase miri-build --case miri-controls --timeout 1200 -- \
-            cargo +nightly-2026-05-27 miri test -p dotnet-vm --lib "${features[@]}" --no-run
+            cargo +nightly-2026-12-29 miri test -p dotnet-vm --lib "${features[@]}" --no-run
       - name: Run control shard
         run: |
           POINTER_PROVENANCE_LOG_DIR="$CI_DIAG_DIR/pointer-logs" \
@@ -1342,7 +1342,7 @@ jobs:
       # Corpus replay checks target behavior, not process-exit leak reporting.
       # This also keeps libFuzzer replay usable under sandboxed runners.
       ASAN_OPTIONS: "detect_leaks=0"
-      CI_DIAG_TOOLCHAIN: nightly-2026-05-27
+      CI_DIAG_TOOLCHAIN: nightly-2026-12-29
     strategy:
       fail-fast: false
       # Entries chosen by scripts/ci_select.py; its FUZZ_ENTRIES hold the full list.
@@ -1359,7 +1359,7 @@ jobs:
           toolchain: 1.95.0
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: nightly-2026-05-27
+          toolchain: nightly-2026-12-29
       - name: Setup .NET SDK
         uses: actions/setup-dotnet@v4
         with:
@@ -1393,9 +1393,9 @@ jobs:
         run: |
           rustc +1.95.0 --version
           cargo +1.95.0 --version
-          rustc +nightly-2026-05-27 --version
-          cargo +nightly-2026-05-27 --version
-          version="$(cargo +nightly-2026-05-27 fuzz --version)"
+          rustc +nightly-2026-12-29 --version
+          cargo +nightly-2026-12-29 --version
+          version="$(cargo +nightly-2026-12-29 fuzz --version)"
           echo "$version"
           test "$version" = "cargo-fuzz $CARGO_FUZZ_VERSION"
       - name: Test corpus replay guard
@@ -1404,7 +1404,7 @@ jobs:
         working-directory: ${{ matrix.working-directory }}
         run: |
           python3 "$GITHUB_WORKSPACE/scripts/ci_diagnostics.py" run --phase compile --case '${{ matrix.target }}' --timeout 600 -- \
-            cargo +nightly-2026-05-27 fuzz build '${{ matrix.target }}'
+            cargo +nightly-2026-12-29 fuzz build '${{ matrix.target }}'
       - name: Replay ${{ matrix.target }} corpus
         run: |
           python3 scripts/ci_diagnostics.py run --phase execute --case '${{ matrix.target }}' --timeout 600 -- \

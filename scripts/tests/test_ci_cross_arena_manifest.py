@@ -244,7 +244,7 @@ class CrossArenaManifestTests(unittest.TestCase):
                     self.assertEqual(options[options.index('--require') + 1], GUARD)
                     self.assertEqual(options[options.index('--timeout') + 1], row['invocation_timeout'])
                     self.assertEqual(options[options.index('--features') + 1], row['configuration'])
-                    self.assertEqual(cargo[:3], ['cargo', '+nightly-2026-05-27', 'miri'])
+                    self.assertEqual(cargo[:3], ['cargo', '+nightly-2026-12-29', 'miri'])
                     self.assertIn('--lib', cargo)
                     self.assertIn('--no-default-features', cargo)
                     self.assertEqual('--features' in cargo, row['configuration'] == 'multithreading')

@@ -11,7 +11,7 @@
 # Usage: scripts/check_provenance_lints.sh [extra cargo check args]
 set -euo pipefail
 
-NIGHTLY="${PROVENANCE_LINT_TOOLCHAIN:-nightly-2026-05-27}"
+NIGHTLY="${PROVENANCE_LINT_TOOLCHAIN:-nightly-2026-12-29}"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 export RUSTFLAGS="${RUSTFLAGS:-} -Zcrate-attr=feature(strict_provenance_lints) -Dfuzzy_provenance_casts -Dlossy_provenance_casts"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target/provenance-lints}"

@@ -119,11 +119,11 @@ The ignored probes are diagnostic-only and never run in CI.
 ### Toolchains and Miri flags
 
 The stable toolchain is set in `rust-toolchain.toml`. Miri, fuzz targets and provenance lints use
-the nightly pinned in the workflows, **`nightly-2026-05-27`**. The commands below and in
+the nightly pinned in the workflows, **`nightly-2026-12-29`**. The commands below and in
 [FUZZING.md](FUZZING.md) use it through `$NIGHTLY`:
 
 ```bash
-NIGHTLY=nightly-2026-05-27
+NIGHTLY=nightly-2026-12-29
 rustup toolchain install "$NIGHTLY" --component miri
 export MIRIFLAGS="-Zmiri-tree-borrows -Zmiri-disable-isolation -Zmiri-ignore-leaks"
 ```

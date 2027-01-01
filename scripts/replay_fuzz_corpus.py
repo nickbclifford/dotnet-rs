@@ -128,7 +128,7 @@ def replay(root, workdir, corpus, target, output_dir):
             manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
             print(f"Corpus manifest: {manifest_path} ({len(manifest)} tracked files)", flush=True)
             print(json.dumps(manifest, indent=2), flush=True)
-            cmd = ["cargo", "+nightly-2026-05-27", "fuzz", "run", target, corpus, "--", "-runs=0"]
+            cmd = ["cargo", "+nightly-2026-12-29", "fuzz", "run", target, corpus, "--", "-runs=0"]
             print(f"Replay command: {cmd!r}; log: {log_path}", flush=True)
             process = subprocess.Popen(cmd, cwd=Path(root) / workdir, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             while chunk := process.stdout.read1(65536):

@@ -31,7 +31,7 @@ jobs:
     timeout-minutes: 60
     env:
       MIRIFLAGS: "-Zmiri-tree-borrows -Zmiri-disable-isolation -Zmiri-ignore-leaks"
-      CI_DIAG_TOOLCHAIN: nightly-2026-05-27
+      CI_DIAG_TOOLCHAIN: nightly-2026-12-29
       CI_DIAG_FEATURES: ${{ inputs.configuration }}
     steps:
       - uses: actions/checkout@v4
@@ -52,8 +52,8 @@ jobs:
           features=(--no-default-features)
           if [ '${{ inputs.configuration }}' = multithreading ]; then features+=(--features multithreading); fi
           start=$(date +%s)
-          cargo +nightly-2026-05-27 miri setup
-          cargo +nightly-2026-05-27 miri test -p dotnet-vm --lib "${features[@]}" --no-run
+          cargo +nightly-2026-12-29 miri setup
+          cargo +nightly-2026-12-29 miri test -p dotnet-vm --lib "${features[@]}" --no-run
           echo "compile wall time: $(( $(date +%s) - start )) s" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Run one pointer batch
         run: |

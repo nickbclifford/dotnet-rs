@@ -14,7 +14,7 @@ import subprocess
 import sys
 
 MANIFEST = Path(__file__).with_name("miri_advisory_manifest.json")
-TOOLCHAIN = "+nightly-2026-05-27"
+TOOLCHAIN = "+nightly-2026-12-29"
 CONFIGS = {
     "default-features": ("dotnet-assemblies", [], "A", []),
     "no-features": ("dotnet-vm", ["--no-default-features"], "V", ["jmp_tests", "tail_calls", "fault_tests"]),

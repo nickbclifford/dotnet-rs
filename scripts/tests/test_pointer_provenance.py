@@ -319,7 +319,7 @@ class PointerScriptTests(unittest.TestCase):
                 self.assertEqual([c['args'][c['args'].index('--exact') + 1] for c in calls[2:]],
                                  ['pointer_provenance_tests::' + name for name in names])
                 for call in calls[2:]:
-                    self.assertIn('+nightly-2026-05-27', call['args'])
+                    self.assertIn('+nightly-2026-12-29', call['args'])
                     self.assertEqual(call['flags'], '-Zmiri-tree-borrows -Zmiri-disable-isolation -Zmiri-ignore-leaks')
                     self.assertEqual('--features' in call['args'], config == 'multithreading')
 
@@ -364,7 +364,7 @@ class PointerScriptTests(unittest.TestCase):
                 self.assertIn('--ignored', call['args'])
                 self.assertIn('--test-threads=1', call['args'])
                 self.assertEqual(call['flags'], '-Zmiri-tree-borrows -Zmiri-disable-isolation -Zmiri-ignore-leaks')
-                self.assertIn('+nightly-2026-05-27', call['args'])
+                self.assertIn('+nightly-2026-12-29', call['args'])
         output = self.invoke('diagnostic', '--configuration', 'no-features', '--probe', 'p12_ldsflda_convu_stind_static', mode='zero', ok=False)
         self.assertIn('zero-ignored-or-unverified-count', output)
 
@@ -390,7 +390,7 @@ class PointerScriptTests(unittest.TestCase):
         self.assertEqual(len(ci_shards), len(set(ci_shards)))
         rows = [line.split('|') for line in self.invoke('list').splitlines()[1:]]
         self.assertEqual(set(ci_shards), {int(row[3]) for row in rows if row[1] == 'control'})
-        self.assertIn('key: miri-pointer-v2-nightly-2026-05-27-${{ matrix.configuration }}-${{ matrix.shard }}',
+        self.assertIn('key: miri-pointer-v2-nightly-2026-12-29-${{ matrix.configuration }}-${{ matrix.shard }}',
                       job.group('body'))
 
     def test_reject_invalid_control_table_before_cargo(self):
@@ -513,7 +513,7 @@ class PointerScriptTests(unittest.TestCase):
                 self.assertEqual(run['args'][run['args'].index('--exact') + 1],
                                  f'pointer_provenance_tests::batches::batch_{number}')
                 self.assertEqual(run['args'].count('--exact'), 1)
-                for flag in ('+nightly-2026-05-27', '--nocapture', '--test-threads=1', 'miri'):
+                for flag in ('+nightly-2026-12-29', '--nocapture', '--test-threads=1', 'miri'):
                     self.assertIn(flag, run['args'])
                 self.assertNotIn('--ignored', run['args'])
                 self.assertEqual(run['flags'], '-Zmiri-tree-borrows -Zmiri-disable-isolation -Zmiri-ignore-leaks')

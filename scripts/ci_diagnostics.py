@@ -2,7 +2,7 @@
 """Capture a bounded CI phase without turning failed or unfinished work green.
 
 Example: python3 scripts/ci_diagnostics.py run --dir "$RUNNER_TEMP/ci-diagnostics/job" \
-    --phase execute --case value --timeout 600 --toolchain nightly-2026-05-27 \
+    --phase execute --case value --timeout 600 --toolchain nightly-2026-12-29 \
     --features no-features --cache unknown -- cargo test ...
 
 Each phase/case gets a .start.json, .log and .status.json. IDs are restricted to
