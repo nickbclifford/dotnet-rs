@@ -308,6 +308,8 @@ sets the flag of the pointer's storage, and these sites call it:
   return a pointer as an integer (`issue_address`);
 - a store of a managed pointer into an integer or pointer-typed location: a static
   `T*`, a homed local, a field or element;
+- `box` of a managed pointer as a native integer, and the other conversions to a CTS
+  value (`new_cts_value`, `new_value_type` and `box_value` in `context_ops.rs`);
 - `sub` and `Unsafe.ByteOffset` on pointers into different storage, whose result is a
   difference of two addresses. Two pointers into one block subtract offsets and expose
   nothing;
@@ -318,11 +320,31 @@ sets the flag of the pointer's storage, and these sites call it:
 A comparison reads an address and issues none, so it does not expose: a program that
 guesses an integer and casts it has no address the VM issued. Arithmetic on an object
 reference is left as it is. A frame home's flag is set and read only by the thread that
-owns the frame, because no other thread can resolve its serial. Three sites were not
-settled and stay open: the byref to `RawArrayData.Length`, whose offset is relative to
-the payload; the non-pointer arm of `offset_ptr` in `dotnet-intrinsics-unsafe`, which
-verifiable IL should not reach; and pointers built with an `Unmanaged` origin, which
-always lock and so need no flag but were not re-read.
+owns the frame, because no other thread can resolve its serial.
+
+Three sites the first audit left open were read on 2027-01-01:
+
+- **The byref to `RawArrayData.Length`** has the array as its `Heap` origin and an offset
+  relative to the payload. The length lies outside the payload, so every transfer through
+  the byref fails the bounds check, and `conv` sets the array's flag before it forms the
+  address. In practice the byref is not created: the offset did not fit the 32-bit
+  displacement in any of three runs, and `ManagedPtr::new` panicked. That is a functional
+  gap, not an ordering one, and is not fixed here. `ldfld` of `RawArrayData.Data` read the
+  first byte of the array without the guard; it now goes through `read_bytes_as`.
+- **`offset_ptr`** returned the address inside a typed reference without setting the flag.
+  It now accepts only a native integer or an unmanaged pointer besides a managed pointer,
+  and so does `Unsafe.As<TFrom, TTo>`, which had the same arm. Invalid IL is needed to
+  reach either with a typed reference.
+- **`Unmanaged` origins.** Every `Unmanaged` arm of `RawMemoryOps` and every unowned
+  branch of `RawMemoryAccess` acquires the guard as exposed, which is the default of
+  `RawMemoryAccess::with_kind`. `StackValue::load` and `store` leave the guard to the
+  caller and have no caller outside tests. The places that build an `Unmanaged` pointer
+  were read: each takes a value that is already an integer or unmanaged pointer, a null,
+  an address native code returned, or assembly data. `box` and `new_value_type` turned a
+  managed pointer into an integer without setting the flag; both now set it.
+
+This was a reading of the source, found by searching for the constructors and for address
+conversions. Nothing in the type system stops a new one from omitting the flag.
 
 ### Preserve guest semantics
 
@@ -412,9 +434,19 @@ always lock and so need no flag but were not re-read.
      reference exchange against a load through the address.
      `volatile_sharing_42` covers instance fields and `Volatile.Write` through a byref
      to a field and to an array element.
+   - `address_exposure_tests` covers the CTS conversions and the `RawArrayData.Data` load.
    - Not done: the strings, block operations and span helpers of slices 3 and 4 still
-     lend bytes. The exposure tests cover `conv.u`, `conv.i`, a store to a static and a
-     cross-object `sub`; no test drives the P/Invoke sites or `Unsafe.ByteOffset`.
+     lend bytes. So do `ldfld` of `String._firstChar`, which reads the string directly,
+     `String(char*)`, which reads unmanaged memory without the guard, and the typed field
+     views, such as `read_enum_bits` in `object_ops.rs`. `clone_object` in
+     `context_ops.rs` copies a whole payload without the guard and is not yet assigned
+     to a slice. The exposure tests cover
+     `conv.u`, `conv.i`, a store to a static, a cross-object `sub`, `Unsafe.ByteOffset`
+     in both operand positions, `Unsafe.AsPointer`, `box` of a managed pointer as a
+     native integer, and P/Invoke arguments passed as a `ref` to each storage kind or as
+     a boxed object or array reference. They also check that `sub` and
+     `Unsafe.ByteOffset` within one block expose nothing. No test passes a typed
+     reference to native code or drives the `Unsafe.As` rejection.
    - Cost: within the budget on all twelve programs of the
      [rerun](evidence/46-shared-memory-access.md#slice-2-cost). The largest is four
      threads on exposed arrays, +11.6% wall and +12.0% CPU; the other eleven are

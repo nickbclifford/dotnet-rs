@@ -28,6 +28,16 @@ use std::sync::atomic::AtomicBool;
 use std::{ptr::NonNull, sync::Arc as StdArc};
 
 impl<'a, 'gc> VesContext<'a, 'gc> {
+    /// Exposes the storage behind a managed pointer that is about to become a CTS value. No
+    /// CTS type keeps it as a managed pointer: converting it stores its address.
+    fn expose_converted(&self, data: &StackValue<'gc>) -> Result<(), TypeResolutionError> {
+        self.expose_value(data).map_err(|error| {
+            TypeResolutionError::InvalidLayout(
+                format!("pointer address cannot escape its owner: {error}").into(),
+            )
+        })
+    }
+
     /// Save the unwind that is running managed code before starting nested exception control
     /// flow.
     pub fn push_handler_unwind(&mut self, state: dotnet_vm_data::UnwindState<'gc>) {
@@ -222,6 +232,7 @@ impl<'a, 'gc> dotnet_vm_ops::MemoryOps<'gc> for VesContext<'a, 'gc> {
         t: &ConcreteType,
         data: StackValue<'gc>,
     ) -> Result<dotnet_value::object::ValueType<'gc>, TypeResolutionError> {
+        self.expose_converted(&data)?;
         self.resolver()
             .new_value_type(t, data, &self.current_context())
     }
@@ -232,12 +243,7 @@ impl<'a, 'gc> dotnet_vm_ops::MemoryOps<'gc> for VesContext<'a, 'gc> {
         t: &ConcreteType,
         data: StackValue<'gc>,
     ) -> Result<dotnet_value::object::CTSValue<'gc>, TypeResolutionError> {
-        // No CTS type keeps a managed pointer as one: converting it stores its address.
-        self.expose_value(&data).map_err(|error| {
-            TypeResolutionError::InvalidLayout(
-                format!("pointer address cannot escape its owner: {error}").into(),
-            )
-        })?;
+        self.expose_converted(&data)?;
         self.resolver()
             .new_cts_value(t, data, &self.current_context())
     }
@@ -258,6 +264,7 @@ impl<'a, 'gc> dotnet_vm_ops::MemoryOps<'gc> for VesContext<'a, 'gc> {
         t: &ConcreteType,
         data: StackValue<'gc>,
     ) -> Result<ObjectRef<'gc>, TypeResolutionError> {
+        self.expose_converted(&data)?;
         self.resolver()
             .box_value(t, data, self.gc, &self.current_context())
     }

@@ -1,5 +1,9 @@
 use crate::mem_helpers::fill_one_chunk;
-use crate::{NULL_REF_MSG, UnsafeIntrinsicHost, marshal::offset_ptr, ptr_info};
+use crate::{
+    NULL_REF_MSG, UnsafeIntrinsicHost,
+    marshal::{offset_ptr, raw_address},
+    ptr_info,
+};
 use dotnet_macros::dotnet_intrinsic;
 use dotnet_types::{generics::GenericLookup, members::MethodDescription};
 use dotnet_utils::{ByteOffset, atomic::validate_atomic_access};
@@ -334,7 +338,7 @@ pub fn intrinsic_unsafe_as_generic<'gc, T: UnsafeIntrinsicHost<'gc>>(
             ));
         }
         rest => {
-            let m = rest.as_ptr();
+            let m = dotnet_vm_ops::vm_try!(raw_address(&rest));
             ctx.push(StackValue::managed_ptr(
                 m,
                 target_type,

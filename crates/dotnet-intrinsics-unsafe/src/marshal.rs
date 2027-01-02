@@ -8,9 +8,24 @@ use dotnet_types::{
 use dotnet_value::{
     StackValue,
     layout::{FieldLayoutManager, HasLayout, LayoutManager},
+    stack_value::stack_value_kind,
 };
 use dotnet_vm_data::StepResult;
 use dotnet_vm_ops::ops::{EvalStackOps, TypedStackOps};
+
+/// The address a `T&` or `void*` operand holds when it is not a managed pointer.
+///
+/// Only values that are already raw addresses have one. A typed reference is rejected: its
+/// byref names owned storage, and returning that address here would not mark it exposed.
+pub(super) fn raw_address(val: &StackValue<'_>) -> Result<*mut u8, ExecutionError> {
+    match val {
+        StackValue::NativeInt(_) | StackValue::UnmanagedPtr(_) => Ok(val.as_ptr()),
+        other => Err(ExecutionError::TypeMismatch {
+            expected: "pointer",
+            actual: stack_value_kind(other).into(),
+        }),
+    }
+}
 
 pub(super) fn offset_ptr<'gc>(
     val: StackValue<'gc>,
@@ -27,7 +42,7 @@ pub(super) fn offset_ptr<'gc>(
         })?;
         Ok(StackValue::ManagedPtr(new_m.into()))
     } else {
-        let ptr = val.as_ptr();
+        let ptr = raw_address(&val)?;
         let result_ptr = ptr.wrapping_byte_offset(byte_offset);
         Ok(StackValue::NativeInt(
             result_ptr.expose_provenance() as isize
@@ -137,4 +152,44 @@ pub fn intrinsic_field_intptr_zero<'gc, T: EvalStackOps<'gc> + TypedStackOps<'gc
 ) -> StepResult {
     ctx.push(StackValue::NativeInt(0));
     StepResult::Continue
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dotnet_types::TypeDescription;
+    use dotnet_utils::ByteOffset;
+    use dotnet_value::{
+        ManagedPtr, TypedReferenceSlot,
+        pointer::{FrameHomeSerial, UnmanagedPtr},
+    };
+    use std::{ptr::NonNull, sync::Arc};
+
+    #[test]
+    fn only_raw_addresses_are_offset_as_integers() {
+        let mut block = [0u8; 8];
+        let base = NonNull::new(block.as_mut_ptr()).unwrap();
+        let expected = StackValue::NativeInt(base.as_ptr().addr() as isize + 4);
+        for raw in [
+            StackValue::NativeInt(base.as_ptr().addr() as isize),
+            StackValue::UnmanagedPtr(UnmanagedPtr(base)),
+        ] {
+            assert_eq!(offset_ptr(raw, 4).unwrap(), expected);
+        }
+
+        let home = ManagedPtr::new_frame_home(
+            base,
+            TypeDescription::NULL,
+            FrameHomeSerial::new(1),
+            ByteOffset::new(0),
+            false,
+        );
+        let typed = TypedReferenceSlot::new(home.into(), Arc::new(TypeDescription::NULL));
+        for other in [StackValue::TypedRef(Box::new(typed)), StackValue::null()] {
+            assert!(matches!(
+                offset_ptr(other, 4),
+                Err(ExecutionError::TypeMismatch { .. })
+            ));
+        }
+    }
 }

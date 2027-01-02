@@ -19,7 +19,7 @@ use crate::{
         get_mock_loader, ldind, local, new_static_field, push_test_value_type, stind,
     },
     state::SharedGlobalState,
-    test_utils::{parameterless_i32_signature, should_break_after_step, test_gc_handle},
+    test_utils::{parameterless_i32_signature, test_gc_handle},
 };
 use dotnet_types::{TypeDescription, generics::GenericLookup, members::MethodDescription};
 use dotnet_value::StackValue;
@@ -517,29 +517,55 @@ fn run_to_result(shared: Arc<SharedGlobalState>, method: MethodDescription) -> i
                     .entrypoint_frame(info, Default::default(), vec![])
                     .unwrap();
             });
-            // The other thread's progress bounds the waits, not a step count: a thread that
-            // fails panics, and the test then fails on its join.
-            loop {
-                let returned = arena.mutate_root(|gc, engine| {
-                    // SAFETY: F1.GcHandleRooted — as above.
-                    let handle = unsafe { test_gc_handle(gc, engine) };
-                    let step = engine.step(handle);
-                    let value = matches!(step, StepResult::Return).then(|| {
-                        match engine.stack.execution.evaluation_stack.pop() {
-                            StackValue::Int32(value) => value,
-                            other => panic!("expected an int32 result, got {other:?}"),
-                        }
-                    });
-                    should_break_after_step(step);
-                    value
-                });
-                match returned {
-                    Some(value) => break value,
-                    None => thread::yield_now(),
-                }
-            }
         })
-        .unwrap()
+        .unwrap();
+    loop {
+        let pause = executor.with_arena(run_to_pause).unwrap();
+        match pause {
+            Pause::Returned(value) => return value,
+            Pause::NativeCall(call, detail) => executor.run_native_call(call, detail).unwrap(),
+        }
+    }
+}
+
+/// Why a thread stopped running managed code.
+enum Pause {
+    Returned(i32),
+    /// Native code runs while the arena is not borrowed.
+    NativeCall(dotnet_pinvoke::NativeCall, dotnet_profiler::Detail),
+}
+
+/// The other thread's progress bounds the waits, not a step count: a thread that fails
+/// panics, and the test then fails on its join.
+fn run_to_pause(arena: &mut GCArena) -> Pause {
+    loop {
+        let pause = arena.mutate_root(|gc, engine| {
+            // SAFETY: F1.GcHandleRooted — engine is the live arena root and the handle stays
+            // within this mutation.
+            let handle = unsafe { test_gc_handle(gc, engine) };
+            match engine.step_outcome(handle) {
+                // The outcome carries the exit code, which is the low byte of the result.
+                DriverOutcome::Completed(_) => {
+                    match engine.stack.execution.evaluation_stack.pop() {
+                        StackValue::Int32(value) => Some(Pause::Returned(value)),
+                        other => panic!("expected an int32 result, got {other:?}"),
+                    }
+                }
+                DriverOutcome::NativeCall(call, detail) => Some(Pause::NativeCall(call, detail)),
+                DriverOutcome::HostFailure(error) => panic!("Execution error: {error}"),
+                DriverOutcome::UnhandledManagedException(exception) => {
+                    panic!("Unexpected managed exception: {exception}")
+                }
+                DriverOutcome::Runnable
+                | DriverOutcome::Parked(_)
+                | DriverOutcome::SafepointRequested => None,
+            }
+        });
+        match pause {
+            Some(pause) => return pause,
+            None => thread::yield_now(),
+        }
+    }
 }
 
 /// Builds an assembly whose program type has the two statics and the methods `build` returns,
@@ -670,11 +696,87 @@ enum Use {
     StoreStatic,
     /// Subtracts a managed pointer into another object from it.
     SubtractOther,
+    /// `Unsafe.ByteOffset` to a managed pointer four bytes further into the same block.
+    ByteOffsetWithin,
+    /// `Unsafe.ByteOffset` from it to a managed pointer into another object.
+    ByteOffsetToOther,
+    /// `Unsafe.ByteOffset` to it from a managed pointer into another object.
+    ByteOffsetFromOther,
+    /// `Unsafe.AsPointer`.
+    AsPointer,
+    /// Passes it to a native function as a `ref` argument.
+    PassToNative,
+    /// Passes the object in this local, which holds the storage, to a native function.
+    PassObjectToNative(u16),
+}
+
+/// A pointer into a new array.
+#[cfg(debug_assertions)]
+fn other_pointer() -> [Instruction; 4] {
+    let [length, allocate] = new_pair();
+    [
+        length,
+        allocate,
+        Instruction::LoadConstantInt32(0),
+        element_address(),
+    ]
+}
+
+/// A call to the `int32` instantiation of a generic `System.Runtime.CompilerServices.Unsafe`
+/// method. The VM knows the method by its name and signature and runs its own implementation.
+#[cfg(debug_assertions)]
+fn call_unsafe(
+    res: &mut Resolution<'static>,
+    program: TypeIndex,
+    name: &'static str,
+    references: usize,
+    returns: BaseType<MethodType>,
+) -> Instruction {
+    let mut definition =
+        TypeDefinition::new(Some("System.Runtime.CompilerServices".into()), "Unsafe");
+    definition.extends = res[program].extends.clone();
+    let definition = res.push_type_definition(definition);
+    let mut method = Method::new(
+        Accessibility::Public,
+        ManagedMethod::static_member(
+            ReturnType::value(returns.into()),
+            vec![Parameter::reference(MethodType::MethodGeneric(0)); references],
+        ),
+        name,
+        None,
+    );
+    method.generic_parameters = vec![generic::Method::new("T")];
+    let method = res.push_method(definition, method);
+    Instruction::call(GenericMethodInstantiation::new(method, vec![int32_type()]))
+}
+
+/// A call to libc's `strlen`, declared to take `argument`. The storage is zeroed when the
+/// call runs, so `strlen` reads one byte of it.
+#[cfg(debug_assertions)]
+fn call_strlen(
+    res: &mut Resolution<'static>,
+    program: TypeIndex,
+    argument: Parameter<MethodType>,
+) -> Instruction {
+    let libc = res.push_module_reference(ExternalModuleReference::new("libc.so.6"));
+    let mut strlen = Method::new(
+        Accessibility::Public,
+        ManagedMethod::static_member(ReturnType::value(BaseType::UIntPtr.into()), vec![argument]),
+        "strlen",
+        None,
+    );
+    strlen.pinvoke = Some(PInvoke::new(libc, "strlen"));
+    Instruction::call(res.push_method(program, strlen))
 }
 
 #[cfg(debug_assertions)]
 impl Use {
-    fn instructions(self, statics: Statics) -> Vec<Instruction> {
+    fn instructions(
+        self,
+        res: &mut Resolution<'static>,
+        program: TypeIndex,
+        statics: Statics,
+    ) -> Vec<Instruction> {
         let pointer = Instruction::LoadLocal(POINTER);
         match self {
             Use::Nothing => vec![],
@@ -702,17 +804,52 @@ impl Use {
             ],
             Use::StoreStatic => vec![pointer, store_static(statics.address)],
             Use::SubtractOther => {
-                let [length, allocate] = new_pair();
-                vec![
-                    pointer,
-                    length,
-                    allocate,
-                    Instruction::LoadConstantInt32(0),
-                    element_address(),
-                    Instruction::Subtract,
-                    Instruction::Pop,
-                ]
+                let mut code = vec![pointer];
+                code.extend(other_pointer());
+                code.extend([Instruction::Subtract, Instruction::Pop]);
+                code
             }
+            Use::ByteOffsetWithin => vec![
+                pointer.clone(),
+                pointer,
+                Instruction::LoadConstantInt32(4),
+                Instruction::Add,
+                call_unsafe(res, program, "ByteOffset", 2, BaseType::IntPtr),
+                Instruction::Pop,
+            ],
+            Use::ByteOffsetToOther => {
+                let mut code = vec![pointer];
+                code.extend(other_pointer());
+                code.extend([
+                    call_unsafe(res, program, "ByteOffset", 2, BaseType::IntPtr),
+                    Instruction::Pop,
+                ]);
+                code
+            }
+            Use::ByteOffsetFromOther => {
+                let mut code = other_pointer().to_vec();
+                code.extend([
+                    pointer,
+                    call_unsafe(res, program, "ByteOffset", 2, BaseType::IntPtr),
+                    Instruction::Pop,
+                ]);
+                code
+            }
+            Use::AsPointer => vec![
+                pointer,
+                call_unsafe(res, program, "AsPointer", 1, BaseType::VOID_PTR),
+                Instruction::Pop,
+            ],
+            Use::PassToNative => vec![
+                pointer,
+                call_strlen(res, program, Parameter::reference(int32_type())),
+                Instruction::Pop,
+            ],
+            Use::PassObjectToNative(object) => vec![
+                Instruction::LoadLocal(object),
+                call_strlen(res, program, Parameter::value(BaseType::Object.into())),
+                Instruction::Pop,
+            ],
         }
     }
 }
@@ -734,7 +871,7 @@ fn exposed_transfers_after(
         let mut code = Code::default();
         code.ops(storage.form)
             .op(Instruction::StoreLocal(POINTER))
-            .ops(used.instructions(statics))
+            .ops(used.instructions(res, program, statics))
             .op(Instruction::LoadLocal(POINTER))
             .ops(owner_write())
             .op(Instruction::LoadLocal(POINTER))
@@ -749,8 +886,20 @@ fn exposed_transfers_after(
     outcome.exposed_transfers
 }
 
+#[cfg(debug_assertions)]
+fn assert_exposes(
+    name: &str,
+    storage: fn(&mut Resolution<'static>, TypeIndex) -> Storage,
+    used: Use,
+) {
+    assert!(
+        exposed_transfers_after(name, storage, used) >= 2,
+        "{used:?} issues an address, so the write and the read lock"
+    );
+}
+
 /// Storage stays unexposed, and its owner's accesses take no lock, until an address for it
-/// is issued as an integer. Each way of issuing one sets the flag.
+/// is issued as an integer or to native code. Each way of issuing one sets the flag.
 #[cfg(debug_assertions)]
 macro_rules! exposure_of {
     ($($kind:ident),+) => {$(
@@ -759,7 +908,12 @@ macro_rules! exposure_of {
 
             #[test]
             fn set_only_when_an_address_is_issued() {
-                for used in [Use::Nothing, Use::Compare, Use::SubtractSelf] {
+                for used in [
+                    Use::Nothing,
+                    Use::Compare,
+                    Use::SubtractSelf,
+                    Use::ByteOffsetWithin,
+                ] {
                     assert_eq!(
                         exposed_transfers_after(stringify!($kind), $kind, used),
                         0,
@@ -771,12 +925,18 @@ macro_rules! exposure_of {
                     Use::ConvertSigned,
                     Use::StoreStatic,
                     Use::SubtractOther,
+                    Use::ByteOffsetToOther,
+                    Use::ByteOffsetFromOther,
+                    Use::AsPointer,
                 ] {
-                    assert!(
-                        exposed_transfers_after(stringify!($kind), $kind, used) >= 2,
-                        "{used:?} issues an address, so the write and the read lock"
-                    );
+                    assert_exposes(stringify!($kind), $kind, used);
                 }
+            }
+
+            #[test]
+            #[cfg_attr(any(miri, feature = "fuzzing"), ignore = "loads and calls libc")]
+            fn set_by_a_native_ref_argument() {
+                assert_exposes(stringify!($kind), $kind, Use::PassToNative);
             }
         }
     )+};
@@ -784,7 +944,31 @@ macro_rules! exposure_of {
 
 #[cfg(debug_assertions)]
 mod exposure {
+    use super::*;
+
     exposure_of!(instance_field, array_element, static_field, homed_local);
+
+    /// The box is the second local [`super::instance_field`] adds.
+    #[test]
+    #[cfg_attr(any(miri, feature = "fuzzing"), ignore = "loads and calls libc")]
+    fn set_by_a_native_box_argument() {
+        assert_exposes(
+            "BoxArgument",
+            super::instance_field,
+            Use::PassObjectToNative(KIND + 1),
+        );
+    }
+
+    /// The array is the first local [`super::array_element`] adds.
+    #[test]
+    #[cfg_attr(any(miri, feature = "fuzzing"), ignore = "loads and calls libc")]
+    fn set_by_a_native_array_argument() {
+        assert_exposes(
+            "ArrayArgument",
+            super::array_element,
+            Use::PassObjectToNative(KIND),
+        );
+    }
 }
 
 /// `stind.i` of a managed pointer is invalid IL, and the VM rejects it with a message that

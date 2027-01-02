@@ -19,10 +19,7 @@ use crate::{
 };
 use dotnet_types::{generics::GenericLookup, members::FieldDescription};
 use dotnet_utils::{ByteOffset, atomic::AccessKind};
-use dotnet_value::{
-    object::{CTSValue, ValueType},
-    pointer::ManagedPtrInfo,
-};
+use dotnet_value::pointer::ManagedPtrInfo;
 use dotnet_vm_ops::ops::MemoryOps;
 
 const ACCESS_VIOLATION_MSG: &str = "Attempted to read or write protected memory.";
@@ -186,25 +183,25 @@ pub fn ldfld(ctx: &mut VesContext<'_, '_>, param0: &FieldSource, volatile: bool)
             .parent
             .has_type_name("System.Runtime.CompilerServices.RawArrayData")
     {
-        let data = h.borrow();
-        if let HeapStorage::Vec(ref vector) = data.storage {
-            let intercepted = if name == "Length" {
-                Some(CTSValue::Value(ValueType::UInt32(
-                    vector.layout.length as u32,
-                )))
-            } else if name == "Data" {
-                let b = if vector.layout.length > 0 {
-                    vector.get()[0]
-                } else {
-                    0
-                };
-                Some(CTSValue::Value(ValueType::UInt8(b)))
-            } else {
-                None
-            };
-
-            if let Some(val) = intercepted {
-                ctx.push(val.into_stack());
+        let length = match &h.borrow().storage {
+            HeapStorage::Vec(vector) => Some(vector.layout.length),
+            _ => None,
+        };
+        if let Some(length) = length {
+            if name == "Length" {
+                ctx.push(StackValue::Int32(length as u32 as i32));
+                return StepResult::Continue;
+            }
+            if name == "Data" {
+                let mut first = [0u8];
+                if length > 0 {
+                    // SAFETY: F1.GcHandleRooted; F10.RawMemoryAccessValid — `parent` retains
+                    // the array, and the callee checks the range and takes the transfer guard.
+                    dotnet_vm_ops::vm_try!(unsafe {
+                        ctx.read_bytes_as(origin, base_offset, &mut first, kind)
+                    });
+                }
+                ctx.push(StackValue::Int32(first[0].into()));
                 return StepResult::Continue;
             }
         }

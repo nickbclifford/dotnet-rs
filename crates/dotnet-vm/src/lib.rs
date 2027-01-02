@@ -19,6 +19,8 @@ use std::sync::Arc;
 #[macro_use]
 mod macros;
 
+#[cfg(all(test, not(loom)))]
+mod address_exposure_tests;
 #[cfg(test)]
 mod array_accessor_tests;
 #[cfg(test)]
